@@ -1,0 +1,280 @@
+# Architecture and C01 contract
+
+## Dependency direction
+
+Dependencies point inward. Wire contains representation, crypto contains
+checked primitives, core contains policy, and adapters perform IO. A
+component owns its state; callers schedule its actions rather than mutate
+its internals. Application recipes and rendering do not enter core.
+
+| # | Owner | Production path dependencies | Responsibility |
+|---|---|---|---|
+| 1 | wire | None | Canonical CBOR, semantic objects, working mover/recognition formats |
+| 2 | crypto | wire | Validated operations over explicit bytes; provider types stay private |
+| 3 | core | wire, crypto | Ring/helper, directory/tenant, stream/recovery policy; no filesystem, sockets, Tokio or FFI |
+| 4 | store | None | Opaque versioned bytes and store-local high-water marks; no network or reader policy |
+| 5 | transport | core, store, wire, crypto | Validated IP mover and single-owner driver executing ordered effects |
+| 6 | ffi | transport | Owned C handles, copy-on-entry, polling and explicit event release |
+| 7 | cli | ffi | Consumer of the exported C API, app inbox, profiles and rendering |
+| 8 | m1-fixture | core, store | Developer-only post-genesis fixture, not a product authoring API |
+
+The sole `core -> store` edge is a **dev-dependency** for P6's real-file
+harness. It is not available to production core source. Store has no
+dependency on core; the driver translates store-local results to core
+transaction tokens. The CLI's `airgraph-ffi` dependency exposes the Rust
+crate name `airgraph`, matching the FFI library target, not `airgraph_ffi`.
+The C static library is `libairgraph.a` on the Linux acceptance target.
+
+S0 modules are intentionally empty, except the contract and version CLI.
+No unsupported codec, operation or validation returns fabricated success.
+
+## One owned seam
+
+`airgraph_core::contract` is the definition site for shared envelopes and
+correlation tokens. The exact step signature is:
+
+```rust
+pub trait CoreStep {
+    fn step(
+        &mut self,
+        input: Input,
+        clock: ClockSample,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError>;
+}
+
+pub type Effects = Vec<Effect>;
+
+pub trait Entropy {
+    fn fill(&mut self, destination: &mut [u8]) -> Result<(), EntropyError>;
+}
+```
+
+There is no default stepper or node implementation in C01. The single
+owner supplies each input and clock sample, calls a later real stepper,
+then drains its effects in program order. Returned errors contain no
+successful effects. Failure must not expose partially authored work or
+permit reuse of reserved position/entropy. A partial entropy fill is
+unusable; callers discard/zeroize the entire destination. Deterministic
+entropy exists only in test adapters; production entropy is fallible and
+OS-backed. Crypto cannot import this core trait: its provider-private RNG
+adapters use byte/error boundaries and are joined by the driver/core owner.
+
+The exact input/effect variants are:
+
+```rust
+pub enum Input {
+    Command(CommandEnvelope),
+    Restore(VersionedBytes),
+    Network(NetworkEnvelope),
+    NetworkCompletion(NetworkCompletion),
+    Deadline(DeadlineToken),
+    ClockAdvanced,
+    Durable(TransactionId),
+    PersistenceFailed {
+        transaction: TransactionId,
+        failure: PersistenceFailure,
+    },
+}
+
+pub enum Effect {
+    Send(Box<NetworkEnvelope>),
+    ArmDeadline(Deadline),
+    CancelDeadline(DeadlineToken),
+    Persist(Persist),
+    Emit(EventEnvelope),
+}
+```
+
+All envelopes transfer ownership, not borrowed buffers. Send boxes the
+larger network metadata so each element of the effect list stays small.
+No public type contains an IO object, storage handle, provider key, runtime
+handle or app renderer. Standard-library `SocketAddr` is an address **value**, not a
+socket. The later ABI is a separate, explicitly owned C representation;
+these Rust enums are not a stable layout or wire serialization.
+
+## Identity, clocks and ordering
+
+| # | Type / exact shape | Interpretation |
+|---|---|---|
+| 1 | `ConnectionId(pub u64)`, `RingKey { connection: ConnectionId, family: AddressFamily }` | Ring owner per connection AND `Ipv4`/`Ipv6`; not per process alone |
+| 2 | `Generation(pub u64)`, `GenerationContext { ring: RingKey, generation: Generation }` | Local retired/current identity-attempt fence, not persona generation or Network Epoch |
+| 3 | `RequestId(pub [u8; 32])`, `RequestToken { context: GenerationContext, id: RequestId }` | Opaque id plus original local context; no numerical time/order semantics |
+| 4 | `DeadlineId(pub u64)`, `DeadlineToken { scope: DeadlineScope, id: DeadlineId }` | Exact cancellation/firing token; scope is `Node` or `Ring(GenerationContext)` |
+| 5 | `TransactionId(pub u64)` | Recovered single-store monotonic high-water mark, distinct from requests and ring generations |
+| 6 | `CommandId(pub u64)` | Local app operation correlation, not a network token |
+| 7 | `ReversePathToken(pub [u8; 32])` | Driver-owned reverse-path lookup, not proof of validation |
+| 8 | `WallTime(pub Duration)` | Duration since Unix origin, used for calendar/family/network clocks |
+| 9 | `MonotonicTime(pub Duration)` | Runtime-relative elapsed clock; never persisted or serialized |
+| 10 | `ClockSample { wall: WallTime, monotonic: MonotonicTime }` | Independently sampled components, never derived from one another |
+| 11 | `Deadline { token: DeadlineToken, at: DeadlineAt }` | `Calendar(WallTime)` or `Monotonic(MonotonicTime)` scheduling |
+
+Generation numbers, request ids and deadline ids must not be reused within
+their live correlation domain. A reschedule uses a new deadline id. After
+ring retirement, old request results, confirmations, caches and ring-scoped
+timers cannot repopulate new state. Only retained pointers become join
+seeds. The driver retains the original context in its pending-request
+lookup; it must not stamp an old response with the newest generation.
+Local context is not a remote-supplied field. A newly received peer request
+is assigned to the receiving ring's current input owner only after the
+adapter has performed the relevant packet/session checks.
+
+Node-owned calendar deadlines remain active while offline and through ring
+retirement. `ClockAdvanced` permits explicit calendar processing without
+network progress. Neither sleep, airplane mode, a processing backlog nor
+new arrivals extends an erase deadline. Calendar and elapsed values are
+different Rust types and cannot substitute accidentally. Display timestamps
+never order entries; positions/parents do that in C09.
+
+## Network envelope and completion origin
+
+The shared network shapes are:
+
+```rust
+pub struct Peer {
+    pub id: [u8; 32],
+    pub pointer: SocketAddr,
+}
+
+pub enum NetworkPath {
+    Direct,
+    Carried { carrier: Peer },
+}
+
+pub struct NetworkMetadata {
+    pub request: RequestToken,
+    pub origin: Peer,
+    pub recipient: Peer,
+    pub path: NetworkPath,
+    pub origin_validation: OriginValidation,
+    pub reverse_path: Option<ReversePathToken>,
+}
+
+pub struct NetworkEnvelope {
+    pub metadata: NetworkMetadata,
+    pub body: BoundedBytes,
+}
+
+pub struct NetworkCompletion {
+    pub metadata: NetworkMetadata,
+    pub outcome: NetworkOutcome,
+}
+
+pub enum NetworkOutcome {
+    DirectUnreachable,
+    IntermediateAccepted { by: Peer },
+    FinalDelivered,
+    Refused,
+    GaveUp,
+}
+```
+
+`OriginValidation` is `Unvalidated` or `ReturnRoutable`, a fact established
+by the mover, not by constructing an address/token. Fresh outbound work has
+`Unvalidated` and no reverse-path token. On inbound direct requests the
+origin pointer is observed at the socket. On carried requests the origin
+pointer is carrier-observed `forwarded_for`, initially hearsay; the visible
+carrier is separate. The mover validates the origin before bulk traffic or
+carried REGISTER acceptance, and uses only its validated reverse path for
+bulk replies. Origin, recipient, family and pending-request identity must
+match the driver-owned attempt; metadata is not a public validation bypass.
+The envelope itself is a representation, not enforcement of those checks.
+
+Intermediate helper acceptance and part ACKs are not final delivery.
+`FinalDelivered` means the final recipient accepted the complete request;
+it is still not a semantic reply. A reply arrives as `Input::Network` with
+the owning token. Direct-unreachable/final-delivered-without-reply can
+release foreground slots but must retain background reply ownership. No
+new core acknowledgement verb, reader fast-fail timer or retry timer is
+introduced by this seam.
+
+C02 owns semantic objects, addresses and verbs in wire. C06-C09 and C10-C11
+adapt them into this one envelope, preserving typed metadata and bounds;
+they do not create rival request/effect envelopes. Only the semantic body
+is encoded, never the Rust metadata struct wholesale. Raw request ids,
+observed pointers, local generation context and driver reverse-path tokens
+have different provenance. Session keys, UDP parts, provider types and
+fragment acknowledgements stay in the mover.
+
+## Opaque payload boundaries
+
+`BoundedBytes` has private storage and these methods:
+
+```rust
+pub fn new(bytes: Vec<u8>, limit: ByteLimit) -> Result<Self, PayloadTooLarge>;
+pub fn as_slice(&self) -> &[u8];
+pub fn len(&self) -> usize;
+pub fn is_empty(&self) -> bool;
+pub fn into_vec(self) -> Vec<u8>;
+```
+
+`ByteLimit(pub usize)` is supplied by the boundary owner; there is no
+invented protocol-wide object-size ceiling. Construction rejects rather
+than truncates excess bytes, including a nonempty payload with zero budget.
+Adapters must additionally check declared lengths before allocation.
+Limits on a local packet/state/event boundary never replace SPEC's
+multi-box delivery of larger logical objects. C02 will source applicable
+mover limits from the single `wire::v0` working register.
+
+Storage is privately zeroizing and immutable, with no implicit cloning.
+Debug reports length only. `into_vec` transfers exact bytes without copying
+and transfers responsibility for erasure to the recipient. This is memory
+buffer hygiene, not forensic disk erasure or proof of all key lifetimes.
+
+`VersionedBytes { version: SchemaVersion, bytes: BoundedBytes }` attaches a
+local `SchemaVersion(pub u32)`. Store, command and event formats have
+independent version namespaces, none equal by definition to wire v0.
+`CommandEnvelope { id: CommandId, body: VersionedBytes }` is the app input
+boundary. `EventEnvelope { command: Option<CommandId>, kind: EventKind,
+body: VersionedBytes }` is the output boundary; `EventKind` is `Data` or
+`Signal`. C06-C09 own typed semantic adapters, validation and version
+checks. C01 byte wrappers do not grant authority or validate payloads.
+Rendering and profile names stay outside core; signals are informational.
+
+## Durable ordering
+
+`Persist { transaction: TransactionId, state: VersionedBytes }` is a request.
+Creating/draining `Effect::Persist` is **not** a completion. The driver
+reports `Input::Durable(id)` only after store reports the full write, sync,
+atomic replacement and publication-metadata durability boundary. Store-local
+transaction ids are translated without narrowing/reusing the high-water
+mark. A backend failure becomes `Input::PersistenceFailed` with the same id
+and `PersistenceFailure::{Io, Corrupt, UnsupportedVersion}` classification;
+it never becomes an acknowledgement. OS details stay in adapter diagnostics.
+
+The later core's required ordering is:
+
+| # | Boundary | What may happen next |
+|---|---|---|
+| 1 | Emit intent persistence with a fresh transaction/position reservation | Wait for its matching durable input; do not sign yet |
+| 2 | Receive intent `Durable(id)` | Sign/seal the reserved instance with fallible fresh entropy |
+| 3 | Emit exact committed bytes plus dependent state under a fresh transaction | Wait for its matching durable input; do not publish yet |
+| 4 | Receive exact-commit `Durable(id)` | Make that instance visible through current, non-retired network context |
+| 5 | Persist per-object processing and the finite batch marker | Only durable processing permits the associated erase-behind work; calendar expiry is never held by backlog |
+
+Putting `Persist` and a dependent `Send` in one effect list is invalid. A
+later step on the matching acknowledgement releases dependent work. Wrong,
+duplicate, abandoned or obsolete acknowledgements cannot release it. A
+valid store completion cannot bypass a newer airplane/rejoin fence. Crash
+before commit abandons the reservation without reuse; crash after commit
+reuses exact bytes only while their placement remains valid. Restore fails
+closed on corruption and erases expired state before ordinary networking.
+Store never guesses calendar policy or mints a replacement identity.
+
+The test-only `ContractProbe` exercises the seam's ability to express this
+separate acknowledgement and ordered send/signal sequence. It is not a
+production author/store implementation or evidence of crash durability.
+Real cutpoints, signing-before-reservation negatives, generation fencing
+and consumer-visible recovery belong to C04/C06/C09/C11.
+
+## Retained protocol boundaries
+
+Wire choices live only in `wire::v0` when C02 implements them; they are
+working M1 formats, not an interop freeze. SPEC's current BATCH is 32 and
+carrying allows six helpers, with final receipt still allowed at zero.
+Current-only directory editions are not current/previous family shelves.
+Preserve tenant-blind, door-only deposit admission, no eviction/early
+handoff, class masks for seats only, and both owned risks: aimed/silent
+seats plus routing eclipse, and fill-first lockout of later card deposits.
+Historical simulations price those risks but do not establish M1 delivery
+guarantees. S0 implements no mitigation or behavior for them.

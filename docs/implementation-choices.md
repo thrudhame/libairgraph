@@ -1,0 +1,145 @@
+# Implementation choices
+
+SPEC draft-10 alone is normative. These are local M1 implementation choices,
+not product releases, reviewed cryptography or an interoperable wire freeze.
+
+## Workspace and versions
+
+Eight members, seven product default members, resolver 3, Rust 1.95.0,
+edition 2024, rustfmt and clippy. All members inherit unpublished `0.0.0`.
+The FFI package is `airgraph-ffi`; its library target is `airgraph`
+(`staticlib`, `rlib`). The CLI binary is also `airgraph`.
+
+`Cargo.toml` centralizes every direct dependency, feature set and path
+edge. Compatibility requirements below use Cargo's caret series (`0.x`
+stays within that compatibility line); local path versions are `=0.0.0`.
+Exact transitive/direct resolutions must be recorded by the guest-generated
+`Cargo.lock`. No lockfile or exact-resolution claim is fabricated by this
+source-only scaffold. Feature declarations were checked against crates.io
+release metadata; that is not dependency resolution or compilation proof.
+
+## Direct external dependencies
+
+Default features are disabled on **every** declaration below. Features
+listed are requested directly; Cargo may unify additional transitive
+features, which must be reviewed with the generated lock/feature graph.
+Nothing enables generic serde decoding of signed protocol objects.
+
+| # | Dependency / series | Explicit features | Direct consumers / purpose |
+|---|---|---|---|
+| 1 | `minicbor` 0.26 | `std` (includes alloc) | wire: strict canonical codec; core/store: separate private state/journal codecs, not an alternate signed-object codec |
+| 2 | `ed25519-dalek` 2 | `fast`, `std`, `zeroize` | crypto: strict Ed25519 signatures; no legacy compatibility |
+| 3 | `curve25519-dalek` 4 | `alloc`, `precomputed-tables`, `zeroize` | crypto: canonical/on-curve/non-small-order/torsion-free persona point checks |
+| 4 | `x25519-dalek` 2 | `alloc`, `precomputed-tables`, `static_secrets`, `zeroize` | crypto: explicit secret-byte conversion and ephemeral agreement; static type support does not authorize static-static persona DH |
+| 5 | `sha2` 0.10 | `std` | crypto: SHA-512 seed expansion and SHA-256 derivations; store: local integrity checksum only, not protocol hash |
+| 6 | `ml-kem` 0.3 | `alloc`, `zeroize` | crypto: FIPS 203 ML-KEM-768, 64-byte seed regeneration, checked key parsing and implicit rejection |
+| 7 | `chacha20poly1305` 0.10 | `std` (includes alloc) | crypto: XChaCha20-Poly1305; explicit caller-supplied keys/nonces, no direct convenience OS RNG feature |
+| 8 | `argon2` 0.5 | `alloc`, `zeroize` | crypto: Argon2id vault stretch and eventual separately calibrated inner-work implementation |
+| 9 | `hkdf` 0.12 | `std` | crypto: labeled HKDF-SHA256 outputs of 32/64 bytes |
+| 10 | `hmac` 0.12 | `std` | crypto: HMAC-SHA256, including mover-authentication wrappers |
+| 11 | `blake2b_simd` 1 | `std` | crypto: 32-byte parameterized BLAKE2b with distinct exact personalization for canonical/raw inputs |
+| 12 | `hpke` 0.13 | `alloc`, `std`, `x25519` | crypto: RFC 9180 Base X25519/HKDF-SHA256/ChaCha20-Poly1305; P-256 disabled directly |
+| 13 | `crypto_secretstream` 0.2 | `std` (includes alloc) | crypto: libsodium-compatible sequenced primitive, not a generic stream substitute |
+| 14 | `getrandom` 0.4 | `std` | crypto: fallible production OS entropy; no seeded production generator |
+| 15 | `zeroize` 1 | `std`, `derive` | crypto/core/store/transport/fixture: secret lifecycle; core's bounded payload privately zeroizes on drop |
+| 16 | `subtle` 2 | `std` | crypto: constant-time comparisons in primitive wrappers |
+| 17 | `rand_core_06` = package `rand_core` 0.6 | None | crypto-private adaptation for x25519/secretstream-era RNG traits |
+| 18 | `rand_core_09` = package `rand_core` 0.9 | None | crypto-private HPKE 0.13 RNG trait adaptation |
+| 19 | `rand_core_10` = package `rand_core` 0.10 | None | crypto-private ML-KEM 0.3 RNG trait adaptation |
+| 20 | `tokio` 1 | `rt`, `net`, `time`, `sync`, `macros` | transport: single-owner runtime, UDP, scheduling and driver channels; no full runtime, filesystem or process feature |
+| 21 | `socket2` 0.6 | None | transport: family-specific UDP configuration, including IPv6-only sockets |
+| 22 | `libc` 0.2 | `std` | Unix-only store and CLI inbox adapters: file locks, sync and private permissions |
+| 23 | `windows-sys` 0.61 | `Win32_Foundation`, `Win32_Security`, `Win32_Storage_FileSystem`, `Win32_System_IO` | Windows-only store and CLI inbox adapters: handle/lock, permission, flush and replacement primitives |
+| 24 | `clap` 4 | `std`, `derive`, `help`, `usage`, `error-context` | CLI argument parser and later developer fixture commands; no protocol parsing |
+| 25 | `serde` 1 | `std`, `derive` | CLI-owned profile/event/result structures, never signed network objects |
+| 26 | `serde_json` 1 | `std` | CLI app/event JSON; wire/crypto/core dev-only independent vector input |
+| 27 | `toml` 0.9 | `std`, `serde`, `parse`, `display` | CLI application recipe loading/diagnostics; no profile dependency inside core |
+| 28 | `tempfile` 3 | None | Test-only dependency of all eight members; isolated scratch obeys guest TMPDIR |
+
+All path edges are in the [architecture graph](ARCHITECTURE.md#dependency-direction).
+`airgraph-store` is a core **dev-dependency** only. The fixture has explicit
+core/store edges and is excluded from product defaults. No C crypto
+provider, third-party DHT, SQLite/database runtime or Qt dependency is added.
+
+`cbindgen` is a build/operator **tool**, pinned exactly to `0.29.2`, not a
+runtime dependency or build dependency in the scaffold. C12 installs it in
+the owned guest toolchain with `cargo install cbindgen --version '=0.29.2'
+--locked`; it then generates/checks the header. No header or C ABI is claimed
+in S0, and no build.rs can install a host tool as a side effect.
+
+The aliased RNG traits intentionally coexist. They are not interchangeable
+types even though their names look similar. C03 must keep adapters private,
+read exact provider APIs and working examples, and preserve fallible entropy
+without introducing a seeded production RNG or swallowing provider failure.
+The observed metadata for HPKE 0.13.0, secretstream 0.2.0 and ML-KEM 0.3.4
+uses respectively rand_core 0.9, 0.6 and 0.10. These metadata observations
+are not locked versions. Transitive older getrandom/provider features may
+remain; declared direct settings are not a claim of the entire graph's RNG
+behavior, erasure or vendor audit.
+
+## Crypto constraints for C03
+
+Use strict Ed25519 verification and canonical point validation before
+Montgomery conversion; reject all-zero DH and never perform static-static
+persona agreement. Enforce FIPS 203 encapsulation-key checks and preserve
+implicit rejection through authenticated open, without a KEM error oracle
+or classical downgrade. BLAKE2b is parameterized to 32 bytes, never
+truncated from 512 bits. Wrapper KATs are separate from vendor audit claims.
+
+The M1 private vault format uses Argon2id v19, a persisted random 16-byte
+salt, 64 MiB, t=3, p=1, stretched once at creation. This is not calibration
+of `POW_INNER`. HPKE Base is not a substitute for SPEC's fixed-ephemeral
+multi-recipient heal construction; generic AEAD streaming is not a
+secretstream wire substitute. S0 implements none of these operations.
+
+## Working wire and policy choices
+
+C02's `wire::v0` will be the sole definition site. No numbers or serializers
+are implemented in empty S0 wire modules. The master plan selects local
+working formats: provisional object tags 1..28, eight mover opcodes 1..8,
+canonical definite arrays/shortest heads, raw fixed-width placement/proof
+fields, same-ask fingerprint/Bloom, and an authenticated parts/session
+format. `docs/wire-v0-working.md` belongs to C02 and must give source,
+working value and freeze obligation for every choice.
+
+B must be derived by encoding the full 208-slot/21-key heal page and all
+real overheads, not copied from old ladder size estimates. Recognition's
+working 16-byte fingerprint, 16 snapshots, salted 4096-bit Bloom and four
+indices remain M1 choices. So do the `AGW0` framing/session shape and outer
+work's 8-bit difficulty/8-byte nonce. No S0 payload limit silently freezes
+one of those values.
+
+Preserve sourced BATCH=32, six helpers, 16 seats, 32 bucket/reply entries,
+64 h Network Epoch, 2..8192 h doubling family ladder, and seat-only IPv4
+/26 and IPv6 /48 masks with exactly the three SPEC exclusions. M1 fixes
+initial/read floor depth at 4 and conversation epoch length at 2 h; these
+are fixture choices, not calibrated depth-control defaults. Working ALPHA,
+device budget, maintenance/jitter, mover bounds and helper cap/lifetime
+retain their documented measurement status. No T_IDLE value, held-line
+keepalive, reader fast-fail or registration-retry timer is invented.
+
+The relaxed/paranoid recipes will differ in ask-while-discovering; both
+keep the separate withhold lever off for M1. Core receives values, not a
+profile name. Current-only directory/orphan epochs never replace
+conversation current/previous reads. Tenant-blind admission and both owned
+SPEC 2.1 risks remain unchanged.
+
+## API and operator references
+
+Provider/feature metadata was read from `https://crates.io/api/v1/crates/`
+for the declared series, including per-version dependency metadata for
+HPKE, ML-KEM, secretstream and Argon2. This is feature-shape research only.
+The S0 called external APIs are the clap builder parser and zeroize's
+private buffer wrapper:
+
+| # | Reference | Use |
+|---|---|---|
+| 1 | [clap Arg builder, examples and required/action semantics](https://docs.rs/clap/4.6.10/clap/builder/struct.Arg.html) | `Arg::new`, `SetTrue`, required version flag; docs include working builder examples |
+| 2 | [Zeroizing methods and trait implementations](https://docs.rs/zeroize/1.9.2/zeroize/struct.Zeroizing.html) | `Zeroizing::new`, slice dereference, zeroize-on-drop; provider type remains private |
+
+`parse_command` accepts argv including the executable name. Clap owns
+syntax/help errors; only a recognized version operation returns `Command`.
+`render_version` identifies unpublished metadata explicitly. The normal
+hook is a staged Git source/whitespace check only; guest fmt/clippy/tests
+and cold-start remain separate gates. Portability linker settings are not
+chosen yet in `.cargo/config.toml`; C15 owns that configuration.

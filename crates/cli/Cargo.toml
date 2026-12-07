@@ -1,0 +1,31 @@
+[package]
+name = "airgraph-cli"
+description = "Provisional CLI consumer of the Airgraph C interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "airgraph"
+path = "src/main.rs"
+
+[dependencies]
+airgraph-ffi.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+# For the CLI-owned inbox, not a bypass into the library's store.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

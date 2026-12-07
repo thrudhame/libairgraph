@@ -1,0 +1,20 @@
+[package]
+name = "airgraph-ffi"
+description = "Consumer C interface for libairgraph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "airgraph"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+airgraph-transport.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "airgraph-wire"
+description = "Draft-10 canonical bytes and working wire formats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+minicbor.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
