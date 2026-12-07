@@ -193,6 +193,9 @@ impl AskPool {
         })?;
         self.waiting.remove(index)
     }
+    pub(crate) fn retain_waiters(&mut self, keep: impl FnMut(&WaitingAsk) -> bool) {
+        self.waiting.retain(keep);
+    }
     pub fn cancel_pull(&mut self, pull: PullId) {
         self.waiting.retain(|wait| wait.consumer != pull);
         self.open.retain(|_, open| {
