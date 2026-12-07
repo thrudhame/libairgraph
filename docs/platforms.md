@@ -1,6 +1,6 @@
 # M1 platform verification
 
-Linux real-UDP and restart receipts are recorded in [m1-acceptance.md](m1-acceptance.md).
+Linux and macOS real-UDP and restart receipts are recorded in [m1-acceptance.md](m1-acceptance.md).
 Keep native builds, local process tests, and same-ring joins as separate claims.
 The working ABI and artifacts are unpublished; no release signing or packaging.
 
@@ -10,7 +10,7 @@ The working ABI and artifacts are unpublished; no release signing or packaging.
 | 2 | Windows x86-64 GNU | Cross-built and checked PE/imports; store and CLI test binaries cross-compiled. |
 | 3 | Windows runtime | Pending operator receipt; no approved Windows VM or Wine lane was found. |
 | 4 | macOS arm64 | Native release build and workspace tests passed on `antonych.home`. |
-| 5 | macOS same-ring | Pending a bidirectional UDP route; a probe from the Mac to the verified Ark seed address did not receive an echo. |
+| 5 | macOS same-ring | Relaxed and paranoid offline catch-up and restart passed against Linux peers on agora LXC CT 814. |
 
 Toolchain, artifact and route receipts are kept under
 `~/TemporaryFiles/airgraph/plans/libairgraph/evidence/s5/`.
@@ -35,6 +35,9 @@ executable importing Windows system libraries only. Cross-compiled test
 executables are not Windows test results.
 
 ## Native Windows operator receipt
+
+For the live LAN ring, use
+`~/Documents/airgraph/plans/libairgraph/windows-test.md`. For a new ring:
 
 Use the exact `.exe`, the Linux writer's signed `knowledge.cbor` and
 `author.txt` fingerprint, and a `seed.txt` with one reachable Linux seed
