@@ -1085,6 +1085,13 @@ impl Node {
         clock: ClockSample,
         entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
+        // Only entering online state starts a new cadence. Durable ring
+        // identity work can come through here again without going offline.
+        let initial_phase = if !self.online && !self.state.airplane {
+            Some(jitter(entropy, v0::PULL_SECS - 1)?)
+        } else {
+            None
+        };
         self.online = !self.state.airplane;
         let mut effects = self.schedule_open_entries()?;
         effects.extend(
@@ -1110,19 +1117,17 @@ impl Node {
             );
             effects.push(self.arm(DeadlineScope::Ring(context), at, Task::Join(key))?);
         }
-        effects.push(
-            self.arm(
-                DeadlineScope::Node,
-                WallTime(
-                    clock
-                        .wall
-                        .0
-                        .saturating_add(Duration::from_secs(v0::PULL_SECS)),
-                ),
-                Task::Pulls,
-            )?,
-        );
+        if let Some(phase) = initial_phase {
+            effects.push(self.arm_pull_cadence(phase)?);
+        }
         Ok(effects)
+    }
+    fn arm_pull_cadence(&mut self, delay: Duration) -> Result<Effect, StepError> {
+        self.arm(
+            DeadlineScope::Node,
+            WallTime(self.current_wall().0.saturating_add(delay)),
+            Task::Pulls,
+        )
     }
     fn begin_join(
         &mut self,
@@ -4223,17 +4228,7 @@ impl Node {
                 for key in keys {
                     effects.extend(self.begin_pulls(key, entropy)?);
                 }
-                effects.push(
-                    self.arm(
-                        DeadlineScope::Node,
-                        WallTime(
-                            self.current_wall()
-                                .0
-                                .saturating_add(Duration::from_secs(v0::PULL_SECS)),
-                        ),
-                        Task::Pulls,
-                    )?,
-                );
+                effects.push(self.arm_pull_cadence(Duration::from_secs(v0::PULL_SECS))?);
                 Ok(effects)
             }
         }
@@ -4327,6 +4322,152 @@ mod observation_tests {
             bytes.fill(self.0);
             Ok(())
         }
+    }
+
+    struct PhaseEntropy(Option<u64>);
+
+    impl Entropy for PhaseEntropy {
+        fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+            let phase = self.0.take().ok_or(EntropyError::Unavailable)?;
+            bytes.copy_from_slice(&phase.to_be_bytes());
+            Ok(())
+        }
+    }
+
+    fn persistence_receipt(effects: Effects) -> Input {
+        let [Effect::Persist(persist)] = effects.as_slice() else {
+            panic!("expected only a durable-state request: {effects:?}");
+        };
+        Input::Durable(persist.transaction)
+    }
+
+    fn node_deadlines(effects: &[Effect]) -> Vec<Deadline> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::ArmDeadline(deadline) if deadline.token.scope == DeadlineScope::Node => {
+                    Some(*deadline)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cadence_initial_phase_uses_fallible_entropy_and_recurrence_uses_the_period() {
+        let config = || {
+            let mut config = pull_input().0.config;
+            config.rings.clear();
+            config
+        };
+        let now = ClockSample {
+            wall: WallTime(Duration::from_secs(72000)),
+            monotonic: MonotonicTime(Duration::ZERO),
+        };
+        let start = || Command::Start.encode(CommandId(1)).unwrap();
+        let mut node = Node::new(config()).unwrap();
+        let mut unavailable = PhaseEntropy(None);
+        let receipt = persistence_receipt(node.step(start(), now, &mut unavailable).unwrap());
+        assert!(matches!(
+            node.step(receipt, now, &mut unavailable),
+            Err(StepError::Entropy(EntropyError::Unavailable))
+        ));
+
+        for phase in [0, v0::PULL_SECS - 1] {
+            let mut entropy = PhaseEntropy(Some(phase));
+            let mut node = Node::new(config()).unwrap();
+            let receipt = persistence_receipt(node.step(start(), now, &mut entropy).unwrap());
+            let initial = node.step(receipt, now, &mut entropy).unwrap();
+            let [first] = node_deadlines(&initial)
+                .try_into()
+                .expect("one initial cadence");
+            let at = WallTime(now.wall.0 + Duration::from_secs(phase));
+            assert_eq!(first.at, DeadlineAt::Calendar(at));
+            let tick = ClockSample { wall: at, ..now };
+            let effects = node
+                .step(Input::Deadline(first.token), tick, &mut entropy)
+                .unwrap();
+            let [next] = node_deadlines(&effects)
+                .try_into()
+                .expect("one recurring cadence");
+            assert_eq!(
+                next.at,
+                DeadlineAt::Calendar(WallTime(at.0 + Duration::from_secs(v0::PULL_SECS)))
+            );
+            assert_ne!(first.token, next.token);
+            assert!(
+                node.step(Input::Deadline(first.token), tick, &mut entropy)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn cadence_owner_survives_durable_ring_rejoin_and_is_canceled_offline() {
+        let config = pull_input().0.config;
+        let ring = config.rings[0].key;
+        let mut changed = config.rings[0].pointer;
+        changed.set_port(1701);
+        let mut node = Node::new(config).unwrap();
+        let now = ClockSample {
+            wall: WallTime(Duration::from_secs(72000)),
+            monotonic: MonotonicTime(Duration::ZERO),
+        };
+        let mut entropy = Sequence(0);
+        let start = Command::Start.encode(CommandId(1)).unwrap();
+        let receipt = persistence_receipt(node.step(start, now, &mut entropy).unwrap());
+        let initial = node.step(receipt, now, &mut entropy).unwrap();
+        let [tick] = node_deadlines(&initial)
+            .try_into()
+            .expect("one initial cadence");
+        let context = node.context_for(ring).unwrap();
+        let rejoin = observed_pointer_input(context, changed).unwrap();
+        let receipt = persistence_receipt(node.step(rejoin, now, &mut entropy).unwrap());
+        let effects = node.step(receipt, now, &mut entropy).unwrap();
+        assert_ne!(node.context_for(ring), Some(context));
+        assert!(
+            node_deadlines(&effects).is_empty(),
+            "rejoin must not duplicate or rephase cadence"
+        );
+        assert!(effects.iter().any(|effect| matches!(effect, Effect::ArmDeadline(deadline) if matches!(deadline.token.scope, DeadlineScope::Ring(_)))));
+
+        let DeadlineAt::Calendar(at) = tick.at else {
+            panic!("calendar cadence")
+        };
+        let now = ClockSample { wall: at, ..now };
+        let effects = node
+            .step(Input::Deadline(tick.token), now, &mut entropy)
+            .unwrap();
+        let [next] = node_deadlines(&effects)
+            .try_into()
+            .expect("original cadence still owns recurrence");
+        let offline = Command::Airplane(true).encode(CommandId(2)).unwrap();
+        let effects = node.step(offline, now, &mut entropy).unwrap();
+        assert!(
+            effects.iter().any(
+                |effect| matches!(effect, Effect::CancelDeadline(token) if *token == next.token)
+            )
+        );
+        let last = effects.into_iter().last().unwrap();
+        let receipt = persistence_receipt(vec![last]);
+        assert!(node_deadlines(&node.step(receipt, now, &mut entropy).unwrap()).is_empty());
+        assert!(
+            node.step(Input::Deadline(next.token), now, &mut entropy)
+                .unwrap()
+                .is_empty()
+        );
+
+        let resume = Command::Airplane(false).encode(CommandId(3)).unwrap();
+        let receipt = persistence_receipt(node.step(resume, now, &mut entropy).unwrap());
+        let effects = node.step(receipt, now, &mut entropy).unwrap();
+        let [fresh] = node_deadlines(&effects)
+            .try_into()
+            .expect("one new online cadence");
+        assert_ne!(fresh.token, next.token);
+        assert!(
+            matches!(fresh.at, DeadlineAt::Calendar(at) if at.0 < now.wall.0 + Duration::from_secs(v0::PULL_SECS))
+        );
     }
 
     fn pull_input() -> (Node, Sequence, PullId, Shelf) {

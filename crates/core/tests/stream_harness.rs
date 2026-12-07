@@ -480,6 +480,273 @@ fn ready(kernel: &kernel::Kernel, node: usize) -> bool {
 }
 
 #[test]
+fn cadence_recovers_when_reader_listing_arrives_after_writer_merge() {
+    listing_order(false);
+}
+
+#[test]
+fn cadence_is_not_needed_when_reader_listing_arrives_before_writer_merge() {
+    listing_order(true);
+}
+
+fn listing_order(listing_first: bool) {
+    use airgraph_core::events::PolicyObservation::*;
+    use airgraph_core::pull::AskKind;
+    use airgraph_core::tenant::Shelf;
+    use airgraph_wire::schema::{Response, Verb};
+    use airgraph_wire::v0::PULL_SECS;
+    use kernel::{Kernel, Trace};
+
+    const WRITER: usize = 0;
+    const READER: usize = 1;
+    const INDEXER: usize = 2;
+    const HOLDER: usize = 3;
+    const PAYLOAD: &[u8] = b"position one";
+    let root = tempfile::tempdir().unwrap();
+    // Carry forward the durable author position, not the previous box or any
+    // active registration/pull from the old runtime.
+    let (mut writer, _) = commit(b"position zero", 1);
+    writer.outbox.clear();
+    let reader = listener(&writer);
+    let shelf = Shelf::cut(0, [0; 32]).unwrap();
+    let mut writer_config = network_config(1, vec![peer(129).pointer]);
+    writer_config.levers.ask_while_discovering = false;
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![
+            writer_config,
+            network_config(65, vec![peer(1).pointer]),
+            network_config(129, vec![]),
+            network_config(193, vec![]),
+        ],
+        vec![writer, reader, Snapshot::default(), Snapshot::default()],
+        wall(72000),
+    );
+    for node in [WRITER, READER] {
+        kernel.nodes[node].core.enable_observations();
+    }
+    let start = |kernel: &mut Kernel, node| {
+        kernel.command(node, Command::Start);
+        kernel.drain();
+        let cadence = kernel
+            .deadlines(node)
+            .find(|d| d.token.scope == DeadlineScope::Node)
+            .unwrap();
+        let join = kernel
+            .deadlines(node)
+            .find(|d| matches!(d.token.scope, DeadlineScope::Ring(_)))
+            .unwrap();
+        kernel.fire(node, join);
+        kernel.drain();
+        assert!(ready(kernel, node));
+        cadence
+    };
+    let register = |kernel: &mut Kernel, from, to, write_depth| {
+        kernel.request(
+            from,
+            to,
+            Verb::Register {
+                shelf: shelf.placement(),
+                epoch: 0,
+                write_depth,
+            },
+        );
+        kernel.drain();
+        assert_eq!(kernel.replies.pop(), Some((to, Response::Accepted)));
+    };
+    start(&mut kernel, INDEXER);
+    start(&mut kernel, HOLDER);
+    start(&mut kernel, WRITER);
+    // A distinct peer can finish its GET while the indexer owns the withheld
+    // INDEX. Its write depth excludes it from WAKE.
+    register(&mut kernel, HOLDER, WRITER, 2);
+
+    let reader_started_at = kernel.clock.wall;
+    let reader_tick = start(&mut kernel, READER);
+    // Register only after the reader's startup pull has drained. The remote
+    // indexer alone can now name the reader to the writer for this shelf.
+    register(&mut kernel, READER, INDEXER, 1);
+    let peer_id = |node: usize| kernel.nodes[node].core.peer_for(context().ring).unwrap().id;
+    let (writer_id, reader_id, indexer_id) = (peer_id(WRITER), peer_id(READER), peer_id(INDEXER));
+
+    let cut = kernel.trace.len();
+    kernel.command(
+        WRITER,
+        Command::Publish {
+            payload: PAYLOAD.to_vec(),
+        },
+    );
+    let listing = kernel.take_reply(WRITER, |envelope, response| {
+        envelope.metadata.origin.id == indexer_id
+            && matches!(response, Response::Listing { entries, .. } if entries.iter().any(|entry| entry.id == reader_id && entry.write_depth == 1))
+    });
+    let listing_token = listing.metadata.request;
+    if listing_first {
+        kernel.input_next(WRITER, Input::Network(listing));
+        kernel.drain();
+    } else {
+        kernel.drain();
+        let placed = kernel.recovered(WRITER);
+        let entry = placed
+            .outbox
+            .iter()
+            .find(|entry| entry.position.counter == 1)
+            .unwrap();
+        // Trace::Placed is recorded only after checking the exact committed
+        // bytes in the real store against the placement receipt.
+        assert!(kernel.trace[cut..].iter().any(|record| matches!(record, Trace::Placed { node: WRITER, entry_id } if *entry_id == entry.entry_id)), "writer placement must not wait for the open INDEX reply");
+        kernel.input(WRITER, Input::Network(listing));
+        kernel.drain();
+        assert!(!kernel.trace[cut..].iter().any(|record| matches!(
+            record,
+            Trace::Wake { .. } | Trace::Message { node: READER, .. }
+        )));
+        assert!(kernel.recovered(READER).batch.completed.is_empty());
+    }
+
+    let index_of = |trace: &[Trace], predicate: &dyn Fn(&Trace) -> bool, label| {
+        trace
+            .iter()
+            .position(predicate)
+            .unwrap_or_else(|| panic!("missing {label}"))
+    };
+    let entry = kernel
+        .recovered(WRITER)
+        .outbox
+        .into_iter()
+        .find(|entry| entry.position.counter == 1)
+        .unwrap();
+    let trace = &kernel.trace[cut..];
+    let placement = index_of(
+        trace,
+        &|record| matches!(record, Trace::Placed { node: WRITER, entry_id } if *entry_id == entry.entry_id),
+        "durable placement",
+    );
+    let listing = index_of(
+        trace,
+        &|record| matches!(record, Trace::Policy { node: WRITER, observation: IndexAccepted { token, shelf: accepted, holders, .. } } if *token == listing_token && *accepted == shelf && holders.contains(&reader_id)),
+        "same-shelf listing naming reader",
+    );
+    let first_holder = index_of(
+        trace,
+        &|record| matches!(record, Trace::Policy { node: WRITER, observation: DataVerified { shelf: accepted, boxes, .. } } if *accepted == shelf && boxes.is_empty()),
+        "first holder's empty DATA",
+    );
+    let finished = index_of(
+        trace,
+        &|record| matches!(record, Trace::Policy { node: WRITER, observation: PullFinished { shelf: finished, .. } } if *finished == shelf),
+        "writer pull completion",
+    );
+    assert!(first_holder < placement);
+    assert_eq!(listing < placement, listing_first);
+    assert!(placement.max(listing) < finished);
+
+    let pull_started = if listing_first {
+        let wake = index_of(
+            trace,
+            &|record| {
+                matches!(
+                    record,
+                    Trace::Wake {
+                        from: WRITER,
+                        to: READER
+                    }
+                )
+            },
+            "real writer WAKE",
+        );
+        assert!(placement < wake);
+        cut + wake + 1
+    } else {
+        let DeadlineAt::Calendar(at) = reader_tick.at else {
+            panic!("calendar cadence")
+        };
+        assert!(
+            at.0 < reader_started_at.0 + Duration::from_secs(PULL_SECS),
+            "initial cadence must be phased, not armed at the full period"
+        );
+        assert!(
+            kernel.clock.wall < at,
+            "fixture must leave the reader's cadence pending"
+        );
+        let tick = kernel.trace.len();
+        kernel.fire(READER, reader_tick);
+        kernel.drain();
+        tick
+    };
+    // Entry scanning also takes a real, already due node deadline. Do not run
+    // any network timer other than the explicitly selected reader cadence.
+    loop {
+        let deadline = kernel.deadlines(READER).find(|d| {
+            d.token.scope == DeadlineScope::Node
+                && d.token != reader_tick.token
+                && d.at == DeadlineAt::Calendar(kernel.clock.wall)
+        });
+        let Some(deadline) = deadline else { break };
+        kernel.fire(READER, deadline);
+        kernel.drain();
+    }
+    let trace = &kernel.trace[pull_started..];
+    let index = index_of(
+        trace,
+        &|record| matches!(record, Trace::Policy { node: READER, observation: IndexAccepted { peer, shelf: accepted, holders, .. } } if peer.id == indexer_id && *accepted == shelf && holders.contains(&writer_id)),
+        "reader remote INDEX reply",
+    );
+    let get = index_of(
+        trace,
+        &|record| matches!(record, Trace::Policy { node: READER, observation: AskIssued { ask, .. } } if ask.remote == writer_id && ask.shelf == shelf && matches!(ask.kind, AskKind::Get { .. })),
+        "reader GET of writer",
+    );
+    let data = index_of(
+        trace,
+        &|record| matches!(record, Trace::Policy { node: READER, observation: DataVerified { peer, boxes, .. } } if peer.id == writer_id && boxes.contains(&entry.boxed.id())),
+        "reader verifies writer DATA",
+    );
+    let marker = index_of(
+        &trace[data..],
+        &|record| {
+            matches!(
+                record,
+                Trace::Durable {
+                    node: READER,
+                    operation: "marker"
+                }
+            )
+        },
+        "reader durable process marker",
+    ) + data;
+    let message = index_of(
+        trace,
+        &|record| matches!(record, Trace::Message { node: READER, entry_id } if *entry_id == entry.entry_id),
+        "reader message",
+    );
+    assert!(index < get && get < data && data < marker && marker < message);
+    let delivered: Vec<_> = kernel
+        .events
+        .iter()
+        .filter_map(|(node, event)| match event {
+            NodeEvent::Message {
+                entry_id,
+                position,
+                payload,
+            } if *node == READER && *position == entry.position => {
+                Some((*entry_id, payload.as_slice()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delivered, [(entry.entry_id, PAYLOAD)]);
+    let recovered = kernel.recovered(READER);
+    assert!(recovered.batch.marker_durable && recovered.batch.completed.contains(&entry.entry_id));
+    assert!(
+        recovered
+            .held
+            .iter()
+            .any(|(_, boxed, _)| boxed.bytes() == entry.boxed.bytes())
+    );
+}
+
+#[test]
 fn node_publish_pull_decrypt_and_restart_follow_actual_store_receipts() {
     use kernel::{Kernel, Trace};
     let root = tempfile::tempdir().unwrap();
