@@ -12,6 +12,19 @@
  * PIECE_ARRIVED: blob_id (reference), piece_kind, index, count.
  * CONTENT_FLAGGED: id (author cert digest).
  * CENSUS_PRESSURE: cohort, count (shelf keys), payload (weighted sum).
+ * TRACE: emitted only after ag_enable_trace. request is a 32-byte wire token;
+ * related policy rows share generation, shelf/shelf_depth and/or pull_id.
+ * TRACE_UDP_SENT: pointer (destination), count (1 reply, 0 request), request.
+ * TRACE_UDP_RECEIVED: pointer (observed origin), request, generation.
+ * TRACE_JOIN/REGISTER/LISTING/DATA: request, pointer and id (peer); REGISTER
+ * also has edition and shelf. LISTING/DATA payloads hold 32-byte ids in order.
+ * TRACE_DIRECTORY: shelf, generation, pull_id, payload (32-byte member ids).
+ * TRACE_INDEX_ISSUED/GET_ISSUED: same pull fields, id (peer), request.
+ * TRACE_PULL_FINISHED: same pull fields, no payload.
+ * TRACE_STATE: airplane, id (conversation if count=1), payload (optional
+ * persona and device public keys, exactly 32 bytes each for an author).
+ * TRACE_RING: id (local ring id), pointer, generation, network_epoch.
+ * TRACE_EXACT: id (entry), blob_id, position, exact_digest (stored box bytes).
  */
 
 
@@ -46,6 +59,32 @@
 #define AG_CONTENT_FLAGGED 9
 
 #define AG_CENSUS_PRESSURE 10
+
+#define AG_TRACE_UDP_SENT 11
+
+#define AG_TRACE_UDP_RECEIVED 12
+
+#define AG_TRACE_JOIN 13
+
+#define AG_TRACE_DIRECTORY 14
+
+#define AG_TRACE_INDEX_ISSUED 15
+
+#define AG_TRACE_GET_ISSUED 16
+
+#define AG_TRACE_PULL_FINISHED 17
+
+#define AG_TRACE_REGISTER 18
+
+#define AG_TRACE_LISTING 19
+
+#define AG_TRACE_DATA 20
+
+#define AG_TRACE_STATE 21
+
+#define AG_TRACE_RING 22
+
+#define AG_TRACE_EXACT 23
 
 /*
  Owned opaque handle. One caller at a time, including poll, stop and free.
@@ -98,6 +137,12 @@ typedef struct AgEvent {
   uint8_t blob_id[32];
   struct AgAddress pointer;
   struct AgBytes payload;
+  uint8_t request[32];
+  uint8_t shelf[32];
+  uint16_t shelf_depth;
+  uint64_t generation;
+  uint64_t pull_id;
+  uint8_t exact_digest[32];
 } AgEvent;
 
 typedef uint32_t AgResult;
@@ -239,6 +284,14 @@ AgResult ag_set_airplane(struct AgNode *handle, uint8_t on);
  Pass a live, exclusively used handle and a disjoint aligned writable `out`.
  */
 AgResult ag_poll_event(struct AgNode *handle, uint32_t wait_ms, const struct AgEvent **out);
+
+/*
+ Enable opt-in diagnostics on this handle. Status emits durable state facts.
+
+ # Safety
+ Pass a live handle and serialize all access to it.
+ */
+AgResult ag_enable_trace(struct AgNode *handle);
 
 /*
  Acknowledge the 32-byte entry id after committing it to app-owned storage.

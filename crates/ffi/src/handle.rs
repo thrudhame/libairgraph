@@ -2,11 +2,13 @@
 
 use crate::{
     AG_INVALID_INPUT, AG_NO_EVENT, AG_NODE_ERROR, AG_OK, AG_STORE_ERROR, AG_WORKER_ERROR, AgBytes,
-    AgEvent, AgResult, boundary, events::own_event,
+    AgEvent, AgResult, boundary,
+    events::{own_event, own_trace},
 };
 use airgraph_transport::blocking::{
     BlockingError, BlockingNode, BlockingOptions, BlockingRing, ReaderLevers,
 };
+use airgraph_transport::driver::Output;
 use airgraph_transport::{DriverError, NodeStatus};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -351,12 +353,28 @@ pub unsafe extern "C" fn ag_poll_event(
         let handle = unsafe { &mut *output(handle)? };
         let event = handle
             .node
-            .poll_event(Duration::from_millis(u64::from(wait_ms)))
+            .poll_output(Duration::from_millis(u64::from(wait_ms)))
             .map_err(result_code)?;
         let Some(event) = event else {
             return Ok(AG_NO_EVENT);
         };
-        unsafe { out.write(own_event(event, handle.ring_family)?) };
+        let view = match event {
+            Output::Event(event) => own_event(event, handle.ring_family)?,
+            Output::Observation(trace) => own_trace(trace)?,
+        };
+        unsafe { out.write(view) };
+        Ok(AG_OK)
+    })
+}
+
+/// Enable opt-in diagnostics on this handle. Status emits durable state facts.
+///
+/// # Safety
+/// Pass a live handle and serialize all access to it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ag_enable_trace(handle: *mut AgNode) -> AgResult {
+    boundary(|| {
+        unsafe { node_call(handle, BlockingNode::enable_observations) }?;
         Ok(AG_OK)
     })
 }
