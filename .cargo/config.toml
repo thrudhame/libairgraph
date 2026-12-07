@@ -1,3 +1,4 @@
-# Do not select a host-specific target, linker or build directory here.
 # The execution guest supplies absolute disk-backed CARGO_TARGET_DIR and TMPDIR.
-# s5 owns any later portability configuration.
+# Only explicit cross-builds for this target use the MinGW linker.
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
