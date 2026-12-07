@@ -1,0 +1,102 @@
+use serde_json::Value;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+#[test]
+fn reopens_same_exclusive_state_with_separate_app_inbox() {
+    let root = tempfile::tempdir().unwrap();
+    let seeds = root.path().join("seeds.txt");
+    let state = root.path().join("node");
+    std::fs::write(&seeds, "").unwrap();
+    let bind = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    for pass in 1..=2 {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_airgraph"))
+            .args(["node", "--state"])
+            .arg(&state)
+            .args(["--bind", &bind.to_string(), "--seeds"])
+            .arg(&seeds)
+            .args(["--profile", "relaxed"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"show\nquit\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "pass {pass}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let rows: Vec<Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row["event"] == "show" && row["items"] == serde_json::json!([]))
+        );
+        assert_eq!(rows.last().unwrap()["event"], "stopped");
+    }
+    assert!(!state.join("cli-inbox").exists());
+    assert!(root.path().join("node.cli-inbox").is_dir());
+}
+
+#[test]
+fn empty_node_shows_no_unverified_content_and_stops() {
+    let root = tempfile::tempdir().unwrap();
+    let seeds = root.path().join("seeds.txt");
+    std::fs::write(&seeds, "").unwrap();
+    let bind = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_airgraph"))
+        .args(["node", "--state"])
+        .arg(root.path().join("node"))
+        .args(["--bind", &bind.to_string(), "--seeds"])
+        .arg(seeds)
+        .args(["--profile", "paranoid", "--trace"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::BufRead;
+    let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    output.read_line(&mut first).unwrap();
+    let start: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(start["event"], "started");
+    assert_eq!(start["ask_while_discovering"], false);
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"show\nstatus\nquit\n")
+        .unwrap();
+    let rows: Vec<Value> = output
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    assert!(child.wait_with_output().unwrap().status.success());
+    assert!(
+        rows.iter()
+            .any(|row| row["event"] == "show" && row["items"] == serde_json::json!([]))
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["event"] == "status" && row["online"] == true)
+    );
+    assert!(!rows.iter().any(|row| row["event"] == "message"));
+    assert_eq!(rows.last().unwrap()["event"], "stopped");
+}

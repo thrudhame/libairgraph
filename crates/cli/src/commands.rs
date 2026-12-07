@@ -1,12 +1,61 @@
-//! Only version reporting is available at the scaffold checkpoint.
+//! App argv and interactive commands.
 
 use std::ffi::OsString;
 
-use clap::{Arg, ArgAction};
+use clap::{Arg, ArgAction, value_parser};
+use std::{net::SocketAddr, path::PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Version,
+    Node(NodeArgs),
+    Import {
+        state: PathBuf,
+        bundle: PathBuf,
+        author: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeArgs {
+    pub state: PathBuf,
+    pub bind: SocketAddr,
+    pub seeds: PathBuf,
+    pub profile: String,
+    pub trace: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Line<'a> {
+    Status,
+    Airplane(bool),
+    Publish(&'a str),
+    Show,
+    Quit,
+}
+
+pub fn parse_line(line: &str) -> Result<Option<Line<'_>>, &'static str> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let trimmed = line.trim();
+    Ok(Some(match trimmed {
+        "" => return Ok(None),
+        "status" => Line::Status,
+        "airplane on" => Line::Airplane(true),
+        "airplane off" => Line::Airplane(false),
+        "show" => Line::Show,
+        "quit" => Line::Quit,
+        _ => match line.trim_start().strip_prefix("publish ") {
+            Some(text) if !text.is_empty() => Line::Publish(text),
+            _ => return Err("expected status, airplane on|off, publish TEXT, show, or quit"),
+        },
+    }))
+}
+
+fn path_arg(name: &'static str) -> Arg {
+    Arg::new(name)
+        .long(name)
+        .value_parser(value_parser!(PathBuf))
+        .required(true)
 }
 
 /// Parse argv, including argv[0], without exiting or performing an operation.
@@ -15,9 +64,11 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    clap::Command::new("airgraph")
-        .about("Provisional libairgraph scaffold; node operations are not implemented")
+    let matches = clap::Command::new("airgraph")
+        .about("Provisional libairgraph node and read-only bundle consumer")
         .disable_version_flag(true)
+        .subcommand_negates_reqs(true)
+        .args_conflicts_with_subcommands(true)
         .arg(
             Arg::new("version")
                 .long("version")
@@ -26,8 +77,57 @@ where
                 .action(ArgAction::SetTrue)
                 .required(true),
         )
+        .subcommand(
+            clap::Command::new("node")
+                .about("Run a headless node")
+                .arg(path_arg("state"))
+                .arg(
+                    Arg::new("bind")
+                        .long("bind")
+                        .value_parser(value_parser!(SocketAddr))
+                        .required(true),
+                )
+                .arg(path_arg("seeds"))
+                .arg(
+                    Arg::new("profile")
+                        .long("profile")
+                        .value_parser(["relaxed", "paranoid"])
+                        .required(true),
+                )
+                .arg(Arg::new("trace").long("trace").action(ArgAction::SetTrue)),
+        )
+        .subcommand(
+            clap::Command::new("import")
+                .about("Verify and store signed read capability")
+                .arg(path_arg("state"))
+                .arg(path_arg("bundle"))
+                .arg(path_arg("author-fingerprint-file")),
+        )
         .try_get_matches_from(arguments)?;
-    Ok(Command::Version)
+    fn path(matches: &clap::ArgMatches, name: &str) -> PathBuf {
+        matches
+            .get_one::<PathBuf>(name)
+            .expect("required by argv")
+            .clone()
+    }
+    Ok(match matches.subcommand() {
+        Some(("node", m)) => Command::Node(NodeArgs {
+            state: path(m, "state"),
+            bind: *m.get_one("bind").expect("required by argv"),
+            seeds: path(m, "seeds"),
+            profile: m
+                .get_one::<String>("profile")
+                .expect("required by argv")
+                .clone(),
+            trace: m.get_flag("trace"),
+        }),
+        Some(("import", m)) => Command::Import {
+            state: path(m, "state"),
+            bundle: path(m, "bundle"),
+            author: path(m, "author-fingerprint-file"),
+        },
+        _ => Command::Version,
+    })
 }
 
 #[cfg(test)]
@@ -35,6 +135,17 @@ mod tests {
     use clap::error::ErrorKind;
 
     use super::{Command, parse_command};
+
+    #[test]
+    fn line_commands_do_not_rewrite_payload() {
+        use super::{Line, parse_line};
+        assert_eq!(
+            parse_line("publish  a b \r\n"),
+            Ok(Some(Line::Publish(" a b ")))
+        );
+        assert_eq!(parse_line("airplane on\n"), Ok(Some(Line::Airplane(true))));
+        assert!(parse_line("airplane maybe").is_err());
+    }
 
     #[test]
     fn parses_long_and_short_version_flags() {
