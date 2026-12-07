@@ -1,0 +1,89 @@
+# M1 Linux acceptance
+
+## Verified result
+
+Two independent runs passed on three Ark VMs with Linux release code
+`867098420d48a16dd552a7530cdd4ca39239c20b` and Rust 1.95.0. CLI SHA-256:
+`99f4f03a62a5e2aa72d3c5ba8bd2a7d7045349a7686802d7eb147c222a2c75fe`.
+Node-3 had no bound UDP socket before each first publish. It displayed each
+first message only after waking, read it back exactly once after restart,
+and displayed the next message as a distinct entry at the next position.
+In both runs the writer retained its identity, current ring edition and exact
+committed bytes across restart. The checker matched live UDP join, INDEX and
+GET/DATA tokens for the first message and INDEX and GET/DATA for the second.
+
+| # | Profile | Node-3 catch-up at position 0 | Node-3 follow-up at position 1 |
+|---|---|---|---|
+| 1 | relaxed | `offline-message-relaxed` | `after-restart-relaxed` |
+| 2 | paranoid | `offline-message-paranoid` | `after-restart-paranoid` |
+
+The run receipts, trace tokens, guest UUIDs and fixture provenance are under
+`~/TemporaryFiles/airgraph/plans/libairgraph/evidence/s5/m1-bloom/`.
+
+This is a working draft-10 slice, not an interoperability or release gate. Use
+three independent IPv4 nodes. Node-1 is an ordinary seed, not a privileged
+peer. Node-2 is the only writer; node-3 receives only a seed socket pointer,
+the author's signed read-only knowledge bundle, and its verified fingerprint.
+The fixture is a developer tool, not a product provisioning API.
+
+## Repeat the run
+
+Build in the designated builder VM with the locked Rust 1.95.0 toolchain:
+
+```sh
+cargo build --locked --release -p airgraph-cli -p airgraph-m1-fixture
+sha256sum "$CARGO_TARGET_DIR/release/airgraph" "$CARGO_TARGET_DIR/release/airgraph-m1-fixture"
+```
+
+Transfer the same CLI to the three guests and the fixture executable only to
+the writer. Verify the digests. In each guest set `TMPDIR` to a private,
+disk-backed directory; use fresh disjoint state per profile. Set `S` to the
+guest's profile state parent and `BIND` to its own reachable IPv4 `:1700`.
+Create an explicitly empty `$S/seeds.txt` on node-1. On nodes 2 and 3 put
+only node-1's socket pointer in `$S/seeds.txt`.
+
+```sh
+# Node-2 only, once, before starting its writer:
+airgraph-m1-fixture writer --state "$S/node" --bundle "$S/knowledge.cbor" \
+  --author-fingerprint "$S/author.txt"
+# Node-3 only, after verified transfer of those two files, never writer state:
+airgraph import --state "$S/node" --bundle "$S/knowledge.cbor" \
+  --author-fingerprint-file "$S/author.txt"
+# Each guest, also on restart, with its named trace (append on restart):
+airgraph node --state "$S/node" --bind "$BIND" --seeds "$S/seeds.txt" \
+  --profile "$PROFILE" --trace | tee -a "$E/$ROLE.jsonl"
+```
+
+| # | Operator action | Evidence before continuing |
+|---|---|---|
+| 1 | Start the seed and writer in that order. | Seed `local_ready`; writer's validated seed reply and matching `register_accepted`. |
+| 2 | Import and start the reader, enter `status`, wait for join and `pull_finished`, then `airplane on`, `status`, `quit`. | Persistent offline status and no message. Confirm `ss -H -lun 'sport = :1700'` has no CLI socket; the process stops before writer submission. |
+| 3 | Writer `publish offline-message-<profile>` then `status`, `quit`; reopen without reprovisioning and enter `status`. | `content_placed`, durable entry digest and same identity, pointer and current edition with byte-identical committed box on restart. Wait for writer `local_ready`. |
+| 4 | Reopen the reader without reimporting, enter `status` while still asleep, then `airplane off`. | Reader detects the persisted airplane mode, joins and pulls; exact plaintext in a CLI `message` after a real remote INDEX and GET/DATA. |
+| 5 | Reader `show`, `quit`, then reopen and enter `status`, `show`. When ready, publish `after-restart-<profile>` on the writer. | One saved first item, no replay as a new message; strictly later author position and one new CLI message. Confirm a live UDP socket with `ss`, then quit all three CLIs. |
+
+Keep each process's trace together, with its sequence starting at 1. The
+operator records the ordered cross-node actions as `order.jsonl`, one object
+`{"step":"...","process":"..."}` per checkpoint. The order is
+`reader-stopped-offline`, `writer-submit`, `writer-reopened`, `reader-wake`,
+`reader-reopened`, `writer-submit-next`. These are observed checkpoints, not
+wall-clock comparisons. If an actual pointer or epoch change intervenes,
+preserve the evidence, verify the fence, and collect a separate stable-edition
+restart result; do not assert invalid identity continuity.
+
+Transfer checksum-verified writer and seed traces to node-3 and put
+`order.jsonl` beside `reader.jsonl`. Run in node-3 for each profile:
+
+```sh
+python3 check-acceptance.py --profile "$PROFILE" --seed "$E/seed.jsonl" \
+  --writer "$E/writer.jsonl" --reader "$E/reader.jsonl" \
+  --expect "offline-message-$PROFILE" --expect-next "after-restart-$PROFILE" \
+  --out "$E/result.json"
+```
+
+The checker uses matching received-peer and actual outbound wire tokens,
+durable box/entry digests, and CLI plaintext and inbox events. Paranoid checks
+settled discovery and all INDEX requests issued before GET, not all INDEX
+replies. The relaxed early-ask opportunity is covered in the deterministic
+core harness. This run is intentionally run-short; it does not prove viability
+for eight classes, real NAT conditions or an IPv6 network.
