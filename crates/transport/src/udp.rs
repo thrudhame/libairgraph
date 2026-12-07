@@ -20,7 +20,9 @@ use airgraph_wire::v0::*;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 
 pub fn bind_family(address: SocketAddr) -> Result<UdpSocket, MoverError> {
@@ -459,6 +461,45 @@ impl UdpMover {
         }
         bytes.truncate(length);
         Ok((bytes, observed))
+    }
+    pub(crate) fn poll_datagram(
+        &self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(Vec<u8>, SocketAddr), MoverError>> {
+        let Some(socket) = self.socket.as_ref() else {
+            return Poll::Pending;
+        };
+        let mut bytes = [0; MAX_DATAGRAM_BYTES + 1];
+        let mut buffer = ReadBuf::new(&mut bytes);
+        match socket.poll_recv_from(cx, &mut buffer) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error.into())),
+            Poll::Ready(Ok(observed)) => {
+                let filled = buffer.filled();
+                if filled.len() > MAX_DATAGRAM_BYTES {
+                    Poll::Ready(Err(MoverError::Limit))
+                } else {
+                    Poll::Ready(Ok((filled.to_vec(), observed)))
+                }
+            }
+        }
+    }
+    pub(crate) fn try_datagram(&self) -> Result<Option<(Vec<u8>, SocketAddr)>, MoverError> {
+        let Some(socket) = self.socket.as_ref() else {
+            return Ok(None);
+        };
+        let mut bytes = vec![0; MAX_DATAGRAM_BYTES + 1];
+        match socket.try_recv_from(&mut bytes) {
+            Ok((length, observed)) => {
+                if length > MAX_DATAGRAM_BYTES {
+                    return Err(MoverError::Limit);
+                }
+                bytes.truncate(length);
+                Ok(Some((bytes, observed)))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
     pub async fn dispatch(&self, datagrams: &[Datagram]) -> Result<(), MoverError> {
         let socket = self.socket.as_ref().ok_or(MoverError::Offline)?;
