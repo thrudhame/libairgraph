@@ -1,0 +1,386 @@
+//! Written, UNRUN driver tests. Actual CoreNode, crypto and exclusive file store;
+//! no production mock stepper/authentication/durability success path.
+
+use airgraph_core::author::{Author, WriterIdentity};
+use airgraph_core::clock::FamilyClock;
+use airgraph_core::contract::*;
+use airgraph_core::identity::{
+    WriterRow, author_fingerprint, mint_device_cert, sign_knowledge_bundle, verify_import_bundle,
+};
+use airgraph_core::recovery::Snapshot;
+use airgraph_core::stream::Tip;
+use airgraph_crypto::digest::{derive32, hash_canonical};
+use airgraph_crypto::{Secret, kem::derive_pq_companion, sign::public_key};
+use airgraph_store::{DurableBytes, FileStore, OpenMode, StoreLimits};
+use airgraph_transport::driver::{
+    Node, NodeConfig, NodeEvent, OpenOptions, ReaderLevers, RingConfig, restart_node,
+};
+use airgraph_wire::codec::Value;
+use airgraph_wire::schema::{Card, b};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn limits() -> StoreLimits {
+    StoreLimits {
+        max_state_bytes: 8 * 1024 * 1024,
+        max_intent_bytes: 1024 * 1024,
+        max_outbox_bytes: 4 * 1024 * 1024,
+        max_outbox_entries: 64,
+    }
+}
+fn ring() -> RingKey {
+    RingKey {
+        connection: ConnectionId(1),
+        family: AddressFamily::Ipv4,
+    }
+}
+fn pointer() -> std::net::SocketAddr {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.local_addr().unwrap()
+}
+fn config(pointer: std::net::SocketAddr) -> NodeConfig {
+    NodeConfig {
+        rings: vec![RingConfig {
+            key: ring(),
+            pointer,
+            seeds: vec![],
+        }],
+        levers: ReaderLevers {
+            ask_while_discovering: true,
+            withhold: false,
+        },
+        read_depth: 4,
+        minimum_depth: 4,
+        tenant_capacity: 4 * 1024 * 1024,
+        deposit_capacity: 4 * 1024 * 1024,
+        registration_capacity: 1024,
+        state_limit: ByteLimit(8 * 1024 * 1024),
+        max_derive_ahead_epochs: 128,
+        max_counter_trials: 1024,
+    }
+}
+fn options(path: &Path, pointer: std::net::SocketAddr, create: bool) -> OpenOptions {
+    OpenOptions {
+        path: path.to_owned(),
+        create,
+        core: config(pointer),
+        store_limits: limits(),
+    }
+}
+fn state_bytes(snapshot: &Snapshot) -> DurableBytes {
+    let state = snapshot.encode(ByteLimit(8 * 1024 * 1024)).unwrap();
+    DurableBytes::new(state.version.0, state.bytes.into_vec())
+}
+fn recovered(path: &Path) -> airgraph_store::Recovery {
+    let store = FileStore::open_exclusive(path, OpenMode::Existing, limits()).unwrap();
+    store.recover_current().unwrap()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn open_is_no_bind_airplane_survives_restart_and_offline_closes_sockets() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("node");
+    let pointer = pointer();
+    let snapshot = Snapshot {
+        airplane: true,
+        ..Snapshot::default()
+    };
+    drop(
+        FileStore::open_exclusive(&path, OpenMode::Create(state_bytes(&snapshot)), limits())
+            .unwrap(),
+    );
+    let mut node = Node::open(options(&path, pointer, false)).unwrap();
+    let status = node.status().await.unwrap();
+    assert!(status.airplane);
+    assert!(!status.online);
+    assert!(status.bound.is_empty());
+    node.start().await.unwrap();
+    let status = node.status().await.unwrap();
+    assert!(status.airplane);
+    assert!(status.bound.is_empty());
+    node.set_airplane(false).await.unwrap();
+    let status = node.status().await.unwrap();
+    assert!(status.online);
+    assert!(!status.airplane);
+    assert_eq!(status.bound.len(), 1);
+    node.set_airplane(true).await.unwrap();
+    let status = node.status().await.unwrap();
+    assert!(status.airplane);
+    assert!(!status.online);
+    assert!(status.bound.is_empty());
+    // Clock opportunities still run locally without reopening network.
+    let _ = node.poll_event(Duration::ZERO).await.unwrap();
+    assert!(node.status().await.unwrap().bound.is_empty());
+    drop(node);
+    let mut restarted = restart_node(options(&path, pointer, true)).unwrap();
+    let status = restarted.status().await.unwrap();
+    assert!(status.airplane);
+    assert!(status.bound.is_empty());
+    restarted.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn existing_corrupt_store_never_becomes_create_or_a_new_identity() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("node");
+    let pointer = pointer();
+    let node = Node::open(options(&path, pointer, true)).unwrap();
+    drop(node);
+    assert!(Node::open(options(&path, pointer, true)).is_err());
+    let authoritative = path.join("current.agstore");
+    std::fs::write(&authoritative, b"corrupt current image").unwrap();
+    assert!(restart_node(options(&path, pointer, false)).is_err());
+    assert_eq!(
+        std::fs::read(authoritative).unwrap(),
+        b"corrupt current image"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_reopen_keeps_current_ring_identity_and_exclusive_owner() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("node");
+    let pointer = pointer();
+    let mut node = Node::open(options(&path, pointer, true)).unwrap();
+    assert!(Node::open(options(&path, pointer, false)).is_err());
+    node.start().await.unwrap();
+    let first = node.status().await.unwrap();
+    assert_eq!(first.peers.len(), 1);
+    let identity = first.peers[0].1.id;
+    node.stop().await.unwrap();
+    assert!(node.status().await.unwrap().bound.is_empty());
+    drop(node);
+    let mut node = restart_node(options(&path, pointer, false)).unwrap();
+    assert!(node.status().await.unwrap().bound.is_empty());
+    node.start().await.unwrap();
+    let second = node.status().await.unwrap();
+    assert_eq!(second.peers[0].1.id, identity);
+    node.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn production_driver_bootstraps_real_udp_and_rejoins_after_airplane() {
+    let directory = tempfile::tempdir().unwrap();
+    let seed_pointer = pointer();
+    let reader_pointer = pointer();
+    let mut seed = Node::open(options(&directory.path().join("seed"), seed_pointer, true)).unwrap();
+    let mut reader_options = options(&directory.path().join("reader"), reader_pointer, true);
+    reader_options.core.rings[0].seeds.push(seed_pointer);
+    let mut reader = Node::open(reader_options).unwrap();
+    seed.start().await.unwrap();
+    reader.start().await.unwrap();
+    let joined = tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            let (seed_event, reader_event) = tokio::join!(
+                seed.poll_event(Duration::from_millis(5)),
+                reader.poll_event(Duration::from_millis(5))
+            );
+            seed_event.unwrap();
+            if let Some(event) = reader_event.unwrap()
+                && let NodeEvent::RemoteJoined { peer, .. } = event.event
+            {
+                break peer;
+            }
+        }
+    })
+    .await
+    .expect("diagnostic wait for actual UDP join expired");
+    assert_eq!(joined.pointer, seed_pointer);
+    assert_ne!(joined.id, [0; 32]);
+    let before = reader.status().await.unwrap().peers[0].1.id;
+    reader.set_airplane(true).await.unwrap();
+    assert!(reader.status().await.unwrap().bound.is_empty());
+    reader.set_airplane(false).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            let (seed_event, reader_event) = tokio::join!(
+                seed.poll_event(Duration::from_millis(5)),
+                reader.poll_event(Duration::from_millis(5))
+            );
+            seed_event.unwrap();
+            if let Some(event) = reader_event.unwrap()
+                && matches!(event.event, NodeEvent::RemoteJoined { .. })
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("diagnostic wait for revalidated rejoin expired");
+    assert_eq!(reader.status().await.unwrap().peers[0].1.id, before);
+    reader.stop().await.unwrap();
+    seed.stop().await.unwrap();
+}
+
+/// Disposable post-genesis test material using the actual provider and core
+/// verification seams. Not a product grant constructor or alternate content path.
+fn writer_fixture(path: &Path) {
+    let persona = Secret::new([11; 32]);
+    let device = Secret::new([12; 32]);
+    let master = Secret::new([13; 32]);
+    let cert = mint_device_cert(&persona, public_key(&device)).unwrap();
+    let pq = derive_pq_companion(&persona).unwrap();
+    let next = public_key(&Secret::new([14; 32]));
+    let h_next = hash_canonical(&Value::Array(vec![b(&next)])).unwrap();
+    let card = Card {
+        persona_pub: cert.persona_pub,
+        h_next,
+        pq_fp: pq.fingerprint().unwrap(),
+    };
+    let conv_id = hash_canonical(&Value::Array(vec![
+        Value::Text("airgraph:conv-id:v0".into()),
+        b(master.as_bytes()),
+    ]))
+    .unwrap();
+    let secret = derive32(
+        "airgraph:conv-secret:v0",
+        &Value::Array(vec![b(master.as_bytes())]),
+    )
+    .unwrap();
+    let family = FamilyClock::new(
+        2,
+        airgraph_wire::v0::MIN_EPOCH_HOURS,
+        airgraph_wire::v0::MAX_EPOCH_HOURS,
+    )
+    .unwrap();
+    let wall = WallTime(SystemTime::now().duration_since(UNIX_EPOCH).unwrap());
+    let epoch = family.epoch(wall);
+    let chain = [15; 32];
+    let stream_index = [16; 16];
+    let row = WriterRow {
+        card,
+        generation: 1,
+        cert,
+        stream_index,
+        status: 0,
+        tip: Some(Tip {
+            epoch,
+            chain: Secret::new(chain),
+        }),
+    };
+    let bundle = sign_knowledge_bundle(
+        conv_id,
+        0,
+        &secret,
+        family,
+        &[row],
+        &device,
+        wall.0.as_secs(),
+    )
+    .unwrap();
+    let knowledge = verify_import_bundle(
+        &bundle,
+        author_fingerprint(&cert.persona_pub).unwrap(),
+        None,
+    )
+    .unwrap();
+    let author = Author::new(
+        WriterIdentity {
+            persona_seed: persona,
+            device_seed: device,
+            cert,
+            stream_index,
+        },
+        Tip {
+            epoch,
+            chain: Secret::new(chain),
+        },
+        None,
+        vec![],
+    );
+    let snapshot = Snapshot {
+        knowledge: Some(knowledge),
+        author: Some(author),
+        ..Snapshot::default()
+    };
+    drop(
+        FileStore::open_exclusive(path, OpenMode::Create(state_bytes(&snapshot)), limits())
+            .unwrap(),
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn actual_author_reserve_commit_and_restart_preserve_exact_ciphertext() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("writer");
+    let pointer = pointer();
+    writer_fixture(&path);
+    let mut node = Node::open(options(&path, pointer, false)).unwrap();
+    node.start().await.unwrap();
+    node.publish(b"owned encrypted content".to_vec())
+        .await
+        .unwrap();
+    node.stop().await.unwrap();
+    drop(node);
+    let before = recovered(&path);
+    assert_eq!(before.outbox.len(), 1);
+    let exact = before.outbox[0].exact.as_slice().to_vec();
+    let store_transaction = before.outbox[0].transaction;
+    let state = Snapshot::decode(VersionedBytes {
+        version: SchemaVersion(before.state.schema()),
+        bytes: BoundedBytes::new(before.state.as_slice().to_vec(), ByteLimit(8 * 1024 * 1024))
+            .unwrap(),
+    })
+    .unwrap();
+    assert_eq!(state.outbox.len(), 1);
+    assert_eq!(state.outbox[0].boxed.bytes(), exact);
+    let first_position = state.outbox[0].position;
+    assert_ne!(state.outbox[0].transaction.0, store_transaction.0);
+    let mut node = restart_node(options(&path, pointer, false)).unwrap();
+    node.start().await.unwrap();
+    node.stop().await.unwrap();
+    drop(node);
+    let after = recovered(&path);
+    assert_eq!(after.outbox[0].exact.as_slice(), exact);
+    assert_eq!(after.outbox[0].transaction, store_transaction);
+    let mut node = restart_node(options(&path, pointer, false)).unwrap();
+    node.start().await.unwrap();
+    node.publish(b"later encrypted content".to_vec())
+        .await
+        .unwrap();
+    node.stop().await.unwrap();
+    drop(node);
+    let final_state = recovered(&path);
+    let state = Snapshot::decode(VersionedBytes {
+        version: SchemaVersion(final_state.state.schema()),
+        bytes: BoundedBytes::new(
+            final_state.state.as_slice().to_vec(),
+            ByteLimit(8 * 1024 * 1024),
+        )
+        .unwrap(),
+    })
+    .unwrap();
+    assert_eq!(state.outbox.len(), 2);
+    assert!(state.outbox[1].position > first_position);
+    assert_eq!(state.outbox[0].boxed.bytes(), exact);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn verified_bundle_import_rejects_wrong_fingerprint_without_network() {
+    let directory = tempfile::tempdir().unwrap();
+    let writer = directory.path().join("writer");
+    writer_fixture(&writer);
+    let saved = recovered(&writer);
+    let state = Snapshot::decode(VersionedBytes {
+        version: SchemaVersion(saved.state.schema()),
+        bytes: BoundedBytes::new(saved.state.as_slice().to_vec(), ByteLimit(8 * 1024 * 1024))
+            .unwrap(),
+    })
+    .unwrap();
+    let knowledge = state.knowledge.unwrap();
+    let bytes = knowledge
+        .encoded()
+        .expect("fresh fixture retains its original signed bundle")
+        .to_vec();
+    let fingerprint = knowledge.author_fingerprint;
+    let pointer = pointer();
+    let path = directory.path().join("listener");
+    let mut node = Node::open(options(&path, pointer, true)).unwrap();
+    assert!(node.import_bundle(bytes.clone(), [0; 32]).await.is_err());
+    assert!(node.status().await.unwrap().bound.is_empty());
+    node.import_bundle(bytes, fingerprint).await.unwrap();
+    let event = node.poll_event(Duration::ZERO).await.unwrap().unwrap();
+    assert!(matches!(event.event, NodeEvent::Imported { .. }));
+    assert!(node.status().await.unwrap().bound.is_empty());
+    node.stop().await.unwrap();
+}

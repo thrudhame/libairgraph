@@ -1,8 +1,13 @@
 //! Mover mechanics and effect execution, not membership or reader policy.
 
+pub mod driver;
 pub mod parts;
 pub mod session;
 pub mod udp;
+
+pub use driver::{
+    DriverError, Node, NodeConfig, NodeEvent, NodeStatus, OpenOptions, OwnedEvent, RingConfig,
+};
 
 use airgraph_crypto::CryptoError;
 use airgraph_wire::WireError;

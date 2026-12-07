@@ -1,1 +1,1143 @@
-//! Ordered core/store/mover orchestration belongs to C11.
+//! Single-owner Rust facade. Core owns policy/semantic adapters; this module
+//! executes actual store and mover operations and correlates their completions.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::poll_fn;
+use std::path::PathBuf;
+use std::task::Poll;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::{
+    MoverError,
+    udp::{MoverEvent, MoverOutput, UdpMover},
+};
+use airgraph_core::contract::*;
+use airgraph_core::events::{
+    Command, Node as CoreNode, decode_event, observed_pointer_input, validated_session_input,
+};
+use airgraph_core::recovery::{PersistOperation, Snapshot, decode_persist};
+use airgraph_crypto::fill_random;
+use airgraph_store::{
+    DurableBytes, DurableReceipt, ErrorKind, FileStore, OpenMode, Recovery, Reservation,
+    StoreError, StoreLimits, Transaction,
+};
+
+pub use airgraph_core::events::{NodeConfig, NodeEvent, RingConfig};
+pub use airgraph_core::pull::ReaderLevers;
+
+type ReadyDatagram = (RingKey, Result<(Vec<u8>, std::net::SocketAddr), MoverError>);
+
+#[derive(Debug)]
+pub enum DriverError {
+    Core(StepError),
+    Mover(MoverError),
+    Store(StoreError),
+    Clock,
+    PersistenceProtocol,
+    CounterExhausted,
+}
+impl std::fmt::Display for DriverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "node driver: {self:?}")
+    }
+}
+impl std::error::Error for DriverError {}
+impl From<StepError> for DriverError {
+    fn from(error: StepError) -> Self {
+        Self::Core(error)
+    }
+}
+impl From<MoverError> for DriverError {
+    fn from(error: MoverError) -> Self {
+        Self::Mover(error)
+    }
+}
+impl From<StoreError> for DriverError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct OsEntropy;
+impl Entropy for OsEntropy {
+    fn fill(&mut self, destination: &mut [u8]) -> Result<(), EntropyError> {
+        fill_random(destination).map_err(|_| EntropyError::Unavailable)
+    }
+}
+
+#[derive(Debug)]
+pub struct SystemClock {
+    origin: Instant,
+}
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+impl SystemClock {
+    pub fn sample(&self) -> Result<ClockSample, DriverError> {
+        // Independent sources: wall-clock adjustment never manufactures elapsed time.
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| DriverError::Clock)?;
+        Ok(ClockSample {
+            wall: WallTime(wall),
+            monotonic: MonotonicTime(self.origin.elapsed()),
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Deadlines {
+    entries: HashMap<DeadlineToken, DeadlineAt>,
+}
+impl Deadlines {
+    pub fn arm(&mut self, deadline: Deadline) {
+        self.entries.insert(deadline.token, deadline.at);
+    }
+    pub fn cancel(&mut self, token: DeadlineToken) {
+        self.entries.remove(&token);
+    }
+    pub fn retire_ring(&mut self, ring: RingKey, current: Option<GenerationContext>) {
+        self.entries.retain(|token,_|!matches!(token.scope,DeadlineScope::Ring(context) if context.ring==ring&&Some(context)!=current));
+    }
+    pub fn due(&mut self, clock: ClockSample) -> Vec<DeadlineToken> {
+        let mut ready = self
+            .entries
+            .iter()
+            .filter_map(|(token, at)| deadline_due(*at, clock).then_some(*token))
+            .collect::<Vec<_>>();
+        // Stable local order is independent of wall/monotonic domains.
+        ready.sort_by_key(|token| token.id.0);
+        for token in &ready {
+            self.entries.remove(token);
+        }
+        ready
+    }
+    pub fn next_wait(&self, clock: ClockSample) -> Option<Duration> {
+        self.entries
+            .values()
+            .map(|at| deadline_wait(*at, clock))
+            .min()
+    }
+}
+pub fn deadline_due(at: DeadlineAt, clock: ClockSample) -> bool {
+    match at {
+        DeadlineAt::Calendar(wall) => wall <= clock.wall,
+        DeadlineAt::Monotonic(elapsed) => elapsed <= clock.monotonic,
+    }
+}
+pub fn deadline_wait(at: DeadlineAt, clock: ClockSample) -> Duration {
+    match at {
+        DeadlineAt::Calendar(wall) => wall.0.saturating_sub(clock.wall.0),
+        DeadlineAt::Monotonic(elapsed) => elapsed.0.saturating_sub(clock.monotonic.0),
+    }
+}
+
+/// Private fields prevent an app from manufacturing a successful disk completion.
+#[derive(Debug)]
+struct DurableCompletion {
+    core: TransactionId,
+    store: Transaction,
+    serial: u64,
+    airplane: bool,
+    fence: u64,
+}
+
+struct Durability {
+    store: FileStore,
+    reservations: BTreeMap<TransactionId, Reservation>,
+    committed: BTreeMap<TransactionId, Transaction>,
+    last_store: Transaction,
+    last_core: TransactionId,
+    serial: u64,
+    pending: Option<(TransactionId, Transaction, u64)>,
+}
+
+fn to_store(state: VersionedBytes) -> DurableBytes {
+    DurableBytes::new(state.version.0, state.bytes.into_vec())
+}
+fn to_core(state: &DurableBytes, limit: ByteLimit) -> Result<VersionedBytes, DriverError> {
+    Ok(VersionedBytes {
+        version: SchemaVersion(state.schema()),
+        bytes: BoundedBytes::new(state.as_slice().to_vec(), limit)
+            .map_err(|_| DriverError::PersistenceProtocol)?,
+    })
+}
+fn snapshot_copy(state: &VersionedBytes) -> Result<Snapshot, DriverError> {
+    Ok(Snapshot::decode(VersionedBytes {
+        version: state.version,
+        bytes: BoundedBytes::new(
+            state.bytes.as_slice().to_vec(),
+            ByteLimit(state.bytes.len()),
+        )
+        .map_err(|_| DriverError::PersistenceProtocol)?,
+    })?)
+}
+
+fn recover_commit_map(
+    snapshot: &Snapshot,
+    recovery: &Recovery,
+) -> Result<BTreeMap<TransactionId, Transaction>, DriverError> {
+    let mut map = BTreeMap::new();
+    for entry in &snapshot.outbox {
+        let mut matching = recovery
+            .outbox
+            .iter()
+            .filter(|record| record.exact.as_slice() == entry.boxed.bytes());
+        let record = matching.next().ok_or(DriverError::PersistenceProtocol)?;
+        if matching.next().is_some() || map.insert(entry.transaction, record.transaction).is_some()
+        {
+            return Err(DriverError::PersistenceProtocol);
+        }
+    }
+    // A committed disk record absent from authoritative core state must not be
+    // silently resurrected as a live placement by the adapter.
+    if map.len() != recovery.outbox.len() {
+        return Err(DriverError::PersistenceProtocol);
+    }
+    Ok(map)
+}
+
+impl Durability {
+    fn open(
+        store: FileStore,
+        snapshot: &Snapshot,
+        recovery: &Recovery,
+    ) -> Result<Self, DriverError> {
+        Ok(Self {
+            committed: recover_commit_map(snapshot, recovery)?,
+            store,
+            reservations: BTreeMap::new(),
+            last_store: recovery.transaction_high_water,
+            last_core: snapshot.transaction,
+            serial: 0,
+            pending: None,
+        })
+    }
+    fn execute(&mut self, persist: &Persist, fence: u64) -> Result<DurableCompletion, DriverError> {
+        if self.pending.is_some() || persist.transaction <= self.last_core {
+            return Err(DriverError::PersistenceProtocol);
+        }
+        let operation = decode_persist(persist)?;
+        self.execute_operation(persist.transaction, operation, fence)
+    }
+    fn execute_operation(
+        &mut self,
+        core: TransactionId,
+        operation: PersistOperation,
+        fence: u64,
+    ) -> Result<DurableCompletion, DriverError> {
+        if self.pending.is_some() || core <= self.last_core {
+            return Err(DriverError::PersistenceProtocol);
+        }
+        let (receipt, airplane) = match operation {
+            PersistOperation::ReserveIntent { state, intent } => {
+                let airplane = snapshot_copy(&state)?.airplane;
+                // Crash here may abandon a position, but can never reuse it:
+                // publish the protocol high-water state before reserving in store.
+                self.store.replace_durable(to_store(state))?;
+                let reservation = self.store.reserve_intent(to_store(intent))?;
+                if self.reservations.insert(core, reservation).is_some() {
+                    return Err(DriverError::PersistenceProtocol);
+                }
+                (
+                    DurableReceipt {
+                        transaction: reservation.transaction,
+                        position: Some(reservation.position),
+                    },
+                    airplane,
+                )
+            }
+            PersistOperation::CommitExact {
+                intent,
+                exact,
+                state,
+            } => {
+                let airplane = snapshot_copy(&state)?.airplane;
+                let reservation = *self
+                    .reservations
+                    .get(&intent)
+                    .ok_or(DriverError::PersistenceProtocol)?;
+                let receipt =
+                    self.store
+                        .commit_exact(reservation, to_store(exact), to_store(state))?;
+                self.reservations.remove(&intent);
+                self.committed.insert(core, receipt.transaction);
+                (receipt, airplane)
+            }
+            PersistOperation::Replace { state } => {
+                let airplane = snapshot_copy(&state)?.airplane;
+                (self.store.replace_durable(to_store(state))?, airplane)
+            }
+            PersistOperation::Erase { state, retain } => {
+                let airplane = snapshot_copy(&state)?.airplane;
+                let mut records = Vec::new();
+                for token in &retain {
+                    records.push(
+                        *self
+                            .committed
+                            .get(token)
+                            .ok_or(DriverError::PersistenceProtocol)?,
+                    );
+                }
+                let receipt = self.store.erase_expired(to_store(state), &records)?;
+                self.committed.retain(|token, _| retain.contains(token));
+                self.reservations.clear();
+                (receipt, airplane)
+            }
+            PersistOperation::ProcessMarker { marker, state } => {
+                let airplane = snapshot_copy(&state)?.airplane;
+                (
+                    self.store.write_process_marker(marker, to_store(state))?,
+                    airplane,
+                )
+            }
+        };
+        if receipt.transaction <= self.last_store {
+            return Err(DriverError::PersistenceProtocol);
+        }
+        self.serial = self
+            .serial
+            .checked_add(1)
+            .ok_or(DriverError::CounterExhausted)?;
+        self.pending = Some((core, receipt.transaction, self.serial));
+        self.last_store = receipt.transaction;
+        Ok(DurableCompletion {
+            core,
+            store: receipt.transaction,
+            serial: self.serial,
+            airplane,
+            fence,
+        })
+    }
+    fn finish_durable(&mut self, completion: &DurableCompletion) -> bool {
+        if self.pending != Some((completion.core, completion.store, completion.serial)) {
+            return false;
+        }
+        self.pending = None;
+        self.last_core = completion.core;
+        true
+    }
+}
+
+#[derive(Debug)]
+pub struct OpenOptions {
+    pub path: PathBuf,
+    pub create: bool,
+    pub core: NodeConfig,
+    pub store_limits: StoreLimits,
+}
+
+#[derive(Debug)]
+pub struct OwnedEvent {
+    pub command: Option<CommandId>,
+    pub event: NodeEvent,
+}
+
+#[derive(Debug, Clone)]
+pub struct NodeStatus {
+    pub online: bool,
+    pub airplane: bool,
+    pub held_boxes: usize,
+    pub open_foreground: usize,
+    pub peers: Vec<(RingKey, Peer)>,
+    pub bound: Vec<(RingKey, std::net::SocketAddr)>,
+}
+
+pub struct Node {
+    core: CoreNode,
+    durable: Durability,
+    movers: HashMap<RingKey, UdpMover>,
+    deadlines: Deadlines,
+    events: VecDeque<OwnedEvent>,
+    entropy: OsEntropy,
+    clock: SystemClock,
+    next_command: u64,
+    running: bool,
+    durable_airplane: bool,
+    fenced: bool,
+    fence: u64,
+    socket_cursor: usize,
+}
+
+impl Node {
+    /// Explicit create never falls back after an existing/corrupt store error.
+    /// No network is bound until Start and its recovery/erase commit succeeds.
+    pub fn open(options: OpenOptions) -> Result<Self, DriverError> {
+        let clock = SystemClock::default();
+        let sample = clock.sample()?;
+        let limit = options.core.state_limit;
+        let mode = if options.create {
+            OpenMode::Create(to_store(Snapshot::default().encode(limit)?))
+        } else {
+            OpenMode::Existing
+        };
+        let store = FileStore::open_exclusive(&options.path, mode, options.store_limits)?;
+        let recovery = store.recover_current()?;
+        let restored = to_core(&recovery.state, limit)?;
+        let snapshot = snapshot_copy(&restored)?;
+        let durable_airplane = snapshot.airplane;
+        let durable = Durability::open(store, &snapshot, &recovery)?;
+        let movers = options
+            .core
+            .rings
+            .iter()
+            .map(|ring| Ok((ring.key, UdpMover::offline(ring.pointer)?)))
+            .collect::<Result<HashMap<_, _>, MoverError>>()?;
+        let mut node = Self {
+            core: CoreNode::new(options.core)?,
+            durable,
+            movers,
+            deadlines: Deadlines::default(),
+            events: VecDeque::new(),
+            entropy: OsEntropy,
+            clock,
+            next_command: 0,
+            running: false,
+            durable_airplane,
+            fenced: true,
+            fence: 0,
+            socket_cursor: 0,
+        };
+        let effects = node
+            .core
+            .step(Input::Restore(restored), sample, &mut node.entropy)?;
+        node.drive_effects(effects)?;
+        Ok(node)
+    }
+    fn command(&mut self, command: Command) -> Result<CommandId, DriverError> {
+        let id = CommandId(self.next_command);
+        self.next_command = self
+            .next_command
+            .checked_add(1)
+            .filter(|next| *next < u64::MAX)
+            .ok_or(DriverError::CounterExhausted)?;
+        self.input(command.encode(id)?)?;
+        Ok(id)
+    }
+    fn input(&mut self, input: Input) -> Result<(), DriverError> {
+        let clock = self.clock.sample()?;
+        let effects = self.core.step(input, clock, &mut self.entropy)?;
+        self.drive_effects(effects)
+    }
+    /// Iterative draining preserves each effect list's order. Store success is
+    /// fed as a separate input only after its list has drained, never on creation.
+    fn drive_effects(&mut self, effects: Effects) -> Result<(), DriverError> {
+        let mut effects: VecDeque<_> = effects.into();
+        let mut completions = VecDeque::new();
+        loop {
+            while let Some(effect) = effects.pop_front() {
+                match effect {
+                    Effect::Send(envelope) => {
+                        let context = envelope.metadata.request.context;
+                        if !self.network_permitted()
+                            || self.core.context_for(context.ring) != Some(context)
+                        {
+                            continue;
+                        }
+                        self.sync_network()?;
+                        let now = self.clock.sample()?.monotonic.0;
+                        self.movers
+                            .get_mut(&context.ring)
+                            .ok_or(DriverError::PersistenceProtocol)?
+                            .queue(*envelope, now)?;
+                    }
+                    Effect::ArmDeadline(deadline) => {
+                        if let DeadlineScope::Ring(context) = deadline.token.scope
+                            && self.core.context_for(context.ring) != Some(context)
+                        {
+                            continue;
+                        }
+                        self.deadlines.arm(deadline);
+                    }
+                    Effect::CancelDeadline(token) => self.deadlines.cancel(token),
+                    Effect::Emit(event) => {
+                        let decoded = decode_event(&event)?;
+                        self.events.push_back(OwnedEvent {
+                            command: event.command,
+                            event: decoded,
+                        });
+                    }
+                    Effect::Persist(persist) => match self.durable.execute(&persist, self.fence) {
+                        Ok(completion) => completions.push_back(completion),
+                        Err(error) => {
+                            self.suspend_network()?;
+                            let failure = persistence_failure(&error);
+                            // Real error, same core token, and never a Durable input.
+                            let clock = self.clock.sample()?;
+                            let failed = self.core.step(
+                                Input::PersistenceFailed {
+                                    transaction: persist.transaction,
+                                    failure,
+                                },
+                                clock,
+                                &mut self.entropy,
+                            )?;
+                            for effect in failed {
+                                if let Effect::CancelDeadline(token) = effect {
+                                    self.deadlines.cancel(token);
+                                }
+                            }
+                            return Err(error);
+                        }
+                    },
+                }
+            }
+            let Some(completion) = completions.pop_front() else {
+                break;
+            };
+            effects.extend(self.finish_durable(completion)?);
+        }
+        self.sync_network()?;
+        Ok(())
+    }
+    fn finish_durable(&mut self, completion: DurableCompletion) -> Result<Effects, DriverError> {
+        if !self.durable.finish_durable(&completion) {
+            return Ok(Vec::new());
+        }
+        self.durable_airplane = completion.airplane;
+        if completion.fence == self.fence {
+            self.fenced = false;
+        }
+        let clock = self.clock.sample()?;
+        Ok(self
+            .core
+            .step(Input::Durable(completion.core), clock, &mut self.entropy)?)
+    }
+    fn network_permitted(&self) -> bool {
+        self.running && !self.durable_airplane && !self.fenced
+    }
+    fn sync_network(&mut self) -> Result<(), DriverError> {
+        let permitted = self.network_permitted();
+        let mut facts = Vec::new();
+        for (ring, mover) in &mut self.movers {
+            let context = self.core.context_for(*ring);
+            let peer = self.core.peer_for(*ring);
+            self.deadlines.retire_ring(*ring, context);
+            if !permitted {
+                if mover.local_addr().is_some() {
+                    mover.suspend_network()?;
+                }
+                facts.extend(mover.take_session_events());
+                continue;
+            }
+            if let (Some(context), Some(peer)) = (context, peer) {
+                if mover.local_addr().is_none() {
+                    mover.start()?;
+                }
+                mover.activate(context, peer.id)?;
+            }
+            facts.extend(mover.take_session_events());
+        }
+        for fact in facts {
+            if let MoverEvent::ValidatedSession {
+                context,
+                peer,
+                session,
+            } = fact
+            {
+                self.input(validated_session_input(context, peer, session)?)?;
+            }
+        }
+        Ok(())
+    }
+    fn suspend_network(&mut self) -> Result<(), DriverError> {
+        self.fence = self
+            .fence
+            .checked_add(1)
+            .ok_or(DriverError::CounterExhausted)?;
+        self.fenced = true;
+        // Drop ALL owned sockets before returning even if fresh cookie entropy fails.
+        let mut first = None;
+        let mut facts = Vec::new();
+        for mover in self.movers.values_mut() {
+            if let Err(error) = mover.suspend_network()
+                && first.is_none()
+            {
+                first = Some(error);
+            }
+            facts.extend(mover.take_session_events());
+        }
+        for fact in facts {
+            if let MoverEvent::ValidatedSession {
+                context,
+                peer,
+                session,
+            } = fact
+            {
+                self.input(validated_session_input(context, peer, session)?)?;
+            }
+        }
+        if let Some(error) = first {
+            return Err(error.into());
+        }
+        Ok(())
+    }
+    pub async fn start(&mut self) -> Result<CommandId, DriverError> {
+        if !self.running {
+            self.running = true;
+            self.fenced = true;
+        }
+        self.command(Command::Start)
+    }
+    pub async fn stop(&mut self) -> Result<CommandId, DriverError> {
+        self.running = false;
+        self.suspend_network()?;
+        self.command(Command::Stop)
+    }
+    pub async fn set_airplane(&mut self, on: bool) -> Result<CommandId, DriverError> {
+        self.suspend_network()?;
+        if !on {
+            self.running = true;
+        }
+        self.command(Command::Airplane(on))
+    }
+    pub async fn import_bundle(
+        &mut self,
+        bytes: Vec<u8>,
+        author_fingerprint: [u8; 32],
+    ) -> Result<CommandId, DriverError> {
+        self.command(Command::ImportBundle {
+            bytes,
+            author_fingerprint,
+        })
+    }
+    pub async fn publish(&mut self, payload: Vec<u8>) -> Result<CommandId, DriverError> {
+        self.command(Command::Publish { payload })
+    }
+    pub async fn acknowledge(&mut self, entry_id: [u8; 32]) -> Result<CommandId, DriverError> {
+        self.command(Command::Acknowledge { entry_id })
+    }
+    pub async fn status(&mut self) -> Result<NodeStatus, DriverError> {
+        let id = self.command(Command::Status)?;
+        let index = self
+            .events
+            .iter()
+            .position(|event| {
+                event.command == Some(id) && matches!(event.event, NodeEvent::Status { .. })
+            })
+            .ok_or(DriverError::PersistenceProtocol)?;
+        let event = self
+            .events
+            .remove(index)
+            .ok_or(DriverError::PersistenceProtocol)?;
+        let NodeEvent::Status {
+            online,
+            airplane,
+            held_boxes,
+            open_foreground,
+        } = event.event
+        else {
+            return Err(DriverError::PersistenceProtocol);
+        };
+        let peers = self
+            .movers
+            .keys()
+            .filter_map(|ring| self.core.peer_for(*ring).map(|peer| (*ring, peer)))
+            .collect();
+        let bound = self
+            .movers
+            .iter()
+            .filter_map(|(ring, mover)| mover.local_addr().map(|pointer| (*ring, pointer)))
+            .collect();
+        Ok(NodeStatus {
+            online,
+            airplane,
+            held_boxes,
+            open_foreground,
+            peers,
+            bound,
+        })
+    }
+    fn advance_calendar(&mut self) -> Result<(), DriverError> {
+        self.input(Input::ClockAdvanced)?;
+        let clock = self.clock.sample()?;
+        for deadline in self.deadlines.due(clock) {
+            self.input(Input::Deadline(deadline))?;
+        }
+        Ok(())
+    }
+    async fn handle_output(
+        &mut self,
+        ring: RingKey,
+        before: Option<GenerationContext>,
+        output: MoverOutput,
+    ) -> Result<(), DriverError> {
+        let mut outputs = VecDeque::from([(ring, before, output)]);
+        while let Some((ring, before, MoverOutput { datagrams, events })) = outputs.pop_front() {
+            for event in events {
+                match event {
+                    MoverEvent::ObservedPointer { context, pointer } => {
+                        // Preserve the event's ORIGINAL generation; core alone
+                        // decides whether it is current and orders the rejoin.
+                        self.input(observed_pointer_input(context, pointer)?)?;
+                    }
+                    MoverEvent::Completion(completion) => {
+                        self.input(Input::NetworkCompletion(completion))?
+                    }
+                    MoverEvent::ValidatedSession {
+                        context,
+                        peer,
+                        session,
+                    } => self.input(validated_session_input(context, peer, session)?)?,
+                    MoverEvent::Network(envelope) => {
+                        let metadata = envelope.metadata;
+                        if self.core.context_for(ring) != Some(metadata.request.context)
+                            || !self.network_permitted()
+                        {
+                            continue;
+                        }
+                        let accepted = match self.input(Input::Network(envelope)) {
+                            Ok(()) => true,
+                            Err(DriverError::Core(StepError::InvalidInput)) => false,
+                            Err(error) => return Err(error),
+                        };
+                        if let Some(mover) = self.movers.get_mut(&ring) {
+                            let context = mover.active_context();
+                            let now = self.clock.sample()?.monotonic.0;
+                            match mover.finish_request(metadata, accepted, now) {
+                                Ok(output) => outputs.push_back((ring, context, output)),
+                                Err(MoverError::UnknownRequest | MoverError::Expired) => {}
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                    }
+                }
+            }
+            // A pointer/airplane/epoch transition during event handling retires
+            // this output batch. Never send it stamped with the new owner.
+            if self.network_permitted()
+                && self.core.context_for(ring) == before
+                && let Some(mover) = self.movers.get(&ring)
+            {
+                mover.dispatch(&datagrams).await?;
+            }
+        }
+        Ok(())
+    }
+    async fn flush_movers(&mut self) -> Result<(), DriverError> {
+        if !self.network_permitted() {
+            return Ok(());
+        }
+        let now = self.clock.sample()?.monotonic.0;
+        let rings = self.movers.keys().copied().collect::<Vec<_>>();
+        for ring in rings {
+            let mover = self
+                .movers
+                .get_mut(&ring)
+                .ok_or(DriverError::PersistenceProtocol)?;
+            let before = mover.active_context();
+            let output = mover.tick(now)?;
+            self.handle_output(ring, before, output).await?;
+        }
+        Ok(())
+    }
+    fn ready_datagram(&mut self) -> Option<ReadyDatagram> {
+        let count = self.movers.len();
+        if count == 0 {
+            return None;
+        }
+        let start = self.socket_cursor % count;
+        for (offset, (ring, mover)) in self
+            .movers
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(count)
+            .enumerate()
+        {
+            let result = match mover.try_datagram() {
+                Ok(Some(received)) => Ok(received),
+                Ok(None) => continue,
+                Err(error) => Err(error),
+            };
+            self.socket_cursor = (start + offset + 1) % count;
+            return Some((*ring, result));
+        }
+        None
+    }
+    async fn ingest_received(
+        &mut self,
+        ring: RingKey,
+        received: Result<(Vec<u8>, std::net::SocketAddr), MoverError>,
+    ) -> Result<(), DriverError> {
+        match received {
+            Ok((bytes, observed)) => {
+                let clock = self.clock.sample()?;
+                let mover = self
+                    .movers
+                    .get_mut(&ring)
+                    .ok_or(DriverError::PersistenceProtocol)?;
+                let before = mover.active_context();
+                match mover.ingest(&bytes, observed, clock.wall.0.as_secs(), clock.monotonic.0) {
+                    Ok(output) => self.handle_output(ring, before, output).await?,
+                    Err(error) if peer_rejection(&error) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(error) if peer_rejection(&error) => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+    pub async fn poll_event(&mut self, wait: Duration) -> Result<Option<OwnedEvent>, DriverError> {
+        let until = Instant::now().checked_add(wait).ok_or(DriverError::Clock)?;
+        loop {
+            self.advance_calendar()?;
+            self.flush_movers().await?;
+            // A zero-wait poll still advances already-ready network traffic.
+            if let Some((ring, received)) = self.ready_datagram() {
+                self.ingest_received(ring, received).await?;
+            }
+            if let Some(event) = self.events.pop_front() {
+                return Ok(Some(event));
+            }
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let clock = self.clock.sample()?;
+            let mut sleep = self
+                .deadlines
+                .next_wait(clock)
+                .unwrap_or(remaining)
+                .min(remaining);
+            for mover in self.movers.values() {
+                if let Some(at) = mover.next_deadline(clock.monotonic.0) {
+                    sleep = sleep.min(at.saturating_sub(clock.monotonic.0));
+                }
+            }
+            let received = tokio::select! {
+                received=receive_any(&self.movers,self.socket_cursor)=>Some(received),
+                _=tokio::time::sleep(sleep)=>None,
+            };
+            if let Some((ring, received)) = received {
+                self.socket_cursor = self.socket_cursor.wrapping_add(1);
+                self.ingest_received(ring, received).await?;
+            }
+        }
+    }
+}
+
+async fn receive_any(
+    movers: &HashMap<RingKey, UdpMover>,
+    start: usize,
+) -> (RingKey, Result<(Vec<u8>, std::net::SocketAddr), MoverError>) {
+    poll_fn(|cx| {
+        let count = movers.len();
+        if count == 0 {
+            return Poll::Pending;
+        }
+        for (ring, mover) in movers.iter().cycle().skip(start % count).take(count) {
+            if let Poll::Ready(result) = mover.poll_datagram(cx) {
+                return Poll::Ready((*ring, result));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+fn peer_rejection(error: &MoverError) -> bool {
+    !matches!(
+        error,
+        MoverError::Io(_) | MoverError::Offline | MoverError::Exhausted
+    )
+}
+fn persistence_failure(error: &DriverError) -> PersistenceFailure {
+    match error {
+        DriverError::Store(error) => match error.kind() {
+            ErrorKind::Corrupt => PersistenceFailure::Corrupt,
+            ErrorKind::UnsupportedVersion => PersistenceFailure::UnsupportedVersion,
+            _ => PersistenceFailure::Io,
+        },
+        _ => PersistenceFailure::Corrupt,
+    }
+}
+
+/// Restart consumes neither a fixture nor regenerated bytes: reopen the exact
+/// current store. Explicit Start is still required after this no-bind open.
+pub fn restart_node(mut options: OpenOptions) -> Result<Node, DriverError> {
+    options.create = false;
+    Node::open(options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use airgraph_store::{Boundary, CutPoint, Operation};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    fn limits() -> StoreLimits {
+        StoreLimits {
+            max_state_bytes: 1024 * 1024,
+            max_intent_bytes: 1024 * 1024,
+            max_outbox_bytes: 1024 * 1024,
+            max_outbox_entries: 64,
+        }
+    }
+    fn state(transaction: u64) -> VersionedBytes {
+        let snapshot = Snapshot {
+            transaction: TransactionId(transaction),
+            ..Snapshot::default()
+        };
+        snapshot.encode(ByteLimit(1024 * 1024)).unwrap()
+    }
+    fn storage(path: &std::path::Path) -> Durability {
+        let store = FileStore::open_exclusive(path, OpenMode::Create(to_store(state(0))), limits())
+            .unwrap();
+        let recovery = store.recover_current().unwrap();
+        Durability::open(store, &Snapshot::default(), &recovery).unwrap()
+    }
+    fn context(generation: u64) -> GenerationContext {
+        GenerationContext {
+            ring: RingKey {
+                connection: ConnectionId(1),
+                family: AddressFamily::Ipv4,
+            },
+            generation: Generation(generation),
+        }
+    }
+
+    #[test]
+    fn store_reservation_and_commit_map_distinct_actual_tokens() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut durable = storage(&directory.path().join("node"));
+        // Storage executor contract probe, not a fabricated signed content entry.
+        let reserve = durable
+            .execute_operation(
+                TransactionId(41),
+                PersistOperation::ReserveIntent {
+                    state: state(41),
+                    intent: state(41),
+                },
+                0,
+            )
+            .unwrap();
+        assert_ne!(reserve.store.0, reserve.core.0);
+        assert!(durable.store.recover_current().unwrap().outbox.is_empty());
+        let wrong = DurableCompletion {
+            core: TransactionId(99),
+            store: reserve.store,
+            serial: reserve.serial,
+            airplane: false,
+            fence: 0,
+        };
+        assert!(!durable.finish_durable(&wrong));
+        assert!(durable.finish_durable(&reserve));
+        assert!(!durable.finish_durable(&reserve));
+        let reserved = reserve.store;
+        let exact = VersionedBytes {
+            version: SchemaVersion(1),
+            bytes: BoundedBytes::new(b"exact opaque bytes".to_vec(), ByteLimit(100)).unwrap(),
+        };
+        let committed = durable
+            .execute_operation(
+                TransactionId(42),
+                PersistOperation::CommitExact {
+                    intent: TransactionId(41),
+                    exact,
+                    state: state(42),
+                },
+                0,
+            )
+            .unwrap();
+        assert!(committed.store > reserved);
+        assert_ne!(committed.store.0, committed.core.0);
+        assert!(durable.finish_durable(&committed));
+        assert_eq!(
+            durable
+                .store
+                .placement_bytes(committed.store)
+                .unwrap()
+                .as_slice(),
+            b"exact opaque bytes"
+        );
+        assert_eq!(
+            durable.committed.get(&TransactionId(42)),
+            Some(&committed.store)
+        );
+        let erased = durable
+            .execute_operation(
+                TransactionId(43),
+                PersistOperation::Erase {
+                    state: state(43),
+                    retain: vec![],
+                },
+                0,
+            )
+            .unwrap();
+        assert!(durable.finish_durable(&erased));
+        assert!(durable.store.recover_current().unwrap().outbox.is_empty());
+    }
+
+    #[test]
+    fn interrupted_high_water_checkpoint_then_reserve_never_acknowledges() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("node");
+        drop(storage(&path));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let seen = writes.clone();
+        let hook = move |point: CutPoint| {
+            if point.operation == Operation::Write
+                && point.boundary == Boundary::Before
+                && seen.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                return Err(std::io::Error::other("interrupt before reservation image"));
+            }
+            Ok(())
+        };
+        let store = FileStore::open_exclusive_with_faults(
+            &path,
+            OpenMode::Existing,
+            limits(),
+            Box::new(hook),
+        )
+        .unwrap();
+        let recovery = store.recover_current().unwrap();
+        let mut durable = Durability::open(store, &Snapshot::default(), &recovery).unwrap();
+        let result = durable.execute_operation(
+            TransactionId(41),
+            PersistOperation::ReserveIntent {
+                state: state(41),
+                intent: state(41),
+            },
+            0,
+        );
+        assert!(result.is_err());
+        assert!(durable.pending.is_none());
+        assert_eq!(durable.last_core, TransactionId(0));
+        drop(durable);
+        let reopened = FileStore::open_exclusive(&path, OpenMode::Existing, limits()).unwrap();
+        let recovered = reopened.recover_current().unwrap();
+        let restored =
+            snapshot_copy(&to_core(&recovered.state, ByteLimit(1024 * 1024)).unwrap()).unwrap();
+        assert_eq!(restored.transaction, TransactionId(41));
+        assert!(recovered.outbox.is_empty());
+    }
+
+    #[test]
+    fn calendar_deadline_and_elapsed_clock_are_independent_and_fenced() {
+        let mut deadlines = Deadlines::default();
+        let calendar = DeadlineToken {
+            scope: DeadlineScope::Node,
+            id: DeadlineId(1),
+        };
+        let elapsed = DeadlineToken {
+            scope: DeadlineScope::Ring(context(1)),
+            id: DeadlineId(2),
+        };
+        deadlines.arm(Deadline {
+            token: calendar,
+            at: DeadlineAt::Calendar(WallTime(Duration::from_secs(10))),
+        });
+        deadlines.arm(Deadline {
+            token: elapsed,
+            at: DeadlineAt::Monotonic(MonotonicTime(Duration::from_secs(5))),
+        });
+        let clock = ClockSample {
+            wall: WallTime(Duration::from_secs(20)),
+            monotonic: MonotonicTime(Duration::from_secs(1)),
+        };
+        assert_eq!(deadlines.due(clock), vec![calendar]);
+        assert_eq!(deadlines.next_wait(clock), Some(Duration::from_secs(4)));
+        deadlines.retire_ring(context(1).ring, Some(context(2)));
+        assert!(
+            deadlines
+                .due(ClockSample {
+                    monotonic: MonotonicTime(Duration::from_secs(100)),
+                    ..clock
+                })
+                .is_empty()
+        );
+        deadlines.arm(Deadline {
+            token: calendar,
+            at: DeadlineAt::Calendar(WallTime(Duration::from_secs(30))),
+        });
+        deadlines.cancel(calendar);
+        assert_eq!(deadlines.next_wait(clock), None);
+        assert!(deadline_due(
+            DeadlineAt::Monotonic(MonotonicTime(Duration::from_secs(1))),
+            clock
+        ));
+    }
+
+    #[test]
+    fn failed_store_operation_is_failure_not_a_durable_completion() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut durable = storage(&directory.path().join("node"));
+        let invalid = durable.execute_operation(
+            TransactionId(1),
+            PersistOperation::CommitExact {
+                intent: TransactionId(0),
+                exact: state(1),
+                state: state(1),
+            },
+            0,
+        );
+        assert!(matches!(invalid, Err(DriverError::PersistenceProtocol)));
+        assert!(durable.pending.is_none());
+        assert_eq!(
+            persistence_failure(&DriverError::PersistenceProtocol),
+            PersistenceFailure::Corrupt
+        );
+        assert!(peer_rejection(&MoverError::Replay));
+        assert!(!peer_rejection(&MoverError::Offline));
+        let mut entropy = OsEntropy;
+        assert!(entropy.fill(&mut []).is_ok());
+        let clock = SystemClock::default().sample().unwrap();
+        assert!(clock.wall.0 > Duration::ZERO);
+    }
+
+    #[test]
+    fn stale_actual_receipt_cannot_undo_a_newer_offline_fence() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = NodeConfig {
+            rings: Vec::new(),
+            levers: ReaderLevers {
+                ask_while_discovering: true,
+                withhold: false,
+            },
+            read_depth: 4,
+            minimum_depth: 4,
+            tenant_capacity: 1024,
+            deposit_capacity: 1024,
+            registration_capacity: 32,
+            state_limit: ByteLimit(1024 * 1024),
+            max_derive_ahead_epochs: 16,
+            max_counter_trials: 16,
+        };
+        let mut node = Node::open(OpenOptions {
+            path: directory.path().join("node"),
+            create: true,
+            core: config,
+            store_limits: limits(),
+        })
+        .unwrap();
+        // A real store completion from before an offline fence. The receipt is
+        // not synthesized and the core has no matching pending publication.
+        let receipt = node
+            .durable
+            .execute_operation(
+                TransactionId(41),
+                PersistOperation::Replace { state: state(41) },
+                node.fence,
+            )
+            .unwrap();
+        node.running = true;
+        node.suspend_network().unwrap();
+        let fence = node.fence;
+        assert!(node.finish_durable(receipt).unwrap().is_empty());
+        assert_eq!(node.fence, fence);
+        assert!(node.fenced);
+        assert!(!node.network_permitted());
+        assert!(node.events.is_empty());
+    }
+}
