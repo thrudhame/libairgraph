@@ -174,8 +174,7 @@ pub struct RecognitionShelf<'a> {
 
 /// One instance belongs to one live ask. The owner bounds how many asks exist
 /// and supplies a fresh randomized shelf order and OS-random salt. No RNG or
-/// cryptography lives in wire. Progress prevents repeated Bloom false positives
-/// from forcing the same shelf prefix forever.
+/// cryptography lives in wire. An ask's local batch state never crosses tokens.
 #[derive(Debug)]
 pub struct RecognitionAsk {
     token: Digest,
@@ -237,19 +236,8 @@ impl RecognitionAsk {
                 }
             }
         }
-        // Bloom false positives cannot make an unequal nonempty shelf report
-        // empty success. Ordinary randomized shelf content makes progress.
-        if selected.is_empty() && bloom.is_some() {
-            for offset in 0..randomized_ids.len() {
-                let id = randomized_ids[(self.cursor + offset) % randomized_ids.len()];
-                if !self.sent.contains(&id) {
-                    selected.push(id);
-                    if selected.len() == BATCH {
-                        break;
-                    }
-                }
-            }
-        }
+        // A Bloom positive omits the box for this ask, even when the result
+        // is empty and the fingerprints differ. A later ask uses a new salt.
         if !randomized_ids.is_empty() {
             self.cursor = (self.cursor + selected.len().max(1)) % randomized_ids.len();
         }

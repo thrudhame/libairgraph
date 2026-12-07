@@ -4155,6 +4155,49 @@ mod observation_tests {
     }
 
     #[test]
+    fn each_new_get_challenge_has_fresh_entropy() {
+        let (mut node, mut entropy, _, shelf) = pull_input();
+        let ring = node.config.rings[0].key;
+        let origin = Peer {
+            id: [6; 32],
+            pointer: "192.0.2.6:1700".parse().unwrap(),
+        };
+        let recipient = node.peer_for(ring).unwrap();
+        let mut query = |id| {
+            let metadata = NetworkMetadata {
+                request: RequestToken {
+                    context: node.context_for(ring).unwrap(),
+                    id: RequestId([id; 32]),
+                },
+                origin,
+                recipient,
+                path: NetworkPath::Direct,
+                origin_validation: OriginValidation::ReturnRoutable,
+                reverse_path: None,
+            };
+            let effects = node
+                .serve_get(
+                    metadata,
+                    shelf,
+                    Recognition::Fingerprint([0x5a; 16]),
+                    &mut entropy,
+                )
+                .unwrap();
+            let send = only_send(&effects);
+            assert_eq!(send.metadata.request, metadata.request);
+            let Response::RecognitionChallenge { salt } =
+                Response::decode(send.body.as_slice()).unwrap()
+            else {
+                panic!("unknown fingerprint must challenge");
+            };
+            salt
+        };
+        let first = query(1);
+        assert_eq!(query(1), first, "the same request keeps its challenge");
+        assert_ne!(query(2), first, "a new GET draws a new salt");
+    }
+
+    #[test]
     fn seed_without_a_path_does_not_hold_successful_join_open() {
         let (mut node, mut entropy, _, _) = pull_input();
         node.pulls.clear();
