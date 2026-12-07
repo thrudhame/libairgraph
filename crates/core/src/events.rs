@@ -255,6 +255,50 @@ pub enum NodeEvent {
     },
 }
 
+/// Optional nonsecret evidence read by the driver, never a core input or a
+/// wire field. The driver drains observations after each core input.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PolicyObservation {
+    JoinAccepted {
+        token: RequestToken,
+        peer: Peer,
+    },
+    DirectorySettled {
+        pull: PullId,
+        context: GenerationContext,
+        shelf: Shelf,
+        members: Vec<[u8; 32]>,
+    },
+    AskIssued {
+        pull: PullId,
+        ask: Ask,
+        token: RequestToken,
+    },
+    PullFinished {
+        pull: PullId,
+        context: GenerationContext,
+        shelf: Shelf,
+    },
+    RegisterAccepted {
+        token: RequestToken,
+        peer: Peer,
+        shelf: Shelf,
+        epoch: u64,
+    },
+    IndexAccepted {
+        token: RequestToken,
+        peer: Peer,
+        shelf: Shelf,
+        holders: Vec<[u8; 32]>,
+    },
+    DataVerified {
+        token: RequestToken,
+        peer: Peer,
+        shelf: Shelf,
+        boxes: Vec<[u8; 32]>,
+    },
+}
+
 fn event_value(event: &NodeEvent) -> Value {
     match event {
         NodeEvent::LocalReady { ring, id, epoch } => Value::Array(vec![
@@ -561,6 +605,7 @@ pub struct Node {
     copy_consumers: HashMap<PullId, CopyKey>,
     calendar_events: Vec<NodeEvent>,
     message_validity: HashMap<[u8; 32], WallTime>,
+    observations: Option<Vec<PolicyObservation>>,
 }
 
 impl Node {
@@ -618,7 +663,22 @@ impl Node {
             copy_consumers: HashMap::new(),
             calendar_events: Vec::new(),
             message_validity: HashMap::new(),
+            observations: None,
         })
+    }
+    pub fn enable_observations(&mut self) {
+        self.observations.get_or_insert_with(Vec::new);
+    }
+    pub fn take_observations(&mut self) -> Vec<PolicyObservation> {
+        self.observations
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+    fn observe(&mut self, build: impl FnOnce() -> PolicyObservation) {
+        if let Some(events) = &mut self.observations {
+            events.push(build());
+        }
     }
     pub fn context_for(&self, key: RingKey) -> Option<GenerationContext> {
         self.rings.get(&key).map(|work| work.ring.context())
@@ -1309,13 +1369,17 @@ impl Node {
         let mut effects = Vec::new();
         let mut repeat = HashSet::new();
         for id in ids {
-            let (key, target, next, settled, members) = {
+            let (key, target, next, settled, settled_now, members) = {
                 let discovery = self.pulls.get_mut(&id).expect("pull");
+                let was_settled = discovery.lookup.settled();
+                let next = discovery.lookup.advance_lookup(v0::LOOKUP_ALPHA);
+                let settled = discovery.lookup.settled();
                 (
                     discovery.pull.context.ring,
                     discovery.pull.shelf,
-                    discovery.lookup.advance_lookup(v0::LOOKUP_ALPHA),
-                    discovery.lookup.settled(),
+                    next,
+                    settled,
+                    settled && !was_settled,
                     discovery.lookup.members().to_vec(),
                 )
             };
@@ -1348,6 +1412,14 @@ impl Node {
                     .expect("pull")
                     .pull
                     .discover_members(&members, true);
+                if settled_now {
+                    self.observe(|| PolicyObservation::DirectorySettled {
+                        pull: id,
+                        context,
+                        shelf: target,
+                        members,
+                    });
+                }
             }
             let fingerprint = self.fingerprint(target)?;
             let asks = self.pulls[&id].pull.resume_pull(fingerprint);
@@ -1363,6 +1435,14 @@ impl Node {
                 .finish_if_terminal(&self.asks);
             if !released && self.pulls[&id].pull.writes_released() {
                 effects.extend(self.release_outbox(entropy)?);
+            }
+            if terminal {
+                let context = self.pulls[&id].pull.context;
+                self.observe(|| PolicyObservation::PullFinished {
+                    pull: id,
+                    context,
+                    shelf: target,
+                });
             }
             if terminal
                 && self
@@ -1479,22 +1559,27 @@ impl Node {
                         .find(|contact| contact.peer == peer)
                         .and_then(|contact| contact.namer),
                 )?;
-                self.mark_ask_issued(id, ask);
+                self.mark_ask_issued(id, ask, token);
                 Ok(vec![effect])
             }
-            Reservation::Shared(_) => {
-                self.mark_ask_issued(id, ask);
+            Reservation::Shared(token) => {
+                self.mark_ask_issued(id, ask, token);
                 Ok(Vec::new())
             }
             Reservation::Waiting | Reservation::Budget => Ok(Vec::new()),
         }
     }
-    fn mark_ask_issued(&mut self, id: PullId, ask: Ask) {
+    fn mark_ask_issued(&mut self, id: PullId, ask: Ask, token: RequestToken) {
         if let Some(discovery) = self.pulls.get_mut(&id) {
             match ask.kind {
                 AskKind::Index { .. } => discovery.pull.index_issued(ask.remote),
                 AskKind::Get { .. } => discovery.pull.holder_issued(ask.remote),
             }
+            self.observe(|| PolicyObservation::AskIssued {
+                pull: id,
+                ask,
+                token,
+            });
         }
         if let Some(copy) = self.copy_consumers.get(&id)
             && let Some(work) = self.copy_work.get_mut(copy)
@@ -2533,6 +2618,10 @@ impl Node {
                 } else {
                     work.join.observe_reply(origin.id, &peers);
                 }
+                self.observe(|| PolicyObservation::JoinAccepted {
+                    token,
+                    peer: origin,
+                });
                 effects.push(Self::emit(
                     NodeEvent::RemoteJoined {
                         ring: key,
@@ -2567,7 +2656,16 @@ impl Node {
                 effects.extend(self.advance_copies(key, entropy)?);
             }
             (Pending::Register, Response::Accepted) => {
-                self.registrations.observe_confirmation(token, true);
+                if self.registrations.observe_confirmation(token, true)
+                    && let Verb::Register { shelf, epoch, .. } = attempt.verb
+                {
+                    self.observe(|| PolicyObservation::RegisterAccepted {
+                        token,
+                        peer: origin,
+                        shelf: Shelf::from_placement(shelf),
+                        epoch,
+                    });
+                }
             }
             (Pending::Register, Response::Refused { .. }) => {
                 self.registrations.observe_confirmation(token, false);
@@ -2599,6 +2697,17 @@ impl Node {
                         .collect(),
                     holder,
                 };
+                self.observe(|| PolicyObservation::IndexAccepted {
+                    token,
+                    peer: origin,
+                    shelf: ask.shelf,
+                    holders: listing
+                        .entries
+                        .iter()
+                        .map(|entry| entry.id)
+                        .chain(listing.holder)
+                        .collect(),
+                });
                 let held = self
                     .listings
                     .entry(shelf_ring_key(key, ask.shelf))
@@ -2674,6 +2783,12 @@ impl Node {
                     effects.extend(self.advance_copies(key, entropy)?);
                     return Ok(effects);
                 }
+                self.observe(|| PolicyObservation::DataVerified {
+                    token,
+                    peer: origin,
+                    shelf: ask.shelf,
+                    boxes: verified.iter().map(VerifiedBox::id).collect(),
+                });
                 let network_epoch = Self::network_epoch(self.last_clock);
                 let mut census_changed = false;
                 if ask.shelf.depth() == self.config.read_depth {
@@ -3958,5 +4073,144 @@ impl CoreStep for Node {
             effects.extend(self.step(queued, clock, entropy)?);
         }
         Ok(self.filter_current_effects(effects))
+    }
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    struct Sequence(u8);
+
+    impl Entropy for Sequence {
+        fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+            self.0 = self.0.checked_add(1).unwrap();
+            bytes.fill(self.0);
+            Ok(())
+        }
+    }
+
+    fn pull_input() -> (Node, Sequence, PullId, Shelf) {
+        let ring = RingKey {
+            connection: ConnectionId(1),
+            family: AddressFamily::Ipv4,
+        };
+        let levers = ReaderLevers {
+            ask_while_discovering: false,
+            withhold: false,
+        };
+        let mut node = Node::new(NodeConfig {
+            rings: vec![RingConfig {
+                key: ring,
+                pointer: "192.0.2.1:1700".parse().unwrap(),
+                seeds: vec![],
+            }],
+            levers,
+            read_depth: 4,
+            minimum_depth: 4,
+            tenant_capacity: 1024,
+            deposit_capacity: 1024,
+            registration_capacity: 32,
+            state_limit: ByteLimit(64 * 1024),
+            max_derive_ahead_epochs: 2,
+            max_counter_trials: 2,
+        })
+        .unwrap();
+        let mut entropy = Sequence(0);
+        node.initialize_rings(node.last_clock, &mut entropy)
+            .unwrap();
+        let own = node.peer_for(ring).unwrap();
+        let shelf = Shelf::cut(4, [0; 32]).unwrap();
+        let id = PullId(0);
+        let context = node.context_for(ring).unwrap();
+        node.pulls.insert(
+            id,
+            Discovery {
+                lookup: Lookup::new(shelf.key(), vec![]),
+                pull: Pull::new(id, context, shelf, 0, levers, vec![own.id]),
+            },
+        );
+        (node, entropy, id, shelf)
+    }
+
+    fn only_send(effects: &Effects) -> &NetworkEnvelope {
+        let [Effect::Send(send)] = effects.as_slice() else {
+            panic!("expected one send: {effects:?}")
+        };
+        send
+    }
+
+    #[test]
+    fn trace_observes_settle_then_index_then_get_without_changing_effects() {
+        let (mut plain, mut left, _, _) = pull_input();
+        let (mut traced, mut right, pull, shelf) = pull_input();
+        traced.enable_observations();
+        let plain_first = plain.advance_pulls(&mut left).unwrap();
+        let traced_first = traced.advance_pulls(&mut right).unwrap();
+        let a = only_send(&plain_first);
+        let b = only_send(&traced_first);
+        assert_eq!(a.metadata, b.metadata);
+        assert_eq!(a.body.as_slice(), b.body.as_slice());
+        let own = b.metadata.recipient;
+        let context = b.metadata.request.context;
+        let events = traced.take_observations();
+        assert!(plain.take_observations().is_empty());
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            PolicyObservation::DirectorySettled {
+                pull,
+                context,
+                shelf,
+                members: vec![own.id]
+            }
+        );
+        assert!(
+            matches!(events[1], PolicyObservation::AskIssued { pull: p, ask, token } if p == pull && matches!(ask.kind, AskKind::Index { .. }) && token == b.metadata.request)
+        );
+        let plain_next = plain.advance_pulls(&mut left).unwrap();
+        let traced_next = traced.advance_pulls(&mut right).unwrap();
+        // The same peer already owns the INDEX; issuing this GET waits rather
+        // than inventing a second request or requiring a trace callback.
+        assert!(plain_next.is_empty());
+        assert!(traced_next.is_empty());
+        assert!(traced.take_observations().is_empty());
+
+        let listing = || Response::Listing {
+            entries: vec![],
+            holder: Some(own.id),
+        };
+        let plain_reply = plain
+            .network_response(a.metadata, listing(), &mut left)
+            .unwrap();
+        let traced_reply = traced
+            .network_response(b.metadata, listing(), &mut right)
+            .unwrap();
+        let get = only_send(&traced_reply);
+        assert_eq!(only_send(&plain_reply).metadata, get.metadata);
+        assert_eq!(only_send(&plain_reply).body.as_slice(), get.body.as_slice());
+        let events = traced.take_observations();
+        assert_eq!(events.len(), 2);
+        assert!(
+            matches!(events[0], PolicyObservation::IndexAccepted { token, .. } if token == b.metadata.request)
+        );
+        assert!(
+            matches!(events[1], PolicyObservation::AskIssued { ask, token, .. } if matches!(ask.kind, AskKind::Get { .. }) && token == get.metadata.request)
+        );
+        let _ = traced
+            .network_response(
+                get.metadata,
+                Response::Data(Verb::Data {
+                    shelf: shelf.placement(),
+                    snapshot: [0; 16],
+                    boxes: vec![],
+                }),
+                &mut right,
+            )
+            .unwrap();
+        let events = traced.take_observations();
+        assert!(
+            matches!(events.as_slice(), [PolicyObservation::DataVerified { token, .. }, PolicyObservation::PullFinished { pull: p, .. }] if *token == get.metadata.request && *p == pull)
+        );
     }
 }
