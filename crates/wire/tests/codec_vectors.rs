@@ -387,7 +387,7 @@ fn frame_exact_lengths_controls_ack_and_authentication_is_not_decoding() {
 }
 
 #[test]
-fn recognition_collision_same_token_and_false_positive_progress() {
+fn recognition_collision_same_token_and_bounded_batches() {
     let ids = (0..40).map(|n| [n; 32]).collect::<Vec<_>>();
     let canonical = set_fingerprint_preimage([ids[2], ids[1], ids[2]]);
     assert_eq!(canonical, Value::Array(vec![b(&ids[1]), b(&ids[2])]));
@@ -433,10 +433,10 @@ fn recognition_collision_same_token_and_false_positive_progress() {
             .is_err()
     );
     let first = ask
-        .select([7; 32], &fallback, shelf, [8; 16], |_, _| [0; 32])
+        .select([7; 32], &fallback, shelf, [8; 16], |_, _| [0xff; 32])
         .unwrap();
     let second = ask
-        .select([7; 32], &fallback, shelf, [8; 16], |_, _| [0; 32])
+        .select([7; 32], &fallback, shelf, [8; 16], |_, _| [0xff; 32])
         .unwrap();
     let (RecognitionSelection::Boxes(first), RecognitionSelection::Boxes(second)) = (first, second)
     else {
@@ -445,4 +445,60 @@ fn recognition_collision_same_token_and_false_positive_progress() {
     assert_eq!(first.len(), 32);
     assert_eq!(second.len(), 8);
     assert!(first.iter().all(|id| !second.contains(id)));
+}
+
+#[test]
+fn bloom_omits_held_and_false_positive_boxes_until_a_fresh_salt() {
+    let held = [10; 32];
+    let missing = [11; 32];
+    let extra = [12; 32];
+    let history = SnapshotHistory::default();
+    let digest = |salt: &[u8; 16], id: &Digest| {
+        if *id == missing && salt[0] != 1 {
+            [0xff; 32]
+        } else {
+            [0; 32]
+        }
+    };
+    let run = |token: [u8; 32], salt: [u8; 16], holder: &[Digest], reader: &[Digest]| {
+        let mut ask = RecognitionAsk::new(token);
+        let shelf = RecognitionShelf {
+            fingerprint: [30; 16],
+            randomized_ids: holder,
+            history: &history,
+        };
+        let fingerprint = [31; 16];
+        let choice = ask
+            .select(
+                token,
+                &Recognition::Fingerprint(fingerprint),
+                shelf,
+                salt,
+                digest,
+            )
+            .unwrap();
+        assert_eq!(choice, RecognitionSelection::Challenge { token, salt });
+        let mut bloom = Bloom::empty(salt);
+        for id in reader {
+            bloom.insert_digest(&digest(&salt, id));
+        }
+        let fallback = Recognition::Bloom {
+            fingerprint,
+            bloom: Box::new(bloom),
+        };
+        ask.select(token, &fallback, shelf, [255; 16], digest)
+            .unwrap()
+    };
+    assert_eq!(
+        run([1; 32], [1; 16], &[held], &[held, extra]),
+        RecognitionSelection::Boxes(vec![])
+    );
+    assert_eq!(
+        run([2; 32], [1; 16], &[held, missing], &[held]),
+        RecognitionSelection::Boxes(vec![])
+    );
+    assert_eq!(
+        run([3; 32], [2; 16], &[held, missing], &[held]),
+        RecognitionSelection::Boxes(vec![missing])
+    );
 }
