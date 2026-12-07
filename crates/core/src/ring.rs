@@ -59,6 +59,12 @@ impl Lookup {
     /// A round settles only with neither a closer node NOR a new member.
     /// The candidate set is not truncated to a single bounded nodes response.
     pub fn advance_lookup(&mut self, alpha: usize) -> Vec<Peer> {
+        self.advance_nearest(alpha, usize::MAX)
+    }
+
+    /// Point resolution walks the nearest frontier, not the full membership
+    /// required by shelf discovery. Previously queried ids are never revisited.
+    pub(crate) fn advance_nearest(&mut self, alpha: usize, limit: usize) -> Vec<Peer> {
         if self.settled || alpha == 0 {
             return Vec::new();
         }
@@ -69,7 +75,7 @@ impl Lookup {
                 .known
                 .first()
                 .map(|peer| xor_distance(&peer.id, &self.target));
-            let members: HashSet<_> = self.known.iter().map(|peer| peer.id).collect();
+            let members: HashSet<_> = self.known.iter().take(limit).map(|peer| peer.id).collect();
             if !self.round_members.is_empty()
                 && nearest >= self.round_nearest
                 && members == self.round_members
@@ -78,6 +84,7 @@ impl Lookup {
                 if self
                     .known
                     .iter()
+                    .take(limit)
                     .all(|peer| self.queried.contains(&peer.id))
                 {
                     self.settled = true;
@@ -91,6 +98,7 @@ impl Lookup {
         let next: Vec<_> = self
             .known
             .iter()
+            .take(limit)
             .filter(|peer| !self.queried.contains(&peer.id))
             .take(available)
             .copied()
