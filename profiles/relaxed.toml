@@ -1,0 +1,9 @@
+# Application recipe, not a name or default inside the kernel.
+name = "relaxed"
+version = 0
+ask_while_discovering = true
+withhold = false
+k_min = 4
+initial_read_depth = 4
+epoch_hours = 2
+tenant_ttl_hours = 128

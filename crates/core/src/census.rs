@@ -1,1 +1,528 @@
-//! Single-depth cohort accounting belongs to C08.
+//! Closed-cohort, single-read-depth census. No calibrated depth controller.
+use crate::contract::{Entropy, StepError, WallTime};
+use crate::seats::NodeId;
+use crate::stream::{derive_secret, erase_value};
+use crate::tenant::{Shelf, VerifiedBox};
+use airgraph_crypto::aead::{aead_open, aead_seal};
+use airgraph_crypto::digest::{hash_canonical, mine_outer_postage};
+use airgraph_crypto::sign::{public_key, sign};
+use airgraph_crypto::{CryptoError, Secret};
+use airgraph_wire::codec::{Value, WireError, decode_padded_one, decode_strict, encode_canonical};
+use airgraph_wire::schema::{BoxFrame, b, tuple, validate_object};
+use std::collections::BTreeSet;
+use std::time::Duration;
+use zeroize::{Zeroize, Zeroizing};
+
+/// Little-endian accumulator internally; the event/state boundary uses canonical
+/// big-endian bytes. Protocol depths through 256 cannot fit in a u128 counter.
+#[derive(Debug, Default)]
+struct Weight(Vec<u8>);
+impl Weight {
+    fn add_power(&mut self, exponent: u16) {
+        let mut index = usize::from(exponent / 8);
+        let mut carry = 1u16 << (exponent % 8);
+        while carry != 0 {
+            if index == self.0.len() {
+                self.0.push(0);
+            } else if index > self.0.len() {
+                self.0.resize(index + 1, 0);
+            }
+            let sum = u16::from(self.0[index]) + carry;
+            self.0[index] = sum as u8;
+            carry = sum >> 8;
+            index += 1;
+        }
+    }
+    fn bytes(&self) -> Vec<u8> {
+        if self.0.is_empty() {
+            vec![0]
+        } else {
+            self.0.iter().rev().copied().collect()
+        }
+    }
+    fn restore(bytes: &[u8]) -> Result<Self, WireError> {
+        if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == 0) {
+            return Err(WireError::Schema("census weight"));
+        }
+        Ok(if bytes == [0] {
+            Self::default()
+        } else {
+            Self(bytes.iter().rev().copied().collect())
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct Census {
+    cohort: u64,
+    read_depth: u16,
+    gap_cap: u16,
+    keys: BTreeSet<NodeId>,
+    seen: BTreeSet<NodeId>,
+    weight: Weight,
+    finalized: bool,
+}
+
+impl Census {
+    pub fn cohort(&self) -> u64 {
+        self.cohort
+    }
+    pub fn value(&self) -> Value {
+        Value::Array(vec![
+            Value::Uint(self.cohort),
+            Value::Uint(u64::from(self.read_depth)),
+            Value::Uint(u64::from(self.gap_cap)),
+            Value::Array(self.keys.iter().map(|key| b(key)).collect()),
+            Value::Array(self.seen.iter().map(|id| b(id)).collect()),
+            b(&self.weight.bytes()),
+            Value::Bool(self.finalized),
+        ])
+    }
+    pub fn restore(value: &Value) -> Result<Self, WireError> {
+        let fields = tuple(value, 7)?;
+        let depth =
+            u16::try_from(fields[1].uint()?).map_err(|_| WireError::Schema("census depth"))?;
+        let gap = u16::try_from(fields[2].uint()?).map_err(|_| WireError::Schema("census gap"))?;
+        if depth > 256 {
+            return Err(WireError::Schema("census depth"));
+        }
+        let Value::Bool(finalized) = fields[6] else {
+            return Err(WireError::Schema("census finalized"));
+        };
+        Ok(Self {
+            cohort: fields[0].uint()?,
+            read_depth: depth,
+            gap_cap: gap,
+            keys: fields[3]
+                .array()?
+                .iter()
+                .map(Value::fixed)
+                .collect::<Result<_, _>>()?,
+            seen: fields[4]
+                .array()?
+                .iter()
+                .map(Value::fixed)
+                .collect::<Result<_, _>>()?,
+            weight: Weight::restore(fields[5].bytes()?)?,
+            finalized,
+        })
+    }
+    pub fn new(cohort: u64, read_depth: u16, gap_cap: u16) -> Self {
+        Self {
+            cohort,
+            read_depth,
+            gap_cap,
+            keys: BTreeSet::new(),
+            seen: BTreeSet::new(),
+            weight: Weight::default(),
+            finalized: false,
+        }
+    }
+    pub fn has_count(&self) -> bool {
+        self.finalized && !self.keys.is_empty()
+    }
+    pub fn observe_shelf(&mut self, network_epoch: u64, depth: u16, key: NodeId) -> bool {
+        if self.finalized
+            || self.cohort.checked_add(1) != Some(network_epoch)
+            || depth != self.read_depth
+        {
+            return false;
+        }
+        self.keys.insert(key)
+    }
+    /// Called after actual AEAD and census r/depth exact-key verification.
+    /// The key must be one read at this estimate's depth during e+1.
+    pub fn count_cohort(
+        &mut self,
+        network_epoch: u64,
+        key: NodeId,
+        blob_id: NodeId,
+        posted_cohort: u64,
+        posted_depth: u16,
+    ) -> bool {
+        if self.finalized
+            || posted_cohort != self.cohort
+            || self.cohort.checked_add(1) != Some(network_epoch)
+            || !self.keys.contains(&key)
+            || self.seen.contains(&blob_id)
+        {
+            return false;
+        }
+        let exponent = posted_depth
+            .max(self.read_depth)
+            .min(self.read_depth.saturating_add(self.gap_cap));
+        if posted_depth > 256 {
+            return false;
+        }
+        self.weight.add_power(exponent);
+        self.seen.insert(blob_id);
+        true
+    }
+    pub fn finalize(&mut self, network_epoch: u64) -> Option<(Vec<u8>, usize)> {
+        if self.finalized
+            || self
+                .cohort
+                .checked_add(2)
+                .is_none_or(|end| network_epoch < end)
+        {
+            return None;
+        }
+        self.finalized = true;
+        (!self.keys.is_empty()).then_some((self.weight.bytes(), self.keys.len()))
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct HeartbeatMemory {
+    posted: BTreeSet<u64>,
+}
+
+impl HeartbeatMemory {
+    pub fn value(&self) -> Value {
+        Value::Array(
+            self.posted
+                .iter()
+                .map(|cohort| Value::Uint(*cohort))
+                .collect(),
+        )
+    }
+    pub fn restore(value: &Value) -> Result<Self, WireError> {
+        Ok(Self {
+            posted: value
+                .array()?
+                .iter()
+                .map(Value::uint)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+    /// Record only with the durable heartbeat bytes. Ring turns never clear it.
+    pub fn record_committed(&mut self, cohort: u64) -> bool {
+        self.posted.insert(cohort)
+    }
+    pub fn posted(&self, cohort: u64) -> bool {
+        self.posted.contains(&cohort)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HeartbeatRecord {
+    pub cohort: u64,
+    pub boxed: VerifiedBox,
+    pub received: WallTime,
+    pub released: bool,
+}
+impl HeartbeatRecord {
+    pub fn read_shelf(&self) -> Option<Shelf> {
+        Shelf::cut(
+            self.boxed.placement().depth().checked_sub(1)?,
+            self.boxed.placement().key(),
+        )
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct CensusState {
+    pub memory: HeartbeatMemory,
+    pub samples: Vec<Census>,
+    pub records: Vec<HeartbeatRecord>,
+}
+
+impl CensusState {
+    pub fn observe_read(&mut self, network_epoch: u64, read: Shelf, gap_cap: u16) -> bool {
+        let Some(cohort) = network_epoch.checked_sub(1) else {
+            return false;
+        };
+        if !self
+            .samples
+            .iter()
+            .any(|sample| sample.cohort == cohort && sample.read_depth == read.depth())
+        {
+            self.samples
+                .push(Census::new(cohort, read.depth(), gap_cap));
+        }
+        self.samples
+            .iter_mut()
+            .find(|sample| sample.cohort == cohort && sample.read_depth == read.depth())
+            .expect("sample inserted")
+            .observe_shelf(network_epoch, read.depth(), read.key())
+    }
+    pub fn value(&self) -> Value {
+        Value::Array(vec![
+            self.memory.value(),
+            Value::Array(self.samples.iter().map(Census::value).collect()),
+            Value::Array(
+                self.records
+                    .iter()
+                    .map(|record| {
+                        Value::Array(vec![
+                            Value::Uint(record.cohort),
+                            b(record.boxed.bytes()),
+                            Value::Uint(record.received.0.as_secs()),
+                            Value::Bool(record.released),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ])
+    }
+    pub fn restore(value: &Value) -> Result<Self, WireError> {
+        let fields = tuple(value, 3)?;
+        let memory = HeartbeatMemory::restore(&fields[0])?;
+        let samples = fields[1]
+            .array()?
+            .iter()
+            .map(Census::restore)
+            .collect::<Result<_, _>>()?;
+        let mut records = Vec::new();
+        for value in fields[2].array()? {
+            let record = tuple(value, 4)?;
+            let cohort = record[0].uint()?;
+            if !memory.posted(cohort) {
+                return Err(WireError::Schema("heartbeat marker"));
+            }
+            let bytes = record[1].bytes()?.to_vec();
+            let frame = BoxFrame::decode(&bytes)?;
+            let boxed = VerifiedBox::verify(bytes, Shelf::from_placement(frame.placement))
+                .map_err(|_| WireError::Schema("heartbeat outer"))?;
+            open_heartbeat(&boxed, cohort, *frame.placement.key())
+                .map_err(|_| WireError::Schema("heartbeat body"))?;
+            let Value::Bool(released) = record[3] else {
+                return Err(WireError::Schema("heartbeat released"));
+            };
+            records.push(HeartbeatRecord {
+                cohort,
+                boxed,
+                received: WallTime(Duration::from_secs(record[2].uint()?)),
+                released,
+            });
+        }
+        Ok(Self {
+            memory,
+            samples,
+            records,
+        })
+    }
+    pub fn observe_box(
+        &mut self,
+        network_epoch: u64,
+        read: Shelf,
+        boxed: &VerifiedBox,
+        gap_cap: u16,
+    ) -> bool {
+        let Some(cohort) = network_epoch.checked_sub(1) else {
+            return false;
+        };
+        self.observe_read(network_epoch, read, gap_cap);
+        let sample = self
+            .samples
+            .iter_mut()
+            .find(|sample| sample.cohort == cohort && sample.read_depth == read.depth())
+            .expect("sample inserted");
+        sample.observe_shelf(network_epoch, read.depth(), read.key());
+        let Ok((_, depth)) = open_heartbeat(boxed, cohort, read.key()) else {
+            return false;
+        };
+        sample.count_cohort(network_epoch, read.key(), boxed.id(), cohort, depth)
+    }
+}
+
+pub fn heartbeat_moment(
+    now: WallTime,
+    cohort: u64,
+    entropy: &mut dyn Entropy,
+) -> Result<Option<WallTime>, StepError> {
+    let span = airgraph_wire::v0::NETWORK_EPOCH_HOURS
+        .checked_mul(3600)
+        .ok_or(StepError::InvalidInput)?;
+    let start = Duration::from_secs(cohort.checked_mul(span).ok_or(StepError::InvalidInput)?);
+    let end = start
+        .checked_add(Duration::from_secs(span))
+        .ok_or(StepError::InvalidInput)?;
+    if now.0 < start || now.0 >= end {
+        return Ok(None);
+    }
+    let remaining = end.saturating_sub(now.0).as_nanos();
+    if remaining <= 1 {
+        return Ok(None);
+    }
+    let mut bytes = [0; 8];
+    entropy.fill(&mut bytes).map_err(StepError::Entropy)?;
+    let delay = 1 + u128::from(u64::from_be_bytes(bytes)) % (remaining - 1);
+    Ok(Some(WallTime(now.0.saturating_add(Duration::from_nanos(
+        u64::try_from(delay).map_err(|_| StepError::InvalidInput)?,
+    )))))
+}
+
+fn entropy_array<const N: usize>(entropy: &mut dyn Entropy) -> Result<[u8; N], CryptoError> {
+    let mut bytes = [0; N];
+    if entropy.fill(&mut bytes).is_err() {
+        bytes.zeroize();
+        return Err(CryptoError::Entropy);
+    }
+    Ok(bytes)
+}
+fn heartbeat_container(reference: [u8; 32], ciphertext: Vec<u8>) -> Value {
+    Value::Array(vec![
+        Value::Array(vec![b(&reference), Value::Uint(0), Value::Uint(1)]),
+        Value::Null,
+        Value::Bytes(ciphertext),
+    ])
+}
+
+pub fn make_heartbeat(
+    cohort: u64,
+    write_depth: u16,
+    entropy: &mut dyn Entropy,
+) -> Result<VerifiedBox, CryptoError> {
+    if write_depth == 0 {
+        return Err(CryptoError::InvalidEncoding);
+    }
+    let r: [u8; 16] = entropy_array(entropy)?;
+    let reference = entropy_array(entropy)?;
+    let stamp = hash_canonical(&Value::Array(vec![
+        Value::Text("airgraph:census:v0".into()),
+        Value::Uint(cohort),
+        b(&r),
+    ]))?;
+    let placement = Shelf::cut(write_depth, stamp).ok_or(CryptoError::InvalidEncoding)?;
+    let key = derive_secret(
+        "airgraph:census-seal:v0",
+        vec![Value::Uint(cohort), b(&placement.key())],
+    )?;
+    let target = airgraph_wire::schema::derive_box_geometry()
+        .map_err(|_| CryptoError::InvalidEncoding)?
+        .wire_piece_bytes;
+    let overhead = airgraph_wire::v0::NONCE_BYTES + airgraph_wire::v0::AEAD_TAG_BYTES;
+    let mut capacity = target;
+    loop {
+        let measured = encode_canonical(&heartbeat_container(
+            reference,
+            vec![0; capacity + overhead],
+        ))
+        .len();
+        if measured == target {
+            break;
+        }
+        if measured < target {
+            return Err(CryptoError::InvalidEncoding);
+        }
+        capacity = capacity
+            .checked_sub(measured - target)
+            .ok_or(CryptoError::InvalidEncoding)?;
+    }
+    let mut value = Value::Array(vec![
+        Value::Uint(u64::from(airgraph_wire::v0::TYPE_CENSUS)),
+        Value::Uint(cohort),
+        b(&r),
+        Value::Uint(u64::from(write_depth)),
+    ]);
+    let mut plaintext = Zeroizing::new(encode_canonical(&value));
+    erase_value(&mut value);
+    if plaintext.len() > capacity {
+        return Err(CryptoError::InvalidEncoding);
+    }
+    let used = plaintext.len();
+    plaintext.resize(capacity, 0);
+    if entropy.fill(&mut plaintext[used..]).is_err() {
+        return Err(CryptoError::Entropy);
+    }
+    let ciphertext = aead_seal(&key, &entropy_array(entropy)?, &[], &plaintext)?;
+    let wire_piece = encode_canonical(&heartbeat_container(reference, ciphertext));
+    let seed = Secret::new(entropy_array(entropy)?);
+    let mut frame = BoxFrame {
+        outer_key: public_key(&seed),
+        outer_sig: sign(&seed, &wire_piece),
+        placement: placement.placement(),
+        proof: [0; airgraph_wire::v0::PROOF_BYTES],
+        wire_piece,
+    };
+    frame.proof = mine_outer_postage(&frame)?;
+    VerifiedBox::verify(frame.encode(), placement)
+}
+
+pub fn open_heartbeat(
+    boxed: &VerifiedBox,
+    cohort: u64,
+    key_bytes: NodeId,
+) -> Result<([u8; 16], u16), CryptoError> {
+    let frame = BoxFrame::decode(boxed.bytes()).map_err(|_| CryptoError::InvalidEncoding)?;
+    let container = decode_strict(&frame.wire_piece).map_err(|_| CryptoError::Authentication)?;
+    let fields = tuple(&container, 3).map_err(|_| CryptoError::InvalidEncoding)?;
+    let frag = tuple(&fields[0], 3).map_err(|_| CryptoError::InvalidEncoding)?;
+    frag[0]
+        .fixed::<32>()
+        .map_err(|_| CryptoError::InvalidEncoding)?;
+    if frag[1].uint().map_err(|_| CryptoError::InvalidEncoding)? != 0
+        || frag[2].uint().map_err(|_| CryptoError::InvalidEncoding)? != 1
+        || fields[1] != Value::Null
+    {
+        return Err(CryptoError::InvalidEncoding);
+    }
+    let key = derive_secret(
+        "airgraph:census-seal:v0",
+        vec![Value::Uint(cohort), b(&key_bytes)],
+    )?;
+    let plaintext = aead_open(
+        &key,
+        &[],
+        fields[2]
+            .bytes()
+            .map_err(|_| CryptoError::InvalidEncoding)?,
+    )?;
+    let (value, _) =
+        decode_padded_one(plaintext.as_slice()).map_err(|_| CryptoError::InvalidEncoding)?;
+    if validate_object(&value).map_err(|_| CryptoError::InvalidEncoding)?
+        != airgraph_wire::v0::TYPE_CENSUS
+    {
+        return Err(CryptoError::InvalidEncoding);
+    }
+    let fields = value.array().map_err(|_| CryptoError::InvalidEncoding)?;
+    if fields[1].uint().map_err(|_| CryptoError::InvalidEncoding)? != cohort {
+        return Err(CryptoError::Authentication);
+    }
+    let r = fields[2]
+        .fixed::<16>()
+        .map_err(|_| CryptoError::InvalidEncoding)?;
+    let depth = u16::try_from(fields[3].uint().map_err(|_| CryptoError::InvalidEncoding)?)
+        .map_err(|_| CryptoError::InvalidEncoding)?;
+    let stamp = hash_canonical(&Value::Array(vec![
+        Value::Text("airgraph:census:v0".into()),
+        Value::Uint(cohort),
+        b(&r),
+    ]))?;
+    if Shelf::cut(depth, stamp).map(Shelf::key) != Some(key_bytes) {
+        return Err(CryptoError::Authentication);
+    }
+    Ok((r, depth))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn never_combines_depths_and_remembers_heartbeat_across_ring_turns() {
+        let mut census = Census::new(3, 4, 2);
+        assert!(!census.observe_shelf(4, 5, [1; 32]));
+        assert!(census.observe_shelf(4, 4, [0; 32]));
+        assert!(census.count_cohort(4, [0; 32], [2; 32], 3, 8));
+        assert!(!census.count_cohort(4, [0; 32], [2; 32], 3, 8));
+        assert_eq!(census.finalize(5), Some((vec![64], 1)));
+        let mut memory = HeartbeatMemory::default();
+        assert!(memory.record_committed(3));
+        assert!(!memory.record_committed(3));
+        assert!(memory.posted(3));
+    }
+    #[test]
+    fn weights_cover_full_protocol_depth_and_carry_without_machine_word_caps() {
+        let mut weight = Weight::default();
+        weight.add_power(256);
+        weight.add_power(256);
+        weight.add_power(0);
+        let mut expected = vec![0; 33];
+        expected[0] = 2;
+        expected[32] = 1;
+        assert_eq!(weight.bytes(), expected);
+        assert_eq!(Weight::restore(&expected).unwrap().bytes(), expected);
+        assert!(Weight::restore(&[0, 1]).is_err());
+    }
+}
