@@ -1,16 +1,443 @@
-//! Provisional version-only CLI; no node or consumer API is implemented yet.
+//! Headless app. Node calls go through the exported C ABI.
 
-use commands::{Command, parse_command};
+use airgraph::*;
+use commands::{Command, Line, NodeArgs, parse_command, parse_line};
+use inbox::{Inbox, Item, save_inbox_once};
+use profiles::{Recipe, load_recipe};
+use serde_json::{Value, json};
+use std::io::{self, BufRead, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::Path;
+use std::sync::mpsc::{self, TryRecvError};
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fs, ptr, thread};
 
 pub mod commands;
 pub mod inbox;
 pub mod profiles;
 
 fn main() {
-    match parse_command(std::env::args_os()) {
-        Ok(Command::Version) => println!("{}", render_version()),
-        Err(error) => error.exit(),
+    let command = parse_command(std::env::args_os()).unwrap_or_else(|err| err.exit());
+    let output = io::stdout();
+    let mut output = Rows::new(output.lock());
+    let result = match command {
+        Command::Version => writeln!(output.writer, "{}", render_version()),
+        Command::Node(args) => run_node(&args, &mut output),
+        Command::Import {
+            state,
+            bundle,
+            author,
+        } => import(&state, &bundle, &author, &mut output),
+    };
+    if let Err(error) = result {
+        eprintln!("airgraph: {error}");
+        std::process::exit(1);
     }
+}
+
+struct Rows<W> {
+    writer: W,
+    process: String,
+    sequence: u64,
+}
+
+impl<W: Write> Rows<W> {
+    fn new(writer: W) -> Self {
+        let start = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        Self {
+            writer,
+            process: format!("{}-{start}", std::process::id()),
+            sequence: 0,
+        }
+    }
+    fn emit(&mut self, mut value: Value) -> io::Result<()> {
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("sequence exhausted"))?;
+        value["process"] = json!(self.process);
+        value["seq"] = json!(self.sequence);
+        serde_json::to_writer(&mut self.writer, &value)?;
+        self.writer.write_all(b"\n")?;
+        self.writer.flush()
+    }
+}
+
+fn checked(operation: &str, code: AgResult) -> io::Result<()> {
+    if code == AG_OK {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "{operation}: C ABI result {code}"
+        )))
+    }
+}
+
+fn bytes(value: &[u8]) -> io::Result<AgBytes> {
+    Ok(AgBytes {
+        data: value.as_ptr(),
+        len: value.len().try_into().map_err(io::Error::other)?,
+    })
+}
+
+fn encode_address(pointer: SocketAddr) -> io::Result<AgAddress> {
+    let mut address = AgAddress {
+        port: pointer.port(),
+        ..AgAddress::default()
+    };
+    match pointer {
+        SocketAddr::V4(v4) => {
+            address.family = 4;
+            address.bytes[..4].copy_from_slice(&v4.ip().octets());
+        }
+        SocketAddr::V6(v6) if v6.scope_id() == 0 && v6.flowinfo() == 0 => {
+            address.family = 6;
+            address.bytes = v6.ip().octets();
+        }
+        _ => {
+            return Err(io::Error::other(
+                "scoped IPv6 is not supported by the working ABI",
+            ));
+        }
+    }
+    Ok(address)
+}
+
+fn text_address(address: AgAddress) -> Option<String> {
+    let ip = match address.family {
+        4 => IpAddr::V4(Ipv4Addr::from(
+            <[u8; 4]>::try_from(&address.bytes[..4]).unwrap(),
+        )),
+        6 => IpAddr::V6(Ipv6Addr::from(address.bytes)),
+        _ => return None,
+    };
+    Some(SocketAddr::new(ip, address.port).to_string())
+}
+
+fn hex(input: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(input.len() * 2);
+    for &byte in input {
+        text.push(DIGITS[(byte >> 4) as usize] as char);
+        text.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    text
+}
+
+fn fingerprint(text: &str) -> io::Result<[u8; 32]> {
+    let text = text.trim();
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::other(
+            "expected a 64-hex-character author fingerprint",
+        ));
+    }
+    let mut value = [0; 32];
+    for (index, byte) in value.iter_mut().enumerate() {
+        *byte =
+            u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).map_err(io::Error::other)?;
+    }
+    Ok(value)
+}
+
+struct Node(*mut AgNode);
+
+impl Node {
+    fn open(
+        state: &Path,
+        bind: AgAddress,
+        seeds: &[AgAddress],
+        recipe: &Recipe,
+    ) -> io::Result<Self> {
+        let create = match fs::symlink_metadata(state) {
+            Ok(_) => false,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+            Err(err) => return Err(err),
+        };
+        let path = state
+            .to_str()
+            .ok_or_else(|| io::Error::other("state path is not UTF-8"))?;
+        let options = AgNodeOptions {
+            state_path: bytes(path.as_bytes())?,
+            bind,
+            seeds: seeds.as_ptr(),
+            seed_count: seeds.len().try_into().map_err(io::Error::other)?,
+            read_depth: recipe.initial_read_depth,
+            minimum_depth: recipe.k_min,
+            create: u8::from(create),
+            ask_while_discovering: u8::from(recipe.ask_while_discovering),
+            withhold: u8::from(recipe.withhold),
+            reserved: 0,
+        };
+        let mut node = ptr::null_mut();
+        // Options, slices and result storage are live and distinct for the call.
+        checked("open", unsafe { ag_node_open(&options, &mut node) })?;
+        Ok(Self(node))
+    }
+
+    fn status(&mut self) -> io::Result<AgNodeStatus> {
+        let mut status = AgNodeStatus::default();
+        checked("status", unsafe { ag_node_status(self.0, &mut status) })?;
+        Ok(status)
+    }
+
+    fn poll(&mut self, wait: u32) -> io::Result<Option<Event>> {
+        let mut event = ptr::null();
+        let code = unsafe { ag_poll_event(self.0, wait, &mut event) };
+        if code == AG_NO_EVENT {
+            return Ok(None);
+        }
+        checked("poll", code)?;
+        Ok(Some(Event(event)))
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        unsafe { ag_node_free(self.0) };
+    }
+}
+
+struct Event(*const AgEvent);
+
+impl Event {
+    fn view(&self) -> &AgEvent {
+        unsafe { &*self.0 }
+    }
+    fn data(&self) -> &[u8] {
+        let bytes = self.view().payload;
+        if bytes.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(bytes.data, bytes.len as usize) }
+        }
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe { ag_event_free(self.0) };
+    }
+}
+
+fn import(
+    state: &Path,
+    bundle: &Path,
+    author: &Path,
+    output: &mut Rows<impl Write>,
+) -> io::Result<()> {
+    let fingerprint = fingerprint(&fs::read_to_string(author)?)?;
+    let bundle = fs::read(bundle)?;
+    let recipe = load_recipe("relaxed").map_err(io::Error::other)?;
+    let mut node = Node::open(state, AgAddress::default(), &[], &recipe)?;
+    checked("import", unsafe {
+        ag_import_bundle(node.0, bytes(&bundle)?, bytes(&fingerprint)?)
+    })?;
+    while let Some(event) = node.poll(0)? {
+        if event.view().kind == AG_IMPORTED {
+            return output.emit(json!({"event":"imported", "conv_id":hex(&event.view().id)}));
+        }
+    }
+    Err(io::Error::other("import returned no verified import event"))
+}
+
+fn render_content(kind: &str, item: &Item) -> Value {
+    let text = std::str::from_utf8(&item.payload).ok();
+    json!({"event":kind, "entry_id":item.entry_id, "epoch":item.epoch, "position":item.counter,
+        "text":text, "payload_hex":text.is_none().then(|| hex(&item.payload))})
+}
+
+fn deliver_once(
+    inbox: &Inbox,
+    item: &Item,
+    ack: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Option<Value>> {
+    let fresh = save_inbox_once(inbox, item)?;
+    ack()?;
+    Ok(fresh.then(|| render_content("message", item)))
+}
+
+fn digest_list(payload: &[u8]) -> io::Result<Vec<String>> {
+    if !payload.len().is_multiple_of(32) {
+        return Err(io::Error::other("invalid digest-list event"));
+    }
+    Ok(payload.chunks_exact(32).map(hex).collect())
+}
+
+fn trace_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
+    let id = || hex(&v.id);
+    let token = || hex(&v.request);
+    let pointer = || text_address(v.pointer);
+    let row = match v.kind {
+        AG_LOCAL_READY => json!({"event":"local_ready", "ring_id":id(), "edition":v.network_epoch}),
+        AG_REMOTE_JOINED => json!({"event":"remote_joined", "peer":id(), "pointer":pointer()}),
+        AG_CONTENT_PLACED => {
+            json!({"event":"content_placed", "entry_id":id(), "blob_id":hex(&v.blob_id), "epoch":v.position_epoch, "position":v.position_counter})
+        }
+        AG_OFFLINE => json!({"event":"offline", "airplane":v.airplane != 0}),
+        AG_TRACE_UDP_SENT => {
+            json!({"event":"udp_sent", "token":token(), "pointer":pointer(), "reply":v.count != 0})
+        }
+        AG_TRACE_UDP_RECEIVED => {
+            json!({"event":"udp_received", "token":token(), "pointer":pointer(), "generation":v.generation})
+        }
+        AG_TRACE_JOIN => {
+            json!({"event":"join_accepted", "token":token(), "peer":id(), "pointer":pointer(), "generation":v.generation})
+        }
+        AG_TRACE_DIRECTORY => json!({"event":"directory_settled", "members":digest_list(data)?}),
+        AG_TRACE_INDEX_ISSUED => json!({"event":"index_issued", "token":token(), "peer":id()}),
+        AG_TRACE_GET_ISSUED => json!({"event":"get_issued", "token":token(), "peer":id()}),
+        AG_TRACE_PULL_FINISHED => json!({"event":"pull_finished"}),
+        AG_TRACE_REGISTER => {
+            json!({"event":"register_accepted", "token":token(), "peer":id(), "pointer":pointer(), "edition":v.network_epoch})
+        }
+        AG_TRACE_LISTING => {
+            json!({"event":"index_listing", "token":token(), "peer":id(), "pointer":pointer(), "holders":digest_list(data)?})
+        }
+        AG_TRACE_DATA => {
+            json!({"event":"data_verified", "token":token(), "peer":id(), "pointer":pointer(), "blobs":digest_list(data)?})
+        }
+        AG_TRACE_STATE => {
+            json!({"event":"durable_state", "airplane":v.airplane != 0, "conversation":(v.count != 0).then(id), "author":digest_list(data)?})
+        }
+        AG_TRACE_RING => {
+            json!({"event":"durable_ring", "ring_id":id(), "pointer":pointer(), "generation":v.generation, "edition":v.network_epoch})
+        }
+        AG_TRACE_EXACT => {
+            json!({"event":"durable_exact", "entry_id":id(), "blob_id":hex(&v.blob_id), "digest":hex(&v.exact_digest), "epoch":v.position_epoch, "position":v.position_counter})
+        }
+        AG_PIECE_ARRIVED => {
+            json!({"event":"piece_arrived", "blob_ref":hex(&v.blob_id), "index":v.index, "count":v.count, "kind":v.piece_kind})
+        }
+        AG_CONTENT_FLAGGED => json!({"event":"content_flagged", "author_cert":id()}),
+        AG_CENSUS_PRESSURE => {
+            json!({"event":"census_pressure", "cohort":v.cohort, "shelf_keys":v.count, "weighted_sum":hex(data)})
+        }
+        _ => return Ok(None),
+    };
+    let mut row = row;
+    if matches!(v.kind, AG_TRACE_DIRECTORY..=AG_TRACE_DATA) {
+        row["shelf"] = json!(hex(&v.shelf));
+        row["depth"] = json!(v.shelf_depth);
+        row["generation"] = json!(v.generation);
+        if v.kind <= AG_TRACE_PULL_FINISHED {
+            row["pull"] = json!(v.pull_id);
+        }
+    }
+    Ok(Some(row))
+}
+
+fn drain_events(
+    node: &mut Node,
+    inbox: &Inbox,
+    output: &mut Rows<impl Write>,
+    wait: u32,
+) -> io::Result<bool> {
+    let Some(event) = node.poll(wait)? else {
+        return Ok(false);
+    };
+    let view = event.view();
+    let row = if view.kind == AG_MESSAGE {
+        let item = Item {
+            entry_id: hex(&view.id),
+            epoch: view.position_epoch,
+            counter: view.position_counter,
+            payload: event.data().to_vec(),
+        };
+        deliver_once(inbox, &item, || {
+            checked("acknowledge", unsafe {
+                ag_ack_entry(node.0, bytes(&view.id)?)
+            })
+        })?
+    } else {
+        trace_row(view, event.data())?
+    };
+    if let Some(row) = row {
+        output.emit(row)?;
+    }
+    Ok(true)
+}
+
+fn seeds(path: &Path) -> io::Result<Vec<AgAddress>> {
+    fs::read_to_string(path)?
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| encode_address(line.trim().parse().map_err(io::Error::other)?))
+        .collect()
+}
+
+fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
+    let recipe = load_recipe(&args.profile).map_err(io::Error::other)?;
+    let mut node = Node::open(
+        &args.state,
+        encode_address(args.bind)?,
+        &seeds(&args.seeds)?,
+        &recipe,
+    )?;
+    let inbox = Inbox::open(&args.state)?;
+    if args.trace {
+        checked("enable trace", unsafe { ag_enable_trace(node.0) })?;
+    }
+    checked("start", unsafe { ag_node_start(node.0) })?;
+    output.emit(json!({"event":"started", "profile":args.profile, "ask_while_discovering":recipe.ask_while_discovering,
+        "withhold":recipe.withhold, "bind":args.bind.to_string(), "trace":args.trace}))?;
+    eprintln!("airgraph> status | airplane on|off | publish TEXT | show | quit");
+    let (send, receive) = mpsc::sync_channel(1);
+    // Only stdin is on this thread. The ABI handle and stdout have one owner.
+    let _reader = thread::Builder::new()
+        .name("airgraph-stdin".into())
+        .spawn(move || {
+            for line in io::stdin().lock().lines() {
+                let failed = line.is_err();
+                if send.send(line).is_err() || failed {
+                    break;
+                }
+            }
+        })?;
+    loop {
+        drain_events(&mut node, &inbox, output, 50)?;
+        let line = match receive.try_recv() {
+            Ok(line) => line?,
+            Err(TryRecvError::Empty) => continue,
+            Err(TryRecvError::Disconnected) => break,
+        };
+        match parse_line(&line) {
+            Ok(Some(Line::Status)) => {
+                let status = node.status()?;
+                output.emit(json!({"event":"status", "online":status.online != 0, "airplane":status.airplane != 0,
+                    "held_boxes":status.held_boxes, "foreground":status.open_foreground, "bound":text_address(status.bound),
+                    "ring_id":(status.own_pointer.family != 0).then(|| hex(&status.own_id)), "pointer":text_address(status.own_pointer)}))?;
+            }
+            Ok(Some(Line::Airplane(on))) => {
+                checked("airplane", unsafe { ag_set_airplane(node.0, u8::from(on)) })?;
+                output.emit(json!({"event":"airplane_set", "on":on}))?;
+            }
+            Ok(Some(Line::Publish(text))) => {
+                checked("publish", unsafe {
+                    ag_publish(node.0, bytes(text.as_bytes())?)
+                })?;
+                output.emit(json!({"event":"publish_submitted"}))?;
+            }
+            Ok(Some(Line::Show)) => {
+                let items: Vec<_> = inbox
+                    .show()?
+                    .iter()
+                    .map(|item| render_content("saved", item))
+                    .collect();
+                output.emit(json!({"event":"show", "items":items}))?;
+            }
+            Ok(Some(Line::Quit)) => break,
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("airgraph: {error}");
+            }
+        }
+    }
+    checked("stop", unsafe { ag_node_stop(node.0) })?;
+    while drain_events(&mut node, &inbox, output, 0)? {}
+    output.emit(json!({"event":"stopped"}))
 }
 
 /// Render local package metadata without implying a protocol or product release.
@@ -23,10 +450,48 @@ pub fn render_version() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::render_version;
+    use super::*;
 
     #[test]
     fn version_identifies_the_provisional_tool() {
         assert_eq!(render_version(), "airgraph 0.0.0 (provisional scaffold)");
+    }
+
+    #[test]
+    fn failed_ack_does_not_undo_commit_or_allow_duplicate_display() {
+        let state = tempfile::tempdir().unwrap();
+        let item = Item {
+            entry_id: "a1".repeat(32),
+            epoch: 2,
+            counter: 1,
+            payload: b"checked".to_vec(),
+        };
+        let inbox = Inbox::open(&state.path().join("node")).unwrap();
+        assert!(
+            deliver_once(&inbox, &item, || {
+                assert_eq!(inbox.show()?, vec![item.clone()]);
+                Err(io::Error::other("cut before durable ack"))
+            })
+            .is_err()
+        );
+        let inbox = Inbox::open(&state.path().join("node")).unwrap();
+        assert!(deliver_once(&inbox, &item, || Ok(())).unwrap().is_none());
+        assert_eq!(
+            render_content("saved", &inbox.show().unwrap()[0])["text"],
+            "checked"
+        );
+    }
+
+    #[test]
+    fn trace_cannot_render_a_message() {
+        let view = AgEvent {
+            kind: AG_TRACE_DATA,
+            ..AgEvent::default()
+        };
+        let row = trace_row(&view, &[8; 32]).unwrap().unwrap();
+        assert_eq!(row["event"], "data_verified");
+        assert!(row.get("text").is_none());
+        assert_eq!(fingerprint(&hex(&[42; 32])).unwrap(), [42; 32]);
+        assert!(fingerprint("xx").is_err());
     }
 }
