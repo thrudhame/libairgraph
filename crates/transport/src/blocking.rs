@@ -1,0 +1,328 @@
+//! Synchronous, caller-driven access to the same async node.
+
+use crate::driver::{
+    DriverError, Node, NodeConfig, NodeStatus, OpenOptions, OwnedEvent, RingConfig,
+};
+use airgraph_core::contract::{AddressFamily, ByteLimit, ConnectionId, RingKey, StepError};
+use airgraph_store::StoreLimits;
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use tokio::runtime::{Builder, Runtime};
+
+pub use crate::driver::ReaderLevers;
+
+#[derive(Debug)]
+pub struct BlockingRing {
+    pub bind: SocketAddr,
+    pub seeds: Vec<SocketAddr>,
+}
+
+#[derive(Debug)]
+pub struct BlockingOptions {
+    pub path: PathBuf,
+    pub create: bool,
+    /// None opens local state for operations such as import, without a ring.
+    pub ring: Option<BlockingRing>,
+    pub levers: ReaderLevers,
+    pub read_depth: u16,
+    pub minimum_depth: u16,
+}
+
+#[derive(Debug)]
+pub enum BlockingError {
+    InvalidInput,
+    WorkerIo(io::Error),
+    WorkerStopped,
+    Node(DriverError),
+}
+
+impl From<DriverError> for BlockingError {
+    fn from(error: DriverError) -> Self {
+        match error {
+            DriverError::Core(StepError::InvalidInput) => Self::InvalidInput,
+            error => Self::Node(error),
+        }
+    }
+}
+
+const MIB: usize = 1024 * 1024;
+const STATE_LIMIT: usize = 8 * MIB;
+
+fn node_options(options: BlockingOptions) -> Result<OpenOptions, BlockingError> {
+    if options.minimum_depth > options.read_depth || options.read_depth >= 256 {
+        return Err(BlockingError::InvalidInput);
+    }
+    let mut rings = Vec::new();
+    if let Some(BlockingRing { bind, seeds }) = options.ring {
+        let ipv4 = bind.is_ipv4();
+        if bind.port() == 0
+            || seeds
+                .iter()
+                .any(|seed| seed.is_ipv4() != ipv4 || seed.port() == 0)
+        {
+            return Err(BlockingError::InvalidInput);
+        }
+        rings.push(RingConfig {
+            key: RingKey {
+                connection: ConnectionId(1),
+                family: if ipv4 {
+                    AddressFamily::Ipv4
+                } else {
+                    AddressFamily::Ipv6
+                },
+            },
+            pointer: bind,
+            seeds,
+        });
+    }
+    Ok(OpenOptions {
+        path: options.path,
+        create: options.create,
+        core: NodeConfig {
+            rings,
+            levers: options.levers,
+            read_depth: options.read_depth,
+            minimum_depth: options.minimum_depth,
+            tenant_capacity: 4 * MIB,
+            deposit_capacity: 4 * MIB,
+            registration_capacity: 1024,
+            state_limit: ByteLimit(STATE_LIMIT),
+            max_derive_ahead_epochs: 128,
+            max_counter_trials: 1024,
+        },
+        store_limits: StoreLimits {
+            max_state_bytes: STATE_LIMIT,
+            max_intent_bytes: MIB,
+            max_outbox_bytes: 4 * MIB,
+            max_outbox_entries: 64,
+        },
+    })
+}
+
+type Job = Box<dyn FnOnce(&Runtime, &mut Node) + Send>;
+
+fn run_worker(
+    options: OpenOptions,
+    ready: SyncSender<Result<(), BlockingError>>,
+    jobs: Receiver<Job>,
+) {
+    let open = || {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(BlockingError::WorkerIo)?;
+        let node = runtime.block_on(async { Node::open(options) })?;
+        Ok((runtime, node))
+    };
+    let (runtime, mut node) = match open() {
+        Ok(worker) => worker,
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    if ready.send(Ok(())).is_err() {
+        return;
+    }
+    while let Ok(job) = jobs.recv() {
+        job(&runtime, &mut node);
+    }
+}
+
+/// One worker owns the runtime, sockets and exclusive state. Calls are serial.
+/// On each `poll_event`, a one-slot mailbox transfers exactly one owned result
+/// from that worker to the caller; there is no extra prefetch or background
+/// queue growth. Polling drives timers and UDP, as on the async facade.
+pub struct BlockingNode {
+    jobs: Option<SyncSender<Job>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl BlockingNode {
+    pub fn open(options: BlockingOptions) -> Result<Self, BlockingError> {
+        let options = node_options(options)?;
+        let (send, receive) = sync_channel(0);
+        let (ready, opened) = sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("airgraph-node".into())
+            .spawn(move || run_worker(options, ready, receive))
+            .map_err(BlockingError::WorkerIo)?;
+        let node = Self {
+            jobs: Some(send),
+            worker: Some(worker),
+        };
+        opened.recv().map_err(|_| BlockingError::WorkerStopped)??;
+        Ok(node)
+    }
+
+    fn call<T: Send + 'static>(
+        &mut self,
+        run: impl FnOnce(&Runtime, &mut Node) -> Result<T, DriverError> + Send + 'static,
+    ) -> Result<T, BlockingError> {
+        let (reply, result) = sync_channel(1);
+        self.jobs
+            .as_ref()
+            .ok_or(BlockingError::WorkerStopped)?
+            .send(Box::new(move |runtime, node| {
+                let _ = reply.send(run(runtime, node));
+            }))
+            .map_err(|_| BlockingError::WorkerStopped)?;
+        result
+            .recv()
+            .map_err(|_| BlockingError::WorkerStopped)?
+            .map_err(Into::into)
+    }
+
+    pub fn start(&mut self) -> Result<u64, BlockingError> {
+        self.call(|rt, node| rt.block_on(node.start()).map(|id| id.0))
+    }
+
+    pub fn stop(&mut self) -> Result<u64, BlockingError> {
+        self.call(|rt, node| rt.block_on(node.stop()).map(|id| id.0))
+    }
+
+    pub fn status(&mut self) -> Result<NodeStatus, BlockingError> {
+        self.call(|rt, node| rt.block_on(node.status()))
+    }
+
+    pub fn set_airplane(&mut self, on: bool) -> Result<u64, BlockingError> {
+        self.call(move |rt, node| rt.block_on(node.set_airplane(on)).map(|id| id.0))
+    }
+
+    pub fn import_bundle(
+        &mut self,
+        bytes: Vec<u8>,
+        fingerprint: [u8; 32],
+    ) -> Result<u64, BlockingError> {
+        self.call(move |rt, node| {
+            rt.block_on(node.import_bundle(bytes, fingerprint))
+                .map(|id| id.0)
+        })
+    }
+
+    pub fn publish(&mut self, bytes: Vec<u8>) -> Result<u64, BlockingError> {
+        self.call(move |rt, node| rt.block_on(node.publish(bytes)).map(|id| id.0))
+    }
+
+    pub fn acknowledge(&mut self, entry_id: [u8; 32]) -> Result<u64, BlockingError> {
+        self.call(move |rt, node| rt.block_on(node.acknowledge(entry_id)).map(|id| id.0))
+    }
+
+    pub fn poll_event(&mut self, wait: Duration) -> Result<Option<OwnedEvent>, BlockingError> {
+        self.call(move |rt, node| rt.block_on(node.poll_event(wait)))
+    }
+}
+
+impl Drop for BlockingNode {
+    fn drop(&mut self) {
+        // Disconnect before joining. Node drop is not an implicit Stop command;
+        // callers use explicit Stop when they need a durably stopped state.
+        drop(self.jobs.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NodeEvent;
+
+    fn options(path: PathBuf, create: bool) -> BlockingOptions {
+        let bind = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        BlockingOptions {
+            path,
+            create,
+            ring: Some(BlockingRing {
+                bind,
+                seeds: vec![],
+            }),
+            levers: ReaderLevers {
+                ask_while_discovering: true,
+                withhold: false,
+            },
+            read_depth: 4,
+            minimum_depth: 4,
+        }
+    }
+
+    #[test]
+    fn blocking_facade_keeps_socket_and_event_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node");
+        let open = options(path.clone(), true);
+        let pointer = open.ring.as_ref().unwrap().bind;
+        let mut node = BlockingNode::open(open).unwrap();
+        assert!(node.status().unwrap().bound.is_empty());
+        node.start().unwrap();
+        let bound = node.status().unwrap().bound[0].1;
+        assert_eq!(bound, pointer);
+        assert!(std::net::UdpSocket::bind(bound).is_err());
+        let first = node
+            .poll_event(Duration::from_secs(60))
+            .unwrap()
+            .expect("diagnostic wait for the ordinary seedless join expired");
+        assert!(matches!(first.event, NodeEvent::LocalReady { .. }));
+        node.set_airplane(true).unwrap();
+        drop(std::net::UdpSocket::bind(bound).unwrap());
+        node.stop().unwrap();
+        let second = node.poll_event(Duration::ZERO).unwrap().unwrap();
+        assert_eq!(second.event, NodeEvent::Offline { airplane: true });
+        let third = node.poll_event(Duration::ZERO).unwrap().unwrap();
+        assert_eq!(third.event, NodeEvent::Offline { airplane: true });
+        assert!(node.poll_event(Duration::ZERO).unwrap().is_none());
+        drop(node);
+        let mut open = options(path, false);
+        open.ring.as_mut().unwrap().bind = pointer;
+        let mut node = BlockingNode::open(open).unwrap();
+        node.start().unwrap();
+        let status = node.status().unwrap();
+        assert!(status.airplane);
+        assert!(status.bound.is_empty());
+    }
+
+    #[test]
+    fn blocking_facade_rejects_bad_options_and_command_without_losing_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node");
+        let mut invalid = options(path.clone(), true);
+        invalid
+            .ring
+            .as_mut()
+            .unwrap()
+            .seeds
+            .push("[::1]:1700".parse().unwrap());
+        assert!(matches!(
+            BlockingNode::open(invalid),
+            Err(BlockingError::InvalidInput)
+        ));
+        assert!(!path.exists());
+        let mut invalid = options(path.clone(), true);
+        invalid.ring.as_mut().unwrap().bind.set_port(0);
+        assert!(matches!(
+            BlockingNode::open(invalid),
+            Err(BlockingError::InvalidInput)
+        ));
+        assert!(!path.exists());
+        let mut node = BlockingNode::open(options(path.clone(), true)).unwrap();
+        assert!(BlockingNode::open(options(path, false)).is_err());
+        assert!(matches!(
+            node.import_bundle(vec![0], [0; 32]),
+            Err(BlockingError::InvalidInput)
+        ));
+        assert!(matches!(
+            node.publish(b"no writer".to_vec()),
+            Err(BlockingError::InvalidInput)
+        ));
+        assert!(node.acknowledge([1; 32]).is_ok());
+        assert!(node.poll_event(Duration::ZERO).unwrap().is_none());
+    }
+}
