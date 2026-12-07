@@ -1,1 +1,416 @@
-//! Bounded fragmentation and selective acknowledgements belong to C10.
+//! Bounded logical messages. Part ACKs never mean final recipient acceptance.
+
+use crate::{
+    MoverError,
+    session::{AuthenticatedFrame, ValidatedPath},
+};
+use airgraph_wire::mover_frame::{Frame, FrameKind, SelectiveAck};
+use airgraph_wire::schema::Digest;
+use airgraph_wire::v0::*;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MessageKey {
+    pub session: [u8; 16],
+    pub token: Digest,
+    pub reply: bool,
+    pub round: u64,
+}
+
+pub fn pack_parts(bytes: &[u8]) -> Result<Vec<Vec<u8>>, MoverError> {
+    if bytes.is_empty() || bytes.len() > REASSEMBLY_BYTES {
+        return Err(MoverError::Limit);
+    }
+    Ok(bytes
+        .chunks(PART_PAYLOAD_BYTES)
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+pub fn retransmission_timeout(rtt: Duration) -> Duration {
+    rtt.saturating_mul(2)
+        .max(Duration::from_millis(MIN_RTO_MILLIS))
+}
+
+#[derive(Debug)]
+struct Partial {
+    path: ValidatedPath,
+    length: usize,
+    chunks: Vec<Option<Vec<u8>>>,
+    received: usize,
+    deadline: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    New,
+    Existing,
+    AlreadyComplete,
+}
+
+#[derive(Debug)]
+pub enum Assembly {
+    Pending(SelectiveAck),
+    Complete { bytes: Vec<u8>, ack: SelectiveAck },
+    Duplicate(SelectiveAck),
+}
+
+#[derive(Debug, Default)]
+pub struct Reassembler {
+    pending: HashMap<MessageKey, Partial>,
+    finished: HashMap<MessageKey, (usize, ValidatedPath)>,
+    used: HashSet<MessageKey>,
+    reserved: usize,
+}
+
+impl Reassembler {
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved
+    }
+    pub fn next_deadline(&self) -> Option<Duration> {
+        self.pending.values().map(|partial| partial.deadline).min()
+    }
+    pub fn admit(
+        &mut self,
+        key: MessageKey,
+        length: usize,
+        path: ValidatedPath,
+        now: Duration,
+        rtt: Duration,
+    ) -> Result<Admission, MoverError> {
+        if key.session != path.session() {
+            return Err(MoverError::WrongPeer);
+        }
+        if !path.is_current(now) {
+            return Err(MoverError::Expired);
+        }
+        if length == 0 || length > REASSEMBLY_BYTES {
+            return Err(MoverError::Limit);
+        }
+        if let Some(partial) = self.pending.get(&key) {
+            return if partial.length == length && partial.path == path {
+                Ok(Admission::Existing)
+            } else {
+                Err(MoverError::Conflict)
+            };
+        }
+        if let Some((previous, old_path)) = self.finished.get(&key) {
+            return if *previous == length && *old_path == path {
+                Ok(Admission::AlreadyComplete)
+            } else {
+                Err(MoverError::Conflict)
+            };
+        }
+        if self.used.contains(&key) {
+            return Err(MoverError::Replay);
+        }
+        let session_count = self
+            .used
+            .iter()
+            .filter(|k| k.session == key.session)
+            .count();
+        if session_count >= MAX_SESSION_MESSAGES
+            || self
+                .reserved
+                .checked_add(length)
+                .is_none_or(|n| n > REASSEMBLY_BYTES)
+        {
+            return Err(MoverError::Limit);
+        }
+        let count = length.div_ceil(PART_PAYLOAD_BYTES);
+        let timeout = retransmission_timeout(rtt).saturating_mul(u32::from(MOVER_RETRIES) + 2);
+        let deadline = now.checked_add(timeout).ok_or(MoverError::Exhausted)?;
+        self.pending.insert(
+            key,
+            Partial {
+                path,
+                length,
+                chunks: vec![None; count],
+                received: 0,
+                deadline,
+            },
+        );
+        self.used.insert(key);
+        self.reserved += length;
+        Ok(Admission::New)
+    }
+    pub fn receive(
+        &mut self,
+        authenticated: &AuthenticatedFrame,
+        now: Duration,
+    ) -> Result<Assembly, MoverError> {
+        let frame = authenticated.frame();
+        let reply = match frame.kind {
+            FrameKind::RequestPart => false,
+            FrameKind::ReplyPart => true,
+            _ => return Err(MoverError::InvalidState),
+        };
+        let key = MessageKey {
+            session: frame.session,
+            token: frame.token,
+            reply,
+            round: part_round(frame)?,
+        };
+        if let Some((length, path)) = self.finished.get(&key) {
+            if *path != authenticated.path() {
+                return Err(MoverError::WrongPeer);
+            }
+            check_part(frame, *length)?;
+            let count = length.div_ceil(PART_PAYLOAD_BYTES);
+            return Ok(Assembly::Duplicate(complete_ack(frame.part_index, count)));
+        }
+        let partial = self.pending.get_mut(&key).ok_or(MoverError::Unvalidated)?;
+        if partial.path != authenticated.path() {
+            return Err(MoverError::WrongPeer);
+        }
+        if now >= partial.deadline {
+            return Err(MoverError::Expired);
+        }
+        check_part(frame, partial.length)?;
+        let slot = &mut partial.chunks[usize::from(frame.part_index)];
+        if let Some(previous) = slot {
+            if *previous != frame.payload[PART_ROUND_BYTES..] {
+                return Err(MoverError::Conflict);
+            }
+            return Ok(Assembly::Duplicate(partial_ack(partial, frame.part_index)));
+        }
+        *slot = Some(frame.payload[PART_ROUND_BYTES..].to_vec());
+        partial.received += 1;
+        let ack = partial_ack(partial, frame.part_index);
+        if partial.received != partial.chunks.len() {
+            return Ok(Assembly::Pending(ack));
+        }
+        let partial = self.pending.remove(&key).ok_or(MoverError::InvalidState)?;
+        self.reserved -= partial.length;
+        let bytes = reassemble_message(partial.chunks, partial.length)?;
+        self.finished.insert(key, (bytes.len(), partial.path));
+        Ok(Assembly::Complete { bytes, ack })
+    }
+    pub fn expire(&mut self, now: Duration) -> Vec<MessageKey> {
+        let expired = self
+            .pending
+            .iter()
+            .filter_map(|(k, p)| (now >= p.deadline).then_some(*k))
+            .collect::<Vec<_>>();
+        for key in &expired {
+            if let Some(partial) = self.pending.remove(key) {
+                self.reserved -= partial.length;
+            }
+        }
+        expired
+    }
+    pub fn retire_session(&mut self, session: [u8; 16]) {
+        let keys = self
+            .pending
+            .keys()
+            .filter(|k| k.session == session)
+            .copied()
+            .collect::<Vec<_>>();
+        for key in keys {
+            if let Some(partial) = self.pending.remove(&key) {
+                self.reserved -= partial.length;
+            }
+        }
+        self.finished.retain(|k, _| k.session != session);
+        self.used.retain(|k| k.session != session);
+    }
+}
+
+fn check_part(frame: &Frame, length: usize) -> Result<(), MoverError> {
+    let count = length.div_ceil(PART_PAYLOAD_BYTES);
+    if usize::from(frame.part_count) != count || usize::from(frame.part_index) >= count {
+        return Err(MoverError::Conflict);
+    }
+    let offset = usize::from(frame.part_index) * PART_PAYLOAD_BYTES;
+    let expected = PART_PAYLOAD_BYTES.min(length - offset);
+    if frame.payload.len() != expected + PART_ROUND_BYTES {
+        return Err(MoverError::Conflict);
+    }
+    Ok(())
+}
+
+pub fn part_round(frame: &Frame) -> Result<u64, MoverError> {
+    let bytes = frame
+        .payload
+        .get(..PART_ROUND_BYTES)
+        .ok_or(MoverError::InvalidState)?;
+    Ok(u64::from_be_bytes(
+        bytes.try_into().map_err(|_| MoverError::InvalidState)?,
+    ))
+}
+
+fn partial_ack(partial: &Partial, index: u16) -> SelectiveAck {
+    let base = (usize::from(index) / MOVER_WINDOW) * MOVER_WINDOW;
+    let mut bits = 0;
+    for offset in 0..MOVER_WINDOW {
+        if partial
+            .chunks
+            .get(base + offset)
+            .is_some_and(Option::is_some)
+        {
+            bits |= 1u64 << offset;
+        }
+    }
+    SelectiveAck {
+        base: base as u16,
+        bits,
+    }
+}
+
+fn complete_ack(index: u16, count: usize) -> SelectiveAck {
+    let base = (usize::from(index) / MOVER_WINDOW) * MOVER_WINDOW;
+    let remaining = (count - base).min(MOVER_WINDOW);
+    SelectiveAck {
+        base: base as u16,
+        bits: if remaining == 64 {
+            u64::MAX
+        } else {
+            (1u64 << remaining) - 1
+        },
+    }
+}
+
+pub fn reassemble_message(
+    chunks: Vec<Option<Vec<u8>>>,
+    length: usize,
+) -> Result<Vec<u8>, MoverError> {
+    if length == 0
+        || length > REASSEMBLY_BYTES
+        || chunks.len() != length.div_ceil(PART_PAYLOAD_BYTES)
+    {
+        return Err(MoverError::Limit);
+    }
+    let mut bytes = Vec::with_capacity(length);
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        let chunk = chunk.ok_or(MoverError::InvalidState)?;
+        let expected = PART_PAYLOAD_BYTES.min(length - index * PART_PAYLOAD_BYTES);
+        if chunk.len() != expected {
+            return Err(MoverError::Conflict);
+        }
+        bytes.extend(chunk);
+    }
+    Ok(bytes)
+}
+
+#[derive(Debug)]
+struct SentPart {
+    bytes: Vec<u8>,
+    attempts: u8,
+    last_sent: Option<Duration>,
+    acknowledged: bool,
+}
+
+#[derive(Debug)]
+pub struct SendWindow {
+    parts: Vec<SentPart>,
+    rto: Duration,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct OutboundPart {
+    pub index: u16,
+    pub count: u16,
+    pub bytes: Vec<u8>,
+}
+
+impl SendWindow {
+    pub fn new(bytes: &[u8], rtt: Duration) -> Result<Self, MoverError> {
+        Ok(Self {
+            parts: pack_parts(bytes)?
+                .into_iter()
+                .map(|bytes| SentPart {
+                    bytes,
+                    attempts: 0,
+                    last_sent: None,
+                    acknowledged: false,
+                })
+                .collect(),
+            rto: retransmission_timeout(rtt),
+        })
+    }
+    pub fn complete(&self) -> bool {
+        self.parts.iter().all(|p| p.acknowledged)
+    }
+    pub fn next_deadline(&self) -> Option<Duration> {
+        self.parts
+            .iter()
+            .filter(|p| !p.acknowledged)
+            .filter_map(|p| p.last_sent.and_then(|last| last.checked_add(self.rto)))
+            .min()
+    }
+    pub fn acknowledge(&mut self, ack: SelectiveAck) -> Result<(), MoverError> {
+        let base = usize::from(ack.base);
+        if !base.is_multiple_of(MOVER_WINDOW) || base >= self.parts.len() {
+            return Err(MoverError::Conflict);
+        }
+        // Check every set bit before mutating any state.
+        for offset in 0..MOVER_WINDOW {
+            if ack.bits & (1u64 << offset) != 0 {
+                let part = self.parts.get(base + offset).ok_or(MoverError::Conflict)?;
+                if part.attempts == 0 {
+                    return Err(MoverError::Conflict);
+                }
+            }
+        }
+        for offset in 0..MOVER_WINDOW {
+            if ack.bits & (1u64 << offset) != 0 {
+                self.parts[base + offset].acknowledged = true;
+            }
+        }
+        Ok(())
+    }
+    /// Karn-style sampling: never infer RTT from a retransmitted part or from
+    /// an ACK bit already accounted for. No peer-provided clock is consumed.
+    pub fn acknowledge_at(
+        &mut self,
+        ack: SelectiveAck,
+        now: Duration,
+    ) -> Result<Option<Duration>, MoverError> {
+        let sample = self.parts.iter().enumerate().find_map(|(index, part)| {
+            (!part.acknowledged && part.attempts == 1 && ack.acknowledges(index as u16))
+                .then(|| part.last_sent.and_then(|sent| now.checked_sub(sent)))
+                .flatten()
+        });
+        self.acknowledge(ack)?;
+        if let Some(sample) = sample {
+            self.rto = retransmission_timeout(sample);
+        }
+        Ok(sample)
+    }
+    pub fn poll(&mut self, now: Duration) -> Result<Vec<OutboundPart>, MoverError> {
+        let Some(base) = self.parts.iter().position(|p| !p.acknowledged) else {
+            return Ok(vec![]);
+        };
+        let count = self.parts.len();
+        let mut ready = Vec::new();
+        for (index, part) in self
+            .parts
+            .iter_mut()
+            .enumerate()
+            .skip(base)
+            .take(MOVER_WINDOW)
+        {
+            if part.acknowledged {
+                continue;
+            }
+            let due = part
+                .last_sent
+                .is_none_or(|last| now >= last && now - last >= self.rto);
+            if !due {
+                continue;
+            }
+            if part.attempts > MOVER_RETRIES {
+                return Err(MoverError::Exhausted);
+            }
+            part.attempts += 1;
+            part.last_sent = Some(now);
+            ready.push(OutboundPart {
+                index: index as u16,
+                count: count as u16,
+                bytes: part.bytes.clone(),
+            });
+        }
+        Ok(ready)
+    }
+}
