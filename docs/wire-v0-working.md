@@ -1,0 +1,112 @@
+# M1 v0 working wire register
+
+This is an implementation choice register, not an interoperability freeze.
+SPEC.md draft-10 is normative. `crates/wire/src/v0.rs` is the only definition
+site for working constants. Reproduce the independent RFC/SPEC and working
+layout vectors with `conformance/reference/codec.py` (Python 3 and `cbor2`).
+
+| # | Area | Working bytes and source | Freeze obligation |
+|---|---|---|---|
+| 1 | CBOR | RFC 8949 shortest heads, definite arrays, uint/bstr/tstr/bool/null only. Preflight lengths/depth before allocating. No maps, tags, floats or indefinite forms. Typed objects additionally validate exact schema. | Independent vectors and complete hostile-input review |
+| 2 | Objects | SPEC 5.1 provisional roster assigned 1..28, zero invalid. Untyped interior tuples remain untyped. Every printed schema has a shape check. Shape validation proves neither signature nor authority. | Approve tag allocation and ranges |
+| 3 | Signatures and MACs | Canonical object minus terminal sig/MAC; Piece signs [6,frag,payload]. Outer signature and blob_id use raw sealed bytes, not a bstr wrapper. hash(a,b,...) takes one Value::Array; an existing array is not wrapped again. SPEC 2.2/5.3. | Independent signed and raw preimages |
+| 4 | Placement | 32 padded key bytes then BE u16 depth, encoded as bstr[34] in the outer frame. Meaningful ring cuts are 0..256. Ancestor admission compares its padded prefix, not paid depth. SPEC 2.4/5.7.3. | Exact paid-prefix vectors |
+| 5 | Boxes | [0,key32,sig64,R34,proof8,wire_piece]. proof is BE u64 bytes. Outer work preimage is ["airgraph:pow:v0",blob_id,bstr(R)]; 8 leading zero bits of hash([challenge,proof]). B is derived by encoding a 208-slot/21-key HealPage, a Piece at index 4095/count 4096, seal overhead and full outer frame. No ladder B/O imported. | Independent geometry and proof review; no POW_INNER tuple assigned |
+| 6 | Verbs | Opcodes 1..8 in SPEC 5.1 order. [op,depth,K,...]. REGISTER [3,depth,K,write_depth,epoch], never sender id. Ordinary DATA [2,depth,K,fp,boxes], deposit adds epoch at the end. No epochs on GET/WAKE/FIND_NODE/PING/FORWARD. | Approve arrays and response variants |
+| 7 | Replies | Contextual [kind,...]: 0 accepted, 1 closer ids, 2 nodes, 3 listing/optional holder, 4 ordinary DATA, 5 recognition salt challenge, 6 pong. They are not extra core verbs. Node = [pointer,id], pointer = [4/6,raw IP,port]. Same-family nodes only. | Approve contextual reply encoding |
+| 8 | Recognition | fp = first 16 bytes of personalized canonical hash(sorted unique blob-id array), 16 immutable snapshots. GET recognition [0,fp] or [1,fp,salt16,bits512]. 4 BE u16 indices from first 8 hash bytes modulo 4096, low bit first in each byte. Hash inputs supplied explicitly to crypto; no wire->crypto dependency. WAKE carries unsalted fp. | Approve hash/width/history/salt/errors |
+| 9 | Recognition progress | Salt fallback remains under the same token. Wrong token/salt fails; Bloom false positives on unequal nonempty shelf fall back to randomized ordinary content. Immutable snapshot collision is unresolved, not first-wins. Owner supplies random shelf order and OS salt. Local progress cap is reassembly budget / key width. | Independent collision/progress worked examples |
+| 10 | Datagram | AGW0, kind u8, session[16], seq BE u64, token[32], part index/count BE u16, payload length BE u16. Header 67 bytes. Authenticated frames append HMAC-SHA256(header+payload), 32 bytes. Exact lengths, max 1232 incl header/MAC; nonfinal parts fill remaining payload. | Approve full format/security review |
+| 11 | Kind table | 1 hello, 2 challenge, 3 confirm, 4 ready, 5 request part, 6 reply part, 7 selective ACK, 8 final delivered, 9 refused, 10 origin challenge, 11 origin proof, 12 intermediate accepted, 13 request-open, 14 reply-open, 15 message-admitted. Only hello/challenge lack frame MAC. Confirm carries stateless cookie and key proof. | Independent frame examples and handshake review |
+| 12 | Request envelope | [sender_id,recipient_id,forwarded_for-or-null,body-bstr]. Direct source is observed, not encoded. A carried pointer is hearsay until independent origin validation. Local generation is never serialized. | Full origin/carrier/reverse-path vectors |
+| 13 | ACK and limits | ACK is base BE u16 + 64 bits BE u64. SPEC working window 64, retries 5, RTO max(200ms,2*RTT), aggregate reassembly 4 MiB. Local M1 max sessions 128, active messages per session 64; session lifetime 1h, cookie-key epoch 5min, padded hello 256B. | Calibrate slots and approve bounded state lifetimes |
+
+Pre-bulk open frames carry `[sender_id,recipient_id,forwarded_for-or-null,
+carrier_id-or-null,body_bytes,round]`. The carrier id and carried pointer occur
+together; the visible carrier pointer is always socket-observed. A direct open
+has neither. This small declaration is necessary before any bulk reassembly
+reservation: a carried origin must finish its own small checked session/probe
+before message-admitted permits bulk. Message-admitted and selective ACK are
+not final delivery. A round is a mover-local u64 transfer discriminator within
+the SAME request token, not a new core ask. It permits a recognition challenge
+then Bloom fallback without colliding with earlier part dedup. Parts prefix each
+chunk with BE u64 round; the max datagram remains 1232 including this prefix.
+ACK payloads prefix 0=request/1=reply plus BE u64 round before the fixed 10-byte
+ACK. Message-admitted has that 9-byte direction/round prefix alone. Request and
+reply part namespaces remain separate. Final/refusal receipt payload is
+`[acceptor_id,original_sender_id,round]`. Origin probe/proof is
+`[request_token,origin_id,random_nonce32,round]` on a checked origin session.
+
+The core receives a trusted local Some(actual session id) fact before the
+corresponding inbound request, and None on expiry/invalidation. A per-request
+reverse token is never substituted for that stable session identity. On a carried
+request the actual visible carrier session and the separately validated origin
+session are both reported, with distinct observed peers. The driver uses the
+core's named local adapter, not a shared-contract change or peer-claimed fact.
+
+The final target sends delivery and ordinary replies on its validated origin
+session. An intermediate carrier cannot emit final delivery. A carrier's actual
+semantic refusal is converted to a mover refusal for the original attempt;
+it is not a reply impersonating the final recipient. Core still owns named
+scope, six-helper reduction, forwarding policy and the actual response handling.
+
+Hello payload is exactly 189 raw bytes: nonce32, initiator X25519 public32,
+then OS-random padding, for 256 total datagram bytes. Challenge/confirm payload
+is canonical `[cookie_epoch,nonce32,initiator_public32,responder_public32,
+cookie32,observed_pointer]`. Cookie binds local/observed tuples, session id,
+epoch, nonce and both public values. Its independently OS-random current and
+previous epoch keys erase on rotation; responder ephemeral material is derived
+from the epoch secret and this exact hello context, allowing stateless retries.
+Directional HKDF-SHA256 uses the personalized hash of
+`["AGW0 transcript",session_id,challenge-array]` as salt, checked ephemeral DH
+as IKM and distinct `AGW0 initiator -> responder` / reverse info strings.
+Ready is empty and authenticated. There is no persona/static-static claim.
+
+The initiator seeds RTT from the observed hello/challenge exchange. Authenticated
+selective ACKs update the session and send-window RTO from newly acknowledged
+parts sent exactly once; duplicate ACK bits and retransmitted parts never supply
+an RTT sample. Opens, origin probes, part retry deadlines and reassembly expiry
+use that measured RTO. A responder without a sample uses the 200ms minimum.
+Session expiry and partial reassembly deadlines wake the driver even when no
+outbound part is pending, so helper-session invalidation is not traffic-driven.
+
+`CENSUS_GAP_CAP=2` is the reader-only GAP_CAP working slot in SPEC 5.4
+(uncalibrated draft-9 value). It is not a new wire field or a depth controller.
+
+M1 mover request retention uses the SPEC 5.4 working 75-second overall give-up,
+not a reader fast-fail timer. Final delivery releases foreground ownership but
+does not fabricate a semantic answer; the pending reply retains its original
+context until reply/refusal/give-up/offline/retirement. Bootstrap id zero is an
+unknown-id descriptor permitted only for direct FIND_NODE/PING at the exact
+authenticated dialled pointer. The actual peer self-name from the reply fills
+that descriptor without changing the request token's local generation.
+
+`decode_padded_one` may be called only on an explicitly decrypted padded
+plaintext. All ordinary objects, verbs, frames and boxes use strict full-input
+decoding. No outer layer adds random padding: core/crypto supplies randomness
+at the innermost prescribed plaintext. Size-measurement zeroes in geometry are
+not production padding. Pre-channel POW_INNER widths remain unassigned opaque
+bytes in schema and are not authorization to implement a contact route.
+
+Unassigned/unexercised freeze slots: POW_INNER, dial Unicode/PSL and record
+grammar, held-line maintenance, full heal/contact/governance product flows,
+native IPv6 acceptance and external crypto review. Store/ABI schemas are
+independent namespaces and are never inferred from v0.
+
+## M1 content inner envelope
+
+The single typed `schema::InnerEnvelope` working plaintext is
+`[v,conv_id,[epoch,counter],parents,ts,[TYPE_CONTENT,payload],k_attested,sender_sig]`.
+The exact signature preimage is the canonical first seven fields, including
+position. This array is untyped; no new object tag is allocated. It is entirely
+inside content encryption. The M1 decoder accepts only TYPE_CONTENT as the body;
+protocol bodies are not ordinary content or a fallback parsing route.
+
+Source: SPEC 2.2 lines 861-867 distinguishes encrypted entry position from
+fragment index; 2.2.1 lines 873-874 signs every inner field except the signature;
+lines 886-890 keep timestamps display-only; layer map line 997 explicitly
+includes position; 3.3 lines 1760-1783 defines the position pair/ordering. The
+shorter roster at lines 871-872 is not a reason to omit that explicit position.
+This resolves the working representation, not a SPEC edit or wire freeze. Parent
+authorization is recorded in streams/code-first/s4-core/2026-12-07_0342-answer.md
+outside this repository. The named tests are in `crates/wire/tests/inner_envelope.rs`.
