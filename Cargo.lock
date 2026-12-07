@@ -104,7 +104,9 @@ name = "airgraph-m1-fixture"
 version = "0.0.0"
 dependencies = [
  "airgraph-core",
+ "airgraph-crypto",
  "airgraph-store",
+ "airgraph-wire",
  "clap",
  "tempfile",
  "zeroize",

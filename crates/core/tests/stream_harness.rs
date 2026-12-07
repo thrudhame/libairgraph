@@ -1,0 +1,1295 @@
+#[path = "support/kernel.rs"]
+mod kernel;
+mod support;
+use airgraph_core::author::{Author, CommitContext, WriterIdentity};
+use airgraph_core::clock::FamilyClock;
+use airgraph_core::contract::*;
+use airgraph_core::events::{
+    Command, Node, NodeConfig, NodeEvent, RingConfig, observed_pointer_input,
+    validated_session_input,
+};
+use airgraph_core::identity::*;
+use airgraph_core::pull::ReaderLevers;
+use airgraph_core::receiver::{
+    EntryScanner, Installation, Reader, ReceiveError, verify_open_entry,
+};
+use airgraph_core::recovery::{PersistOperation, Snapshot, decode_persist};
+use airgraph_core::stream::{Position, Tip};
+use airgraph_core::tenant::VerifiedBox;
+use airgraph_crypto::Secret;
+use airgraph_crypto::aead::{aead_open, aead_seal};
+use airgraph_crypto::digest::{hash_canonical, mine_outer_postage};
+use airgraph_crypto::sign::{public_key, sign};
+use airgraph_store::{DurableBytes, FileStore, OpenMode, StoreLimits};
+use airgraph_wire::codec::{Value, encode_canonical};
+use airgraph_wire::schema::{BoxFrame, Card, FragHeader, InnerEnvelope, Piece, b};
+use std::time::Duration;
+use support::*;
+
+fn snapshot(secret_byte: u8) -> Snapshot {
+    let persona = Secret::new([1; 32]);
+    let device = Secret::new([2; 32]);
+    let cert = mint_device_cert(&persona, public_key(&device)).unwrap();
+    let next = public_key(&Secret::new([3; 32]));
+    let card = Card {
+        persona_pub: cert.persona_pub,
+        h_next: hash_canonical(&Value::Array(vec![b(&next)])).unwrap(),
+        pq_fp: airgraph_crypto::kem::derive_pq_companion(&persona)
+            .unwrap()
+            .fingerprint()
+            .unwrap(),
+    };
+    let row = WriterRow {
+        card,
+        generation: 1,
+        cert,
+        stream_index: [5; 16],
+        status: 0,
+        tip: Some(Tip {
+            epoch: 10,
+            chain: Secret::new([4; 32]),
+        }),
+    };
+    let secret = Secret::new([secret_byte; 32]);
+    let bytes = sign_knowledge_bundle(
+        [6; 32],
+        0,
+        &secret,
+        FamilyClock::new(2, 2, 8192).unwrap(),
+        &[row],
+        &device,
+        100,
+    )
+    .unwrap();
+    let fingerprint = author_fingerprint(&cert.persona_pub).unwrap();
+    Snapshot {
+        knowledge: Some(verify_import_bundle(&bytes, fingerprint, None).unwrap()),
+        author: Some(Author::new(
+            WriterIdentity {
+                persona_seed: persona,
+                device_seed: device,
+                cert,
+                stream_index: [5; 16],
+            },
+            Tip {
+                epoch: 10,
+                chain: Secret::new([4; 32]),
+            },
+            None,
+            Vec::new(),
+        )),
+        ..Snapshot::default()
+    }
+}
+
+fn limits() -> StoreLimits {
+    StoreLimits {
+        max_state_bytes: 4 * 1024 * 1024,
+        max_intent_bytes: 1024 * 1024,
+        max_outbox_bytes: 4 * 1024 * 1024,
+        max_outbox_entries: 64,
+    }
+}
+fn state_bytes(snapshot: &Snapshot) -> DurableBytes {
+    let bytes = snapshot.encode(ByteLimit(4 * 1024 * 1024)).unwrap();
+    DurableBytes::new(bytes.version.0, bytes.bytes.into_vec())
+}
+
+/// Genuine disk reservation before production author signing, and genuine exact
+/// commit before returning anything that can be exposed by a harness consumer.
+fn commit(payload: &[u8], timestamp: u64) -> (Snapshot, airgraph_core::author::CommittedEntry) {
+    let root = tempfile::tempdir().unwrap();
+    let mut snapshot = snapshot(7);
+    let mut store = FileStore::open_exclusive(
+        root.path().join("node"),
+        OpenMode::Create(state_bytes(&snapshot)),
+        limits(),
+    )
+    .unwrap();
+    let author = snapshot.author.as_mut().unwrap();
+    author
+        .reserve_position(payload.to_vec(), 10, TransactionId(1))
+        .unwrap();
+    snapshot.transaction = TransactionId(1);
+    store.replace_durable(state_bytes(&snapshot)).unwrap();
+    let reservation = store
+        .reserve_intent(DurableBytes::new(
+            1,
+            snapshot
+                .author
+                .as_ref()
+                .unwrap()
+                .pending_digest()
+                .unwrap()
+                .to_vec(),
+        ))
+        .unwrap();
+    snapshot
+        .author
+        .as_mut()
+        .unwrap()
+        .commit_entry(
+            TransactionId(1),
+            TransactionId(2),
+            snapshot.knowledge.as_ref().unwrap(),
+            CommitContext {
+                read_depth: 4,
+                timestamp,
+                now: wall(72000),
+                ttl: Duration::from_secs(460800),
+                maximum_derive: 8,
+            },
+            &mut FixedEntropy(10),
+        )
+        .unwrap();
+    snapshot.transaction = TransactionId(2);
+    let exact = snapshot
+        .author
+        .as_ref()
+        .unwrap()
+        .pending_committed()
+        .unwrap()
+        .boxed
+        .bytes()
+        .to_vec();
+    let receipt = store
+        .commit_exact(
+            reservation,
+            DurableBytes::new(1, exact.clone()),
+            state_bytes(&snapshot),
+        )
+        .unwrap();
+    assert_ne!(receipt.transaction, reservation.transaction);
+    assert_eq!(
+        store
+            .placement_bytes(receipt.transaction)
+            .unwrap()
+            .as_slice(),
+        exact
+    );
+    let entry = snapshot
+        .author
+        .as_mut()
+        .unwrap()
+        .place_committed(TransactionId(2))
+        .unwrap();
+    snapshot.outbox.push(entry.clone());
+    drop(store);
+    let store =
+        FileStore::open_exclusive(root.path().join("node"), OpenMode::Existing, limits()).unwrap();
+    let recovery = store.recover_current().unwrap();
+    assert_eq!(recovery.outbox[0].exact.as_slice(), entry.boxed.bytes());
+    let recovered = Snapshot::decode(VersionedBytes {
+        version: SchemaVersion(recovery.state.schema()),
+        bytes: BoundedBytes::new(
+            recovery.state.as_slice().to_vec(),
+            ByteLimit(4 * 1024 * 1024),
+        )
+        .unwrap(),
+    })
+    .unwrap();
+    assert_eq!(recovered.outbox[0].boxed.bytes(), entry.boxed.bytes());
+    assert_eq!(
+        recovered.author.as_ref().unwrap().parents(),
+        &[entry.entry_id]
+    );
+    (snapshot, entry)
+}
+
+#[test]
+fn genuine_writer_to_read_only_knowledge_to_verified_content() {
+    let (snapshot, entry) = commit(b"offline message", 100);
+    let knowledge = snapshot.knowledge.as_ref().unwrap();
+    let mut opened = verify_open_entry(knowledge, &entry.boxed, &[10], 0..16, 8).unwrap();
+    assert_eq!(opened.entries.len(), 1);
+    let verified = opened.entries.remove(0);
+    assert_eq!(verified.payload.as_slice(), b"offline message");
+    assert_eq!(verified.entry_id, entry.entry_id);
+    assert_eq!(
+        verified.position,
+        Position {
+            epoch: 10,
+            counter: 0
+        }
+    );
+    let listener = Snapshot {
+        knowledge: Some(
+            verify_import_bundle(
+                knowledge.encoded().unwrap(),
+                knowledge.author_fingerprint,
+                None,
+            )
+            .unwrap(),
+        ),
+        ..Snapshot::default()
+    };
+    assert!(listener.author.is_none());
+    let mut reader = Reader::default();
+    assert_eq!(reader.record_verified(&verified), Installation::New);
+    assert_eq!(reader.record_verified(&verified), Installation::Duplicate);
+}
+
+#[test]
+fn import_rejects_wrong_fingerprint_tampered_cert_and_immutable_epoch_length() {
+    let state = snapshot(7);
+    let knowledge = state.knowledge.as_ref().unwrap();
+    assert_eq!(
+        verify_import_bundle(knowledge.encoded().unwrap(), [0; 32], None).unwrap_err(),
+        IdentityError::Fingerprint
+    );
+    let mut tampered = knowledge.encoded().unwrap().to_vec();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    assert!(verify_import_bundle(&tampered, knowledge.author_fingerprint, None).is_err());
+    let mut value = airgraph_wire::codec::decode_strict(knowledge.encoded().unwrap()).unwrap();
+    if let Value::Array(fields) = &mut value {
+        fields[4] = Value::Uint(4);
+    }
+    assert_eq!(
+        verify_import_bundle(
+            &encode_canonical(&value),
+            knowledge.author_fingerprint,
+            Some(knowledge)
+        )
+        .unwrap_err(),
+        IdentityError::EpochLength
+    );
+    let mut bad_cert = state.author.as_ref().unwrap().identity.cert;
+    bad_cert.sig[0] ^= 1;
+    assert!(verify_device_cert(&bad_cert).is_err());
+}
+
+#[test]
+fn wrong_seal_tampered_outer_and_piece_signature_never_emit_content() {
+    let (state, entry) = commit(b"checked", 100);
+    let wrong = snapshot(8);
+    assert_eq!(
+        verify_open_entry(
+            wrong.knowledge.as_ref().unwrap(),
+            &entry.boxed,
+            &[10],
+            0..16,
+            8
+        )
+        .err(),
+        Some(ReceiveError::Seal)
+    );
+    let mut bad = entry.boxed.bytes().to_vec();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    assert!(VerifiedBox::verify(bad, entry.boxed.placement()).is_err());
+    let knowledge = state.knowledge.as_ref().unwrap();
+    let key = airgraph_core::stream::stream_seal(&knowledge.secret, &[5; 16], 10).unwrap();
+    let frame = BoxFrame::decode(entry.boxed.bytes()).unwrap();
+    let plain = aead_open(&key, &[], &frame.wire_piece).unwrap();
+    let mut piece = Piece::decode(plain.as_slice()).unwrap();
+    piece.piece_sig[0] ^= 1;
+    let wire_piece = aead_seal(&key, &[40; 24], &[], &encode_canonical(&piece.value())).unwrap();
+    let seed = Secret::new([41; 32]);
+    let mut changed = BoxFrame {
+        outer_key: public_key(&seed),
+        outer_sig: sign(&seed, &wire_piece),
+        wire_piece,
+        ..frame
+    };
+    changed.proof = mine_outer_postage(&changed).unwrap();
+    let checked = VerifiedBox::verify(changed.encode(), entry.boxed.placement()).unwrap();
+    assert_eq!(
+        verify_open_entry(knowledge, &checked, &[10], 0..16, 8).err(),
+        Some(ReceiveError::PieceSignature)
+    );
+}
+
+#[test]
+fn conflicting_authentic_entries_burn_instead_of_picking_a_branch() {
+    let (state, first) = commit(b"first", 999);
+    let (_, second) = commit(b"second", 1);
+    let knowledge = state.knowledge.as_ref().unwrap();
+    let first = verify_open_entry(knowledge, &first.boxed, &[10], 0..16, 8).unwrap();
+    let second = verify_open_entry(knowledge, &second.boxed, &[10], 0..16, 8).unwrap();
+    assert_eq!(first.entries[0].position, second.entries[0].position);
+    assert_ne!(first.entries[0].entry_id, second.entries[0].entry_id);
+    let mut reader = Reader::default();
+    reader.record_piece(first.cert, &first.piece).unwrap();
+    assert!(reader.record_piece(second.cert, &second.piece).is_err());
+    assert_eq!(reader.record_verified(&first.entries[0]), Installation::New);
+    assert_eq!(
+        reader.record_verified(&second.entries[0]),
+        Installation::Fork
+    );
+    assert_eq!(reader.entry_forks(), 1);
+}
+
+#[test]
+fn interrupted_reserved_snapshot_and_store_reopen_never_reuse_position() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("node");
+    let mut state = snapshot(7);
+    let mut store =
+        FileStore::open_exclusive(&path, OpenMode::Create(state_bytes(&state)), limits()).unwrap();
+    let first = state
+        .author
+        .as_mut()
+        .unwrap()
+        .reserve_position(b"abandoned".to_vec(), 10, TransactionId(1))
+        .unwrap();
+    state.transaction = TransactionId(1);
+    store.replace_durable(state_bytes(&state)).unwrap(); // crash here BEFORE store reservation
+    drop(store);
+    let mut store = FileStore::open_exclusive(&path, OpenMode::Existing, limits()).unwrap();
+    let recovered = store.recover_current().unwrap();
+    let mut restored = Snapshot::decode(VersionedBytes {
+        version: SchemaVersion(recovered.state.schema()),
+        bytes: BoundedBytes::new(
+            recovered.state.as_slice().to_vec(),
+            ByteLimit(4 * 1024 * 1024),
+        )
+        .unwrap(),
+    })
+    .unwrap();
+    let second = restored
+        .author
+        .as_mut()
+        .unwrap()
+        .reserve_position(b"new".to_vec(), 10, TransactionId(2))
+        .unwrap();
+    assert!(second > first);
+    store.replace_durable(state_bytes(&restored)).unwrap();
+    store.reserve_intent(DurableBytes::new(1, vec![1])).unwrap();
+    drop(store); // crash AFTER reservation, before signing
+    let store = FileStore::open_exclusive(&path, OpenMode::Existing, limits()).unwrap();
+    assert!(store.recover_current().unwrap().outbox.is_empty());
+}
+
+fn config() -> NodeConfig {
+    NodeConfig {
+        rings: vec![RingConfig {
+            key: context().ring,
+            pointer: peer(1).pointer,
+            seeds: Vec::new(),
+        }],
+        levers: ReaderLevers {
+            ask_while_discovering: true,
+            withhold: false,
+        },
+        read_depth: 4,
+        minimum_depth: 4,
+        tenant_capacity: 1024 * 1024,
+        deposit_capacity: 1024 * 1024,
+        registration_capacity: 128,
+        state_limit: ByteLimit(4 * 1024 * 1024),
+        max_derive_ahead_epochs: 8,
+        max_counter_trials: 16,
+    }
+}
+
+#[test]
+fn pointer_adapter_and_wrong_durable_results_cannot_bypass_fences() {
+    let mut node = Node::new(config()).unwrap();
+    let clock = ClockSample {
+        wall: wall(72000),
+        monotonic: MonotonicTime(Duration::ZERO),
+    };
+    let mut entropy = FixedEntropy(1);
+    let effects = node
+        .step(
+            Command::Start.encode(CommandId(1)).unwrap(),
+            clock,
+            &mut entropy,
+        )
+        .unwrap();
+    let [Effect::Persist(persist)] = effects.as_slice() else {
+        panic!("start must be durable before networking");
+    };
+    assert!(matches!(
+        decode_persist(persist).unwrap(),
+        PersistOperation::Erase { .. }
+    ));
+    assert!(
+        node.step(
+            Input::Durable(TransactionId(persist.transaction.0 + 1)),
+            clock,
+            &mut entropy
+        )
+        .unwrap()
+        .is_empty()
+    );
+    let effects = node
+        .step(Input::Durable(persist.transaction), clock, &mut entropy)
+        .unwrap();
+    assert!(
+        effects
+            .iter()
+            .all(|effect| !matches!(effect, Effect::Send(_)))
+    );
+    let original = node.context_for(context().ring).unwrap();
+    let mut changed = peer(1).pointer;
+    changed.set_port(1701);
+    let effects = node
+        .step(
+            observed_pointer_input(original, changed).unwrap(),
+            clock,
+            &mut entropy,
+        )
+        .unwrap();
+    assert!(matches!(effects.as_slice(), [Effect::Persist(_)]));
+    assert_ne!(node.context_for(context().ring).unwrap(), original);
+    assert!(
+        node.step(
+            observed_pointer_input(original, peer(1).pointer).unwrap(),
+            clock,
+            &mut entropy
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(validated_session_input(original, peer(2), Some([1; 16])).is_ok());
+    assert!(observed_pointer_input(original, "[2001:db8::1]:1700".parse().unwrap()).is_err());
+}
+
+fn network_config(index: u8, seeds: Vec<std::net::SocketAddr>) -> NodeConfig {
+    let mut config = config();
+    config.rings[0].pointer = peer(index).pointer;
+    config.rings[0].seeds = seeds;
+    config.minimum_depth = 0;
+    config.read_depth = 0;
+    config.tenant_capacity = 16 * 1024 * 1024;
+    config.deposit_capacity = 16 * 1024 * 1024;
+    config.state_limit = ByteLimit(16 * 1024 * 1024);
+    config
+}
+fn listener(writer: &Snapshot) -> Snapshot {
+    let knowledge = writer.knowledge.as_ref().unwrap();
+    Snapshot {
+        knowledge: Some(
+            verify_import_bundle(
+                knowledge.encoded().unwrap(),
+                knowledge.author_fingerprint,
+                None,
+            )
+            .unwrap(),
+        ),
+        ..Snapshot::default()
+    }
+}
+fn ready(kernel: &kernel::Kernel, node: usize) -> bool {
+    kernel
+        .events
+        .iter()
+        .any(|(owner, event)| *owner == node && matches!(event, NodeEvent::LocalReady { .. }))
+}
+
+#[test]
+fn node_publish_pull_decrypt_and_restart_follow_actual_store_receipts() {
+    use kernel::{Kernel, Trace};
+    let root = tempfile::tempdir().unwrap();
+    let writer = snapshot(7);
+    let reader = listener(&writer);
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![
+            network_config(1, Vec::new()),
+            network_config(2, vec![peer(1).pointer]),
+        ],
+        vec![writer, reader],
+        wall(72000),
+    );
+    kernel.command(0, Command::Start);
+    kernel.until(|kernel| ready(kernel, 0));
+    kernel.command(
+        0,
+        Command::Publish {
+            payload: b"kernel to listener".to_vec(),
+        },
+    );
+    kernel.until(|kernel| {
+        kernel
+            .events
+            .iter()
+            .any(|(owner, event)| *owner == 0 && matches!(event, NodeEvent::ContentPlaced { .. }))
+    });
+    let exact = kernel.recovered(0).outbox[0].boxed.bytes().to_vec();
+    let position = kernel.recovered(0).outbox[0].position;
+    let reserve = kernel
+        .trace
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                Trace::Durable {
+                    node: 0,
+                    operation: "reserve"
+                }
+            )
+        })
+        .unwrap();
+    let committed = kernel
+        .trace
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                Trace::Durable {
+                    node: 0,
+                    operation: "commit"
+                }
+            )
+        })
+        .unwrap();
+    assert!(reserve < committed);
+    kernel.command(1, Command::Start);
+    kernel.until(|kernel| {
+        kernel.events.iter().any(|(owner, event)| {
+            *owner == 1
+                && matches!(event,NodeEvent::Message {payload,..} if payload==b"kernel to listener")
+        })
+    });
+    let entry_id = kernel
+        .events
+        .iter()
+        .find_map(|(owner, event)| match event {
+            NodeEvent::Message {
+                entry_id,
+                position: received,
+                payload,
+            } if *owner == 1 => {
+                assert_eq!(*received, position);
+                assert_eq!(payload, b"kernel to listener");
+                Some(*entry_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let state = kernel.recovered(1);
+    assert!(state.author.is_none());
+    assert!(state.batch.marker_durable);
+    assert!(state.batch.completed.contains(&entry_id));
+    assert!(
+        state
+            .held
+            .iter()
+            .any(|(_, boxed, _)| boxed.bytes() == exact)
+    );
+    let marker = kernel
+        .trace
+        .iter()
+        .rposition(|item| {
+            matches!(
+                item,
+                Trace::Durable {
+                    node: 1,
+                    operation: "marker"
+                }
+            )
+        })
+        .unwrap();
+    let delivered = kernel
+        .trace
+        .iter()
+        .position(|item| matches!(item,Trace::Message {node:1,entry_id:id} if *id==entry_id))
+        .unwrap();
+    assert!(marker < delivered);
+    assert!(
+        kernel.recovered(1).rings[0]
+            .seeds
+            .contains(&peer(1).pointer)
+    );
+    let previous = kernel.nodes[1].core.peer_for(context().ring).unwrap();
+    let before = kernel.events.len();
+    kernel.restart(1, network_config(2, Vec::new()));
+    kernel.command(1, Command::Start);
+    kernel.until(|kernel| {
+        kernel.events[before..].iter().any(|(owner, event)| {
+            *owner == 1 && matches!(event,NodeEvent::Message {entry_id:id,..} if *id==entry_id)
+        })
+    });
+    assert_eq!(
+        kernel.nodes[1].core.peer_for(context().ring).unwrap(),
+        previous
+    );
+    kernel.command(1, Command::Acknowledge { entry_id });
+    kernel.until(|kernel| kernel.recovered(1).acknowledged.contains(&entry_id));
+    let before = kernel.events.len();
+    kernel.restart(1, network_config(2, Vec::new()));
+    kernel.command(1, Command::Start);
+    kernel.until(|kernel| {
+        kernel.events[before..]
+            .iter()
+            .any(|(owner, event)| *owner == 1 && matches!(event, NodeEvent::LocalReady { .. }))
+    });
+    assert!(
+        !kernel.events[before..]
+            .iter()
+            .any(|(owner, event)| *owner == 1
+                && matches!(event,NodeEvent::Message {entry_id:id,..} if *id==entry_id))
+    );
+    assert_eq!(kernel.recovered(0).outbox[0].boxed.bytes(), exact);
+    let writer_peer = kernel.nodes[0].core.peer_for(context().ring).unwrap();
+    let before = kernel.events.len();
+    kernel.restart(0, network_config(1, Vec::new()));
+    kernel.command(0, Command::Start);
+    kernel.until(|kernel| {
+        kernel.events[before..]
+            .iter()
+            .any(|(owner, event)| *owner == 0 && matches!(event, NodeEvent::LocalReady { .. }))
+    });
+    assert_eq!(
+        kernel.nodes[0].core.peer_for(context().ring).unwrap(),
+        writer_peer
+    );
+    assert_eq!(kernel.recovered(0).outbox[0].boxed.bytes(), exact);
+}
+
+#[test]
+fn actual_33_box_pull_delivers_every_payload_after_first_batch_of_32() {
+    use kernel::{Kernel, Trace};
+    let root = tempfile::tempdir().unwrap();
+    let writer = snapshot(7);
+    let reader = listener(&writer);
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![
+            network_config(1, Vec::new()),
+            network_config(2, vec![peer(1).pointer]),
+        ],
+        vec![writer, reader],
+        wall(72000),
+    );
+    kernel.command(0, Command::Start);
+    kernel.until(|kernel| ready(kernel, 0));
+    for index in 0..33usize {
+        kernel.command(
+            0,
+            Command::Publish {
+                payload: format!("box-{index}").into_bytes(),
+            },
+        );
+        // Drive on the consumer event; reopening/verifying every prior box on
+        // every queue step was redundant. Still verify the real durable outbox.
+        kernel.until(|kernel| {
+            kernel
+                .events
+                .iter()
+                .filter(|(owner, event)| {
+                    *owner == 0 && matches!(event, NodeEvent::ContentPlaced { .. })
+                })
+                .count()
+                == index + 1
+        });
+        assert_eq!(kernel.recovered(0).outbox.len(), index + 1);
+    }
+    kernel.command(1, Command::Start);
+    kernel.until(|kernel| {
+        kernel
+            .events
+            .iter()
+            .filter(|(owner, event)| *owner == 1 && matches!(event, NodeEvent::Message { .. }))
+            .count()
+            == 33
+    });
+    let batches: Vec<_> = kernel
+        .trace
+        .iter()
+        .filter_map(|item| match item {
+            Trace::Data {
+                from: 0,
+                to: 1,
+                count,
+            } => Some(*count),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(batches[0], 32);
+    assert!(batches[1..].iter().any(|count| *count > 0));
+    let mut received = std::collections::BTreeMap::new();
+    for (owner, event) in &kernel.events {
+        if let (
+            1,
+            NodeEvent::Message {
+                position, payload, ..
+            },
+        ) = (*owner, event)
+        {
+            assert!(received.insert(position.counter, payload.clone()).is_none());
+        }
+    }
+    for index in 0..33u64 {
+        assert_eq!(received[&index], format!("box-{index}").into_bytes());
+    }
+    let state = kernel.recovered(1);
+    assert_eq!(state.held.len(), 33);
+    assert_eq!(state.batch.completed.len(), 33);
+}
+
+struct InnerCase {
+    key_counter: u64,
+    position: Position,
+    timestamp: u64,
+    payload: &'static [u8],
+    bad_signature: bool,
+}
+fn authenticated_batch(state: &Snapshot, cases: &[InnerCase]) -> VerifiedBox {
+    let author = state.author.as_ref().unwrap();
+    let knowledge = state.knowledge.as_ref().unwrap();
+    let tip = &author.tip;
+    let frag = FragHeader {
+        blob_ref: [71; 32],
+        index: 0,
+        count: 1,
+        kind: 0,
+    };
+    let mut plaintexts = Vec::new();
+    for case in cases {
+        let mut inner = InnerEnvelope {
+            conv_id: knowledge.conv_id,
+            position: case.position,
+            parents: Vec::new(),
+            ts: case.timestamp,
+            payload: case.payload.to_vec(),
+            k_attested: 4,
+            sender_sig: [0; 64],
+        };
+        inner.sender_sig = sign(
+            &author.identity.device_seed,
+            &airgraph_core::stream::encode_inner_secret(&inner, false).unwrap(),
+        );
+        if case.bad_signature {
+            inner.sender_sig[0] ^= 1;
+        }
+        plaintexts.push(airgraph_core::stream::encode_inner_secret(&inner, true).unwrap());
+    }
+    let target = airgraph_wire::schema::derive_box_geometry()
+        .unwrap()
+        .wire_piece_bytes;
+    let overhead = airgraph_wire::v0::NONCE_BYTES + airgraph_wire::v0::AEAD_TAG_BYTES;
+    loop {
+        let payload = encode_canonical(&Value::Array(vec![
+            Value::Uint(u64::from(airgraph_wire::v0::TYPE_ENTRIES)),
+            Value::Array(
+                plaintexts
+                    .iter()
+                    .map(|plain| Value::Bytes(vec![0; plain.len() + overhead]))
+                    .collect(),
+            ),
+        ]));
+        let measured = encode_canonical(
+            &Piece {
+                frag,
+                payload,
+                piece_sig: [0; 64],
+            }
+            .value(),
+        )
+        .len()
+            + overhead;
+        if measured == target {
+            break;
+        }
+        let last = plaintexts.last_mut().unwrap();
+        let length = if measured < target {
+            last.len() + target - measured
+        } else {
+            last.len().checked_sub(measured - target).unwrap()
+        };
+        last.resize(length, 0);
+    }
+    let encrypted: Vec<_> = cases
+        .iter()
+        .zip(&plaintexts)
+        .enumerate()
+        .map(|(index, (case, plain))| {
+            Value::Bytes(
+                aead_seal(
+                    &tip.message_key(case.key_counter).unwrap(),
+                    &[80 + index as u8; 24],
+                    &[],
+                    plain,
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let mut piece = Piece {
+        frag,
+        payload: encode_canonical(&Value::Array(vec![
+            Value::Uint(u64::from(airgraph_wire::v0::TYPE_ENTRIES)),
+            Value::Array(encrypted),
+        ])),
+        piece_sig: [0; 64],
+    };
+    piece.piece_sig = sign(
+        &author.identity.device_seed,
+        &piece.signed_preimage().unwrap(),
+    );
+    let seal = airgraph_core::stream::stream_seal(
+        &knowledge.secret,
+        &author.identity.stream_index,
+        tip.epoch,
+    )
+    .unwrap();
+    let wire_piece = aead_seal(&seal, &[90; 24], &[], &encode_canonical(&piece.value())).unwrap();
+    let seed = Secret::new([91; 32]);
+    let shelf = airgraph_core::stream::stream_shelf(
+        &knowledge.secret,
+        &author.identity.stream_index,
+        tip.epoch,
+        5,
+    )
+    .unwrap();
+    let mut frame = BoxFrame {
+        outer_key: public_key(&seed),
+        outer_sig: sign(&seed, &wire_piece),
+        wire_piece,
+        placement: shelf.placement(),
+        proof: [0; 8],
+    };
+    frame.proof = mine_outer_postage(&frame).unwrap();
+    VerifiedBox::verify(frame.encode(), shelf).unwrap()
+}
+fn inner_case(counter: u64, timestamp: u64) -> InnerCase {
+    InnerCase {
+        key_counter: counter,
+        position: Position { epoch: 10, counter },
+        timestamp,
+        payload: b"authenticated",
+        bad_signature: false,
+    }
+}
+
+#[test]
+fn per_entry_scanner_resumes_past_first_slice_and_orders_by_signed_position() {
+    let state = snapshot(7);
+    let boxed = authenticated_batch(&state, &[inner_case(18, 999), inner_case(19, 1)]);
+    let knowledge = state.knowledge.as_ref().unwrap();
+    let mut scanner = EntryScanner::new(knowledge, &boxed, &[10], 8).unwrap();
+    assert!(scanner.advance(4).unwrap().is_none());
+    let mut result = None;
+    for _ in 0..64 {
+        if let Some(opened) = scanner.advance(4).unwrap() {
+            result = Some(opened);
+            break;
+        }
+    }
+    let opened = result.expect("diagnostic bound: both entry cursors should reach 18 and 19");
+    assert_eq!(
+        opened
+            .entries
+            .iter()
+            .map(|entry| entry.position.counter)
+            .collect::<Vec<_>>(),
+        vec![18, 19]
+    );
+    assert_eq!(
+        opened
+            .entries
+            .iter()
+            .map(|entry| entry.display_timestamp)
+            .collect::<Vec<_>>(),
+        vec![999, 1]
+    );
+    assert!(scanner.advance(4).is_err());
+}
+
+#[test]
+fn genuine_piece_and_outer_cannot_hide_inner_signature_or_position_tampering() {
+    let state = snapshot(7);
+    let knowledge = state.knowledge.as_ref().unwrap();
+    let mut invalid = inner_case(0, 100);
+    invalid.bad_signature = true;
+    let boxed = authenticated_batch(&state, &[invalid]);
+    assert_eq!(
+        verify_open_entry(knowledge, &boxed, &[10], 0..4, 8).err(),
+        Some(ReceiveError::InnerSignature)
+    );
+    let mut invalid = inner_case(0, 100);
+    invalid.position.counter = 3;
+    let boxed = authenticated_batch(&state, &[invalid]);
+    assert_eq!(
+        verify_open_entry(knowledge, &boxed, &[10], 0..4, 8).err(),
+        Some(ReceiveError::Position)
+    );
+    let boxed = authenticated_batch(&state, &[inner_case(1, 1), inner_case(0, 999)]);
+    assert_eq!(
+        verify_open_entry(knowledge, &boxed, &[10], 0..4, 8).err(),
+        Some(ReceiveError::Position)
+    );
+}
+
+#[test]
+fn durable_reader_restore_preserves_piece_conflicts_and_burned_entry_branches() {
+    let (state, first) = commit(b"first", 1);
+    let (_, second) = commit(b"second", 2);
+    let knowledge = state.knowledge.as_ref().unwrap();
+    let first = verify_open_entry(knowledge, &first.boxed, &[10], 0..4, 8).unwrap();
+    let second = verify_open_entry(knowledge, &second.boxed, &[10], 0..4, 8).unwrap();
+    let mut reader = Reader::default();
+    reader.record_piece(first.cert, &first.piece).unwrap();
+    reader.record_verified(&first.entries[0]);
+    assert!(reader.record_piece(second.cert, &second.piece).is_err());
+    assert_eq!(
+        reader.record_verified(&second.entries[0]),
+        Installation::Fork
+    );
+    let root = tempfile::tempdir().unwrap();
+    let state = Snapshot {
+        reader,
+        ..Snapshot::default()
+    };
+    let path = root.path().join("evidence");
+    let store =
+        FileStore::open_exclusive(&path, OpenMode::Create(state_bytes(&state)), limits()).unwrap();
+    drop(store);
+    let store = FileStore::open_exclusive(&path, OpenMode::Existing, limits()).unwrap();
+    let recovered = store.recover_current().unwrap();
+    let mut restored = Snapshot::decode(VersionedBytes {
+        version: SchemaVersion(recovered.state.schema()),
+        bytes: BoundedBytes::new(
+            recovered.state.as_slice().to_vec(),
+            ByteLimit(4 * 1024 * 1024),
+        )
+        .unwrap(),
+    })
+    .unwrap();
+    assert!(
+        restored
+            .reader
+            .record_piece(first.cert, &first.piece)
+            .is_err()
+    );
+    assert!(
+        restored
+            .reader
+            .record_piece(second.cert, &second.piece)
+            .is_err()
+    );
+    assert_eq!(
+        restored.reader.record_verified(&first.entries[0]),
+        Installation::Fork
+    );
+    assert_eq!(restored.reader.entry_forks(), 1);
+}
+
+#[test]
+fn genuine_census_exact_key_cohort_dedup_and_persistent_marker() {
+    use airgraph_core::census::*;
+    use airgraph_core::tenant::Shelf;
+    let boxed = make_heartbeat(3, 5, &mut FixedEntropy(44)).unwrap();
+    let key = boxed.placement().key();
+    assert_eq!(open_heartbeat(&boxed, 3, key).unwrap().1, 5);
+    assert!(open_heartbeat(&boxed, 2, key).is_err());
+    let mut wrong = key;
+    wrong[0] ^= 0x80;
+    assert!(open_heartbeat(&boxed, 3, wrong).is_err());
+    let read = Shelf::new(5, key).unwrap();
+    let mut state = CensusState::default();
+    assert!(!state.observe_box(3, read, &boxed, 2));
+    assert!(state.observe_box(4, read, &boxed, 2));
+    assert!(!state.observe_box(4, read, &boxed, 2));
+    assert!(
+        state
+            .samples
+            .iter_mut()
+            .find(|sample| sample.cohort() == 3)
+            .unwrap()
+            .finalize(4)
+            .is_none()
+    );
+    assert_eq!(
+        state
+            .samples
+            .iter_mut()
+            .find(|sample| sample.cohort() == 3)
+            .unwrap()
+            .finalize(5),
+        Some((vec![32], 1))
+    );
+    state.memory.record_committed(3);
+    state.records.push(HeartbeatRecord {
+        cohort: 3,
+        boxed: boxed.clone(),
+        received: wall(3 * 64 * 3600 + 100),
+        released: false,
+    });
+    let restored = CensusState::restore(&state.value()).unwrap();
+    assert!(restored.memory.posted(3));
+    assert_eq!(restored.records[0].boxed.bytes(), boxed.bytes());
+    assert_eq!(restored.records[0].read_shelf().unwrap().depth(), 4);
+    let span = airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600;
+    let chosen = heartbeat_moment(wall(3 * span), 3, &mut FixedEntropy(0))
+        .unwrap()
+        .unwrap();
+    assert!(chosen > wall(3 * span));
+    assert!(chosen < wall(4 * span));
+    assert_eq!(
+        heartbeat_moment(wall(4 * span), 3, &mut FixedEntropy(0)).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn node_census_persists_once_then_pulls_before_merge_and_survives_pointer_rejoin() {
+    use kernel::Kernel;
+    let root = tempfile::tempdir().unwrap();
+    let span = airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600;
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![network_config(1, Vec::new())],
+        vec![Snapshot::default()],
+        wall(span + 1),
+    );
+    kernel.command(0, Command::Start);
+    kernel.until(|kernel| ready(kernel, 0));
+    kernel.until(|kernel| kernel.recovered(0).census.memory.posted(1));
+    let state = kernel.recovered(0);
+    let exact = state.census.records[0].boxed.bytes().to_vec();
+    let id = state.census.records[0].boxed.id();
+    assert!(!state.census.records[0].released);
+    kernel.until(|kernel| {
+        kernel
+            .recovered(0)
+            .held
+            .iter()
+            .any(|(_, boxed, _)| boxed.id() == id)
+    });
+    let original = kernel.nodes[0].core.context_for(context().ring).unwrap();
+    kernel.input(
+        0,
+        observed_pointer_input(original, peer(3).pointer).unwrap(),
+    );
+    kernel.until(|kernel| kernel.nodes[0].core.context_for(context().ring) != Some(original));
+    let before = kernel.events.len();
+    kernel.until(|kernel| {
+        kernel.events[before..]
+            .iter()
+            .any(|(owner, event)| *owner == 0 && matches!(event, NodeEvent::LocalReady { .. }))
+    });
+    let state = kernel.recovered(0);
+    assert_eq!(state.census.records.len(), 1);
+    assert_eq!(state.census.records[0].boxed.bytes(), exact);
+    assert!(state.census.memory.posted(1));
+    kernel.restart(0, network_config(3, Vec::new()));
+    kernel.command(0, Command::Start);
+    let before = kernel.events.len();
+    kernel.until(|kernel| {
+        kernel.events[before..]
+            .iter()
+            .any(|(owner, event)| *owner == 0 && matches!(event, NodeEvent::LocalReady { .. }))
+    });
+    let state = kernel.recovered(0);
+    assert_eq!(state.census.records.len(), 1);
+    assert_eq!(state.census.records[0].boxed.bytes(), exact);
+}
+
+#[test]
+fn node_acceptor_copies_same_paid_bytes_upward_without_tenant_acquisition() {
+    use airgraph_core::directory::Directory;
+    use airgraph_wire::recognition::{fingerprint_from_digest, set_fingerprint_preimage};
+    use airgraph_wire::schema::Verb;
+    use kernel::Kernel;
+    let (_, entry) = commit(b"mailbox", 1);
+    let root = tempfile::tempdir().unwrap();
+    let mut first = network_config(1, Vec::new());
+    first.rings[0].pointer = "192.0.2.1:1700".parse().unwrap();
+    let mut second = network_config(2, vec![first.rings[0].pointer]);
+    second.rings[0].pointer = "192.0.2.65:1700".parse().unwrap();
+    let mut third = network_config(3, vec![first.rings[0].pointer]);
+    third.rings[0].pointer = "192.0.2.129:1700".parse().unwrap();
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![first, second, third],
+        vec![
+            Snapshot::default(),
+            Snapshot::default(),
+            Snapshot::default(),
+        ],
+        wall(72000),
+    );
+    for node in 0..3 {
+        kernel.command(node, Command::Start);
+    }
+    kernel.until(|kernel| (0..3).all(|node| ready(kernel, node)));
+    let placement = entry.boxed.placement();
+    let snapshot = fingerprint_from_digest(
+        hash_canonical(&set_fingerprint_preimage([entry.boxed.id()])).unwrap(),
+    );
+    kernel.request(
+        2,
+        0,
+        Verb::Deposit {
+            shelf: placement.placement(),
+            snapshot,
+            epoch: 0,
+            boxes: vec![entry.boxed.bytes().to_vec()],
+        },
+    );
+    kernel.until(|kernel| {
+        let state = kernel.recovered(1);
+        state.indexers.iter().any(|(_, value)| {
+            let directory = Directory::restore(value, 16, 128, 16 * 1024 * 1024).unwrap();
+            placement.ancestors(0).iter().skip(1).all(|shelf| {
+                directory
+                    .held_deposits(*shelf)
+                    .iter()
+                    .any(|boxed| boxed.bytes() == entry.boxed.bytes())
+            })
+        })
+    });
+    for node in [0, 1] {
+        let state = kernel.recovered(node);
+        assert!(state.held.is_empty());
+        let directory =
+            Directory::restore(&state.indexers[0].1, 16, 128, 16 * 1024 * 1024).unwrap();
+        assert_eq!(directory.used(), entry.boxed.bytes().len());
+        for shelf in placement.ancestors(0).into_iter().skip(1) {
+            let listing = directory.index(shelf, 0).unwrap();
+            assert!(listing.entries.is_empty());
+            assert!(listing.holder.is_some());
+        }
+    }
+}
+
+#[test]
+fn retained_seed_pointers_restore_without_old_book_authority() {
+    use airgraph_core::recovery::SavedRing;
+    let state = Snapshot {
+        rings: vec![SavedRing {
+            context: context(),
+            peer: peer(1),
+            epoch: 0,
+            seeds: vec![peer(9).pointer],
+        }],
+        ..Snapshot::default()
+    };
+    let restored = Snapshot::decode(state.encode(ByteLimit(4096)).unwrap()).unwrap();
+    let saved = &restored.rings[0];
+    let ring = airgraph_core::ring::Ring::restore(
+        saved.context,
+        saved.peer,
+        saved.epoch,
+        saved.seeds.clone(),
+        16,
+    );
+    assert_eq!(ring.peer(), peer(1));
+    assert_eq!(ring.seeds(), &[peer(9).pointer]);
+    assert!(ring.book().contacts().is_empty());
+}
+
+#[test]
+fn clock_progress_prunes_old_bundle_roots_and_keeps_listener_and_writer_live() {
+    let mut state = snapshot(7);
+    let original_bundle = state
+        .knowledge
+        .as_ref()
+        .unwrap()
+        .encoded()
+        .unwrap()
+        .to_vec();
+    let fingerprint = state.knowledge.as_ref().unwrap().author_fingerprint;
+    let target = wall(30 * 7200 + 1);
+    let knowledge = state.knowledge.as_mut().unwrap();
+    for _ in 0..8 {
+        knowledge.advance_clock(target, 4).unwrap();
+    }
+    assert_eq!(knowledge.writers[0].tip.as_ref().unwrap().epoch, 29);
+    assert!(knowledge.encoded().is_none());
+    for _ in 0..8 {
+        state.author.as_mut().unwrap().advance_clock(30, 4).unwrap();
+    }
+    assert_eq!(state.author.as_ref().unwrap().tip.epoch, 30);
+    let state = Snapshot::decode(state.encode(ByteLimit(4 * 1024 * 1024)).unwrap()).unwrap();
+    let knowledge = state.knowledge.as_ref().unwrap();
+    assert!(knowledge.encoded().is_none());
+    assert_eq!(knowledge.writers[0].tip.as_ref().unwrap().epoch, 29);
+    assert!(
+        knowledge.writers[0]
+            .tip
+            .as_ref()
+            .unwrap()
+            .advance(28, 4)
+            .is_err()
+    );
+    assert_eq!(
+        verify_import_bundle(&original_bundle, fingerprint, Some(knowledge)).unwrap_err(),
+        IdentityError::Stale
+    );
+    let boxed = authenticated_batch(
+        &state,
+        &[InnerCase {
+            key_counter: 0,
+            position: Position {
+                epoch: 30,
+                counter: 0,
+            },
+            timestamp: 1,
+            payload: b"past first derive window",
+            bad_signature: false,
+        }],
+    );
+    let opened = verify_open_entry(knowledge, &boxed, &[30, 29], 0..4, 4).unwrap();
+    assert_eq!(
+        opened.entries[0].payload.as_slice(),
+        b"past first derive window"
+    );
+}
+
+#[test]
+fn authenticated_piece_evidence_survives_even_when_the_inner_signature_fails() {
+    use kernel::Kernel;
+    let writer = snapshot(7);
+    let mut invalid = inner_case(0, 100);
+    invalid.bad_signature = true;
+    let boxed = authenticated_batch(&writer, &[invalid]);
+    let mut state = listener(&writer);
+    let shelf = airgraph_core::tenant::Shelf::cut(4, boxed.placement().key()).unwrap();
+    state.held.push((shelf, boxed, wall(72000)));
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = Kernel::new(root.path(), vec![config()], vec![state], wall(72000));
+    kernel.command(0, Command::Start);
+    kernel.until(|kernel| ready(kernel, 0));
+    assert!(
+        !kernel
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
+    );
+    let saved = kernel.recovered(0);
+    let value = saved.reader.value();
+    assert_eq!(value.array().unwrap()[1].array().unwrap().len(), 1);
+}
+
+#[test]
+fn late_process_marker_receipt_cannot_release_expired_plaintext_or_old_keys() {
+    use kernel::Kernel;
+    let (writer, entry) = commit(b"must expire before late receipt", 1);
+    let mut state = listener(&writer);
+    let shelf = airgraph_core::tenant::Shelf::cut(4, entry.boxed.placement().key()).unwrap();
+    state.held.push((shelf, entry.boxed.clone(), wall(72000)));
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = Kernel::new(root.path(), vec![config()], vec![state], wall(72000));
+    kernel.command(0, Command::Start);
+    kernel.until(|kernel| {
+        kernel
+            .recovered(0)
+            .batch
+            .completed
+            .contains(&entry.entry_id)
+    });
+    assert!(
+        !kernel
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
+    ); // marker on disk, receipt still queued
+    kernel.clock.wall = wall(72000 + 2 * airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600 + 1);
+    kernel.input(0, Input::ClockAdvanced);
+    kernel.until(|kernel| ready(kernel, 0));
+    assert!(
+        !kernel
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
+    );
+    let saved = kernel.recovered(0);
+    assert!(saved.held.is_empty());
+    assert!(saved.knowledge.as_ref().unwrap().encoded().is_none());
+}

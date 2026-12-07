@@ -12,7 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 airgraph-core.workspace = true
+airgraph-crypto.workspace = true
 airgraph-store.workspace = true
+airgraph-wire.workspace = true
 clap.workspace = true
 zeroize.workspace = true
 

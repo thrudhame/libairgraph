@@ -1,0 +1,486 @@
+//! Deterministic kernel trace, NOT a mover/authentication proof. Network facts
+//! are controlled test inputs; cryptography and file-store completions are real.
+use crate::support::FixedEntropy;
+use airgraph_core::contract::*;
+use airgraph_core::events::{
+    Command, Node, NodeConfig, NodeEvent, decode_event, validated_session_input,
+};
+use airgraph_core::recovery::{PersistOperation, Snapshot, decode_persist};
+use airgraph_store::{DurableBytes, FileStore, OpenMode, Reservation, StoreLimits, Transaction};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::time::Duration;
+
+enum Work {
+    Input(usize, Input),
+    Request {
+        to: usize,
+        from: usize,
+        envelope: Box<NetworkEnvelope>,
+        original: NetworkMetadata,
+    },
+}
+#[derive(Debug)]
+pub enum Trace {
+    Durable {
+        node: usize,
+        operation: &'static str,
+    },
+    Data {
+        from: usize,
+        to: usize,
+        count: usize,
+    },
+    Message {
+        node: usize,
+        entry_id: [u8; 32],
+    },
+}
+pub struct KernelNode {
+    pub core: Node,
+    store: FileStore,
+    intents: HashMap<TransactionId, Reservation>,
+    commits: HashMap<TransactionId, Transaction>,
+    path: PathBuf,
+}
+pub struct Kernel {
+    pub nodes: Vec<KernelNode>,
+    pub events: Vec<(usize, NodeEvent)>,
+    queue: VecDeque<Work>,
+    deadlines: HashMap<(usize, DeadlineToken), Deadline>,
+    owners: HashMap<(usize, RequestId), (usize, RequestToken)>,
+    pub clock: ClockSample,
+    entropy: FixedEntropy,
+    pub trace: Vec<Trace>,
+    external: HashSet<(usize, RequestId)>,
+    pub replies: Vec<(usize, airgraph_wire::schema::Response)>,
+}
+fn limits() -> StoreLimits {
+    StoreLimits {
+        max_state_bytes: 16 * 1024 * 1024,
+        max_intent_bytes: 4 * 1024 * 1024,
+        max_outbox_bytes: 16 * 1024 * 1024,
+        max_outbox_entries: 1024,
+    }
+}
+fn durable(state: VersionedBytes) -> DurableBytes {
+    DurableBytes::new(state.version.0, state.bytes.into_vec())
+}
+
+impl Kernel {
+    pub fn new(
+        root: &std::path::Path,
+        configs: Vec<NodeConfig>,
+        states: Vec<Snapshot>,
+        wall: WallTime,
+    ) -> Self {
+        let nodes = configs
+            .into_iter()
+            .zip(states)
+            .enumerate()
+            .map(|(index, (config, state))| {
+                let path = root.join(format!("node-{index}"));
+                let bytes = state.encode(ByteLimit(16 * 1024 * 1024)).unwrap();
+                let store =
+                    FileStore::open_exclusive(&path, OpenMode::Create(durable(bytes)), limits())
+                        .unwrap();
+                let recovered = store.recover_current().unwrap();
+                let mut core = Node::new(config).unwrap();
+                core.step(
+                    Input::Restore(VersionedBytes {
+                        version: SchemaVersion(recovered.state.schema()),
+                        bytes: BoundedBytes::new(
+                            recovered.state.as_slice().to_vec(),
+                            ByteLimit(16 * 1024 * 1024),
+                        )
+                        .unwrap(),
+                    }),
+                    ClockSample {
+                        wall,
+                        monotonic: MonotonicTime(Duration::ZERO),
+                    },
+                    &mut FixedEntropy(50),
+                )
+                .unwrap();
+                KernelNode {
+                    core,
+                    store,
+                    intents: HashMap::new(),
+                    commits: HashMap::new(),
+                    path,
+                }
+            })
+            .collect();
+        Self {
+            nodes,
+            events: Vec::new(),
+            queue: VecDeque::new(),
+            deadlines: HashMap::new(),
+            owners: HashMap::new(),
+            clock: ClockSample {
+                wall,
+                monotonic: MonotonicTime(Duration::ZERO),
+            },
+            entropy: FixedEntropy(1),
+            trace: Vec::new(),
+            external: HashSet::new(),
+            replies: Vec::new(),
+        }
+    }
+    pub fn command(&mut self, node: usize, command: Command) {
+        self.queue
+            .push_back(Work::Input(node, command.encode(CommandId(1)).unwrap()));
+    }
+    pub fn input(&mut self, node: usize, input: Input) {
+        self.queue.push_back(Work::Input(node, input));
+    }
+    /// A deliberately controlled authenticated network fact, not a mover proof.
+    pub fn request(&mut self, from: usize, to: usize, verb: airgraph_wire::schema::Verb) {
+        let context = self.nodes[to]
+            .core
+            .context_for(super::context().ring)
+            .unwrap();
+        let origin = self.nodes[from].core.peer_for(context.ring).unwrap();
+        let recipient = self.nodes[to].core.peer_for(context.ring).unwrap();
+        let mut bytes = [0; 32];
+        self.entropy.fill(&mut bytes).unwrap();
+        let request = RequestToken {
+            context,
+            id: RequestId(bytes),
+        };
+        self.external.insert((to, request.id));
+        let body = verb.encode().unwrap();
+        let limit = body.len();
+        let metadata = NetworkMetadata {
+            request,
+            origin,
+            recipient,
+            path: NetworkPath::Direct,
+            origin_validation: OriginValidation::ReturnRoutable,
+            reverse_path: Some(ReversePathToken(bytes)),
+        };
+        self.input(
+            to,
+            validated_session_input(context, origin, Some([from as u8 + 1; 16])).unwrap(),
+        );
+        self.queue.push_back(Work::Request {
+            to,
+            from,
+            envelope: Box::new(NetworkEnvelope {
+                metadata,
+                body: BoundedBytes::new(body, ByteLimit(limit)).unwrap(),
+            }),
+            original: metadata,
+        });
+    }
+    fn persist(&mut self, node: usize, persist: Persist) {
+        let transaction = persist.transaction;
+        let operation = decode_persist(&persist).unwrap();
+        let owned = &mut self.nodes[node];
+        let label = match &operation {
+            PersistOperation::ReserveIntent { .. } => "reserve",
+            PersistOperation::CommitExact { .. } => "commit",
+            PersistOperation::Replace { .. } => "replace",
+            PersistOperation::Erase { .. } => "erase",
+            PersistOperation::ProcessMarker { .. } => "marker",
+        };
+        match operation {
+            PersistOperation::ReserveIntent { state, intent } => {
+                owned.store.replace_durable(durable(state)).unwrap();
+                let reservation = owned.store.reserve_intent(durable(intent)).unwrap();
+                owned.intents.insert(transaction, reservation);
+            }
+            PersistOperation::CommitExact {
+                intent,
+                exact,
+                state,
+            } => {
+                let reservation = owned
+                    .intents
+                    .remove(&intent)
+                    .expect("original intent mapping");
+                let receipt = owned
+                    .store
+                    .commit_exact(reservation, durable(exact), durable(state))
+                    .unwrap();
+                assert_ne!(receipt.transaction, reservation.transaction);
+                owned.commits.insert(transaction, receipt.transaction);
+            }
+            PersistOperation::Replace { state } => {
+                owned.store.replace_durable(durable(state)).unwrap();
+            }
+            PersistOperation::Erase { state, retain } => {
+                let retain: Vec<_> = retain
+                    .iter()
+                    .map(|core| *owned.commits.get(core).expect("core/store commit map"))
+                    .collect();
+                owned.store.erase_expired(durable(state), &retain).unwrap();
+            }
+            PersistOperation::ProcessMarker { marker, state } => {
+                owned
+                    .store
+                    .write_process_marker(marker, durable(state))
+                    .unwrap();
+            }
+        }
+        self.trace.push(Trace::Durable {
+            node,
+            operation: label,
+        });
+        // The only synthetic part is delivery of the REAL successful receipt.
+        self.queue
+            .push_back(Work::Input(node, Input::Durable(transaction)));
+    }
+    fn effects(&mut self, from: usize, effects: Effects) {
+        for effect in effects {
+            match effect {
+                Effect::Persist(persist) => self.persist(from, persist),
+                Effect::ArmDeadline(deadline) => {
+                    self.deadlines.insert((from, deadline.token), deadline);
+                }
+                Effect::CancelDeadline(token) => {
+                    self.deadlines.remove(&(from, token));
+                }
+                Effect::Emit(event) => {
+                    let event = decode_event(&event).unwrap();
+                    if let NodeEvent::Message { entry_id, .. } = &event {
+                        assert!(
+                            self.recovered(from).batch.completed.contains(entry_id),
+                            "plaintext must follow a REAL process marker"
+                        );
+                        self.trace.push(Trace::Message {
+                            node: from,
+                            entry_id: *entry_id,
+                        });
+                    }
+                    if let NodeEvent::ContentPlaced {
+                        entry_id, blob_id, ..
+                    } = &event
+                    {
+                        let recovered = self.recovered(from);
+                        let entry = recovered
+                            .outbox
+                            .iter()
+                            .find(|entry| entry.entry_id == *entry_id)
+                            .expect("placement depends on committed state");
+                        assert_eq!(entry.boxed.id(), *blob_id);
+                        let transaction = self.nodes[from].commits[&entry.transaction];
+                        assert_eq!(
+                            self.nodes[from]
+                                .store
+                                .placement_bytes(transaction)
+                                .unwrap()
+                                .as_slice(),
+                            entry.boxed.bytes()
+                        );
+                    }
+                    self.events.push((from, event));
+                }
+                Effect::Send(envelope) => self.send(from, *envelope),
+            }
+        }
+    }
+    fn send(&mut self, from: usize, envelope: NetworkEnvelope) {
+        let is_request = airgraph_wire::schema::decode_verb(envelope.body.as_slice()).is_ok();
+        if !is_request {
+            if self.external.remove(&(from, envelope.metadata.request.id)) {
+                self.replies.push((
+                    from,
+                    airgraph_wire::schema::Response::decode(envelope.body.as_slice()).unwrap(),
+                ));
+                return;
+            }
+            let Some((to, request)) = self
+                .owners
+                .get(&(from, envelope.metadata.request.id))
+                .copied()
+            else {
+                panic!("reply has no owning request");
+            };
+            let metadata = NetworkMetadata {
+                request,
+                origin_validation: OriginValidation::ReturnRoutable,
+                ..envelope.metadata
+            };
+            if let Ok(airgraph_wire::schema::Response::Data(airgraph_wire::schema::Verb::Data {
+                boxes,
+                ..
+            })) = airgraph_wire::schema::Response::decode(envelope.body.as_slice())
+            {
+                self.trace.push(Trace::Data {
+                    from,
+                    to,
+                    count: boxes.len(),
+                });
+            }
+            self.queue.push_back(Work::Input(
+                to,
+                Input::Network(NetworkEnvelope {
+                    metadata,
+                    body: envelope.body,
+                }),
+            ));
+            return;
+        }
+        let to = self
+            .nodes
+            .iter()
+            .position(|node| {
+                node.core
+                    .peer_for(envelope.metadata.request.context.ring)
+                    .is_some_and(|peer| peer.pointer == envelope.metadata.recipient.pointer)
+            })
+            .expect("named test recipient");
+        let original = envelope.metadata;
+        self.owners
+            .insert((to, original.request.id), (from, original.request));
+        let context = self.nodes[to]
+            .core
+            .context_for(original.request.context.ring)
+            .unwrap();
+        let recipient = self.nodes[to].core.peer_for(context.ring).unwrap();
+        let metadata = NetworkMetadata {
+            request: RequestToken {
+                context,
+                id: original.request.id,
+            },
+            recipient,
+            origin_validation: OriginValidation::ReturnRoutable,
+            reverse_path: Some(ReversePathToken(original.request.id.0)),
+            ..original
+        };
+        self.queue.push_back(Work::Input(
+            to,
+            validated_session_input(context, metadata.origin, Some([from as u8 + 1; 16])).unwrap(),
+        ));
+        self.queue.push_back(Work::Request {
+            to,
+            from,
+            envelope: Box::new(NetworkEnvelope {
+                metadata,
+                body: envelope.body,
+            }),
+            original,
+        });
+    }
+    pub fn until(&mut self, condition: impl Fn(&Self) -> bool) {
+        // Diagnostic bound for a stuck trace, not a speed assertion or product
+        // quota. All assertions below inspect state/event order and real bytes.
+        for _ in 0..100_000 {
+            if condition(self) {
+                return;
+            }
+            if self.queue.is_empty() {
+                let ((node, token), deadline) = self
+                    .deadlines
+                    .iter()
+                    .min_by_key(|(_, deadline)| match deadline.at {
+                        DeadlineAt::Calendar(wall) => wall.0,
+                        DeadlineAt::Monotonic(monotonic) => monotonic.0,
+                    })
+                    .map(|(key, deadline)| (*key, *deadline))
+                    .expect("trace stalled without work");
+                self.deadlines.remove(&(node, token));
+                match deadline.at {
+                    DeadlineAt::Calendar(wall) => {
+                        let delta = wall.0.saturating_sub(self.clock.wall.0);
+                        self.clock.wall.0 = self.clock.wall.0.max(wall.0);
+                        self.clock.monotonic.0 = self.clock.monotonic.0.saturating_add(delta);
+                    }
+                    DeadlineAt::Monotonic(at) => {
+                        self.clock.monotonic.0 = self.clock.monotonic.0.max(at.0);
+                    }
+                }
+                self.queue
+                    .push_back(Work::Input(node, Input::Deadline(token)));
+            }
+            let work = self.queue.pop_front().unwrap();
+            match work {
+                Work::Input(node, input) => {
+                    let effects = self.nodes[node]
+                        .core
+                        .step(input, self.clock, &mut self.entropy)
+                        .unwrap();
+                    self.effects(node, effects);
+                }
+                Work::Request {
+                    to,
+                    from,
+                    envelope,
+                    original,
+                } => {
+                    let effects = self.nodes[to]
+                        .core
+                        .step(Input::Network(*envelope), self.clock, &mut self.entropy)
+                        .unwrap();
+                    self.queue.push_back(Work::Input(
+                        from,
+                        Input::NetworkCompletion(NetworkCompletion {
+                            metadata: original,
+                            outcome: NetworkOutcome::FinalDelivered,
+                        }),
+                    ));
+                    self.effects(to, effects);
+                }
+            }
+        }
+        panic!(
+            "stuck kernel trace: {} queued inputs, {} events, {} deadlines",
+            self.queue.len(),
+            self.events.len(),
+            self.deadlines.len()
+        );
+    }
+    pub fn recovered(&self, node: usize) -> Snapshot {
+        let state = self.nodes[node].store.recover_current().unwrap().state;
+        Snapshot::decode(VersionedBytes {
+            version: SchemaVersion(state.schema()),
+            bytes: BoundedBytes::new(state.as_slice().to_vec(), ByteLimit(16 * 1024 * 1024))
+                .unwrap(),
+        })
+        .unwrap()
+    }
+    pub fn restart(&mut self, index: usize, config: NodeConfig) {
+        self.queue.retain(|work| match work {
+            Work::Input(node, _) => *node != index,
+            Work::Request { to, from, .. } => *to != index && *from != index,
+        });
+        self.deadlines.retain(|(node, _), _| *node != index);
+        self.owners
+            .retain(|(node, _), (owner, _)| *node != index && *owner != index);
+        let KernelNode {
+            core: _,
+            store,
+            intents: _,
+            commits,
+            path,
+        } = self.nodes.remove(index);
+        drop(store);
+        let store = FileStore::open_exclusive(&path, OpenMode::Existing, limits()).unwrap();
+        let recovered = store.recover_current().unwrap();
+        let mut core = Node::new(config).unwrap();
+        core.step(
+            Input::Restore(VersionedBytes {
+                version: SchemaVersion(recovered.state.schema()),
+                bytes: BoundedBytes::new(
+                    recovered.state.as_slice().to_vec(),
+                    ByteLimit(16 * 1024 * 1024),
+                )
+                .unwrap(),
+            }),
+            self.clock,
+            &mut self.entropy,
+        )
+        .unwrap();
+        self.nodes.insert(
+            index,
+            KernelNode {
+                core,
+                store,
+                intents: HashMap::new(),
+                commits,
+                path,
+            },
+        );
+    }
+}
