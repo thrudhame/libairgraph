@@ -1,1 +1,3962 @@
-//! Semantic verified events and informational signals belong to C06-C09.
+//! Single-owner production orchestration. All IO stays in the driver; every
+//! durability-dependent transition waits for its exact later acknowledgement.
+use crate::author::CommitContext;
+use crate::book::{Contact, Observation};
+use crate::census::{HeartbeatRecord, heartbeat_moment, make_heartbeat};
+use crate::contract::*;
+use crate::directory::{
+    Admission, CopyCheck, Directory, Listing, ListingEntry, finish_copy_check, plan_ancestor_copies,
+};
+use crate::helper::{Helper, RequesterSession};
+use crate::identity::{IdentityError, verify_import_bundle};
+use crate::pull::{Ask, AskKind, AskPool, Pull, PullId, ReachProgress, ReaderLevers, Reservation};
+use crate::receiver::{EntryScanner, Installation, OpenedPiece};
+use crate::recovery::{PersistAction, SavedRing, Snapshot, encode_persist};
+use crate::registration::Registrations;
+use crate::ring::{Lookup, Ring, RingPhase};
+use crate::seats::{class_of, seat_members};
+use crate::stream::{Position, erase_value, stream_shelf};
+use crate::tenant::{Shelf, Tenant, VerifiedBox};
+use crate::wake::Cascade;
+use airgraph_crypto::digest::hash_canonical;
+use airgraph_wire::codec::{Value, decode_strict, encode_canonical};
+use airgraph_wire::recognition::{
+    Bloom, Fingerprint, Recognition, RecognitionAsk, RecognitionSelection, RecognitionShelf,
+    SnapshotHistory, bloom_preimage, fingerprint_from_digest, set_fingerprint_preimage,
+};
+use airgraph_wire::schema::{NodeInfo, Response, Verb, b, tuple};
+use airgraph_wire::v0;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
+use std::time::Duration;
+use zeroize::Zeroize;
+
+pub const COMMAND_SCHEMA: SchemaVersion = SchemaVersion(1);
+pub const EVENT_SCHEMA: SchemaVersion = SchemaVersion(1);
+pub const LOCAL_ADAPTER_SCHEMA: SchemaVersion = SchemaVersion(2);
+
+/// Trusted LOCAL adapter fact, not an app command or a peer-supplied address.
+/// Node still checks original generation/family/online state before applying it.
+pub fn observed_pointer_input(
+    context: GenerationContext,
+    pointer: SocketAddr,
+) -> Result<Input, StepError> {
+    if pointer.is_ipv4() != (context.ring.family == AddressFamily::Ipv4) {
+        return Err(StepError::InvalidInput);
+    }
+    let bytes = encode_canonical(&Value::Array(vec![
+        Value::Uint(0),
+        ring_value(context.ring),
+        Value::Uint(context.generation.0),
+        airgraph_wire::schema::pointer_value(pointer),
+    ]));
+    let length = bytes.len();
+    Ok(Input::Command(CommandEnvelope {
+        id: CommandId(u64::MAX),
+        body: VersionedBytes {
+            version: LOCAL_ADAPTER_SCHEMA,
+            bytes: BoundedBytes::new(bytes, ByteLimit(length))
+                .map_err(|_| StepError::InvalidInput)?,
+        },
+    }))
+}
+
+/// The mover's actual validated session identity. Reverse-path tokens are per
+/// request, not sessions, and MUST NOT be used to synthesize this fact.
+pub fn validated_session_input(
+    context: GenerationContext,
+    peer: Peer,
+    session: Option<[u8; 16]>,
+) -> Result<Input, StepError> {
+    if peer.pointer.is_ipv4() != (context.ring.family == AddressFamily::Ipv4) {
+        return Err(StepError::InvalidInput);
+    }
+    let bytes = encode_canonical(&Value::Array(vec![
+        Value::Uint(1),
+        ring_value(context.ring),
+        Value::Uint(context.generation.0),
+        Value::Array(vec![
+            b(&peer.id),
+            airgraph_wire::schema::pointer_value(peer.pointer),
+        ]),
+        session.map(|session| b(&session)).unwrap_or(Value::Null),
+    ]));
+    let length = bytes.len();
+    Ok(Input::Command(CommandEnvelope {
+        id: CommandId(u64::MAX),
+        body: VersionedBytes {
+            version: LOCAL_ADAPTER_SCHEMA,
+            bytes: BoundedBytes::new(bytes, ByteLimit(length))
+                .map_err(|_| StepError::InvalidInput)?,
+        },
+    }))
+}
+
+#[derive(Debug, Clone)]
+pub struct RingConfig {
+    pub key: RingKey,
+    pub pointer: SocketAddr,
+    pub seeds: Vec<SocketAddr>,
+}
+
+#[derive(Debug)]
+pub struct NodeConfig {
+    pub rings: Vec<RingConfig>,
+    pub levers: ReaderLevers,
+    pub read_depth: u16,
+    pub minimum_depth: u16,
+    pub tenant_capacity: usize,
+    pub deposit_capacity: usize,
+    pub registration_capacity: usize,
+    pub state_limit: ByteLimit,
+    pub max_derive_ahead_epochs: u64,
+    pub max_counter_trials: u64,
+}
+
+#[derive(Debug)]
+pub enum Command {
+    Start,
+    Stop,
+    Airplane(bool),
+    Status,
+    ImportBundle {
+        bytes: Vec<u8>,
+        author_fingerprint: [u8; 32],
+    },
+    Publish {
+        payload: Vec<u8>,
+    },
+    Acknowledge {
+        entry_id: [u8; 32],
+    },
+}
+
+impl Command {
+    pub fn encode(self, id: CommandId) -> Result<Input, StepError> {
+        let mut value = match self {
+            Self::Start => Value::Array(vec![Value::Uint(0)]),
+            Self::Stop => Value::Array(vec![Value::Uint(1)]),
+            Self::Airplane(on) => Value::Array(vec![Value::Uint(2), Value::Bool(on)]),
+            Self::Status => Value::Array(vec![Value::Uint(3)]),
+            Self::ImportBundle {
+                bytes,
+                author_fingerprint,
+            } => Value::Array(vec![
+                Value::Uint(4),
+                Value::Bytes(bytes),
+                b(&author_fingerprint),
+            ]),
+            Self::Publish { payload } => Value::Array(vec![Value::Uint(5), Value::Bytes(payload)]),
+            Self::Acknowledge { entry_id } => Value::Array(vec![Value::Uint(6), b(&entry_id)]),
+        };
+        let bytes = encode_canonical(&value);
+        erase_value(&mut value);
+        let length = bytes.len();
+        Ok(Input::Command(CommandEnvelope {
+            id,
+            body: VersionedBytes {
+                version: COMMAND_SCHEMA,
+                bytes: BoundedBytes::new(bytes, ByteLimit(length))
+                    .map_err(|_| StepError::InvalidInput)?,
+            },
+        }))
+    }
+    fn decode(envelope: &CommandEnvelope) -> Result<Self, StepError> {
+        if envelope.body.version != COMMAND_SCHEMA {
+            return Err(StepError::InvalidInput);
+        }
+        let mut value =
+            decode_strict(envelope.body.bytes.as_slice()).map_err(|_| StepError::InvalidInput)?;
+        let result = decode_command_value(&value);
+        erase_value(&mut value);
+        result
+    }
+}
+
+fn decode_command_value(value: &Value) -> Result<Command, StepError> {
+    let fields = value.array().map_err(|_| StepError::InvalidInput)?;
+    let code = fields
+        .first()
+        .ok_or(StepError::InvalidInput)?
+        .uint()
+        .map_err(|_| StepError::InvalidInput)?;
+    let bad = |_| StepError::InvalidInput;
+    match (code, fields.len()) {
+        (0, 1) => Ok(Command::Start),
+        (1, 1) => Ok(Command::Stop),
+        (2, 2) => {
+            if let Value::Bool(on) = fields[1] {
+                Ok(Command::Airplane(on))
+            } else {
+                Err(StepError::InvalidInput)
+            }
+        }
+        (3, 1) => Ok(Command::Status),
+        (4, 3) => Ok(Command::ImportBundle {
+            bytes: fields[1].bytes().map_err(bad)?.to_vec(),
+            author_fingerprint: fields[2].fixed().map_err(bad)?,
+        }),
+        (5, 2) => Ok(Command::Publish {
+            payload: fields[1].bytes().map_err(bad)?.to_vec(),
+        }),
+        (6, 2) => Ok(Command::Acknowledge {
+            entry_id: fields[1].fixed().map_err(bad)?,
+        }),
+        _ => Err(StepError::InvalidInput),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeEvent {
+    LocalReady {
+        ring: RingKey,
+        id: [u8; 32],
+        epoch: u64,
+    },
+    RemoteJoined {
+        ring: RingKey,
+        peer: Peer,
+    },
+    Imported {
+        conv_id: [u8; 32],
+    },
+    ContentPlaced {
+        entry_id: [u8; 32],
+        blob_id: [u8; 32],
+        position: Position,
+    },
+    Message {
+        entry_id: [u8; 32],
+        position: Position,
+        payload: Vec<u8>,
+    },
+    Offline {
+        airplane: bool,
+    },
+    Status {
+        online: bool,
+        airplane: bool,
+        held_boxes: usize,
+        open_foreground: usize,
+    },
+    PieceArrived {
+        blob_ref: [u8; 32],
+        index: u64,
+        count: u64,
+        kind: u8,
+    },
+    ContentFlagged {
+        author_cert: [u8; 32],
+    },
+    CensusPressure {
+        cohort: u64,
+        weighted_sum: Vec<u8>,
+        shelf_keys: usize,
+    },
+}
+
+fn event_value(event: &NodeEvent) -> Value {
+    match event {
+        NodeEvent::LocalReady { ring, id, epoch } => Value::Array(vec![
+            Value::Uint(0),
+            ring_value(*ring),
+            b(id),
+            Value::Uint(*epoch),
+        ]),
+        NodeEvent::RemoteJoined { ring, peer } => Value::Array(vec![
+            Value::Uint(1),
+            ring_value(*ring),
+            b(&peer.id),
+            airgraph_wire::schema::pointer_value(peer.pointer),
+        ]),
+        NodeEvent::Imported { conv_id } => Value::Array(vec![Value::Uint(2), b(conv_id)]),
+        NodeEvent::ContentPlaced {
+            entry_id,
+            blob_id,
+            position,
+        } => Value::Array(vec![
+            Value::Uint(3),
+            b(entry_id),
+            b(blob_id),
+            position.value(),
+        ]),
+        NodeEvent::Message {
+            entry_id,
+            position,
+            payload,
+        } => Value::Array(vec![
+            Value::Uint(4),
+            b(entry_id),
+            position.value(),
+            b(payload),
+        ]),
+        NodeEvent::Offline { airplane } => {
+            Value::Array(vec![Value::Uint(5), Value::Bool(*airplane)])
+        }
+        NodeEvent::Status {
+            online,
+            airplane,
+            held_boxes,
+            open_foreground,
+        } => Value::Array(vec![
+            Value::Uint(6),
+            Value::Bool(*online),
+            Value::Bool(*airplane),
+            Value::Uint(*held_boxes as u64),
+            Value::Uint(*open_foreground as u64),
+        ]),
+        NodeEvent::PieceArrived {
+            blob_ref,
+            index,
+            count,
+            kind,
+        } => Value::Array(vec![
+            Value::Uint(7),
+            b(blob_ref),
+            Value::Uint(*index),
+            Value::Uint(*count),
+            Value::Uint(u64::from(*kind)),
+        ]),
+        NodeEvent::ContentFlagged { author_cert } => {
+            Value::Array(vec![Value::Uint(8), b(author_cert)])
+        }
+        NodeEvent::CensusPressure {
+            cohort,
+            weighted_sum,
+            shelf_keys,
+        } => Value::Array(vec![
+            Value::Uint(9),
+            Value::Uint(*cohort),
+            b(weighted_sum),
+            Value::Uint(*shelf_keys as u64),
+        ]),
+    }
+}
+
+pub fn decode_event(event: &EventEnvelope) -> Result<NodeEvent, StepError> {
+    if event.body.version != EVENT_SCHEMA {
+        return Err(StepError::InvalidInput);
+    }
+    let mut value =
+        decode_strict(event.body.bytes.as_slice()).map_err(|_| StepError::InvalidInput)?;
+    let result = decode_event_value(&value);
+    erase_value(&mut value);
+    result
+}
+fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
+    let fields = value.array().map_err(|_| StepError::InvalidInput)?;
+    let code = fields
+        .first()
+        .ok_or(StepError::InvalidInput)?
+        .uint()
+        .map_err(|_| StepError::InvalidInput)?;
+    let bad = |_| StepError::InvalidInput;
+    match (code, fields.len()) {
+        (0, 4) => Ok(NodeEvent::LocalReady {
+            ring: parse_ring(&fields[1])?,
+            id: fields[2].fixed().map_err(bad)?,
+            epoch: fields[3].uint().map_err(bad)?,
+        }),
+        (1, 4) => Ok(NodeEvent::RemoteJoined {
+            ring: parse_ring(&fields[1])?,
+            peer: Peer {
+                id: fields[2].fixed().map_err(bad)?,
+                pointer: airgraph_wire::schema::parse_pointer(&fields[3]).map_err(bad)?,
+            },
+        }),
+        (2, 2) => Ok(NodeEvent::Imported {
+            conv_id: fields[1].fixed().map_err(bad)?,
+        }),
+        (3, 4) => Ok(NodeEvent::ContentPlaced {
+            entry_id: fields[1].fixed().map_err(bad)?,
+            blob_id: fields[2].fixed().map_err(bad)?,
+            position: Position::from_value(&fields[3]).map_err(bad)?,
+        }),
+        (4, 4) => Ok(NodeEvent::Message {
+            entry_id: fields[1].fixed().map_err(bad)?,
+            position: Position::from_value(&fields[2]).map_err(bad)?,
+            payload: fields[3].bytes().map_err(bad)?.to_vec(),
+        }),
+        (5, 2) => {
+            if let Value::Bool(airplane) = fields[1] {
+                Ok(NodeEvent::Offline { airplane })
+            } else {
+                Err(StepError::InvalidInput)
+            }
+        }
+        (6, 5) => {
+            if let (Value::Bool(online), Value::Bool(airplane)) = (&fields[1], &fields[2]) {
+                Ok(NodeEvent::Status {
+                    online: *online,
+                    airplane: *airplane,
+                    held_boxes: usize::try_from(fields[3].uint().map_err(bad)?)
+                        .map_err(|_| StepError::InvalidInput)?,
+                    open_foreground: usize::try_from(fields[4].uint().map_err(bad)?)
+                        .map_err(|_| StepError::InvalidInput)?,
+                })
+            } else {
+                Err(StepError::InvalidInput)
+            }
+        }
+        (7, 5) => Ok(NodeEvent::PieceArrived {
+            blob_ref: fields[1].fixed().map_err(bad)?,
+            index: fields[2].uint().map_err(bad)?,
+            count: fields[3].uint().map_err(bad)?,
+            kind: u8::try_from(fields[4].uint().map_err(bad)?)
+                .map_err(|_| StepError::InvalidInput)?,
+        }),
+        (8, 2) => Ok(NodeEvent::ContentFlagged {
+            author_cert: fields[1].fixed().map_err(bad)?,
+        }),
+        (9, 4) => Ok(NodeEvent::CensusPressure {
+            cohort: fields[1].uint().map_err(bad)?,
+            weighted_sum: fields[2].bytes().map_err(bad)?.to_vec(),
+            shelf_keys: usize::try_from(fields[3].uint().map_err(bad)?)
+                .map_err(|_| StepError::InvalidInput)?,
+        }),
+        _ => Err(StepError::InvalidInput),
+    }
+}
+
+fn ring_value(ring: RingKey) -> Value {
+    Value::Array(vec![
+        Value::Uint(ring.connection.0),
+        Value::Uint(if ring.family == AddressFamily::Ipv4 {
+            4
+        } else {
+            6
+        }),
+    ])
+}
+fn shelf_ring_key(ring: RingKey, shelf: Shelf) -> (u64, u8, Shelf) {
+    (
+        ring.connection.0,
+        if ring.family == AddressFamily::Ipv4 {
+            4
+        } else {
+            6
+        },
+        shelf,
+    )
+}
+fn parse_ring(value: &Value) -> Result<RingKey, StepError> {
+    let fields = tuple(value, 2).map_err(|_| StepError::InvalidInput)?;
+    Ok(RingKey {
+        connection: ConnectionId(fields[0].uint().map_err(|_| StepError::InvalidInput)?),
+        family: match fields[1].uint().map_err(|_| StepError::InvalidInput)? {
+            4 => AddressFamily::Ipv4,
+            6 => AddressFamily::Ipv6,
+            _ => return Err(StepError::InvalidInput),
+        },
+    })
+}
+
+#[derive(Debug)]
+struct RingWork {
+    ring: Ring,
+    join: Lookup,
+    seed_pending: usize,
+    directory: Directory,
+    helper: Helper,
+}
+#[derive(Debug)]
+struct Discovery {
+    lookup: Lookup,
+    pull: Pull,
+}
+#[derive(Debug, Clone)]
+enum Pending {
+    Join,
+    Discover(PullId),
+    RegDiscover(Shelf),
+    CopyFind(CopyKey, Shelf),
+    Register,
+    Reader,
+    Probe(crate::book::ProbeId),
+    Carry,
+    Forward {
+        upstream: Box<NetworkMetadata>,
+        hops_left: u8,
+    },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CopyKey {
+    ring: RingKey,
+    blob: [u8; 32],
+}
+struct CopyWork {
+    consumer: PullId,
+    epoch: u64,
+    original: [u8; 32],
+    boxed: VerifiedBox,
+    lookups: BTreeMap<Shelf, Lookup>,
+    checks: Vec<CopyCheck>,
+    started: HashSet<(Shelf, [u8; 32])>,
+}
+#[derive(Debug)]
+struct Attempt {
+    metadata: NetworkMetadata,
+    verb: Verb,
+    purpose: Pending,
+    namer: Option<Peer>,
+    via: Option<(Peer, u8)>,
+    foreground: bool,
+}
+#[derive(Debug)]
+enum Task {
+    Join(RingKey),
+    Pulls,
+    Wake(RingKey, Shelf),
+    Refresh(RingKey),
+    Registrations(RingKey),
+    OpenEntries,
+    Census(u64),
+}
+#[derive(Debug)]
+enum AfterDurable {
+    Start,
+    Offline,
+    Imported([u8; 32]),
+    Intent,
+    Commit,
+    CensusCommitted,
+    Events(Vec<NodeEvent>),
+    Effects(Effects),
+    Scrub(Effects),
+}
+
+pub struct Node {
+    config: NodeConfig,
+    state: Snapshot,
+    rings: HashMap<RingKey, RingWork>,
+    tenants: BTreeMap<Shelf, Tenant>,
+    attempts: HashMap<RequestToken, Attempt>,
+    deadlines: HashMap<DeadlineToken, Task>,
+    asks: AskPool,
+    pulls: HashMap<PullId, Discovery>,
+    registrations: Registrations,
+    histories: BTreeMap<Shelf, SnapshotHistory>,
+    recognition: HashMap<RequestToken, RecognitionAsk>,
+    cascades: BTreeMap<(u64, u8, Shelf), Cascade>,
+    known_holders: BTreeMap<(u64, u8, Shelf), Vec<[u8; 32]>>,
+    pending: Option<(TransactionId, AfterDurable)>,
+    queued: VecDeque<Input>,
+    online: bool,
+    poisoned: bool,
+    next_deadline: u64,
+    next_pull: u64,
+    next_request: u64,
+    used_requests: HashSet<RequestToken>,
+    last_clock: ClockSample,
+    registration_lookups: HashMap<(RingKey, Shelf), Lookup>,
+    listings: BTreeMap<(u64, u8, Shelf), Vec<ListingEntry>>,
+    registration_scheduled: HashSet<(RingKey, Shelf)>,
+    registration_depths: HashMap<(RingKey, Shelf), u16>,
+    rejoin_pending: bool,
+    scrub_pending: bool,
+    validated_sessions: HashMap<(GenerationContext, Peer), [u8; 16]>,
+    pending_open: BTreeMap<[u8; 32], (EntryScanner, WallTime)>,
+    open_turn: usize,
+    copy_work: HashMap<CopyKey, CopyWork>,
+    copy_consumers: HashMap<PullId, CopyKey>,
+    calendar_events: Vec<NodeEvent>,
+    message_validity: HashMap<[u8; 32], WallTime>,
+}
+
+impl Node {
+    pub fn new(config: NodeConfig) -> Result<Self, StepError> {
+        if config.minimum_depth > config.read_depth
+            || config.read_depth >= 256
+            || config.max_counter_trials == 0
+            || config
+                .rings
+                .iter()
+                .any(|ring| ring.pointer.is_ipv4() != (ring.key.family == AddressFamily::Ipv4))
+        {
+            return Err(StepError::InvalidInput);
+        }
+        let mut keys = HashSet::new();
+        if config.rings.iter().any(|ring| !keys.insert(ring.key)) {
+            return Err(StepError::InvalidInput);
+        }
+        Ok(Self {
+            config,
+            state: Snapshot::default(),
+            rings: HashMap::new(),
+            tenants: BTreeMap::new(),
+            attempts: HashMap::new(),
+            deadlines: HashMap::new(),
+            asks: AskPool::new(v0::DEVICE_CONNECTIONS),
+            pulls: HashMap::new(),
+            registrations: Registrations::default(),
+            histories: BTreeMap::new(),
+            recognition: HashMap::new(),
+            cascades: BTreeMap::new(),
+            known_holders: BTreeMap::new(),
+            pending: None,
+            queued: VecDeque::new(),
+            online: false,
+            poisoned: false,
+            next_deadline: 0,
+            next_pull: 0,
+            next_request: 0,
+            used_requests: HashSet::new(),
+            last_clock: ClockSample {
+                wall: WallTime(Duration::ZERO),
+                monotonic: MonotonicTime(Duration::ZERO),
+            },
+            registration_lookups: HashMap::new(),
+            listings: BTreeMap::new(),
+            registration_scheduled: HashSet::new(),
+            registration_depths: HashMap::new(),
+            rejoin_pending: false,
+            scrub_pending: false,
+            validated_sessions: HashMap::new(),
+            pending_open: BTreeMap::new(),
+            open_turn: 0,
+            copy_work: HashMap::new(),
+            copy_consumers: HashMap::new(),
+            calendar_events: Vec::new(),
+            message_validity: HashMap::new(),
+        })
+    }
+    pub fn context_for(&self, key: RingKey) -> Option<GenerationContext> {
+        self.rings.get(&key).map(|work| work.ring.context())
+    }
+    pub fn peer_for(&self, key: RingKey) -> Option<Peer> {
+        self.rings.get(&key).map(|work| work.ring.peer())
+    }
+    fn network_epoch(clock: ClockSample) -> u64 {
+        clock.wall.0.as_secs() / (v0::NETWORK_EPOCH_HOURS * 3600)
+    }
+    fn ttl() -> Duration {
+        Duration::from_secs(2 * v0::NETWORK_EPOCH_HOURS * 3600)
+    }
+    fn emit(mut event: NodeEvent, command: Option<CommandId>) -> Effect {
+        let kind = if matches!(event, NodeEvent::Message { .. }) {
+            EventKind::Data
+        } else {
+            EventKind::Signal
+        };
+        let mut value = event_value(&event);
+        let bytes = encode_canonical(&value);
+        erase_value(&mut value);
+        let length = bytes.len();
+        if let NodeEvent::Message { payload, .. } = &mut event {
+            payload.zeroize();
+        }
+        Effect::Emit(EventEnvelope {
+            command,
+            kind,
+            body: VersionedBytes {
+                version: EVENT_SCHEMA,
+                bytes: BoundedBytes::new(bytes, ByteLimit(length))
+                    .expect("exact local event length"),
+            },
+        })
+    }
+    fn persist(&mut self, after: AfterDurable) -> Result<Effects, StepError> {
+        if self.pending.is_some() {
+            return Err(StepError::InvalidInput);
+        }
+        self.state.transaction = TransactionId(
+            self.state
+                .transaction
+                .0
+                .checked_add(1)
+                .ok_or(StepError::InvalidInput)?,
+        );
+        self.save_rings();
+        let transaction = self.state.transaction;
+        let state = self.state.encode(self.config.state_limit)?;
+        let action = match &after {
+            AfterDurable::Intent => {
+                let (_, position, digest) = self
+                    .state
+                    .author
+                    .as_ref()
+                    .and_then(|author| author.pending_intent())
+                    .ok_or(StepError::InvalidInput)?;
+                PersistAction::ReserveIntent { position, digest }
+            }
+            AfterDurable::Commit => {
+                let author = self.state.author.as_ref().ok_or(StepError::InvalidInput)?;
+                let (intent, _, _) = author.pending_intent().ok_or(StepError::InvalidInput)?;
+                PersistAction::CommitExact {
+                    intent,
+                    exact: author
+                        .pending_committed()
+                        .ok_or(StepError::InvalidInput)?
+                        .boxed
+                        .bytes()
+                        .to_vec(),
+                }
+            }
+            AfterDurable::Start | AfterDurable::Scrub(_) => PersistAction::Erase {
+                retain: self
+                    .state
+                    .outbox
+                    .iter()
+                    .map(|entry| entry.transaction)
+                    .collect(),
+            },
+            AfterDurable::Effects(_) if self.state.batch.marker_durable => {
+                PersistAction::ProcessMarker {
+                    marker: self.state.batch.number,
+                }
+            }
+            _ => PersistAction::Replace,
+        };
+        if matches!(after, AfterDurable::Start | AfterDurable::Scrub(_)) {
+            self.scrub_pending = false;
+        }
+        let persist = encode_persist(transaction, state, action, self.config.state_limit)?;
+        self.pending = Some((transaction, after));
+        Ok(vec![Effect::Persist(persist)])
+    }
+    fn save_rings(&mut self) {
+        for (key, work) in &self.rings {
+            self.state.rings.retain(|saved| saved.context.ring != *key);
+            self.state.rings.push(SavedRing {
+                context: work.ring.context(),
+                peer: work.ring.peer(),
+                epoch: work.ring.epoch(),
+                seeds: work.ring.seed_pointers(),
+            });
+            self.state.indexers.retain(|(saved, _)| *saved != *key);
+            self.state.indexers.push((*key, work.directory.snapshot()));
+        }
+    }
+    fn arm(
+        &mut self,
+        scope: DeadlineScope,
+        wall: WallTime,
+        task: Task,
+    ) -> Result<Effect, StepError> {
+        let token = DeadlineToken {
+            scope,
+            id: DeadlineId(self.next_deadline),
+        };
+        self.next_deadline = self
+            .next_deadline
+            .checked_add(1)
+            .ok_or(StepError::InvalidInput)?;
+        self.deadlines.insert(token, task);
+        Ok(Effect::ArmDeadline(Deadline {
+            token,
+            at: DeadlineAt::Calendar(wall),
+        }))
+    }
+    fn token(
+        &mut self,
+        context: GenerationContext,
+        entropy: &mut dyn Entropy,
+    ) -> Result<RequestToken, StepError> {
+        let mut id = [0; 32];
+        entropy.fill(&mut id).map_err(StepError::Entropy)?;
+        let serial = self.next_request.to_be_bytes();
+        self.next_request = self
+            .next_request
+            .checked_add(1)
+            .ok_or(StepError::InvalidInput)?;
+        for (destination, serial) in id[24..].iter_mut().zip(serial) {
+            *destination ^= serial;
+        }
+        let token = RequestToken {
+            context,
+            id: RequestId(id),
+        };
+        if !self.used_requests.insert(token) {
+            return Err(StepError::InvalidInput);
+        }
+        Ok(token)
+    }
+    fn send_request(
+        &mut self,
+        key: RingKey,
+        peer: Peer,
+        verb: Verb,
+        purpose: Pending,
+        namer: Option<Peer>,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effect, StepError> {
+        let work = self.rings.get(&key).ok_or(StepError::InvalidInput)?;
+        let context = work.ring.context();
+        let origin = work.ring.peer();
+        if !self.online || self.state.airplane || work.ring.phase() == RingPhase::Offline {
+            return Err(StepError::InvalidInput);
+        }
+        let token = self.token(context, entropy)?;
+        let metadata = NetworkMetadata {
+            request: token,
+            origin,
+            recipient: peer,
+            path: NetworkPath::Direct,
+            origin_validation: OriginValidation::Unvalidated,
+            reverse_path: None,
+        };
+        self.send_attempt(metadata, verb, purpose, namer)
+    }
+    fn send_attempt(
+        &mut self,
+        metadata: NetworkMetadata,
+        verb: Verb,
+        purpose: Pending,
+        namer: Option<Peer>,
+    ) -> Result<Effect, StepError> {
+        let bytes = verb.encode().map_err(|_| StepError::InvalidInput)?;
+        let length = bytes.len();
+        self.attempts.insert(
+            metadata.request,
+            Attempt {
+                metadata,
+                verb,
+                purpose,
+                namer,
+                via: None,
+                foreground: true,
+            },
+        );
+        Ok(Effect::Send(Box::new(NetworkEnvelope {
+            metadata,
+            body: BoundedBytes::new(bytes, ByteLimit(length))
+                .map_err(|_| StepError::InvalidInput)?,
+        })))
+    }
+    fn reply(&self, metadata: NetworkMetadata, response: Response) -> Result<Effect, StepError> {
+        let bytes = response.encode().map_err(|_| StepError::InvalidInput)?;
+        let length = bytes.len();
+        Ok(Effect::Send(Box::new(NetworkEnvelope {
+            metadata: NetworkMetadata {
+                origin: metadata.recipient,
+                recipient: metadata.origin,
+                ..metadata
+            },
+            body: BoundedBytes::new(bytes, ByteLimit(length))
+                .map_err(|_| StepError::InvalidInput)?,
+        })))
+    }
+    fn loopback_effects(&mut self, effects: Effects) -> Effects {
+        let mut external = Vec::new();
+        for effect in effects {
+            match effect {
+                Effect::Send(mut envelope)
+                    if envelope.metadata.origin == envelope.metadata.recipient
+                        && self.peer_for(envelope.metadata.request.context.ring)
+                            == Some(envelope.metadata.origin) =>
+                {
+                    envelope.metadata.origin_validation = OriginValidation::ReturnRoutable;
+                    envelope.metadata.reverse_path =
+                        Some(ReversePathToken(envelope.metadata.request.id.0));
+                    self.queued.push_back(Input::Network(*envelope));
+                }
+                effect => external.push(effect),
+            }
+        }
+        external
+    }
+}
+
+fn jitter(entropy: &mut dyn Entropy, maximum: u64) -> Result<Duration, StepError> {
+    let mut bytes = [0; 8];
+    entropy.fill(&mut bytes).map_err(StepError::Entropy)?;
+    Ok(Duration::from_secs(
+        u64::from_be_bytes(bytes) % (maximum + 1),
+    ))
+}
+
+impl Node {
+    fn initialize_rings(
+        &mut self,
+        clock: ClockSample,
+        entropy: &mut dyn Entropy,
+    ) -> Result<(), StepError> {
+        let epoch = Self::network_epoch(clock);
+        let configs = self.config.rings.clone();
+        for config in configs {
+            let mut seeds = config.seeds.clone();
+            if let Some(saved) = self
+                .state
+                .rings
+                .iter()
+                .find(|saved| saved.context.ring == config.key)
+            {
+                for pointer in &saved.seeds {
+                    if !seeds.contains(pointer) {
+                        seeds.push(*pointer);
+                    }
+                }
+            }
+            let saved = self.state.rings.iter().find(|saved| {
+                saved.context.ring == config.key
+                    && saved.peer.pointer == config.pointer
+                    && saved.epoch == epoch
+            });
+            let ring = if let Some(saved) = saved {
+                Ring::restore(saved.context, saved.peer, epoch, seeds, v0::K_REPLY)
+            } else {
+                let mut ring = Ring::own_id_join(
+                    config.key,
+                    config.pointer,
+                    epoch,
+                    seeds,
+                    v0::K_REPLY,
+                    entropy,
+                )
+                .map_err(StepError::Entropy)?;
+                if let Some(retired) = self
+                    .state
+                    .rings
+                    .iter()
+                    .find(|saved| saved.context.ring == config.key)
+                {
+                    // A restored invalid identity must not recycle its generation.
+                    ring = Ring::restore(
+                        GenerationContext {
+                            ring: config.key,
+                            generation: Generation(
+                                retired
+                                    .context
+                                    .generation
+                                    .0
+                                    .checked_add(1)
+                                    .ok_or(StepError::InvalidInput)?,
+                            ),
+                        },
+                        ring.peer(),
+                        epoch,
+                        ring.seeds().to_vec(),
+                        v0::K_REPLY,
+                    );
+                }
+                ring
+            };
+            let own = ring.peer();
+            let context = ring.context();
+            let mut directory = Directory::new(
+                epoch,
+                own,
+                v0::N_IDX,
+                self.config.registration_capacity,
+                self.config.deposit_capacity,
+            );
+            if let Some((_, saved)) = self
+                .state
+                .indexers
+                .iter()
+                .find(|(key, _)| *key == config.key)
+            {
+                let restored = Directory::restore(
+                    saved,
+                    v0::N_IDX,
+                    self.config.registration_capacity,
+                    self.config.deposit_capacity,
+                )
+                .map_err(|_| StepError::InvalidInput)?;
+                if restored.epoch() == epoch {
+                    directory = restored;
+                    directory.replace_identity(own);
+                }
+            }
+            let helper = Helper::new(
+                context,
+                own,
+                v0::HELPER_PAIRS,
+                Duration::from_secs(v0::HELPER_ABSOLUTE_SECS),
+                None,
+            );
+            self.rings.insert(
+                config.key,
+                RingWork {
+                    join: Lookup::new(own.id, Vec::new()),
+                    seed_pending: 0,
+                    ring,
+                    directory,
+                    helper,
+                },
+            );
+        }
+        self.restore_tenants();
+        self.stage_retained_entries()?;
+        Ok(())
+    }
+    fn restore_tenants(&mut self) {
+        self.tenants.clear();
+        for (shelf, boxed, received) in &self.state.held {
+            self.tenants
+                .entry(*shelf)
+                .or_insert_with(|| Tenant::new(*shelf, Self::ttl(), self.config.tenant_capacity))
+                .merge_verified(vec![boxed.clone()], *received);
+        }
+    }
+    fn start_after_durable(
+        &mut self,
+        clock: ClockSample,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        self.online = !self.state.airplane;
+        let mut effects = self.schedule_open_entries()?;
+        effects.extend(
+            std::mem::take(&mut self.calendar_events)
+                .into_iter()
+                .map(|event| Self::emit(event, None)),
+        );
+        if !self.online {
+            effects.push(Self::emit(NodeEvent::Offline { airplane: true }, None));
+            return Ok(effects);
+        }
+        let rings: Vec<_> = self
+            .rings
+            .iter()
+            .map(|(key, work)| (*key, work.ring.context()))
+            .collect();
+        for (key, context) in rings {
+            let at = WallTime(
+                clock
+                    .wall
+                    .0
+                    .saturating_add(jitter(entropy, v0::REJOIN_JITTER_SECS)?),
+            );
+            effects.push(self.arm(DeadlineScope::Ring(context), at, Task::Join(key))?);
+        }
+        effects.push(
+            self.arm(
+                DeadlineScope::Node,
+                WallTime(
+                    clock
+                        .wall
+                        .0
+                        .saturating_add(Duration::from_secs(v0::PULL_SECS)),
+                ),
+                Task::Pulls,
+            )?,
+        );
+        Ok(effects)
+    }
+    fn begin_join(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let seeds = self
+            .rings
+            .get(&key)
+            .ok_or(StepError::InvalidInput)?
+            .ring
+            .seeds()
+            .to_vec();
+        let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
+        let mut effects = Vec::new();
+        for pointer in seeds.into_iter().filter(|pointer| *pointer != own.pointer) {
+            self.rings.get_mut(&key).expect("ring").seed_pending += 1;
+            effects.push(self.send_request(
+                key,
+                Peer {
+                    id: [0; 32],
+                    pointer,
+                },
+                Verb::FindNode { target: own.id },
+                Pending::Join,
+                None,
+                entropy,
+            )?);
+        }
+        if effects.is_empty() {
+            effects.extend(self.finish_join(key, entropy)?);
+        }
+        Ok(effects)
+    }
+    fn advance_join(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let work = self.rings.get_mut(&key).ok_or(StepError::InvalidInput)?;
+        let next = work.join.advance_lookup(v0::LOOKUP_ALPHA);
+        let own = work.ring.peer();
+        let done = work.join.settled() && work.seed_pending == 0;
+        let mut effects = Vec::new();
+        for peer in next.into_iter().filter(|peer| peer.id != own.id) {
+            effects.push(self.send_request(
+                key,
+                peer,
+                Verb::FindNode { target: own.id },
+                Pending::Join,
+                None,
+                entropy,
+            )?);
+        }
+        if done {
+            effects.extend(self.finish_join(key, entropy)?);
+        }
+        Ok(effects)
+    }
+    fn finish_join(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let work = self.rings.get_mut(&key).ok_or(StepError::InvalidInput)?;
+        let context = work.ring.context();
+        if !work.ring.joined(context) {
+            return Ok(Vec::new());
+        }
+        // Discover/schedule retained ladders locally; remote confirmations do not gate Ready.
+        work.ring.registrations_scheduled(context);
+        let own = work.ring.peer();
+        let epoch = work.ring.epoch();
+        let mut effects = vec![Self::emit(
+            NodeEvent::LocalReady {
+                ring: key,
+                id: own.id,
+                epoch,
+            },
+            None,
+        )];
+        effects.extend(self.begin_pulls(key, entropy)?);
+        effects.extend(self.schedule_census(entropy)?);
+        effects.push(
+            self.arm(
+                DeadlineScope::Ring(context),
+                WallTime(
+                    self.current_wall()
+                        .0
+                        .saturating_add(Duration::from_secs(v0::REFRESH_SECS)),
+                ),
+                Task::Refresh(key),
+            )?,
+        );
+        Ok(effects)
+    }
+    fn begin_pulls(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        if !self.online
+            || self.state.airplane
+            || self
+                .rings
+                .get(&key)
+                .is_none_or(|work| work.ring.phase() != RingPhase::Ready)
+        {
+            return Ok(Vec::new());
+        }
+        // Withholding is a local live choice: release the previous random
+        // contribution at the next existing wake/pull opportunity, not a timer
+        // or a new serving floor. Both M1 recipes leave it disabled.
+        for tenant in self.tenants.values_mut() {
+            tenant.release_withheld();
+        }
+        let wall = self.current_wall();
+        let mut shelves = Vec::new();
+        let mut write_shelves = Vec::new();
+        if let Some(knowledge) = self.state.knowledge.as_ref() {
+            for row in &knowledge.writers {
+                for epoch in knowledge.clock.held_epochs(wall) {
+                    let shelf = stream_shelf(
+                        &knowledge.secret,
+                        &row.stream_index,
+                        epoch,
+                        self.config.read_depth,
+                    )
+                    .map_err(|_| StepError::InvalidInput)?;
+                    if !shelves.contains(&shelf) {
+                        shelves.push(shelf);
+                    }
+                    let write = stream_shelf(
+                        &knowledge.secret,
+                        &row.stream_index,
+                        epoch,
+                        self.config.read_depth + 1,
+                    )
+                    .map_err(|_| StepError::InvalidInput)?;
+                    write_shelves.extend(
+                        write
+                            .ancestors(self.config.minimum_depth)
+                            .into_iter()
+                            .map(|shelf| (shelf, write.depth())),
+                    );
+                }
+            }
+        }
+        for record in &self.state.census.records {
+            if let Some(read) = record.read_shelf()
+                && !shelves.contains(&read)
+            {
+                shelves.push(read);
+            }
+            let write = record.boxed.placement();
+            write_shelves.extend(
+                write
+                    .ancestors(self.config.minimum_depth)
+                    .into_iter()
+                    .map(|shelf| (shelf, write.depth())),
+            );
+        }
+        shelves.extend(
+            self.tenants
+                .keys()
+                .filter(|shelf| !shelves.contains(shelf))
+                .copied()
+                .collect::<Vec<_>>(),
+        );
+        for read in self.tenants.keys() {
+            if let Some(write) = Shelf::new(read.depth() + 1, read.key()) {
+                write_shelves.extend(
+                    write
+                        .ancestors(self.config.minimum_depth)
+                        .into_iter()
+                        .map(|shelf| (shelf, write.depth())),
+                );
+            }
+        }
+        let (context, epoch, own, book) = {
+            let work = &self.rings[&key];
+            (
+                work.ring.context(),
+                work.ring.epoch(),
+                work.ring.peer(),
+                work.ring.book().nearest(&[0; 32], usize::MAX),
+            )
+        };
+        for shelf in shelves {
+            if self.pulls.values().any(|discovery| {
+                discovery.pull.context == context
+                    && discovery.pull.shelf == shelf
+                    && discovery.pull.phase() != crate::pull::PullPhase::Complete
+            }) {
+                continue;
+            }
+            self.tenants
+                .entry(shelf)
+                .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
+                .begin_pull();
+            let id = PullId(self.next_pull);
+            self.next_pull = self
+                .next_pull
+                .checked_add(1)
+                .ok_or(StepError::InvalidInput)?;
+            let mut known = self
+                .known_holders
+                .get(&shelf_ring_key(key, shelf))
+                .cloned()
+                .unwrap_or_default();
+            shuffle(&mut known, entropy)?;
+            let pull = Pull::new(id, context, shelf, epoch, self.config.levers, known);
+            let candidates: Vec<_> = book
+                .iter()
+                .filter(|peer| peer.id != own.id)
+                .copied()
+                .collect();
+            self.pulls.insert(
+                id,
+                Discovery {
+                    lookup: Lookup::new(shelf.key(), candidates),
+                    pull,
+                },
+            );
+        }
+        for (destination, write_depth) in write_shelves {
+            self.registration_depths
+                .entry((key, destination))
+                .and_modify(|depth| *depth = (*depth).min(write_depth))
+                .or_insert(write_depth);
+            self.registration_lookups.insert(
+                (key, destination),
+                Lookup::new(
+                    destination.key(),
+                    book.iter()
+                        .filter(|peer| peer.id != own.id)
+                        .copied()
+                        .collect(),
+                ),
+            );
+        }
+        // This existing pull/wake opportunity may retry OLD pending jobs. New
+        // destinations discovered below get their own initial jitter instead.
+        let mut effects = self.send_registration_jobs(key, entropy)?;
+        effects.extend(self.advance_pulls(entropy)?);
+        effects.extend(self.advance_registrations(key, entropy)?);
+        Ok(effects)
+    }
+    fn current_wall(&self) -> WallTime {
+        self.last_clock.wall
+    }
+    fn fingerprint(&mut self, shelf: Shelf) -> Result<Fingerprint, StepError> {
+        let ids: Vec<_> = self
+            .shelf_boxes(shelf)
+            .into_iter()
+            .map(|boxed| boxed.id())
+            .collect();
+        let fingerprint = fingerprint_from_digest(
+            hash_canonical(&set_fingerprint_preimage(ids.clone()))
+                .map_err(|_| StepError::InvalidInput)?,
+        );
+        self.histories
+            .entry(shelf)
+            .or_default()
+            .remember(fingerprint, ids);
+        Ok(fingerprint)
+    }
+    fn advance_pulls(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
+        let mut ids: Vec<_> = self.pulls.keys().copied().collect();
+        ids.sort_by_key(|id| id.0);
+        if !ids.is_empty() {
+            let rotate = (self.next_request as usize) % ids.len();
+            ids.rotate_left(rotate);
+        }
+        let mut effects = Vec::new();
+        let mut repeat = HashSet::new();
+        for id in ids {
+            let (key, target, next, settled, members) = {
+                let discovery = self.pulls.get_mut(&id).expect("pull");
+                (
+                    discovery.pull.context.ring,
+                    discovery.pull.shelf,
+                    discovery.lookup.advance_lookup(v0::LOOKUP_ALPHA),
+                    discovery.lookup.settled(),
+                    discovery.lookup.members().to_vec(),
+                )
+            };
+            for peer in next {
+                effects.push(self.send_request(
+                    key,
+                    peer,
+                    Verb::FindNode {
+                        target: target.key(),
+                    },
+                    Pending::Discover(id),
+                    None,
+                    entropy,
+                )?);
+            }
+            if settled {
+                let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
+                let mut candidates = members;
+                candidates.push(own);
+                let seats = seat_members(&target.key(), &candidates, v0::N_IDX);
+                let members: Vec<_> = seats
+                    .iter()
+                    .flat_map(|seat| seat.members.iter().map(|member| member.id))
+                    .collect();
+                let context = self.context_for(key).ok_or(StepError::InvalidInput)?;
+                let epoch = self.rings[&key].ring.epoch();
+                let _ = (context, epoch); // registration discovery is a separate owner, not another read rung
+                self.pulls
+                    .get_mut(&id)
+                    .expect("pull")
+                    .pull
+                    .discover_members(&members, true);
+            }
+            let fingerprint = self.fingerprint(target)?;
+            let asks = self.pulls[&id].pull.resume_pull(fingerprint);
+            for ask in asks {
+                effects.extend(self.schedule_ask(id, ask, entropy)?);
+            }
+            let released = self.pulls[&id].pull.writes_released();
+            let terminal = self
+                .pulls
+                .get_mut(&id)
+                .expect("pull")
+                .pull
+                .finish_if_terminal(&self.asks);
+            if !released && self.pulls[&id].pull.writes_released() {
+                effects.extend(self.release_outbox(entropy)?);
+            }
+            if terminal
+                && self
+                    .tenants
+                    .get_mut(&target)
+                    .is_some_and(Tenant::finish_pull)
+            {
+                repeat.insert(key);
+            }
+        }
+        self.pulls
+            .retain(|_, discovery| discovery.pull.phase() != crate::pull::PullPhase::Complete);
+        for key in repeat {
+            effects.extend(self.begin_pulls(key, entropy)?);
+        }
+        Ok(effects)
+    }
+    fn schedule_ask(
+        &mut self,
+        id: PullId,
+        ask: Ask,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let key = ask.context.ring;
+        let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
+        let peer = if ask.remote == own.id {
+            Some(own)
+        } else {
+            self.rings[&key]
+                .ring
+                .book()
+                .contacts()
+                .into_iter()
+                .find(|contact| contact.peer.id == ask.remote)
+                .map(|contact| contact.peer)
+        }
+        .or_else(|| {
+            self.copy_consumers
+                .get(&id)
+                .and_then(|key| self.copy_work.get(key))
+                .and_then(|work| {
+                    work.checks
+                        .iter()
+                        .find(|check| check.shelf == ask.shelf && check.member.id == ask.remote)
+                        .map(|check| check.member)
+                })
+        })
+        .or_else(|| {
+            self.pulls.get(&id).and_then(|discovery| {
+                discovery
+                    .lookup
+                    .members()
+                    .iter()
+                    .find(|peer| peer.id == ask.remote)
+                    .copied()
+            })
+        });
+        let Some(peer) = peer else {
+            // Resolution is a real ring lookup, not a cached/listing pointer.
+            if !self
+                .attempts
+                .values()
+                .any(|attempt| matches!(attempt.verb,Verb::FindNode {target} if target==ask.remote))
+            {
+                let peers = self.rings[&key]
+                    .ring
+                    .book()
+                    .nearest(&ask.remote, v0::LOOKUP_ALPHA);
+                let mut effects = Vec::new();
+                for peer in peers {
+                    effects.push(self.send_request(
+                        key,
+                        peer,
+                        Verb::FindNode { target: ask.remote },
+                        Pending::Discover(id),
+                        None,
+                        entropy,
+                    )?);
+                }
+                return Ok(effects);
+            }
+            return Ok(Vec::new());
+        };
+        let token = self.token(ask.context, entropy)?;
+        match self.asks.reserve_remote_ask(id, ask, token) {
+            Reservation::Started(token) => {
+                let verb = match ask.kind {
+                    AskKind::Index { epoch } => Verb::Index {
+                        shelf: ask.shelf.placement(),
+                        epoch,
+                    },
+                    AskKind::Get { fingerprint } => Verb::Get {
+                        shelf: ask.shelf.placement(),
+                        recognition: Recognition::Fingerprint(fingerprint),
+                    },
+                };
+                let metadata = NetworkMetadata {
+                    request: token,
+                    origin: own,
+                    recipient: peer,
+                    path: NetworkPath::Direct,
+                    origin_validation: OriginValidation::Unvalidated,
+                    reverse_path: None,
+                };
+                let effect = self.send_attempt(
+                    metadata,
+                    verb,
+                    Pending::Reader,
+                    self.rings[&key]
+                        .ring
+                        .book()
+                        .contacts()
+                        .iter()
+                        .find(|contact| contact.peer == peer)
+                        .and_then(|contact| contact.namer),
+                )?;
+                self.mark_ask_issued(id, ask);
+                Ok(vec![effect])
+            }
+            Reservation::Shared(_) => {
+                self.mark_ask_issued(id, ask);
+                Ok(Vec::new())
+            }
+            Reservation::Waiting | Reservation::Budget => Ok(Vec::new()),
+        }
+    }
+    fn mark_ask_issued(&mut self, id: PullId, ask: Ask) {
+        if let Some(discovery) = self.pulls.get_mut(&id) {
+            match ask.kind {
+                AskKind::Index { .. } => discovery.pull.index_issued(ask.remote),
+                AskKind::Get { .. } => discovery.pull.holder_issued(ask.remote),
+            }
+        }
+        if let Some(copy) = self.copy_consumers.get(&id)
+            && let Some(work) = self.copy_work.get_mut(copy)
+        {
+            work.started.insert((ask.shelf, ask.remote));
+        }
+    }
+}
+
+impl Node {
+    fn begin_ancestor_copies(
+        &mut self,
+        key: RingKey,
+        original: [u8; 32],
+        destination: Shelf,
+        epoch: u64,
+        boxed: VerifiedBox,
+    ) -> Result<(), StepError> {
+        // R names the originating placement. A copy at another paid prefix is
+        // admitted unchanged but does not recursively start another fanout.
+        // This is NOT an admission depth comparison: verify/admit ran first.
+        if destination != boxed.placement() {
+            return Ok(());
+        }
+        let copy = CopyKey {
+            ring: key,
+            blob: boxed.id(),
+        };
+        if self.copy_work.contains_key(&copy) {
+            return Ok(());
+        }
+        let consumer = PullId(self.next_pull);
+        self.next_pull = self
+            .next_pull
+            .checked_add(1)
+            .ok_or(StepError::InvalidInput)?;
+        let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
+        let book: Vec<_> = self.rings[&key]
+            .ring
+            .book()
+            .contacts()
+            .into_iter()
+            .filter(|contact| contact.peer.id != own.id)
+            .map(|contact| contact.peer)
+            .collect();
+        let lookups = destination
+            .ancestors(self.config.minimum_depth)
+            .into_iter()
+            .skip(1)
+            .map(|shelf| (shelf, Lookup::new(shelf.key(), book.clone())))
+            .collect();
+        self.copy_consumers.insert(consumer, copy);
+        self.copy_work.insert(
+            copy,
+            CopyWork {
+                consumer,
+                epoch,
+                original,
+                boxed,
+                lookups,
+                checks: Vec::new(),
+                started: HashSet::new(),
+            },
+        );
+        Ok(())
+    }
+    fn advance_copies(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let copies: Vec<_> = self
+            .copy_work
+            .keys()
+            .filter(|copy| copy.ring == key)
+            .copied()
+            .collect();
+        let mut effects = Vec::new();
+        for copy in copies {
+            let mut queries = Vec::new();
+            {
+                let work = self.copy_work.get_mut(&copy).expect("copy pass");
+                for (shelf, lookup) in &mut work.lookups {
+                    for peer in lookup.advance_lookup(v0::LOOKUP_ALPHA) {
+                        queries.push((*shelf, peer));
+                    }
+                }
+            }
+            for (shelf, peer) in queries {
+                effects.push(self.send_request(
+                    key,
+                    peer,
+                    Verb::FindNode {
+                        target: shelf.key(),
+                    },
+                    Pending::CopyFind(copy, shelf),
+                    None,
+                    entropy,
+                )?);
+            }
+            let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
+            let work = self.copy_work.get_mut(&copy).expect("copy pass");
+            if work.checks.is_empty() && work.lookups.values().all(Lookup::settled) {
+                work.checks = plan_ancestor_copies(
+                    work.original,
+                    work.boxed.placement(),
+                    self.config.minimum_depth,
+                    copy.blob,
+                    |shelf| {
+                        let mut peers = work
+                            .lookups
+                            .get(&shelf)
+                            .map(|lookup| lookup.members().to_vec())
+                            .unwrap_or_default();
+                        peers.push(own);
+                        seat_members(&shelf.key(), &peers, v0::N_IDX)
+                    },
+                );
+                shuffle(&mut work.checks, entropy)?;
+            }
+            let consumer = work.consumer;
+            let checks: Vec<_> = work
+                .checks
+                .iter()
+                .filter(|check| !work.started.contains(&(check.shelf, check.member.id)))
+                .cloned()
+                .collect();
+            for check in checks {
+                let ask = Ask {
+                    context: self.context_for(key).ok_or(StepError::InvalidInput)?,
+                    remote: check.member.id,
+                    shelf: check.shelf,
+                    kind: AskKind::Get {
+                        fingerprint: empty_fingerprint()?,
+                    },
+                };
+                effects.extend(self.schedule_ask(consumer, ask, entropy)?);
+            }
+        }
+        let finished: Vec<_> = self
+            .copy_work
+            .iter()
+            .filter(|(copy, work)| {
+                copy.ring == key
+                    && work.lookups.values().all(Lookup::settled)
+                    && work
+                        .checks
+                        .iter()
+                        .all(|check| work.started.contains(&(check.shelf, check.member.id)))
+                    && !self.asks.owns(work.consumer)
+            })
+            .map(|(copy, _)| *copy)
+            .collect();
+        for copy in finished {
+            if let Some(work) = self.copy_work.remove(&copy) {
+                self.copy_consumers.remove(&work.consumer);
+            }
+        }
+        Ok(effects)
+    }
+    fn finish_copy_consumers(
+        &mut self,
+        consumers: &[PullId],
+        ask: Ask,
+        verified: &[VerifiedBox],
+        snapshot: Fingerprint,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let mut effects = Vec::new();
+        let held_ids: Vec<_> = verified.iter().map(VerifiedBox::id).collect();
+        for consumer in consumers {
+            let Some(copy) = self.copy_consumers.get(consumer).copied() else {
+                continue;
+            };
+            let Some(work) = self.copy_work.get(&copy) else {
+                continue;
+            };
+            if work.epoch != self.rings[&copy.ring].ring.epoch() {
+                continue;
+            }
+            let Some(check) = work
+                .checks
+                .iter()
+                .find(|check| check.shelf == ask.shelf && check.member.id == ask.remote)
+                .cloned()
+            else {
+                continue;
+            };
+            let own_set = fingerprint_from_digest(
+                hash_canonical(&set_fingerprint_preimage([copy.blob]))
+                    .map_err(|_| StepError::InvalidInput)?,
+            );
+            let boxed = work.boxed.clone();
+            let epoch = work.epoch;
+            if snapshot != own_set && finish_copy_check(&check, &held_ids) {
+                effects.push(self.send_request(
+                    copy.ring,
+                    check.member,
+                    Verb::Deposit {
+                        shelf: check.shelf.placement(),
+                        snapshot: own_set,
+                        epoch,
+                        boxes: vec![boxed.bytes().to_vec()],
+                    },
+                    Pending::Carry,
+                    None,
+                    entropy,
+                )?);
+            }
+        }
+        Ok(effects)
+    }
+}
+
+fn empty_fingerprint() -> Result<Fingerprint, StepError> {
+    Ok(fingerprint_from_digest(
+        hash_canonical(&set_fingerprint_preimage([])).map_err(|_| StepError::InvalidInput)?,
+    ))
+}
+
+fn shuffle<T>(values: &mut [T], entropy: &mut dyn Entropy) -> Result<(), StepError> {
+    for end in (1..values.len()).rev() {
+        let mut bytes = [0; 8];
+        entropy.fill(&mut bytes).map_err(StepError::Entropy)?;
+        let index = (u64::from_be_bytes(bytes) % (end as u64 + 1)) as usize;
+        values.swap(end, index);
+    }
+    Ok(())
+}
+
+impl Node {
+    fn shelf_boxes(&self, shelf: Shelf) -> Vec<VerifiedBox> {
+        let mut boxes = BTreeMap::new();
+        for tenant in self.tenants.values() {
+            for boxed in tenant.serve_prefix(shelf) {
+                boxes.entry(boxed.id()).or_insert_with(|| boxed.clone());
+            }
+        }
+        for work in self.rings.values() {
+            for boxed in work.directory.held_deposits(shelf) {
+                boxes.entry(boxed.id()).or_insert_with(|| boxed.clone());
+            }
+        }
+        boxes.into_values().collect()
+    }
+    fn visible_boxes(&self, shelf: Shelf) -> Vec<VerifiedBox> {
+        let mut boxes = BTreeMap::new();
+        for tenant in self.tenants.values() {
+            for boxed in tenant.visible_prefix(shelf) {
+                boxes.entry(boxed.id()).or_insert_with(|| boxed.clone());
+            }
+        }
+        // Indexer storage never participates in tenant withholding.
+        for work in self.rings.values() {
+            for boxed in work.directory.held_deposits(shelf) {
+                boxes.entry(boxed.id()).or_insert_with(|| boxed.clone());
+            }
+        }
+        boxes.into_values().collect()
+    }
+    fn withhold_merge(
+        &mut self,
+        shelf: Shelf,
+        ids: &[[u8; 32]],
+        entropy: &mut dyn Entropy,
+    ) -> Result<(), StepError> {
+        if !self.config.levers.withhold {
+            return Ok(());
+        }
+        let mut selected = Vec::new();
+        for id in ids {
+            let mut choice = [0; 1];
+            entropy.fill(&mut choice).map_err(StepError::Entropy)?;
+            if choice[0] & 1 != 0 {
+                selected.push(*id);
+            }
+        }
+        if let Some(tenant) = self.tenants.get_mut(&shelf) {
+            tenant.withhold_boxes(&selected);
+        }
+        Ok(())
+    }
+    fn advance_registrations(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let mut effects = Vec::new();
+        let destinations: Vec<_> = self
+            .registration_lookups
+            .keys()
+            .filter(|(ring, _)| *ring == key)
+            .copied()
+            .collect();
+        for (_, shelf) in destinations {
+            let (next, settled, members) = {
+                let lookup = self
+                    .registration_lookups
+                    .get_mut(&(key, shelf))
+                    .expect("lookup");
+                (
+                    lookup.advance_lookup(v0::LOOKUP_ALPHA),
+                    lookup.settled(),
+                    lookup.members().to_vec(),
+                )
+            };
+            for peer in next {
+                effects.push(self.send_request(
+                    key,
+                    peer,
+                    Verb::FindNode {
+                        target: shelf.key(),
+                    },
+                    Pending::RegDiscover(shelf),
+                    None,
+                    entropy,
+                )?);
+            }
+            if settled {
+                let work = &self.rings[&key];
+                let own = work.ring.peer();
+                let context = work.ring.context();
+                let epoch = work.ring.epoch();
+                let mut peers = members;
+                peers.push(own);
+                let seats = seat_members(&shelf.key(), &peers, v0::N_IDX);
+                let write_depth = self.registration_depths[&(key, shelf)];
+                self.registrations.refresh_seats(
+                    context,
+                    epoch,
+                    shelf,
+                    write_depth,
+                    own.id,
+                    &seats,
+                );
+                if self.registration_scheduled.insert((key, shelf)) {
+                    let at = WallTime(
+                        self.current_wall()
+                            .0
+                            .saturating_add(jitter(entropy, v0::REGISTRATION_JITTER_SECS)?),
+                    );
+                    effects.push(self.arm(
+                        DeadlineScope::Ring(context),
+                        at,
+                        Task::Registrations(key),
+                    )?);
+                }
+            }
+        }
+        Ok(effects)
+    }
+    fn send_registration_jobs(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let mut effects = Vec::new();
+        let jobs = self.registrations.jobs();
+        for job in jobs.into_iter().filter(|job| {
+            job.context.ring == key && job.state == crate::registration::JobState::Pending
+        }) {
+            let effect = self.send_request(
+                key,
+                job.member,
+                Verb::Register {
+                    shelf: job.shelf.placement(),
+                    write_depth: job.write_depth,
+                    epoch: job.epoch,
+                },
+                Pending::Register,
+                None,
+                entropy,
+            )?;
+            let Effect::Send(envelope) = &effect else {
+                unreachable!()
+            };
+            self.registrations
+                .begin_attempt(job.shelf, job.member.id, envelope.metadata.request);
+            effects.push(effect);
+        }
+        Ok(effects)
+    }
+    fn release_outbox(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
+        if !self.online
+            || self.state.airplane
+            || !self
+                .rings
+                .values()
+                .any(|work| work.ring.phase() == RingPhase::Ready)
+        {
+            return Ok(Vec::new());
+        }
+        let now = self.current_wall();
+        let mut effects = Vec::new();
+        let current_epoch = self
+            .state
+            .knowledge
+            .as_ref()
+            .map(|knowledge| knowledge.clock.epoch(now));
+        let entries: Vec<_> = self
+            .state
+            .outbox
+            .iter()
+            .filter(|entry| {
+                entry.expires > now
+                    && Some(entry.position.epoch) == current_epoch
+                    && self.pulls.values().any(|discovery| {
+                        discovery.pull.writes_released()
+                            && discovery.pull.shelf.covers(entry.boxed.placement())
+                    })
+            })
+            .cloned()
+            .collect();
+        for entry in entries {
+            let shelf = Shelf::cut(self.config.read_depth, entry.boxed.placement().key())
+                .ok_or(StepError::InvalidInput)?;
+            let result = self
+                .tenants
+                .entry(shelf)
+                .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
+                .merge_verified(vec![entry.boxed.clone()], entry.received);
+            if result.new_boxes > 0 {
+                self.state
+                    .held
+                    .push((shelf, entry.boxed.clone(), entry.received));
+                self.withhold_merge(shelf, &[entry.boxed.id()], entropy)?;
+                effects.push(Self::emit(
+                    NodeEvent::ContentPlaced {
+                        entry_id: entry.entry_id,
+                        blob_id: entry.boxed.id(),
+                        position: entry.position,
+                    },
+                    None,
+                ));
+                effects.extend(self.cascade_merge(shelf, result.new_boxes, true, entropy)?);
+            }
+        }
+        let records: Vec<_> = self
+            .state
+            .census
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| {
+                !record.released
+                    && self.pulls.values().any(|discovery| {
+                        discovery.pull.writes_released()
+                            && discovery.pull.shelf.covers(record.boxed.placement())
+                    })
+            })
+            .map(|(index, record)| (index, record.clone()))
+            .collect();
+        for (index, record) in records {
+            let shelf = record.read_shelf().ok_or(StepError::InvalidInput)?;
+            let result = self
+                .tenants
+                .entry(shelf)
+                .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
+                .merge_verified(vec![record.boxed.clone()], record.received);
+            if result.new_boxes > 0 {
+                let id = record.boxed.id();
+                self.state.held.push((shelf, record.boxed, record.received));
+                self.withhold_merge(shelf, &[id], entropy)?;
+                effects.extend(self.cascade_merge(shelf, result.new_boxes, true, entropy)?);
+            }
+            self.state.census.records[index].released = true;
+        }
+        Ok(effects)
+    }
+    fn schedule_census(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
+        let cohort = Self::network_epoch(self.last_clock);
+        if !self.online
+            || self.state.airplane
+            || self.state.census.memory.posted(cohort)
+            || self
+                .deadlines
+                .values()
+                .any(|task| matches!(task,Task::Census(epoch) if *epoch==cohort))
+        {
+            return Ok(Vec::new());
+        }
+        let Some(moment) = heartbeat_moment(self.current_wall(), cohort, entropy)? else {
+            return Ok(Vec::new());
+        };
+        Ok(vec![self.arm(
+            DeadlineScope::Node,
+            moment,
+            Task::Census(cohort),
+        )?])
+    }
+    fn commit_census(
+        &mut self,
+        cohort: u64,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        if cohort != Self::network_epoch(self.last_clock)
+            || self.state.census.memory.posted(cohort)
+            || !self
+                .rings
+                .values()
+                .any(|work| work.ring.phase() == RingPhase::Ready)
+        {
+            return Ok(Vec::new());
+        }
+        // The chosen moment is strictly inside the cohort; a delayed stale
+        // deadline never posts into a newer edition or at a boundary.
+        let span = v0::NETWORK_EPOCH_HOURS * 3600;
+        if self.current_wall().0 == Duration::from_secs(cohort * span) {
+            return self.schedule_census(entropy);
+        }
+        let read_depth = if self
+            .state
+            .census
+            .samples
+            .iter()
+            .any(|sample| sample.has_count())
+        {
+            self.config.read_depth
+        } else {
+            self.config.minimum_depth
+        };
+        let boxed =
+            make_heartbeat(cohort, read_depth + 1, entropy).map_err(|_| StepError::InvalidInput)?;
+        self.state.census.records.push(HeartbeatRecord {
+            cohort,
+            boxed,
+            received: self.current_wall(),
+            released: false,
+        });
+        self.state.census.memory.record_committed(cohort);
+        self.persist(AfterDurable::CensusCommitted)
+    }
+    fn cascade_merge(
+        &mut self,
+        shelf: Shelf,
+        new_boxes: usize,
+        writer: bool,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let rings: Vec<_> = self
+            .rings
+            .iter()
+            .filter(|(_, work)| work.ring.phase() == RingPhase::Ready)
+            .map(|(key, work)| (*key, work.ring.peer().id))
+            .collect();
+        let mut effects = Vec::new();
+        for (key, own) in rings {
+            let held = shelf_ring_key(key, shelf);
+            let mut listing = self.listings.get(&held).cloned().unwrap_or_default();
+            shuffle(&mut listing, entropy)?;
+            if let Some(cascade) =
+                Cascade::on_merge(new_boxes, own, shelf.depth(), &listing, writer)
+            {
+                self.cascades.insert(held, cascade);
+                effects.extend(self.send_wake_batch(key, shelf, entropy)?);
+            }
+        }
+        Ok(effects)
+    }
+    fn send_wake_batch(
+        &mut self,
+        key: RingKey,
+        shelf: Shelf,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let held = shelf_ring_key(key, shelf);
+        let Some(cascade) = self.cascades.get_mut(&held) else {
+            return Ok(Vec::new());
+        };
+        let targets = cascade.schedule_wake_batch();
+        let pending = cascade.pending();
+        let fingerprint = self.fingerprint(shelf)?;
+        let mut effects = Vec::new();
+        let Some(context) = self
+            .context_for(key)
+            .filter(|_| self.rings[&key].ring.phase() == RingPhase::Ready)
+        else {
+            return Ok(effects);
+        };
+        for target in targets {
+            let peer = self.rings[&key]
+                .ring
+                .book()
+                .contacts()
+                .into_iter()
+                .find(|contact| contact.peer.id == target)
+                .map(|contact| contact.peer);
+            if let Some(peer) = peer {
+                effects.push(self.send_request(
+                    key,
+                    peer,
+                    Verb::Wake {
+                        shelf: shelf.placement(),
+                        fingerprint,
+                    },
+                    Pending::Carry,
+                    None,
+                    entropy,
+                )?);
+            }
+        }
+        if pending {
+            let delay = Duration::from_secs(v0::WAKE_JITTER_MIN_SECS).saturating_add(jitter(
+                entropy,
+                v0::WAKE_JITTER_MAX_SECS - v0::WAKE_JITTER_MIN_SECS,
+            )?);
+            effects.push(self.arm(
+                DeadlineScope::Ring(context),
+                WallTime(self.current_wall().0.saturating_add(delay)),
+                Task::Wake(key, shelf),
+            )?);
+        } else {
+            self.cascades.remove(&held);
+        }
+        Ok(effects)
+    }
+    fn serve_get(
+        &mut self,
+        metadata: NetworkMetadata,
+        shelf: Shelf,
+        recognition: Recognition,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let mut boxes = self.visible_boxes(shelf);
+        shuffle(&mut boxes, entropy)?;
+        let snapshot = fingerprint_from_digest(
+            hash_canonical(&set_fingerprint_preimage(boxes.iter().map(VerifiedBox::id)))
+                .map_err(|_| StepError::InvalidInput)?,
+        );
+        self.histories
+            .entry(shelf)
+            .or_default()
+            .remember(snapshot, boxes.iter().map(VerifiedBox::id));
+        let ids: Vec<_> = boxes.iter().map(VerifiedBox::id).collect();
+        let mut salt = [0; 16];
+        entropy.fill(&mut salt).map_err(StepError::Entropy)?;
+        let history = self.histories.entry(shelf).or_default();
+        let selection = self
+            .recognition
+            .entry(metadata.request)
+            .or_insert_with(|| RecognitionAsk::new(metadata.request.id.0))
+            .select(
+                metadata.request.id.0,
+                &recognition,
+                RecognitionShelf {
+                    fingerprint: snapshot,
+                    randomized_ids: &ids,
+                    history,
+                },
+                salt,
+                |salt, id| hash_canonical(&bloom_preimage(salt, id)).expect("canonical array"),
+            );
+        let selection = match selection {
+            Ok(selection) => selection,
+            Err(_) => {
+                self.recognition.remove(&metadata.request);
+                return Ok(vec![
+                    self.reply(metadata, Response::Refused { closer: Vec::new() })?,
+                ]);
+            }
+        };
+        let response = match selection {
+            RecognitionSelection::Challenge { salt, .. } => Response::RecognitionChallenge { salt },
+            RecognitionSelection::Boxes(ids) => Response::Data(Verb::Data {
+                shelf: shelf.placement(),
+                snapshot,
+                boxes: ids
+                    .iter()
+                    .filter_map(|id| {
+                        boxes
+                            .iter()
+                            .find(|boxed| boxed.id() == *id)
+                            .map(|boxed| boxed.bytes().to_vec())
+                    })
+                    .collect(),
+            }),
+        };
+        Ok(vec![self.reply(metadata, response)?])
+    }
+}
+
+impl Node {
+    fn network_input(
+        &mut self,
+        envelope: NetworkEnvelope,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let metadata = envelope.metadata;
+        let key = metadata.request.context.ring;
+        if !self.online
+            || self.state.airplane
+            || self
+                .rings
+                .get(&key)
+                .is_none_or(|work| !work.ring.accepts(metadata.request.context))
+        {
+            return Ok(Vec::new());
+        }
+        if metadata.origin_validation != OriginValidation::ReturnRoutable {
+            return Ok(Vec::new());
+        }
+        if let Some(attempt) = self.attempts.get(&metadata.request) {
+            let peer = attempt.metadata.recipient;
+            if metadata.origin.pointer != peer.pointer
+                || (peer.id != [0; 32] && metadata.origin.id != peer.id)
+            {
+                return Ok(Vec::new());
+            }
+            if let Ok(response) = Response::decode(envelope.body.as_slice()) {
+                return self.network_response(metadata, response, entropy);
+            }
+            // Self-owned INDEX/GET still use the same request/reply machinery,
+            // but are a local loop, not a second remote authority.
+            if metadata.origin != metadata.recipient {
+                return Err(StepError::InvalidInput);
+            }
+        }
+        let verb = airgraph_wire::schema::decode_verb(envelope.body.as_slice())
+            .map_err(|_| StepError::InvalidInput)?;
+        let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
+        if metadata.recipient.id != [0; 32] && metadata.recipient.id != own.id {
+            return Ok(Vec::new());
+        }
+        let metadata = NetworkMetadata {
+            recipient: own,
+            ..metadata
+        };
+        self.dispatch_request(metadata, verb, entropy)
+    }
+    fn dispatch_request(
+        &mut self,
+        metadata: NetworkMetadata,
+        verb: Verb,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let key = metadata.request.context.ring;
+        let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
+        let ready = self.rings[&key].ring.phase() == RingPhase::Ready;
+        let mut effects = Vec::new();
+        let observed = self
+            .rings
+            .get_mut(&key)
+            .expect("ring")
+            .ring
+            .observe_contact(
+                metadata.request.context,
+                Contact {
+                    peer: metadata.origin,
+                    namer: None,
+                    first_hand: true,
+                },
+            );
+        if let Observation::Probe { id, incumbent } = observed {
+            effects.push(self.send_request(
+                key,
+                incumbent,
+                Verb::Ping,
+                Pending::Probe(id),
+                None,
+                entropy,
+            )?);
+        }
+        match verb {
+            Verb::FindNode { target } => {
+                let work = self.rings.get_mut(&key).expect("ring");
+                let nodes = work.ring.book().nearest(&target, v0::K_REPLY);
+                if let Some(session) = self
+                    .validated_sessions
+                    .get(&(metadata.request.context, metadata.origin))
+                {
+                    work.helper.observe_find_node(
+                        RequesterSession {
+                            requester: metadata.origin,
+                            session: *session,
+                        },
+                        metadata.origin_validation,
+                        target,
+                        &nodes,
+                        self.last_clock.wall,
+                    );
+                }
+                effects.push(
+                    self.reply(
+                        metadata,
+                        Response::Nodes(
+                            nodes
+                                .into_iter()
+                                .map(|peer| NodeInfo {
+                                    id: peer.id,
+                                    pointer: peer.pointer,
+                                })
+                                .collect(),
+                        ),
+                    )?,
+                );
+            }
+            Verb::Ping => effects.push(self.reply(metadata, Response::Pong)?),
+            _ if !ready => {}
+            Verb::Index { shelf, epoch } => {
+                if let Some(listing) = self.rings[&key]
+                    .directory
+                    .index(Shelf::from_placement(shelf), epoch)
+                {
+                    effects.push(
+                        self.reply(
+                            metadata,
+                            Response::Listing {
+                                entries: listing
+                                    .entries
+                                    .into_iter()
+                                    .map(|entry| airgraph_wire::schema::ListingEntry {
+                                        id: entry.id,
+                                        write_depth: entry.write_depth,
+                                    })
+                                    .collect(),
+                                holder: listing.holder,
+                            },
+                        )?,
+                    );
+                }
+            }
+            Verb::Register {
+                shelf,
+                write_depth,
+                epoch,
+            } => {
+                let book = self.rings[&key]
+                    .ring
+                    .book()
+                    .nearest(shelf.key(), usize::MAX);
+                let result = self
+                    .rings
+                    .get_mut(&key)
+                    .expect("ring")
+                    .directory
+                    .register_validated_sender(
+                        Shelf::from_placement(shelf),
+                        epoch,
+                        metadata.origin,
+                        metadata.origin_validation,
+                        write_depth,
+                        &book,
+                    );
+                match result {
+                    Admission::Accepted => {
+                        effects.push(self.reply(metadata, Response::Accepted)?);
+                        return self.persist(AfterDurable::Effects(effects));
+                    }
+                    Admission::Duplicate => effects.push(self.reply(metadata, Response::Accepted)?),
+                    Admission::Refused(closer) => {
+                        effects.push(self.reply(metadata, Response::Refused { closer })?)
+                    }
+                    _ => {}
+                }
+            }
+            Verb::Get { shelf, recognition } => {
+                if metadata.reverse_path.is_none() {
+                    return Ok(effects);
+                }
+                effects.extend(self.serve_get(
+                    metadata,
+                    Shelf::from_placement(shelf),
+                    recognition,
+                    entropy,
+                )?);
+            }
+            Verb::Deposit {
+                shelf,
+                epoch,
+                boxes,
+                ..
+            } => {
+                let shelf = Shelf::from_placement(shelf);
+                let book = self.rings[&key]
+                    .ring
+                    .book()
+                    .nearest(&shelf.key(), usize::MAX);
+                let mut changed = false;
+                for bytes in boxes {
+                    let Ok(boxed) = VerifiedBox::verify(bytes, shelf) else {
+                        continue;
+                    };
+                    let result = self
+                        .rings
+                        .get_mut(&key)
+                        .expect("ring")
+                        .directory
+                        .admit_deposit(shelf, epoch, boxed.clone(), &book);
+                    match result {
+                        Admission::Accepted => {
+                            changed = true;
+                            self.begin_ancestor_copies(
+                                key,
+                                metadata.origin.id,
+                                shelf,
+                                epoch,
+                                boxed,
+                            )?;
+                            effects.push(self.reply(metadata, Response::Accepted)?);
+                        }
+                        Admission::Duplicate => {
+                            effects.push(self.reply(metadata, Response::Accepted)?)
+                        }
+                        Admission::Refused(closer) => {
+                            effects.push(self.reply(metadata, Response::Refused { closer })?)
+                        }
+                        _ => {}
+                    }
+                }
+                if changed {
+                    effects.extend(self.advance_copies(key, entropy)?);
+                    return self.persist(AfterDurable::Effects(effects));
+                }
+            }
+            Verb::Wake { shelf, fingerprint } => {
+                let shelf = Shelf::from_placement(shelf);
+                if self
+                    .tenants
+                    .get_mut(&shelf)
+                    .is_some_and(|tenant| tenant.offer_wake(shelf, fingerprint))
+                {
+                    effects.extend(self.begin_pulls(key, entropy)?);
+                }
+            }
+            Verb::Forward {
+                to,
+                hops_left,
+                message,
+            } => {
+                // At a transitive hop, THIS carrier's namer scoped the lookup to
+                // the previous carrier, not to a stranger's bare original id.
+                let scoped_requester = match metadata.path {
+                    NetworkPath::Direct => metadata.origin,
+                    NetworkPath::Carried { carrier } => carrier,
+                };
+                let Some(session) = self
+                    .validated_sessions
+                    .get(&(metadata.request.context, scoped_requester))
+                    .copied()
+                else {
+                    effects.push(self.reply(metadata, Response::Refused { closer: Vec::new() })?);
+                    return Ok(effects);
+                };
+                let session = RequesterSession {
+                    requester: scoped_requester,
+                    session,
+                };
+                let budget = self
+                    .attempts
+                    .values()
+                    .filter(|attempt| matches!(attempt.purpose, Pending::Forward { .. }))
+                    .count()
+                    < v0::HELPER_PAIRS;
+                let admission = self
+                    .rings
+                    .get_mut(&key)
+                    .expect("ring")
+                    .helper
+                    .admit_forward(
+                        session,
+                        metadata.origin_validation,
+                        to,
+                        hops_left,
+                        budget,
+                        self.last_clock.wall,
+                    );
+                if let Ok(admission) = admission {
+                    // One flat carrying hop; the mover preserves original origin,
+                    // validates forwarded_for and reports final receipt, not ACK.
+                    let carried = NetworkMetadata {
+                        recipient: admission.target,
+                        path: NetworkPath::Carried { carrier: own },
+                        origin_validation: OriginValidation::Unvalidated,
+                        reverse_path: metadata.reverse_path,
+                        ..metadata
+                    };
+                    let namer = self.rings[&key]
+                        .ring
+                        .book()
+                        .contacts()
+                        .iter()
+                        .find(|contact| contact.peer == admission.target)
+                        .and_then(|contact| contact.namer);
+                    effects.push(self.send_attempt(
+                        carried,
+                        *message,
+                        Pending::Forward {
+                            upstream: Box::new(metadata),
+                            hops_left: admission.hops_left,
+                        },
+                        namer,
+                    )?);
+                } else {
+                    effects.push(self.reply(metadata, Response::Refused { closer: Vec::new() })?);
+                }
+            }
+            Verb::Data { .. } => {} // no unsolicited conversation push
+        }
+        Ok(effects)
+    }
+    fn network_response(
+        &mut self,
+        metadata: NetworkMetadata,
+        response: Response,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let token = metadata.request;
+        let key = token.context.ring;
+        if matches!(response, Response::RecognitionChallenge { .. }) {
+            return self.recognition_challenge(metadata, response, entropy);
+        }
+        let Some(attempt) = self.attempts.remove(&token) else {
+            return Ok(Vec::new());
+        };
+        let origin = metadata.origin;
+        let mut effects = Vec::new();
+        self.rings
+            .get_mut(&key)
+            .expect("ring")
+            .ring
+            .observe_contact(
+                token.context,
+                Contact {
+                    peer: origin,
+                    namer: None,
+                    first_hand: true,
+                },
+            );
+        match (attempt.purpose, response) {
+            (Pending::Join, Response::Nodes(nodes)) => {
+                let peers = self.file_nodes(key, origin, &nodes);
+                let work = self.rings.get_mut(&key).expect("ring");
+                if attempt.metadata.recipient.id == [0; 32] {
+                    work.seed_pending = work.seed_pending.saturating_sub(1);
+                    work.join.add_candidates(&peers);
+                } else {
+                    work.join.observe_reply(origin.id, &peers);
+                }
+                effects.push(Self::emit(
+                    NodeEvent::RemoteJoined {
+                        ring: key,
+                        peer: origin,
+                    },
+                    None,
+                ));
+                effects.extend(self.advance_join(key, entropy)?);
+            }
+            (Pending::Discover(id), Response::Nodes(nodes)) => {
+                let peers = self.file_nodes(key, origin, &nodes);
+                if let Some(discovery) = self.pulls.get_mut(&id) {
+                    discovery.lookup.observe_reply(origin.id, &peers);
+                    discovery.lookup.add_candidates(&peers);
+                }
+                effects.extend(self.advance_pulls(entropy)?);
+            }
+            (Pending::RegDiscover(shelf), Response::Nodes(nodes)) => {
+                let peers = self.file_nodes(key, origin, &nodes);
+                if let Some(lookup) = self.registration_lookups.get_mut(&(key, shelf)) {
+                    lookup.observe_reply(origin.id, &peers);
+                }
+                effects.extend(self.advance_registrations(key, entropy)?);
+            }
+            (Pending::CopyFind(copy, shelf), Response::Nodes(nodes)) => {
+                let peers = self.file_nodes(key, origin, &nodes);
+                if let Some(work) = self.copy_work.get_mut(&copy)
+                    && let Some(lookup) = work.lookups.get_mut(&shelf)
+                {
+                    lookup.observe_reply(origin.id, &peers);
+                }
+                effects.extend(self.advance_copies(key, entropy)?);
+            }
+            (Pending::Register, Response::Accepted) => {
+                self.registrations.observe_confirmation(token, true);
+            }
+            (Pending::Register, Response::Refused { .. }) => {
+                self.registrations.observe_confirmation(token, false);
+            }
+            (Pending::Probe(id), Response::Pong) => {
+                self.rings
+                    .get_mut(&key)
+                    .expect("ring")
+                    .ring
+                    .finish_probe(token.context, id, true);
+            }
+            (Pending::Reader, Response::Listing { entries, holder }) => {
+                let Some(ask) = self.asks.ask(token) else {
+                    return Ok(effects);
+                };
+                if !matches!(ask.kind, AskKind::Index { .. }) {
+                    self.close_failed_reader(token);
+                    effects.extend(self.resume_waiters(entropy)?);
+                    effects.extend(self.advance_pulls(entropy)?);
+                    return Ok(effects);
+                }
+                let listing = Listing {
+                    entries: entries
+                        .into_iter()
+                        .map(|entry| ListingEntry {
+                            id: entry.id,
+                            write_depth: entry.write_depth,
+                        })
+                        .collect(),
+                    holder,
+                };
+                let held = self
+                    .listings
+                    .entry(shelf_ring_key(key, ask.shelf))
+                    .or_default();
+                for entry in &listing.entries {
+                    if !held.contains(entry) {
+                        held.push(*entry);
+                    }
+                }
+                let known = self
+                    .known_holders
+                    .entry(shelf_ring_key(key, ask.shelf))
+                    .or_default();
+                for id in listing
+                    .entries
+                    .iter()
+                    .map(|entry| entry.id)
+                    .chain(listing.holder)
+                {
+                    if !known.contains(&id) {
+                        known.push(id);
+                    }
+                }
+                for consumer in self.asks.close(token) {
+                    if let Some(discovery) = self.pulls.get_mut(&consumer) {
+                        discovery.pull.observe_listing(listing.clone());
+                    }
+                }
+                effects.extend(self.resume_waiters(entropy)?);
+                effects.extend(self.advance_pulls(entropy)?);
+            }
+            (
+                Pending::Reader,
+                Response::Data(Verb::Data {
+                    shelf,
+                    snapshot,
+                    boxes,
+                }),
+            ) => {
+                let Some(ask) = self.asks.ask(token) else {
+                    return Ok(effects);
+                };
+                if !matches!(ask.kind, AskKind::Get { .. })
+                    || ask.shelf != Shelf::from_placement(shelf)
+                {
+                    self.close_failed_reader(token);
+                    effects.extend(self.resume_waiters(entropy)?);
+                    effects.extend(self.advance_pulls(entropy)?);
+                    return Ok(effects);
+                }
+                let consumers = self.asks.close(token);
+                let nonempty = !boxes.is_empty();
+                let mut verified = Vec::new();
+                let mut all_valid = true;
+                for bytes in boxes {
+                    match VerifiedBox::verify(bytes, ask.shelf) {
+                        Ok(boxed) => verified.push(boxed),
+                        Err(_) => all_valid = false,
+                    }
+                }
+                if all_valid {
+                    effects.extend(
+                        self.finish_copy_consumers(&consumers, ask, &verified, snapshot, entropy)?,
+                    );
+                }
+                // A mailbox single-check reads no tenancy and stores no other
+                // shelf content. Shared real pull consumers retain their own duty.
+                if !consumers
+                    .iter()
+                    .any(|consumer| self.pulls.contains_key(consumer))
+                {
+                    effects.extend(self.resume_waiters(entropy)?);
+                    effects.extend(self.advance_copies(key, entropy)?);
+                    return Ok(effects);
+                }
+                let network_epoch = Self::network_epoch(self.last_clock);
+                let mut census_changed = false;
+                if ask.shelf.depth() == self.config.read_depth {
+                    census_changed = self.state.census.observe_read(
+                        network_epoch,
+                        ask.shelf,
+                        v0::CENSUS_GAP_CAP,
+                    );
+                    let mut census_boxes = self.shelf_boxes(ask.shelf);
+                    census_boxes.extend(verified.iter().cloned());
+                    for boxed in &census_boxes {
+                        census_changed |= self.state.census.observe_box(
+                            network_epoch,
+                            ask.shelf,
+                            boxed,
+                            v0::CENSUS_GAP_CAP,
+                        );
+                    }
+                }
+                let now = self.current_wall();
+                let mut new = Vec::new();
+                for boxed in &verified {
+                    if !self.state.held.iter().any(|(shelf, existing, _)| {
+                        *shelf == ask.shelf && existing.id() == boxed.id()
+                    }) {
+                        new.push(boxed.clone());
+                    }
+                }
+                let merged = self
+                    .tenants
+                    .entry(ask.shelf)
+                    .or_insert_with(|| {
+                        Tenant::new(ask.shelf, Self::ttl(), self.config.tenant_capacity)
+                    })
+                    .merge_verified(verified, now);
+                let all_admitted = all_valid && merged.rejected == 0;
+                let new: Vec<_> = new
+                    .into_iter()
+                    .filter(|boxed| self.tenants[&ask.shelf].ids().contains(&boxed.id()))
+                    .collect();
+                for boxed in &new {
+                    self.state.held.push((ask.shelf, boxed.clone(), now));
+                }
+                self.withhold_merge(
+                    ask.shelf,
+                    &new.iter().map(VerifiedBox::id).collect::<Vec<_>>(),
+                    entropy,
+                )?;
+                let equal = self.fingerprint(ask.shelf)? == snapshot;
+                let mut released = false;
+                for consumer in consumers {
+                    if let Some(discovery) = self.pulls.get_mut(&consumer) {
+                        released |=
+                            discovery
+                                .pull
+                                .observe_data(ask.remote, nonempty, equal, all_admitted);
+                    }
+                }
+                self.state.batch.number = self
+                    .state
+                    .batch
+                    .number
+                    .checked_add(1)
+                    .ok_or(StepError::InvalidInput)?;
+                self.state.batch.marker_durable = false;
+                let mut events = Vec::new();
+                for boxed in &new {
+                    events.extend(self.open_box(boxed)?);
+                }
+                self.state.batch.marker_durable = true;
+                effects.extend(events.into_iter().map(|event| Self::emit(event, None)));
+                effects.extend(self.schedule_open_entries()?);
+                if released {
+                    effects.extend(self.release_outbox(entropy)?);
+                }
+                effects.extend(self.cascade_merge(ask.shelf, merged.new_boxes, false, entropy)?);
+                effects.extend(self.resume_waiters(entropy)?);
+                effects.extend(self.advance_pulls(entropy)?);
+                effects.extend(self.advance_copies(key, entropy)?);
+                if !new.is_empty() || census_changed {
+                    return self.persist(AfterDurable::Effects(effects));
+                }
+            }
+            (Pending::Reader, _) => {
+                self.close_failed_reader(token);
+                effects.extend(self.resume_waiters(entropy)?);
+                effects.extend(self.advance_pulls(entropy)?);
+            }
+            (Pending::Forward { upstream, .. }, response) => {
+                if let Response::Nodes(nodes) = &response {
+                    let requester = match upstream.path {
+                        NetworkPath::Direct => upstream.origin,
+                        NetworkPath::Carried { carrier } => carrier,
+                    };
+                    if let Some(session) = self
+                        .validated_sessions
+                        .get(&(upstream.request.context, requester))
+                        .copied()
+                    {
+                        let peers: Vec<_> = nodes
+                            .iter()
+                            .map(|node| Peer {
+                                id: node.id,
+                                pointer: node.pointer,
+                            })
+                            .collect();
+                        self.rings
+                            .get_mut(&key)
+                            .expect("ring")
+                            .helper
+                            .observe_carried_nodes(
+                                RequesterSession { requester, session },
+                                OriginValidation::ReturnRoutable,
+                                &peers,
+                                self.last_clock.wall,
+                            );
+                    }
+                }
+                effects.push(self.reply(*upstream, response)?);
+            }
+            (purpose, _) => {
+                effects.extend(self.fail_purpose(purpose, attempt.metadata, entropy)?);
+            }
+        }
+        effects.extend(self.advance_copies(key, entropy)?);
+        Ok(effects)
+    }
+    fn file_nodes(&mut self, key: RingKey, namer: Peer, nodes: &[NodeInfo]) -> Vec<Peer> {
+        let context = self.rings[&key].ring.context();
+        let own = self.rings[&key].ring.peer();
+        let mut peers = Vec::new();
+        for node in nodes {
+            if node.id == own.id
+                || node.pointer.is_ipv4() != (key.family == AddressFamily::Ipv4)
+                || class_of(node.pointer.ip()).is_none()
+            {
+                continue;
+            }
+            let peer = Peer {
+                id: node.id,
+                pointer: node.pointer,
+            };
+            self.rings
+                .get_mut(&key)
+                .expect("ring")
+                .ring
+                .observe_contact(
+                    context,
+                    Contact {
+                        peer,
+                        namer: Some(namer),
+                        first_hand: false,
+                    },
+                );
+            peers.push(peer);
+        }
+        peers
+    }
+    fn close_failed_reader(&mut self, token: RequestToken) {
+        if let Some(ask) = self.asks.ask(token) {
+            for consumer in self.asks.close(token) {
+                if let Some(discovery) = self.pulls.get_mut(&consumer)
+                    && matches!(ask.kind, AskKind::Get { .. })
+                {
+                    discovery.pull.holder_failed(ask.remote);
+                }
+            }
+        }
+    }
+    fn fail_purpose(
+        &mut self,
+        purpose: Pending,
+        metadata: NetworkMetadata,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let key = metadata.request.context.ring;
+        let mut effects = Vec::new();
+        match purpose {
+            Pending::Join => {
+                let work = self.rings.get_mut(&key).expect("ring");
+                if metadata.recipient.id == [0; 32] {
+                    work.seed_pending = work.seed_pending.saturating_sub(1);
+                } else {
+                    work.join.failed(metadata.recipient.id);
+                }
+                effects.extend(self.advance_join(key, entropy)?);
+            }
+            Pending::Discover(id) => {
+                if let Some(discovery) = self.pulls.get_mut(&id) {
+                    discovery.lookup.failed(metadata.recipient.id);
+                }
+            }
+            Pending::RegDiscover(shelf) => {
+                if let Some(lookup) = self.registration_lookups.get_mut(&(key, shelf)) {
+                    lookup.failed(metadata.recipient.id);
+                }
+                effects.extend(self.advance_registrations(key, entropy)?);
+            }
+            Pending::CopyFind(copy, shelf) => {
+                if let Some(work) = self.copy_work.get_mut(&copy)
+                    && let Some(lookup) = work.lookups.get_mut(&shelf)
+                {
+                    lookup.failed(metadata.recipient.id);
+                }
+            }
+            Pending::Register => {
+                self.registrations
+                    .observe_confirmation(metadata.request, false);
+            }
+            Pending::Probe(id) => {
+                self.rings.get_mut(&key).expect("ring").ring.finish_probe(
+                    metadata.request.context,
+                    id,
+                    false,
+                );
+            }
+            Pending::Reader => self.close_failed_reader(metadata.request),
+            Pending::Carry => {}
+            Pending::Forward { upstream, .. } => {
+                let requester = match upstream.path {
+                    NetworkPath::Direct => upstream.origin,
+                    NetworkPath::Carried { carrier } => carrier,
+                };
+                if let Some(session) = self
+                    .validated_sessions
+                    .get(&(upstream.request.context, requester))
+                    .copied()
+                {
+                    self.rings
+                        .get_mut(&key)
+                        .expect("ring")
+                        .helper
+                        .retire_failed_pair(
+                            RequesterSession { requester, session },
+                            metadata.recipient,
+                        );
+                }
+                effects.push(self.reply(*upstream, Response::Refused { closer: Vec::new() })?);
+            }
+        }
+        Ok(effects)
+    }
+    fn resume_waiters(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
+        let mut effects = Vec::new();
+        while let Some(wait) = self.asks.take_ready_waiter() {
+            let mut ask = wait.ask;
+            if matches!(ask.kind, AskKind::Get { .. }) {
+                ask.kind = AskKind::Get {
+                    fingerprint: if self.copy_consumers.contains_key(&wait.consumer) {
+                        empty_fingerprint()?
+                    } else {
+                        self.fingerprint(ask.shelf)?
+                    },
+                };
+            }
+            effects.extend(self.schedule_ask(wait.consumer, ask, entropy)?);
+        }
+        Ok(effects)
+    }
+    fn recognition_challenge(
+        &mut self,
+        metadata: NetworkMetadata,
+        response: Response,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let Response::RecognitionChallenge { salt } = response else {
+            return Ok(Vec::new());
+        };
+        let token = metadata.request;
+        if let Some(Attempt {
+            purpose: Pending::Forward { upstream, .. },
+            ..
+        }) = self.attempts.get(&token)
+        {
+            let upstream = **upstream;
+            self.attempts.remove(&token);
+            return Ok(vec![
+                self.reply(upstream, Response::RecognitionChallenge { salt })?,
+            ]);
+        }
+        if !self.asks.advance_recognition(token) {
+            if let Some(attempt) = self.attempts.remove(&token) {
+                let mut effects = self.fail_purpose(attempt.purpose, attempt.metadata, entropy)?;
+                effects.extend(self.resume_waiters(entropy)?);
+                effects.extend(self.advance_pulls(entropy)?);
+                return Ok(effects);
+            }
+            return Ok(Vec::new());
+        }
+        let Some(ask) = self.asks.ask(token) else {
+            return Ok(Vec::new());
+        };
+        let copy_only = self
+            .asks
+            .consumers(token)
+            .iter()
+            .all(|consumer| self.copy_consumers.contains_key(consumer));
+        let fingerprint = if copy_only {
+            empty_fingerprint()?
+        } else {
+            self.fingerprint(ask.shelf)?
+        };
+        let mut bloom = Bloom::empty(salt);
+        if !copy_only {
+            for id in self
+                .tenants
+                .get(&ask.shelf)
+                .map(Tenant::ids)
+                .unwrap_or_default()
+            {
+                bloom.insert_digest(
+                    &hash_canonical(&bloom_preimage(&salt, &id))
+                        .map_err(|_| StepError::InvalidInput)?,
+                );
+            }
+        }
+        let Some(attempt) = self.attempts.get_mut(&token) else {
+            return Ok(Vec::new());
+        };
+        attempt.verb = Verb::Get {
+            shelf: ask.shelf.placement(),
+            recognition: Recognition::Bloom {
+                fingerprint,
+                bloom: Box::new(bloom),
+            },
+        };
+        let (verb, metadata) = if let Some((via, hops_left)) = attempt.via {
+            (
+                Verb::Forward {
+                    to: attempt.metadata.recipient.pointer,
+                    hops_left,
+                    message: Box::new(attempt.verb.clone()),
+                },
+                NetworkMetadata {
+                    recipient: via,
+                    ..attempt.metadata
+                },
+            )
+        } else {
+            (attempt.verb.clone(), attempt.metadata)
+        };
+        let bytes = verb.encode().map_err(|_| StepError::InvalidInput)?;
+        let limit = bytes.len();
+        Ok(vec![Effect::Send(Box::new(NetworkEnvelope {
+            metadata,
+            body: BoundedBytes::new(bytes, ByteLimit(limit))
+                .map_err(|_| StepError::InvalidInput)?,
+        }))])
+    }
+    fn open_box(&mut self, boxed: &VerifiedBox) -> Result<Vec<NodeEvent>, StepError> {
+        if self.pending_open.contains_key(&boxed.id()) {
+            return Ok(Vec::new());
+        }
+        let Some(knowledge) = self.state.knowledge.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let epochs = knowledge.clock.held_epochs(self.current_wall());
+        if let Ok(scanner) = EntryScanner::new(
+            knowledge,
+            boxed,
+            &epochs,
+            self.config.max_derive_ahead_epochs,
+        ) {
+            let (cert, piece) = scanner.authenticated_piece();
+            let conflict = self.state.reader.record_piece(cert, piece).is_err();
+            let received = self
+                .state
+                .held
+                .iter()
+                .find(|(_, held, _)| held.id() == boxed.id())
+                .map(|(_, _, received)| *received)
+                .unwrap_or(self.current_wall());
+            self.pending_open.insert(boxed.id(), (scanner, received));
+            if conflict {
+                return Ok(vec![NodeEvent::ContentFlagged { author_cert: cert }]);
+            }
+        }
+        Ok(Vec::new())
+    }
+    fn accept_opened(&mut self, opened: OpenedPiece) -> Result<Vec<NodeEvent>, StepError> {
+        let mut events = vec![NodeEvent::PieceArrived {
+            blob_ref: opened.piece.frag.blob_ref,
+            index: opened.piece.frag.index,
+            count: opened.piece.frag.count,
+            kind: opened.piece.frag.kind,
+        }];
+        let piece_conflict = self
+            .state
+            .reader
+            .record_piece(opened.cert, &opened.piece)
+            .is_err();
+        for entry in opened.entries {
+            match self.state.reader.record_verified(&entry) {
+                Installation::Fork => events.push(NodeEvent::ContentFlagged {
+                    author_cert: entry.author_cert,
+                }),
+                Installation::New | Installation::Older | Installation::Duplicate
+                    if !piece_conflict && !self.state.acknowledged.contains(&entry.entry_id) =>
+                {
+                    events.push(NodeEvent::Message {
+                        entry_id: entry.entry_id,
+                        position: entry.position,
+                        payload: entry.payload.to_vec(),
+                    })
+                }
+                _ => {}
+            }
+            self.state.batch.completed.insert(entry.entry_id);
+        }
+        if piece_conflict {
+            events.push(NodeEvent::ContentFlagged {
+                author_cert: opened.cert,
+            });
+        }
+        self.state.batch.marker_durable = true;
+        Ok(events)
+    }
+    fn stage_retained_entries(&mut self) -> Result<(), StepError> {
+        let mut boxes: BTreeMap<_, _> = self
+            .state
+            .held
+            .iter()
+            .map(|(_, boxed, _)| (boxed.id(), boxed.clone()))
+            .collect();
+        for entry in &self.state.outbox {
+            boxes
+                .entry(entry.boxed.id())
+                .or_insert_with(|| entry.boxed.clone());
+        }
+        for boxed in boxes.into_values() {
+            let events = self.open_box(&boxed)?;
+            self.calendar_events.extend(events);
+        }
+        Ok(())
+    }
+    fn schedule_open_entries(&mut self) -> Result<Effects, StepError> {
+        if self.pending_open.is_empty()
+            || self
+                .deadlines
+                .values()
+                .any(|task| matches!(task, Task::OpenEntries))
+        {
+            return Ok(Vec::new());
+        }
+        Ok(vec![self.arm(
+            DeadlineScope::Node,
+            self.current_wall(),
+            Task::OpenEntries,
+        )?])
+    }
+    fn resume_open_entries(&mut self) -> Result<Effects, StepError> {
+        let ids: Vec<_> = self.pending_open.keys().copied().collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let id = ids[self.open_turn % ids.len()];
+        self.open_turn = self.open_turn.wrapping_add(1);
+        let (mut scanner, received) = self.pending_open.remove(&id).expect("scanner selected");
+        if self.current_wall().0 >= received.0.saturating_add(Self::ttl()) {
+            return self.schedule_open_entries();
+        }
+        match scanner.advance(self.config.max_counter_trials) {
+            Ok(Some(opened)) => {
+                let expires = WallTime(received.0.saturating_add(Self::ttl()));
+                for entry in &opened.entries {
+                    self.message_validity
+                        .entry(entry.entry_id)
+                        .and_modify(|until| *until = (*until).max(expires))
+                        .or_insert(expires);
+                }
+                self.state.batch.number = self
+                    .state
+                    .batch
+                    .number
+                    .checked_add(1)
+                    .ok_or(StepError::InvalidInput)?;
+                self.state.batch.marker_durable = false;
+                let events = self.accept_opened(opened)?;
+                self.state.batch.marker_durable = true;
+                let mut effects: Effects = events
+                    .into_iter()
+                    .map(|event| Self::emit(event, None))
+                    .collect();
+                effects.extend(self.schedule_open_entries()?);
+                self.persist(AfterDurable::Effects(effects))
+            }
+            Ok(None) => {
+                self.pending_open.insert(id, (scanner, received));
+                self.schedule_open_entries()
+            }
+            Err(_) => self.schedule_open_entries(),
+        }
+    }
+}
+
+impl Node {
+    fn cancel_network(&mut self) -> Effects {
+        self.attempts.clear();
+        self.pulls.clear();
+        self.registrations.retire();
+        self.registration_lookups.clear();
+        self.registration_scheduled.clear();
+        self.cascades.clear();
+        self.recognition.clear();
+        self.validated_sessions.clear();
+        self.copy_work.clear();
+        self.copy_consumers.clear();
+        self.asks = AskPool::new(v0::DEVICE_CONNECTIONS);
+        for work in self.rings.values_mut() {
+            work.ring.suspend();
+            work.helper.invalidate();
+        }
+        for tenant in self.tenants.values_mut() {
+            tenant.retire_identity();
+        }
+        let network: Vec<_> = self
+            .deadlines
+            .iter()
+            .filter(|(_, task)| !matches!(task, Task::OpenEntries))
+            .map(|(token, _)| *token)
+            .collect();
+        for token in &network {
+            self.deadlines.remove(token);
+        }
+        network.into_iter().map(Effect::CancelDeadline).collect()
+    }
+    fn retire_copy_ring(&mut self, key: RingKey) {
+        let consumers: Vec<_> = self
+            .copy_work
+            .iter()
+            .filter(|(copy, _)| copy.ring == key)
+            .map(|(_, work)| work.consumer)
+            .collect();
+        for consumer in consumers {
+            self.asks.cancel_pull(consumer);
+            self.copy_consumers.remove(&consumer);
+        }
+        self.copy_work.retain(|copy, _| copy.ring != key);
+        self.validated_sessions
+            .retain(|(context, _), _| context.ring != key);
+        self.registration_depths.retain(|(ring, _), _| *ring != key);
+        let (connection, family, _) =
+            shelf_ring_key(key, Shelf::new(0, [0; 32]).expect("zero shelf"));
+        self.listings
+            .retain(|(held_connection, held_family, _), _| {
+                (*held_connection, *held_family) != (connection, family)
+            });
+        self.known_holders
+            .retain(|(held_connection, held_family, _), _| {
+                (*held_connection, *held_family) != (connection, family)
+            });
+        self.cascades
+            .retain(|(held_connection, held_family, _), _| {
+                (*held_connection, *held_family) != (connection, family)
+            });
+        self.recognition
+            .retain(|token, _| token.context.ring != key);
+        self.used_requests.retain(|token| token.context.ring != key);
+        self.deadlines.retain(
+            |token, _| !matches!(token.scope,DeadlineScope::Ring(context) if context.ring==key),
+        );
+    }
+    fn calendar(&mut self, clock: ClockSample, entropy: &mut dyn Entropy) -> Result<(), StepError> {
+        let before = (
+            self.state.held.len(),
+            self.state.outbox.len(),
+            self.state.census.records.len(),
+        );
+        self.state.erase_expired(clock.wall, Self::ttl());
+        for tenant in self.tenants.values_mut() {
+            tenant.expire(clock.wall);
+        }
+        self.scrub_pending |= before
+            != (
+                self.state.held.len(),
+                self.state.outbox.len(),
+                self.state.census.records.len(),
+            );
+        if let Some(knowledge) = self.state.knowledge.as_mut() {
+            self.scrub_pending |= knowledge
+                .advance_clock(clock.wall, self.config.max_derive_ahead_epochs)
+                .map_err(|_| StepError::InvalidInput)?;
+            if let Some(author) = self.state.author.as_mut() {
+                self.scrub_pending |= author
+                    .advance_clock(
+                        knowledge.clock.epoch(clock.wall),
+                        self.config.max_derive_ahead_epochs,
+                    )
+                    .map_err(|_| StepError::InvalidInput)?;
+            }
+        }
+        let held_epochs = self
+            .state
+            .knowledge
+            .as_ref()
+            .map(|knowledge| knowledge.clock.held_epochs(clock.wall))
+            .unwrap_or_default();
+        self.pending_open.retain(|_, (scanner, received)| {
+            held_epochs.contains(&scanner.epoch())
+                && clock.wall.0 < received.0.saturating_add(Self::ttl())
+        });
+        self.message_validity.retain(|_, until| *until > clock.wall);
+        let epoch = Self::network_epoch(clock);
+        for sample in &mut self.state.census.samples {
+            let cohort = sample.cohort();
+            if let Some((weighted_sum, shelf_keys)) = sample.finalize(epoch) {
+                self.calendar_events.push(NodeEvent::CensusPressure {
+                    cohort,
+                    weighted_sum,
+                    shelf_keys,
+                });
+                self.scrub_pending = true;
+            }
+        }
+        let changed: Vec<_> = self
+            .rings
+            .iter()
+            .filter(|(_, work)| work.ring.epoch() != epoch)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in changed {
+            self.retire_copy_ring(key);
+            let work = self.rings.get_mut(&key).expect("ring");
+            let old = work.ring.context();
+            let pointer = work.ring.peer().pointer;
+            work.directory.turn(epoch);
+            work.helper.invalidate();
+            self.asks.retire(old);
+            self.attempts.retain(|token, _| token.context != old);
+            self.pulls
+                .retain(|_, discovery| discovery.pull.context != old);
+            self.registration_lookups
+                .retain(|(ring, _), _| *ring != key);
+            self.registration_scheduled.retain(|(ring, _)| *ring != key);
+            self.registrations.retire_context(old);
+            if self.online && !self.state.airplane {
+                work.ring
+                    .start_rejoin_fence(pointer, epoch, entropy)
+                    .map_err(StepError::Entropy)?;
+                work.join = Lookup::new(work.ring.peer().id, Vec::new());
+                work.seed_pending = 0;
+                work.directory.replace_identity(work.ring.peer());
+                work.helper = Helper::new(
+                    work.ring.context(),
+                    work.ring.peer(),
+                    v0::HELPER_PAIRS,
+                    Duration::from_secs(v0::HELPER_ABSOLUTE_SECS),
+                    None,
+                );
+                self.rejoin_pending = true;
+            }
+        }
+        Ok(())
+    }
+    fn handle_command(
+        &mut self,
+        envelope: CommandEnvelope,
+        clock: ClockSample,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        if envelope.body.version == LOCAL_ADAPTER_SCHEMA {
+            return self.local_adapter_input(envelope, clock, entropy);
+        }
+        let command = Command::decode(&envelope)?;
+        match command {
+            Command::Start => {
+                if self.online {
+                    return Ok(Vec::new());
+                }
+                self.initialize_rings(clock, entropy)?;
+                self.persist(AfterDurable::Start)
+            }
+            Command::Stop => {
+                self.online = false;
+                let mut effects = self.cancel_network();
+                effects.extend(self.persist(AfterDurable::Offline)?);
+                Ok(effects)
+            }
+            Command::Airplane(on) => {
+                self.state.airplane = on;
+                if on {
+                    self.online = false;
+                    let mut effects = self.cancel_network();
+                    effects.extend(self.persist(AfterDurable::Offline)?);
+                    Ok(effects)
+                } else {
+                    self.initialize_rings(clock, entropy)?;
+                    self.persist(AfterDurable::Start)
+                }
+            }
+            Command::Status => Ok(vec![Self::emit(
+                NodeEvent::Status {
+                    online: self.online,
+                    airplane: self.state.airplane,
+                    held_boxes: self.state.held.len(),
+                    open_foreground: self.asks.foreground(),
+                },
+                Some(envelope.id),
+            )]),
+            Command::ImportBundle {
+                bytes,
+                author_fingerprint,
+            } => {
+                match verify_import_bundle(
+                    &bytes,
+                    author_fingerprint,
+                    self.state.knowledge.as_ref(),
+                ) {
+                    Ok(knowledge) => {
+                        let conv = knowledge.conv_id;
+                        self.state.knowledge = Some(knowledge);
+                        self.persist(AfterDurable::Imported(conv))
+                    }
+                    Err(IdentityError::Stale) => Ok(Vec::new()),
+                    Err(_) => Err(StepError::InvalidInput),
+                }
+            }
+            Command::Publish { payload } => {
+                let knowledge = self
+                    .state
+                    .knowledge
+                    .as_ref()
+                    .ok_or(StepError::InvalidInput)?;
+                let epoch = knowledge.clock.epoch(clock.wall);
+                let transaction = TransactionId(
+                    self.state
+                        .transaction
+                        .0
+                        .checked_add(1)
+                        .ok_or(StepError::InvalidInput)?,
+                );
+                let author = self.state.author.as_mut().ok_or(StepError::InvalidInput)?;
+                author
+                    .identity
+                    .validate(knowledge)
+                    .map_err(|_| StepError::InvalidInput)?;
+                author
+                    .reserve_position(payload, epoch, transaction)
+                    .map_err(|_| StepError::InvalidInput)?;
+                self.persist(AfterDurable::Intent)
+            }
+            Command::Acknowledge { entry_id } => {
+                self.state.acknowledged.insert(entry_id);
+                self.persist(AfterDurable::Events(Vec::new()))
+            }
+        }
+    }
+    fn local_adapter_input(
+        &mut self,
+        envelope: CommandEnvelope,
+        clock: ClockSample,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let value =
+            decode_strict(envelope.body.bytes.as_slice()).map_err(|_| StepError::InvalidInput)?;
+        if value
+            .array()
+            .map_err(|_| StepError::InvalidInput)?
+            .first()
+            .and_then(|value| value.uint().ok())
+            == Some(1)
+        {
+            return self.local_session_input(&value);
+        }
+        let fields = tuple(&value, 4).map_err(|_| StepError::InvalidInput)?;
+        if fields[0].uint().map_err(|_| StepError::InvalidInput)? != 0 {
+            return Err(StepError::InvalidInput);
+        }
+        let context = GenerationContext {
+            ring: parse_ring(&fields[1])?,
+            generation: Generation(fields[2].uint().map_err(|_| StepError::InvalidInput)?),
+        };
+        let pointer = airgraph_wire::schema::parse_pointer(&fields[3])
+            .map_err(|_| StepError::InvalidInput)?;
+        if pointer.is_ipv4() != (context.ring.family == AddressFamily::Ipv4) {
+            return Err(StepError::InvalidInput);
+        }
+        if !self.online
+            || self.state.airplane
+            || self
+                .rings
+                .get(&context.ring)
+                .is_none_or(|work| !work.ring.accepts(context))
+        {
+            return Ok(Vec::new());
+        }
+        let work = self.rings.get_mut(&context.ring).expect("ring");
+        if !work
+            .ring
+            .apply_validated_path(pointer, Self::network_epoch(clock), entropy)
+            .map_err(StepError::Entropy)?
+        {
+            return Ok(Vec::new());
+        }
+        work.helper = Helper::new(
+            work.ring.context(),
+            work.ring.peer(),
+            v0::HELPER_PAIRS,
+            Duration::from_secs(v0::HELPER_ABSOLUTE_SECS),
+            None,
+        );
+        work.directory.replace_identity(work.ring.peer());
+        work.join = Lookup::new(work.ring.peer().id, Vec::new());
+        work.seed_pending = 0;
+        self.asks.retire(context);
+        self.attempts.retain(|token, _| token.context != context);
+        self.pulls
+            .retain(|_, discovery| discovery.pull.context != context);
+        self.retire_copy_ring(context.ring);
+        self.registration_lookups
+            .retain(|(ring, _), _| *ring != context.ring);
+        self.registration_scheduled
+            .retain(|(ring, _)| *ring != context.ring);
+        self.registrations.retire_context(context);
+        for config in &mut self.config.rings {
+            if config.key == context.ring {
+                config.pointer = pointer;
+            }
+        }
+        self.persist(AfterDurable::Start)
+    }
+    fn local_session_input(&mut self, value: &Value) -> Result<Effects, StepError> {
+        let fields = tuple(value, 5).map_err(|_| StepError::InvalidInput)?;
+        let context = GenerationContext {
+            ring: parse_ring(&fields[1])?,
+            generation: Generation(fields[2].uint().map_err(|_| StepError::InvalidInput)?),
+        };
+        let pair = tuple(&fields[3], 2).map_err(|_| StepError::InvalidInput)?;
+        let peer = Peer {
+            id: pair[0].fixed().map_err(|_| StepError::InvalidInput)?,
+            pointer: airgraph_wire::schema::parse_pointer(&pair[1])
+                .map_err(|_| StepError::InvalidInput)?,
+        };
+        if peer.pointer.is_ipv4() != (context.ring.family == AddressFamily::Ipv4) {
+            return Err(StepError::InvalidInput);
+        }
+        if !self.online
+            || self.state.airplane
+            || self
+                .rings
+                .get(&context.ring)
+                .is_none_or(|work| !work.ring.accepts(context))
+        {
+            return Ok(Vec::new());
+        }
+        let session = if fields[4] == Value::Null {
+            None
+        } else {
+            Some(fields[4].fixed().map_err(|_| StepError::InvalidInput)?)
+        };
+        if self.validated_sessions.get(&(context, peer)).copied() == session {
+            return Ok(Vec::new());
+        }
+        if let Some(previous) = self.validated_sessions.remove(&(context, peer)) {
+            self.rings
+                .get_mut(&context.ring)
+                .expect("ring")
+                .helper
+                .invalidate_session(RequesterSession {
+                    requester: peer,
+                    session: previous,
+                });
+        }
+        if let Some(session) = session {
+            self.validated_sessions.insert((context, peer), session);
+        }
+        Ok(Vec::new())
+    }
+    fn finish_durable(
+        &mut self,
+        transaction: TransactionId,
+        clock: ClockSample,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        if self.pending.as_ref().map(|(pending, _)| *pending) != Some(transaction) {
+            return Ok(Vec::new());
+        }
+        let (_, after) = self.pending.take().expect("matching transaction");
+        let effects = match after {
+            AfterDurable::Start => {
+                self.rejoin_pending = false;
+                self.start_after_durable(clock, entropy)?
+            }
+            AfterDurable::Offline => vec![Self::emit(
+                NodeEvent::Offline {
+                    airplane: self.state.airplane,
+                },
+                None,
+            )],
+            AfterDurable::Imported(conv_id) => {
+                self.pending_open.clear();
+                self.stage_retained_entries()?;
+                let mut effects = vec![Self::emit(NodeEvent::Imported { conv_id }, None)];
+                effects.extend(
+                    std::mem::take(&mut self.calendar_events)
+                        .into_iter()
+                        .map(|event| Self::emit(event, None)),
+                );
+                effects.extend(self.schedule_open_entries()?);
+                let rings: Vec<_> = self.rings.keys().copied().collect();
+                for key in rings {
+                    effects.extend(self.begin_pulls(key, entropy)?);
+                }
+                self.persist(AfterDurable::Effects(effects))?
+            }
+            AfterDurable::Intent => {
+                let commit = TransactionId(
+                    self.state
+                        .transaction
+                        .0
+                        .checked_add(1)
+                        .ok_or(StepError::InvalidInput)?,
+                );
+                let knowledge = self
+                    .state
+                    .knowledge
+                    .as_ref()
+                    .ok_or(StepError::InvalidInput)?;
+                self.state
+                    .author
+                    .as_mut()
+                    .ok_or(StepError::InvalidInput)?
+                    .commit_entry(
+                        transaction,
+                        commit,
+                        knowledge,
+                        CommitContext {
+                            read_depth: self.config.read_depth,
+                            timestamp: clock.wall.0.as_secs(),
+                            now: clock.wall,
+                            ttl: Self::ttl(),
+                            maximum_derive: self.config.max_derive_ahead_epochs,
+                        },
+                        entropy,
+                    )
+                    .map_err(|_| StepError::InvalidInput)?;
+                self.persist(AfterDurable::Commit)?
+            }
+            AfterDurable::Commit => {
+                let entry = self
+                    .state
+                    .author
+                    .as_mut()
+                    .and_then(|author| author.place_committed(transaction))
+                    .ok_or(StepError::InvalidInput)?;
+                self.state.outbox.push(entry);
+                let rings: Vec<_> = self.rings.keys().copied().collect();
+                let mut effects = Vec::new();
+                for key in rings {
+                    effects.extend(self.begin_pulls(key, entropy)?);
+                }
+                effects
+            }
+            AfterDurable::CensusCommitted => {
+                let mut effects = Vec::new();
+                let rings: Vec<_> = self.rings.keys().copied().collect();
+                for key in rings {
+                    effects.extend(self.begin_pulls(key, entropy)?);
+                }
+                effects
+            }
+            AfterDurable::Events(events) => events
+                .into_iter()
+                .map(|event| Self::emit(event, None))
+                .collect(),
+            AfterDurable::Effects(effects) => effects,
+            AfterDurable::Scrub(effects) => effects,
+        };
+        // A durable disk result cannot revive an offline or retired network context.
+        let effects = self.filter_current_effects(effects);
+        if self.rejoin_pending && self.pending.is_none() {
+            return self.persist(AfterDurable::Start);
+        }
+        if self.scrub_pending && self.pending.is_none() {
+            let mut effects = effects;
+            effects.extend(
+                std::mem::take(&mut self.calendar_events)
+                    .into_iter()
+                    .map(|event| Self::emit(event, None)),
+            );
+            return self.persist(AfterDurable::Scrub(effects));
+        }
+        Ok(effects)
+    }
+    fn filter_current_effects(&self, effects: Effects) -> Effects {
+        effects
+            .into_iter()
+            .filter(|effect| match effect {
+                Effect::Send(envelope) => {
+                    self.online
+                        && !self.state.airplane
+                        && self
+                            .rings
+                            .get(&envelope.metadata.request.context.ring)
+                            .is_some_and(|work| {
+                                work.ring.accepts(envelope.metadata.request.context)
+                            })
+                }
+                Effect::ArmDeadline(Deadline {
+                    token:
+                        DeadlineToken {
+                            scope: DeadlineScope::Ring(context),
+                            ..
+                        },
+                    ..
+                }) => self
+                    .rings
+                    .get(&context.ring)
+                    .is_some_and(|work| work.ring.accepts(*context)),
+                Effect::Emit(event) if event.kind == EventKind::Data => {
+                    if let Ok(NodeEvent::Message {
+                        entry_id,
+                        position,
+                        mut payload,
+                    }) = decode_event(event)
+                    {
+                        payload.zeroize();
+                        self.message_validity
+                            .get(&entry_id)
+                            .is_some_and(|until| *until > self.current_wall())
+                            && self.state.knowledge.as_ref().is_some_and(|knowledge| {
+                                knowledge
+                                    .clock
+                                    .held_epochs(self.current_wall())
+                                    .contains(&position.epoch)
+                            })
+                    } else {
+                        false
+                    }
+                }
+                _ => true,
+            })
+            .collect()
+    }
+    fn completion(
+        &mut self,
+        completion: NetworkCompletion,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let token = completion.metadata.request;
+        let Some(attempt) = self.attempts.get(&token) else {
+            return Ok(Vec::new());
+        };
+        if attempt.metadata.recipient != completion.metadata.recipient
+            && attempt.via.map(|(peer, _)| peer) != Some(completion.metadata.recipient)
+        {
+            return Ok(Vec::new());
+        }
+        if self
+            .rings
+            .get(&token.context.ring)
+            .is_none_or(|work| !work.ring.accepts(token.context))
+        {
+            return Ok(Vec::new());
+        }
+        let consumers = self.asks.consumers(token);
+        let ask = self.asks.ask(token);
+        let progress = self.asks.offer_reach_event(token, completion.outcome);
+        if matches!(
+            progress,
+            ReachProgress::Advance | ReachProgress::CarryAndAdvance
+        ) && let Some(ask) = ask
+        {
+            for consumer in &consumers {
+                if let Some(discovery) = self.pulls.get_mut(consumer)
+                    && matches!(ask.kind, AskKind::Get { .. })
+                {
+                    discovery.pull.holder_moved_background(ask.remote);
+                }
+            }
+        }
+        let mut effects = Vec::new();
+        match completion.outcome {
+            NetworkOutcome::DirectUnreachable => {
+                let attempt = self.attempts.get_mut(&token).expect("attempt");
+                attempt.foreground = false;
+                let helpers = match attempt.purpose {
+                    Pending::Forward { hops_left, .. } => hops_left,
+                    _ => v0::MAX_HELPERS,
+                };
+                if let Some(namer) = attempt.namer.take() {
+                    if helpers == 0 {
+                        if let Pending::Forward { upstream, .. } = &attempt.purpose {
+                            let upstream = **upstream;
+                            effects.push(
+                                self.reply(upstream, Response::Refused { closer: Vec::new() })?,
+                            );
+                        }
+                        return Ok(effects);
+                    }
+                    let verb = Verb::Forward {
+                        to: attempt.metadata.recipient.pointer,
+                        hops_left: helpers,
+                        message: Box::new(attempt.verb.clone()),
+                    };
+                    attempt.via = Some((namer, helpers));
+                    let bytes = verb.encode().map_err(|_| StepError::InvalidInput)?;
+                    let limit = bytes.len();
+                    let metadata = NetworkMetadata {
+                        recipient: namer,
+                        ..attempt.metadata
+                    };
+                    effects.push(Effect::Send(Box::new(NetworkEnvelope {
+                        metadata,
+                        body: BoundedBytes::new(bytes, ByteLimit(limit))
+                            .map_err(|_| StepError::InvalidInput)?,
+                    })));
+                }
+            }
+            NetworkOutcome::FinalDelivered => {
+                if let Some(attempt) = self.attempts.get_mut(&token) {
+                    attempt.foreground = false;
+                }
+            }
+            NetworkOutcome::Refused | NetworkOutcome::GaveUp => {
+                let attempt = self.attempts.remove(&token).expect("attempt");
+                if matches!(attempt.purpose, Pending::Reader) {
+                    if let Some(ask) = ask {
+                        for consumer in consumers {
+                            if let Some(discovery) = self.pulls.get_mut(&consumer) {
+                                discovery.pull.holder_failed(ask.remote);
+                            }
+                        }
+                    }
+                } else {
+                    effects.extend(self.fail_purpose(
+                        attempt.purpose,
+                        attempt.metadata,
+                        entropy,
+                    )?);
+                }
+            }
+            NetworkOutcome::IntermediateAccepted { .. } => {}
+        }
+        effects.extend(self.resume_waiters(entropy)?);
+        effects.extend(self.advance_pulls(entropy)?);
+        effects.extend(self.advance_copies(token.context.ring, entropy)?);
+        Ok(effects)
+    }
+    fn deadline(
+        &mut self,
+        token: DeadlineToken,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        if let DeadlineScope::Ring(context) = token.scope
+            && self
+                .rings
+                .get(&context.ring)
+                .is_none_or(|work| !work.ring.accepts(context))
+        {
+            self.deadlines.remove(&token);
+            return Ok(Vec::new());
+        }
+        let Some(task) = self.deadlines.remove(&token) else {
+            return Ok(Vec::new());
+        };
+        if matches!(task, Task::OpenEntries) {
+            return self.resume_open_entries();
+        }
+        if !self.online || self.state.airplane {
+            return Ok(Vec::new());
+        }
+        match task {
+            Task::Join(key) => self.begin_join(key, entropy),
+            Task::OpenEntries => {
+                unreachable!("local processing was dispatched before the online gate")
+            }
+            Task::Registrations(key) => self.send_registration_jobs(key, entropy),
+            Task::Census(cohort) => self.commit_census(cohort, entropy),
+            Task::Wake(key, shelf) => self.send_wake_batch(key, shelf, entropy),
+            Task::Refresh(key) => {
+                let work = self.rings.get_mut(&key).ok_or(StepError::InvalidInput)?;
+                work.join = Lookup::new(work.ring.peer().id, Vec::new());
+                work.seed_pending = 0;
+                let mut effects = self.begin_join(key, entropy)?;
+                let context = self.context_for(key).ok_or(StepError::InvalidInput)?;
+                effects.push(
+                    self.arm(
+                        DeadlineScope::Ring(context),
+                        WallTime(
+                            self.current_wall()
+                                .0
+                                .saturating_add(Duration::from_secs(v0::REFRESH_SECS)),
+                        ),
+                        Task::Refresh(key),
+                    )?,
+                );
+                Ok(effects)
+            }
+            Task::Pulls => {
+                let mut effects = Vec::new();
+                let keys: Vec<_> = self.rings.keys().copied().collect();
+                for key in keys {
+                    effects.extend(self.begin_pulls(key, entropy)?);
+                }
+                effects.push(
+                    self.arm(
+                        DeadlineScope::Node,
+                        WallTime(
+                            self.current_wall()
+                                .0
+                                .saturating_add(Duration::from_secs(v0::PULL_SECS)),
+                        ),
+                        Task::Pulls,
+                    )?,
+                );
+                Ok(effects)
+            }
+        }
+    }
+}
+
+impl CoreStep for Node {
+    fn step(
+        &mut self,
+        input: Input,
+        clock: ClockSample,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        if self.poisoned {
+            return Err(StepError::InvalidInput);
+        }
+        self.last_clock = clock;
+        self.calendar(clock, entropy)?;
+        if self.pending.is_some()
+            && !matches!(
+                input,
+                Input::Durable(_) | Input::PersistenceFailed { .. } | Input::ClockAdvanced
+            )
+        {
+            self.queued.push_back(input);
+            return Ok(Vec::new());
+        }
+        if self.rejoin_pending && self.pending.is_none() && !matches!(input, Input::Durable(_)) {
+            self.queued.push_back(input);
+            return self.persist(AfterDurable::Start);
+        }
+        if self.scrub_pending && self.pending.is_none() && !matches!(input, Input::Durable(_)) {
+            self.queued.push_back(input);
+            let events = std::mem::take(&mut self.calendar_events)
+                .into_iter()
+                .map(|event| Self::emit(event, None))
+                .collect();
+            return self.persist(AfterDurable::Scrub(events));
+        }
+        let mut effects = match input {
+            Input::Restore(state) => {
+                if self.online || self.pending.is_some() {
+                    return Err(StepError::InvalidInput);
+                }
+                self.state = Snapshot::decode(state)?;
+                self.state.erase_expired(clock.wall, Self::ttl());
+                self.restore_tenants();
+                Vec::new()
+            }
+            Input::Command(envelope) => self.handle_command(envelope, clock, entropy)?,
+            Input::Network(envelope) => self.network_input(envelope, entropy)?,
+            Input::NetworkCompletion(completion) => self.completion(completion, entropy)?,
+            Input::Deadline(token) => self.deadline(token, entropy)?,
+            Input::ClockAdvanced => Vec::new(),
+            Input::Durable(transaction) => self.finish_durable(transaction, clock, entropy)?,
+            Input::PersistenceFailed { transaction, .. } => {
+                if self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(pending, _)| *pending == transaction)
+                {
+                    self.pending = None;
+                    self.online = false;
+                    self.poisoned = true;
+                    self.cancel_network()
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        effects = self.loopback_effects(effects);
+        while self.pending.is_none() && !self.poisoned {
+            let Some(queued) = self.queued.pop_front() else {
+                break;
+            };
+            effects.extend(self.step(queued, clock, entropy)?);
+        }
+        Ok(self.filter_current_effects(effects))
+    }
+}
