@@ -20,12 +20,15 @@ impl Inbox {
     pub fn open(state: &Path) -> io::Result<Self> {
         // The library store owns its entire directory and rejects other files.
         let directory = inbox_path(state)?;
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
-        }
+            builder
+        };
+        #[cfg(windows)]
+        let builder = fs::DirBuilder::new();
         match builder.create(&directory) {
             Ok(()) => sync_directory(
                 directory
