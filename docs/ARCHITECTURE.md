@@ -25,6 +25,16 @@ transaction tokens. The CLI's `airgraph-ffi` dependency exposes the Rust
 crate name `airgraph`, matching the FFI library target, not `airgraph_ffi`.
 The C static library is `libairgraph.a` on the Linux acceptance target.
 
+The synchronous consumer seam is `transport::blocking::BlockingNode`.
+It translates explicit local options to the already-owned core/store
+configuration. A private thread owns the async node, its exclusive store and
+a current-thread Tokio runtime. Calls rendezvous with that owner and return
+owned results. `poll_event` drives the existing async poll to completion and
+drains a one-event mailbox; there is no autonomous reader or duplicate event
+queue. Callers service poll for network and calendar progress. Dropping the
+facade joins the owner and releases its resources; callers use explicit
+`stop` for orderly shutdown. This adds no wire, store or core contract.
+
 S0 modules are intentionally empty, except the contract and version CLI.
 No unsupported codec, operation or validation returns fabricated success.
 
