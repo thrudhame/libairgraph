@@ -1,6 +1,7 @@
 //! Owned C events; no consumer sees Rust storage layouts.
 
 use crate::{AG_INTERNAL_ERROR, AG_OK, AgAddress, AgBytes, AgResult, boundary};
+use airgraph_transport::trace::{AskKind, PolicyObservation, Trace};
 use airgraph_transport::{NodeEvent, OwnedEvent};
 use std::ptr;
 
@@ -14,6 +15,19 @@ pub const AG_STATUS: u32 = 7;
 pub const AG_PIECE_ARRIVED: u32 = 8;
 pub const AG_CONTENT_FLAGGED: u32 = 9;
 pub const AG_CENSUS_PRESSURE: u32 = 10;
+pub const AG_TRACE_UDP_SENT: u32 = 11;
+pub const AG_TRACE_UDP_RECEIVED: u32 = 12;
+pub const AG_TRACE_JOIN: u32 = 13;
+pub const AG_TRACE_DIRECTORY: u32 = 14;
+pub const AG_TRACE_INDEX_ISSUED: u32 = 15;
+pub const AG_TRACE_GET_ISSUED: u32 = 16;
+pub const AG_TRACE_PULL_FINISHED: u32 = 17;
+pub const AG_TRACE_REGISTER: u32 = 18;
+pub const AG_TRACE_LISTING: u32 = 19;
+pub const AG_TRACE_DATA: u32 = 20;
+pub const AG_TRACE_STATE: u32 = 21;
+pub const AG_TRACE_RING: u32 = 22;
+pub const AG_TRACE_EXACT: u32 = 23;
 
 /// Read-only view, valid until `ag_event_free`; independent of node lifetime.
 /// Absent members are zero, except `command_id` is UINT64_MAX when absent.
@@ -40,6 +54,12 @@ pub struct AgEvent {
     pub blob_id: [u8; 32],
     pub pointer: AgAddress,
     pub payload: AgBytes,
+    pub request: [u8; 32],
+    pub shelf: [u8; 32],
+    pub shelf_depth: u16,
+    pub generation: u64,
+    pub pull_id: u64,
+    pub exact_digest: [u8; 32],
 }
 
 #[repr(C)]
@@ -155,6 +175,159 @@ fn allocate_event(mut view: AgEvent, data: Vec<u8>) -> Result<*const AgEvent, Ag
 
 pub(crate) fn own_event(event: OwnedEvent, ring_family: u8) -> Result<*const AgEvent, AgResult> {
     let (view, data) = encode_event(event, ring_family);
+    allocate_event(view, data)
+}
+
+fn encode_policy(fact: PolicyObservation, view: &mut AgEvent) -> Vec<u8> {
+    match fact {
+        PolicyObservation::JoinAccepted { token, peer } => {
+            view.kind = AG_TRACE_JOIN;
+            view.request = token.id.0;
+            view.generation = token.context.generation.0;
+            view.id = peer.id;
+            view.pointer = AgAddress::from_socket(peer.pointer);
+        }
+        PolicyObservation::DirectorySettled {
+            pull,
+            context,
+            shelf,
+            members,
+        } => {
+            view.kind = AG_TRACE_DIRECTORY;
+            view.pull_id = pull.0;
+            view.generation = context.generation.0;
+            (view.shelf, view.shelf_depth) = (shelf.key(), shelf.depth());
+            return members.into_iter().flatten().collect();
+        }
+        PolicyObservation::AskIssued { pull, ask, token } => {
+            view.kind = match ask.kind {
+                AskKind::Index { .. } => AG_TRACE_INDEX_ISSUED,
+                AskKind::Get { .. } => AG_TRACE_GET_ISSUED,
+            };
+            view.pull_id = pull.0;
+            view.generation = token.context.generation.0;
+            view.id = ask.remote;
+            view.request = token.id.0;
+            (view.shelf, view.shelf_depth) = (ask.shelf.key(), ask.shelf.depth());
+        }
+        PolicyObservation::PullFinished {
+            pull,
+            context,
+            shelf,
+        } => {
+            view.kind = AG_TRACE_PULL_FINISHED;
+            view.pull_id = pull.0;
+            view.generation = context.generation.0;
+            (view.shelf, view.shelf_depth) = (shelf.key(), shelf.depth());
+        }
+        PolicyObservation::RegisterAccepted {
+            token,
+            peer,
+            shelf,
+            epoch,
+        } => {
+            view.kind = AG_TRACE_REGISTER;
+            view.request = token.id.0;
+            view.generation = token.context.generation.0;
+            view.id = peer.id;
+            view.pointer = AgAddress::from_socket(peer.pointer);
+            (view.shelf, view.shelf_depth) = (shelf.key(), shelf.depth());
+            view.network_epoch = epoch;
+        }
+        PolicyObservation::IndexAccepted {
+            token,
+            peer,
+            shelf,
+            holders,
+        } => {
+            view.kind = AG_TRACE_LISTING;
+            view.request = token.id.0;
+            view.generation = token.context.generation.0;
+            view.id = peer.id;
+            view.pointer = AgAddress::from_socket(peer.pointer);
+            (view.shelf, view.shelf_depth) = (shelf.key(), shelf.depth());
+            return holders.into_iter().flatten().collect();
+        }
+        PolicyObservation::DataVerified {
+            token,
+            peer,
+            shelf,
+            boxes,
+        } => {
+            view.kind = AG_TRACE_DATA;
+            view.request = token.id.0;
+            view.generation = token.context.generation.0;
+            view.id = peer.id;
+            view.pointer = AgAddress::from_socket(peer.pointer);
+            (view.shelf, view.shelf_depth) = (shelf.key(), shelf.depth());
+            return boxes.into_iter().flatten().collect();
+        }
+    }
+    Vec::new()
+}
+
+pub(crate) fn own_trace(trace: Trace) -> Result<*const AgEvent, AgResult> {
+    let mut view = AgEvent {
+        command_id: u64::MAX,
+        ..AgEvent::default()
+    };
+    let mut data = Vec::new();
+    match trace {
+        Trace::Policy(fact) => data = encode_policy(fact, &mut view),
+        Trace::UdpSent { token, to, reply } => {
+            view.kind = AG_TRACE_UDP_SENT;
+            view.request = token;
+            view.pointer = AgAddress::from_socket(to);
+            view.count = u64::from(reply);
+        }
+        Trace::UdpReceived { token, from } => {
+            view.kind = AG_TRACE_UDP_RECEIVED;
+            view.request = token.id.0;
+            view.generation = token.context.generation.0;
+            view.pointer = AgAddress::from_socket(from);
+        }
+        Trace::State {
+            airplane,
+            conversation,
+            author,
+        } => {
+            view.kind = AG_TRACE_STATE;
+            view.airplane = u8::from(airplane);
+            if let Some(conversation) = conversation {
+                view.id = conversation;
+                view.count = 1;
+            }
+            if let Some((persona, device)) = author {
+                data.extend(persona);
+                data.extend(device);
+            }
+        }
+        Trace::Ring {
+            context,
+            epoch,
+            own,
+        } => {
+            view.kind = AG_TRACE_RING;
+            view.generation = context.generation.0;
+            view.connection_id = context.ring.connection.0;
+            view.network_epoch = epoch;
+            view.id = own.id;
+            view.pointer = AgAddress::from_socket(own.pointer);
+        }
+        Trace::Exact {
+            entry,
+            blob,
+            digest,
+            epoch,
+            counter,
+        } => {
+            view.kind = AG_TRACE_EXACT;
+            view.id = entry;
+            view.blob_id = blob;
+            view.exact_digest = digest;
+            (view.position_epoch, view.position_counter) = (epoch, counter);
+        }
+    }
     allocate_event(view, data)
 }
 

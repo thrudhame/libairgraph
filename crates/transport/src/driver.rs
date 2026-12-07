@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
     MoverError,
+    trace::{Trace, sent_trace, state_trace},
     udp::{MoverEvent, MoverOutput, UdpMover},
 };
 use airgraph_core::contract::*;
@@ -338,6 +339,12 @@ pub struct OwnedEvent {
     pub event: NodeEvent,
 }
 
+#[derive(Debug)]
+pub enum Output {
+    Event(OwnedEvent),
+    Observation(Trace),
+}
+
 #[derive(Debug, Clone)]
 pub struct NodeStatus {
     pub online: bool,
@@ -353,7 +360,8 @@ pub struct Node {
     durable: Durability,
     movers: HashMap<RingKey, UdpMover>,
     deadlines: Deadlines,
-    events: VecDeque<OwnedEvent>,
+    events: VecDeque<Output>,
+    observe: bool,
     entropy: OsEntropy,
     clock: SystemClock,
     next_command: u64,
@@ -394,6 +402,7 @@ impl Node {
             movers,
             deadlines: Deadlines::default(),
             events: VecDeque::new(),
+            observe: false,
             entropy: OsEntropy,
             clock,
             next_command: 0,
@@ -421,8 +430,41 @@ impl Node {
     }
     fn input(&mut self, input: Input) -> Result<(), DriverError> {
         let clock = self.clock.sample()?;
-        let effects = self.core.step(input, clock, &mut self.entropy)?;
-        self.drive_effects(effects)
+        let effects = self.core.step(input, clock, &mut self.entropy);
+        self.collect_policy(effects.is_ok());
+        self.drive_effects(effects?)
+    }
+    pub fn enable_observations(&mut self) {
+        self.observe = true;
+        self.core.enable_observations();
+    }
+    fn collect_policy(&mut self, successful: bool) {
+        if self.observe {
+            let observations = self.core.take_observations();
+            if successful {
+                self.events.extend(
+                    observations
+                        .into_iter()
+                        .map(|fact| Output::Observation(Trace::Policy(fact))),
+                );
+            }
+        }
+    }
+    fn collect_state(&mut self) {
+        if !self.observe {
+            return;
+        }
+        let Ok(recovery) = self.durable.store.recover_current() else {
+            return;
+        };
+        let Ok(state) = to_core(&recovery.state, ByteLimit(recovery.state.as_slice().len())) else {
+            return;
+        };
+        let Ok(snapshot) = Snapshot::decode(state) else {
+            return;
+        };
+        self.events
+            .extend(state_trace(&snapshot).map(Output::Observation));
     }
     /// Iterative draining preserves each effect list's order. Store success is
     /// fed as a separate input only after its list has drained, never on creation.
@@ -457,10 +499,10 @@ impl Node {
                     Effect::CancelDeadline(token) => self.deadlines.cancel(token),
                     Effect::Emit(event) => {
                         let decoded = decode_event(&event)?;
-                        self.events.push_back(OwnedEvent {
+                        self.events.push_back(Output::Event(OwnedEvent {
                             command: event.command,
                             event: decoded,
-                        });
+                        }));
                     }
                     Effect::Persist(persist) => match self.durable.execute(&persist, self.fence) {
                         Ok(completion) => completions.push_back(completion),
@@ -504,9 +546,11 @@ impl Node {
             self.fenced = false;
         }
         let clock = self.clock.sample()?;
-        Ok(self
+        let effects = self
             .core
-            .step(Input::Durable(completion.core), clock, &mut self.entropy)?)
+            .step(Input::Durable(completion.core), clock, &mut self.entropy);
+        self.collect_policy(effects.is_ok());
+        Ok(effects?)
     }
     fn network_permitted(&self) -> bool {
         self.running && !self.durable_airplane && !self.fenced
@@ -618,19 +662,23 @@ impl Node {
             .events
             .iter()
             .position(|event| {
-                event.command == Some(id) && matches!(event.event, NodeEvent::Status { .. })
+                matches!(event, Output::Event(OwnedEvent { command: Some(command), event: NodeEvent::Status { .. } }) if *command == id)
             })
             .ok_or(DriverError::PersistenceProtocol)?;
         let event = self
             .events
             .remove(index)
             .ok_or(DriverError::PersistenceProtocol)?;
-        let NodeEvent::Status {
-            online,
-            airplane,
-            held_boxes,
-            open_foreground,
-        } = event.event
+        let Output::Event(OwnedEvent {
+            event:
+                NodeEvent::Status {
+                    online,
+                    airplane,
+                    held_boxes,
+                    open_foreground,
+                },
+            ..
+        }) = event
         else {
             return Err(DriverError::PersistenceProtocol);
         };
@@ -644,6 +692,7 @@ impl Node {
             .iter()
             .filter_map(|(ring, mover)| mover.local_addr().map(|pointer| (*ring, pointer)))
             .collect();
+        self.collect_state();
         Ok(NodeStatus {
             online,
             airplane,
@@ -691,6 +740,15 @@ impl Node {
                         {
                             continue;
                         }
+                        if self.observe
+                            && metadata.origin_validation == OriginValidation::ReturnRoutable
+                        {
+                            self.events
+                                .push_back(Output::Observation(Trace::UdpReceived {
+                                    token: metadata.request,
+                                    from: metadata.origin.pointer,
+                                }));
+                        }
                         let accepted = match self.input(Input::Network(envelope)) {
                             Ok(()) => true,
                             Err(DriverError::Core(StepError::InvalidInput)) => false,
@@ -715,6 +773,14 @@ impl Node {
                 && let Some(mover) = self.movers.get(&ring)
             {
                 mover.dispatch(&datagrams).await?;
+                if self.observe {
+                    self.events.extend(
+                        datagrams
+                            .iter()
+                            .filter_map(sent_trace)
+                            .map(Output::Observation),
+                    );
+                }
             }
         }
         Ok(())
@@ -786,6 +852,25 @@ impl Node {
     }
     pub async fn poll_event(&mut self, wait: Duration) -> Result<Option<OwnedEvent>, DriverError> {
         let until = Instant::now().checked_add(wait).ok_or(DriverError::Clock)?;
+        loop {
+            match self
+                .poll_output(until.saturating_duration_since(Instant::now()))
+                .await?
+            {
+                Some(Output::Event(event)) => return Ok(Some(event)),
+                Some(Output::Observation(_)) => continue,
+                None => return Ok(None),
+            }
+        }
+    }
+
+    pub async fn poll_output(&mut self, wait: Duration) -> Result<Option<Output>, DriverError> {
+        let until = Instant::now().checked_add(wait).ok_or(DriverError::Clock)?;
+        if self.observe
+            && let Some(output) = self.events.pop_front()
+        {
+            return Ok(Some(output));
+        }
         loop {
             self.advance_calendar()?;
             self.flush_movers().await?;

@@ -21,5 +21,18 @@ header = """
  * PIECE_ARRIVED: blob_id (reference), piece_kind, index, count.
  * CONTENT_FLAGGED: id (author cert digest).
  * CENSUS_PRESSURE: cohort, count (shelf keys), payload (weighted sum).
+ * TRACE: emitted only after ag_enable_trace. request is a 32-byte wire token;
+ * related policy rows share generation, shelf/shelf_depth and/or pull_id.
+ * TRACE_UDP_SENT: pointer (destination), count (1 reply, 0 request), request.
+ * TRACE_UDP_RECEIVED: pointer (observed origin), request, generation.
+ * TRACE_JOIN/REGISTER/LISTING/DATA: request, pointer and id (peer); REGISTER
+ * also has edition and shelf. LISTING/DATA payloads hold 32-byte ids in order.
+ * TRACE_DIRECTORY: shelf, generation, pull_id, payload (32-byte member ids).
+ * TRACE_INDEX_ISSUED/GET_ISSUED: same pull fields, id (peer), request.
+ * TRACE_PULL_FINISHED: same pull fields, no payload.
+ * TRACE_STATE: airplane, id (conversation if count=1), payload (optional
+ * persona and device public keys, exactly 32 bytes each for an author).
+ * TRACE_RING: id (local ring id), pointer, generation, network_epoch.
+ * TRACE_EXACT: id (entry), blob_id, position, exact_digest (stored box bytes).
  */
 """

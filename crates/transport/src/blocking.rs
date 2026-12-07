@@ -1,7 +1,7 @@
 //! Synchronous, caller-driven access to the same async node.
 
 use crate::driver::{
-    DriverError, Node, NodeConfig, NodeStatus, OpenOptions, OwnedEvent, RingConfig,
+    DriverError, Node, NodeConfig, NodeStatus, OpenOptions, Output, OwnedEvent, RingConfig,
 };
 use airgraph_core::contract::{AddressFamily, ByteLimit, ConnectionId, RingKey, StepError};
 use airgraph_store::StoreLimits;
@@ -215,6 +215,17 @@ impl BlockingNode {
     pub fn poll_event(&mut self, wait: Duration) -> Result<Option<OwnedEvent>, BlockingError> {
         self.call(move |rt, node| rt.block_on(node.poll_event(wait)))
     }
+
+    pub fn enable_observations(&mut self) -> Result<(), BlockingError> {
+        self.call(|_, node| {
+            node.enable_observations();
+            Ok(())
+        })
+    }
+
+    pub fn poll_output(&mut self, wait: Duration) -> Result<Option<Output>, BlockingError> {
+        self.call(move |rt, node| rt.block_on(node.poll_output(wait)))
+    }
 }
 
 impl Drop for BlockingNode {
@@ -232,6 +243,7 @@ impl Drop for BlockingNode {
 mod tests {
     use super::*;
     use crate::NodeEvent;
+    use crate::trace::Trace;
 
     fn options(path: PathBuf, create: bool) -> BlockingOptions {
         let bind = std::net::UdpSocket::bind("127.0.0.1:0")
@@ -251,6 +263,44 @@ mod tests {
             },
             read_depth: 4,
             minimum_depth: 4,
+        }
+    }
+
+    #[test]
+    fn trace_observes_durable_state_in_event_order_without_changing_status() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, trace) in [("plain", false), ("observed", true)] {
+            let mut open = options(root.path().join(name), true);
+            open.ring = None;
+            let mut node = BlockingNode::open(open).unwrap();
+            if trace {
+                node.enable_observations().unwrap();
+            }
+            node.start().unwrap();
+            node.set_airplane(true).unwrap();
+            let status = node.status().unwrap();
+            assert!(status.airplane && !status.online && status.bound.is_empty());
+            assert!(matches!(
+                node.poll_output(Duration::ZERO).unwrap(),
+                Some(Output::Event(OwnedEvent {
+                    event: NodeEvent::Offline { airplane: true },
+                    ..
+                }))
+            ));
+            let after = node.poll_output(Duration::ZERO).unwrap();
+            if trace {
+                assert!(matches!(
+                    after,
+                    Some(Output::Observation(Trace::State {
+                        airplane: true,
+                        conversation: None,
+                        author: None
+                    }))
+                ));
+                assert!(node.poll_output(Duration::ZERO).unwrap().is_none());
+            } else {
+                assert!(after.is_none());
+            }
         }
     }
 
