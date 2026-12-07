@@ -1,0 +1,22 @@
+[package]
+name = "airgraph-transport"
+description = "IP mover and node driver for the Airgraph core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+airgraph-core.workspace = true
+airgraph-store.workspace = true
+airgraph-wire.workspace = true
+airgraph-crypto.workspace = true
+tokio.workspace = true
+socket2.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

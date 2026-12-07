@@ -1,0 +1,23 @@
+[package]
+name = "airgraph-m1-fixture"
+description = "Developer-only M1 provisioning tool, not a product authoring API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "airgraph-m1-fixture"
+path = "src/main.rs"
+
+[dependencies]
+airgraph-core.workspace = true
+airgraph-store.workspace = true
+clap.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

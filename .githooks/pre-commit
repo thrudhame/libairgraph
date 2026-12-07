@@ -1,0 +1,4 @@
+#!/bin/sh
+# Check the staged source, not unstaged working files. No compiler or runtime.
+# Git checks whitespace errors and introduced conflict markers.
+exec git diff --cached --check

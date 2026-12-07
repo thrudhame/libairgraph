@@ -1,0 +1,22 @@
+[package]
+name = "airgraph-core"
+description = "Sans-I/O Airgraph policy and ordered effect contract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+airgraph-wire.workspace = true
+airgraph-crypto.workspace = true
+minicbor.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# The P6 real-file harness only; never a production core-to-store edge.
+airgraph-store.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
