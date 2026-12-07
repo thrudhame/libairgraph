@@ -1,7 +1,9 @@
-//! XOR lookup over known members.
-use crate::contract::Peer;
+//! Lookup arithmetic and generation-fenced connection/family lifecycle.
+use crate::book::Book;
+use crate::contract::{Entropy, EntropyError, Generation, GenerationContext, Peer, RingKey};
 use crate::seats::{NodeId, xor_distance};
 use std::collections::HashSet;
+use std::net::SocketAddr;
 
 #[derive(Debug)]
 pub struct Lookup {
@@ -101,5 +103,197 @@ impl Lookup {
             self.settled = true;
         }
         next
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RingPhase {
+    Joining,
+    Registering,
+    Ready,
+    Offline,
+}
+
+#[derive(Debug)]
+pub struct Ring {
+    context: GenerationContext,
+    id: NodeId,
+    pointer: SocketAddr,
+    epoch: u64,
+    phase: RingPhase,
+    book: Book,
+    seeds: Vec<SocketAddr>,
+    bucket_capacity: usize,
+}
+
+fn draw_id(entropy: &mut dyn Entropy) -> Result<NodeId, EntropyError> {
+    let mut id = [0; 32];
+    if let Err(error) = entropy.fill(&mut id) {
+        use zeroize::Zeroize;
+        id.zeroize();
+        return Err(error);
+    }
+    Ok(id)
+}
+
+impl Ring {
+    pub fn restore(
+        context: GenerationContext,
+        peer: Peer,
+        epoch: u64,
+        seeds: Vec<SocketAddr>,
+        bucket_capacity: usize,
+    ) -> Self {
+        Self {
+            context,
+            id: peer.id,
+            pointer: peer.pointer,
+            epoch,
+            phase: RingPhase::Joining,
+            book: Book::new(peer.id, context.ring.family, bucket_capacity),
+            seeds,
+            bucket_capacity,
+        }
+    }
+    pub fn own_id_join(
+        key: RingKey,
+        pointer: SocketAddr,
+        epoch: u64,
+        seeds: Vec<SocketAddr>,
+        bucket_capacity: usize,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Self, EntropyError> {
+        let id = draw_id(entropy)?;
+        Ok(Self {
+            context: GenerationContext {
+                ring: key,
+                generation: Generation(1),
+            },
+            id,
+            pointer,
+            epoch,
+            phase: RingPhase::Joining,
+            book: Book::new(id, key.family, bucket_capacity),
+            seeds,
+            bucket_capacity,
+        })
+    }
+    pub fn context(&self) -> GenerationContext {
+        self.context
+    }
+    pub fn peer(&self) -> Peer {
+        Peer {
+            id: self.id,
+            pointer: self.pointer,
+        }
+    }
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub fn phase(&self) -> RingPhase {
+        self.phase
+    }
+    pub fn book(&self) -> &Book {
+        &self.book
+    }
+    pub fn seeds(&self) -> &[SocketAddr] {
+        &self.seeds
+    }
+    pub fn seed_pointers(&self) -> Vec<SocketAddr> {
+        let mut seeds = self.seeds.clone();
+        for contact in self
+            .book
+            .contacts()
+            .into_iter()
+            .filter(|contact| contact.first_hand)
+        {
+            if contact.peer.pointer != self.pointer && !seeds.contains(&contact.peer.pointer) {
+                seeds.push(contact.peer.pointer);
+            }
+        }
+        seeds
+    }
+    pub fn accepts(&self, context: GenerationContext) -> bool {
+        self.context == context && self.phase != RingPhase::Offline
+    }
+    pub fn observe_contact(
+        &mut self,
+        context: GenerationContext,
+        contact: crate::book::Contact,
+    ) -> crate::book::Observation {
+        if !self.accepts(context) {
+            return crate::book::Observation::Rejected;
+        }
+        self.book.observe_contact(contact)
+    }
+    pub fn finish_probe(
+        &mut self,
+        context: GenerationContext,
+        id: crate::book::ProbeId,
+        alive: bool,
+    ) -> crate::book::Observation {
+        if !self.accepts(context) {
+            return crate::book::Observation::Rejected;
+        }
+        self.book.finish_probe(id, alive)
+    }
+    /// Retire immediately, even if fresh entropy fails; old authority never revives.
+    pub fn start_rejoin_fence(
+        &mut self,
+        pointer: SocketAddr,
+        epoch: u64,
+        entropy: &mut dyn Entropy,
+    ) -> Result<GenerationContext, EntropyError> {
+        self.phase = RingPhase::Offline;
+        self.context.generation = Generation(
+            self.context
+                .generation
+                .0
+                .checked_add(1)
+                .expect("generation exhausted"),
+        );
+        for contact in self.book.contacts() {
+            if !self.seeds.contains(&contact.peer.pointer) {
+                self.seeds.push(contact.peer.pointer);
+            }
+        }
+        self.book = Book::new([0; 32], self.context.ring.family, self.bucket_capacity);
+        self.id = draw_id(entropy)?;
+        self.pointer = pointer;
+        self.epoch = epoch;
+        self.book = Book::new(self.id, self.context.ring.family, self.bucket_capacity);
+        self.phase = RingPhase::Joining;
+        Ok(self.context)
+    }
+    pub fn apply_validated_path(
+        &mut self,
+        pointer: SocketAddr,
+        epoch: u64,
+        entropy: &mut dyn Entropy,
+    ) -> Result<bool, EntropyError> {
+        if pointer == self.pointer && epoch == self.epoch {
+            return Ok(false);
+        }
+        self.start_rejoin_fence(pointer, epoch, entropy)?;
+        Ok(true)
+    }
+    pub fn joined(&mut self, context: GenerationContext) -> bool {
+        if self.accepts(context) && self.phase == RingPhase::Joining {
+            self.phase = RingPhase::Registering;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn registrations_scheduled(&mut self, context: GenerationContext) -> bool {
+        if self.accepts(context) && self.phase == RingPhase::Registering {
+            self.phase = RingPhase::Ready;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn suspend(&mut self) {
+        self.phase = RingPhase::Offline;
     }
 }
