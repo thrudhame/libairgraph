@@ -3896,6 +3896,20 @@ impl Node {
                         body: BoundedBytes::new(bytes, ByteLimit(limit))
                             .map_err(|_| StepError::InvalidInput)?,
                     })));
+                } else if attempt
+                    .via
+                    .is_none_or(|(carrier, _)| carrier == completion.metadata.recipient)
+                {
+                    // The mover abandoned this undelivered path, with no further
+                    // route. Use the owner's normal failure transition, not a
+                    // permanent foreground/background entry. A late result for
+                    // an old direct path must not retire an active carrier.
+                    let attempt = self.attempts.remove(&token).expect("attempt");
+                    effects.extend(self.fail_purpose(
+                        attempt.purpose,
+                        attempt.metadata,
+                        entropy,
+                    )?);
                 }
             }
             NetworkOutcome::FinalDelivered => {
@@ -4138,6 +4152,77 @@ mod observation_tests {
             panic!("expected one send: {effects:?}")
         };
         send
+    }
+
+    #[test]
+    fn seed_without_a_path_does_not_hold_successful_join_open() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        node.pulls.clear();
+        let ring = node.config.rings[0].key;
+        let live = Peer {
+            id: [0xa1; 32],
+            pointer: "192.0.2.2:1700".parse().unwrap(),
+        };
+        let down = "192.0.2.3:1700".parse().unwrap();
+        node.config.rings[0].seeds = vec![live.pointer, down];
+        node.initialize_rings(node.last_clock, &mut entropy)
+            .unwrap();
+        node.online = true;
+        let seeds = node.begin_join(ring, &mut entropy).unwrap();
+        let metadata = |effects: &Effects, target| {
+            effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Send(send) if send.metadata.recipient.pointer == target => {
+                        Some(send.metadata)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let receive = |out: NetworkMetadata| NetworkMetadata {
+            origin: live,
+            recipient: out.origin,
+            origin_validation: OriginValidation::ReturnRoutable,
+            ..out
+        };
+        let has_local_ready = |effects: &Effects| {
+            effects.iter().any(|effect| {
+                matches!(effect,
+            Effect::Emit(event) if matches!(decode_event(event), Ok(NodeEvent::LocalReady { .. })))
+            })
+        };
+        let alive = metadata(&seeds, live.pointer);
+        let dead = metadata(&seeds, down);
+        let answered = node
+            .network_response(receive(alive), Response::Nodes(vec![]), &mut entropy)
+            .unwrap();
+        assert!(!has_local_ready(&answered));
+        let extra = answered.iter().find_map(|effect| match effect {
+            Effect::Send(send) if send.metadata.recipient.pointer == live.pointer => {
+                Some(send.metadata)
+            }
+            _ => None,
+        });
+        if let Some(extra) = extra {
+            assert!(!has_local_ready(
+                &node
+                    .network_response(receive(extra), Response::Nodes(vec![]), &mut entropy)
+                    .unwrap()
+            ));
+        }
+        let done = node
+            .completion(
+                NetworkCompletion {
+                    metadata: dead,
+                    outcome: NetworkOutcome::DirectUnreachable,
+                },
+                &mut entropy,
+            )
+            .unwrap();
+        assert!(has_local_ready(&done));
+        assert!(!node.attempts.contains_key(&dead.request));
+        assert_eq!(node.rings[&ring].seed_pending, 0);
     }
 
     #[test]
