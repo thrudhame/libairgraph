@@ -1,6 +1,6 @@
-# M1 Linux acceptance
+# M1 acceptance
 
-## Verified result
+## Linux: three Ark VMs
 
 Two independent runs passed on three Ark VMs with Linux release code
 `867098420d48a16dd552a7530cdd4ca39239c20b` and Rust 1.95.0. CLI SHA-256:
@@ -21,12 +21,58 @@ The run receipts, trace tokens, guest UUIDs and fixture provenance are under
 `~/TemporaryFiles/airgraph/plans/libairgraph/evidence/s5/m1-bloom/`.
 
 This is a working draft-10 slice, not an interoperability or release gate. Use
-three independent IPv4 nodes. Node-1 is an ordinary seed, not a privileged
-peer. Node-2 is the only writer; node-3 receives only a seed socket pointer,
-the author's signed read-only knowledge bundle, and its verified fingerprint.
-The fixture is a developer tool, not a product provisioning API.
+three independent nodes with distinct IPv4 UDP sockets. Node-1 is an ordinary
+seed, not a privileged peer. Node-2 is the only writer; node-3 receives only a
+seed socket pointer, the author's signed read-only knowledge bundle, and its
+verified fingerprint. The fixture is a developer tool, not a product
+provisioning API.
 
-## Repeat the run
+## Linux and macOS readers: same LAN ring
+
+Relaxed and paranoid passed with both Linux and macOS readers on source
+`77a89dbb2e3be046a60022e4c5dd413447cc7cb9`. The Linux reader ran in the CT
+with independent state and UDP port `1702`.
+The Linux seed (`10.4.10.147:1700`) and writer (`10.4.10.147:1701`) ran with
+separate state in `/root/libairgraph-m1` on dedicated agora LXC CT 814
+(`airgraph-m1-ring`, DHCP on `backbone`, `nesting=1`). The Linux CLI and
+fixture were built there with Rust 1.95.0. The arm64 reader bound
+`10.4.10.219:1700` on `antonych.home` and used the existing native release
+build in `/Users/user/builds/libairgraph/m1/`.
+
+| # | Profile | First displayed after wake (position 0) | Follow-up after restart (position 1) |
+|---|---|---|---|
+| 1 | relaxed | `offline-message-relaxed` | `after-restart-relaxed` |
+| 2 | paranoid | `offline-message-paranoid` | `after-restart-paranoid` |
+
+In all four runs the reader's UDP socket was absent after stopping offline
+and present after restart and delivery. The checker verified the actual seed
+join and remote INDEX and GET/DATA, the writer's committed bytes and stable
+identity/edition across restart, and an exact once-only CLI readback of the
+first item before the second delivery. The unmodified checker labels its
+output `linux`; for the macOS runs the reader, socket checks and checker all
+ran on the Mac.
+
+CLI SHA-256: Linux `c461eee701714db32771e53b3038d6b80c3627acde8146c72f4092b766fbe80f`;
+macOS `a4b155300908cf19bd4fc7fbc99e407cbf5aa90dea0c9383a69e4b93f1ce9316`.
+Receipts and build evidence are in
+`~/TemporaryFiles/airgraph/plans/libairgraph/evidence/s5/m1-lan/`
+under `finallinux/`, `finalmac/`, and `gates/`.
+
+The writer reopen fix bounds resolution of absent listed holders; reopening
+copies of the original failing state let a fresh Linux reader fetch and
+retain both messages. The cadence fix gives the existing periodic pull a
+random initial phase and one owner. Deterministic tests cover both early and
+late listing replies: a merge with no eligible wake recipient is recovered
+by normal cadence, without delaying a write or manufacturing a wake.
+
+The final relaxed seed and writer were reopened from the same state for
+Windows. A fresh Mac reader on that ring joined, pulled both messages, and
+read both back after reopening. CT 814 remains up only for the Windows
+operator run. The Windows build passed PE/import checks; native Windows
+delivery is still pending. Use
+`~/Documents/airgraph/plans/libairgraph/windows-test.md`.
+
+## Repeat the three-VM Linux run
 
 Build in the designated builder VM with the locked Rust 1.95.0 toolchain:
 
