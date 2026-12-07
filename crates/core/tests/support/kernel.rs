@@ -3,10 +3,11 @@
 use crate::support::FixedEntropy;
 use airgraph_core::contract::*;
 use airgraph_core::events::{
-    Command, Node, NodeConfig, NodeEvent, decode_event, validated_session_input,
+    Command, Node, NodeConfig, NodeEvent, PolicyObservation, decode_event, validated_session_input,
 };
 use airgraph_core::recovery::{PersistOperation, Snapshot, decode_persist};
 use airgraph_store::{DurableBytes, FileStore, OpenMode, Reservation, StoreLimits, Transaction};
+use airgraph_wire::schema::{Response, Verb, decode_verb};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -34,6 +35,18 @@ pub enum Trace {
     Message {
         node: usize,
         entry_id: [u8; 32],
+    },
+    Placed {
+        node: usize,
+        entry_id: [u8; 32],
+    },
+    Wake {
+        from: usize,
+        to: usize,
+    },
+    Policy {
+        node: usize,
+        observation: PolicyObservation,
     },
 }
 pub struct KernelNode {
@@ -133,6 +146,9 @@ impl Kernel {
     }
     pub fn input(&mut self, node: usize, input: Input) {
         self.queue.push_back(Work::Input(node, input));
+    }
+    pub fn input_next(&mut self, node: usize, input: Input) {
+        self.queue.push_front(Work::Input(node, input));
     }
     /// A deliberately controlled authenticated network fact, not a mover proof.
     pub fn request(&mut self, from: usize, to: usize, verb: airgraph_wire::schema::Verb) {
@@ -273,6 +289,10 @@ impl Kernel {
                                 .as_slice(),
                             entry.boxed.bytes()
                         );
+                        self.trace.push(Trace::Placed {
+                            node: from,
+                            entry_id: *entry_id,
+                        });
                     }
                     self.events.push((from, event));
                 }
@@ -281,8 +301,8 @@ impl Kernel {
         }
     }
     fn send(&mut self, from: usize, envelope: NetworkEnvelope) {
-        let is_request = airgraph_wire::schema::decode_verb(envelope.body.as_slice()).is_ok();
-        if !is_request {
+        let verb = decode_verb(envelope.body.as_slice());
+        if verb.is_err() {
             if self.external.remove(&(from, envelope.metadata.request.id)) {
                 self.replies.push((
                     from,
@@ -331,6 +351,9 @@ impl Kernel {
                     .is_some_and(|peer| peer.pointer == envelope.metadata.recipient.pointer)
             })
             .expect("named test recipient");
+        if matches!(verb, Ok(Verb::Wake { .. })) {
+            self.trace.push(Trace::Wake { from, to });
+        }
         let original = envelope.metadata;
         self.owners
             .insert((to, original.request.id), (from, original.request));
@@ -363,6 +386,59 @@ impl Kernel {
             original,
         });
     }
+    pub fn deadlines(&self, node: usize) -> impl Iterator<Item = Deadline> + '_ {
+        self.deadlines
+            .iter()
+            .filter_map(move |(&(owner, _), &deadline)| (owner == node).then_some(deadline))
+    }
+
+    pub fn fire(&mut self, node: usize, deadline: Deadline) {
+        assert_eq!(
+            self.deadlines.remove(&(node, deadline.token)),
+            Some(deadline)
+        );
+        match deadline.at {
+            DeadlineAt::Calendar(wall) => {
+                let delta = wall.0.saturating_sub(self.clock.wall.0);
+                self.clock.wall.0 = self.clock.wall.0.max(wall.0);
+                self.clock.monotonic.0 = self.clock.monotonic.0.saturating_add(delta);
+            }
+            DeadlineAt::Monotonic(at) => {
+                self.clock.monotonic.0 = self.clock.monotonic.0.max(at.0);
+            }
+        }
+        self.input(node, Input::Deadline(deadline.token));
+    }
+
+    pub fn drain(&mut self) {
+        while self.step_queued() {}
+    }
+
+    // Hold a real reply without replacing its body, token or routing metadata.
+    #[track_caller]
+    pub fn take_reply(
+        &mut self,
+        to: usize,
+        matches: impl Fn(&NetworkEnvelope, Response) -> bool,
+    ) -> NetworkEnvelope {
+        loop {
+            if let Some(index) = self.queue.iter().position(|work| match work {
+                Work::Input(node, Input::Network(envelope)) if *node == to => {
+                    Response::decode(envelope.body.as_slice())
+                        .is_ok_and(|response| matches(envelope, response))
+                }
+                _ => false,
+            }) {
+                let Some(Work::Input(_, Input::Network(envelope))) = self.queue.remove(index)
+                else {
+                    unreachable!();
+                };
+                return envelope;
+            }
+            assert!(self.step_queued(), "expected response was never queued");
+        }
+    }
+
     pub fn until(&mut self, condition: impl Fn(&Self) -> bool) {
         // Diagnostic bound for a stuck trace, not a speed assertion or product
         // quota. All assertions below inspect state/event order and real bytes.
@@ -371,7 +447,7 @@ impl Kernel {
                 return;
             }
             if self.queue.is_empty() {
-                let ((node, token), deadline) = self
+                let ((node, _), deadline) = self
                     .deadlines
                     .iter()
                     .min_by_key(|(_, deadline)| match deadline.at {
@@ -380,49 +456,9 @@ impl Kernel {
                     })
                     .map(|(key, deadline)| (*key, *deadline))
                     .expect("trace stalled without work");
-                self.deadlines.remove(&(node, token));
-                match deadline.at {
-                    DeadlineAt::Calendar(wall) => {
-                        let delta = wall.0.saturating_sub(self.clock.wall.0);
-                        self.clock.wall.0 = self.clock.wall.0.max(wall.0);
-                        self.clock.monotonic.0 = self.clock.monotonic.0.saturating_add(delta);
-                    }
-                    DeadlineAt::Monotonic(at) => {
-                        self.clock.monotonic.0 = self.clock.monotonic.0.max(at.0);
-                    }
-                }
-                self.queue
-                    .push_back(Work::Input(node, Input::Deadline(token)));
+                self.fire(node, deadline);
             }
-            let work = self.queue.pop_front().unwrap();
-            match work {
-                Work::Input(node, input) => {
-                    let effects = self.nodes[node]
-                        .core
-                        .step(input, self.clock, &mut self.entropy)
-                        .unwrap();
-                    self.effects(node, effects);
-                }
-                Work::Request {
-                    to,
-                    from,
-                    envelope,
-                    original,
-                } => {
-                    let effects = self.nodes[to]
-                        .core
-                        .step(Input::Network(*envelope), self.clock, &mut self.entropy)
-                        .unwrap();
-                    self.queue.push_back(Work::Input(
-                        from,
-                        Input::NetworkCompletion(NetworkCompletion {
-                            metadata: original,
-                            outcome: NetworkOutcome::FinalDelivered,
-                        }),
-                    ));
-                    self.effects(to, effects);
-                }
-            }
+            assert!(self.step_queued());
         }
         panic!(
             "stuck kernel trace: {} queued inputs, {} events, {} deadlines",
@@ -430,6 +466,39 @@ impl Kernel {
             self.events.len(),
             self.deadlines.len()
         );
+    }
+
+    fn step_queued(&mut self) -> bool {
+        let Some(work) = self.queue.pop_front() else {
+            return false;
+        };
+        let (node, input) = match work {
+            Work::Input(node, input) => (node, input),
+            Work::Request {
+                to,
+                from,
+                envelope,
+                original,
+            } => {
+                self.queue.push_back(Work::Input(
+                    from,
+                    Input::NetworkCompletion(NetworkCompletion {
+                        metadata: original,
+                        outcome: NetworkOutcome::FinalDelivered,
+                    }),
+                ));
+                (to, Input::Network(*envelope))
+            }
+        };
+        let core = &mut self.nodes[node].core;
+        let effects = core.step(input, self.clock, &mut self.entropy).unwrap();
+        self.trace.extend(
+            core.take_observations()
+                .into_iter()
+                .map(|observation| Trace::Policy { node, observation }),
+        );
+        self.effects(node, effects);
+        true
     }
     pub fn recovered(&self, node: usize) -> Snapshot {
         let state = self.nodes[node].store.recover_current().unwrap().state;
