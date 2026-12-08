@@ -279,6 +279,11 @@ reuses exact bytes only while their placement remains valid. Restore fails
 closed on corruption and erases expired state before ordinary networking.
 Store never guesses calendar policy or mints a replacement identity.
 
+The library runtime snapshot stores conversation state by verified conversation
+ID. This local state is distinct from the portable signed bundle and from the
+store's outer framing. The M2a runtime does not migrate or reset version-1 M1
+stores. Preserve old test state separately and provision a new state directory.
+
 The test-only `ContractProbe` exercises the seam's ability to express this
 separate acknowledgement and ordered send/signal sequence. It is not a
 production author/store implementation or evidence of crash durability.

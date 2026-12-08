@@ -288,11 +288,7 @@ fn writer_fixture(path: &Path) {
         None,
         vec![],
     );
-    let snapshot = Snapshot {
-        knowledge: Some(knowledge),
-        author: Some(author),
-        ..Snapshot::default()
-    };
+    let snapshot = Snapshot::with_conversation(knowledge, Some(author));
     drop(
         FileStore::open_exclusive(path, OpenMode::Create(state_bytes(&snapshot)), limits())
             .unwrap(),
@@ -367,7 +363,7 @@ async fn verified_bundle_import_rejects_wrong_fingerprint_without_network() {
             .unwrap(),
     })
     .unwrap();
-    let knowledge = state.knowledge.unwrap();
+    let knowledge = &state.sole_conversation().unwrap().knowledge;
     let bytes = knowledge
         .encoded()
         .expect("fresh fixture retains its original signed bundle")

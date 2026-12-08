@@ -859,7 +859,10 @@ impl Node {
     pub(crate) fn writer_commit_head(&self) -> Result<Vec<[u8; 32]>, DriverError> {
         let state = self.durable.store.recover_current()?.state;
         let snapshot = Snapshot::decode(to_core(&state, ByteLimit(state.as_slice().len()))?)?;
-        let author = snapshot.author.ok_or(StepError::InvalidInput)?;
+        let author = snapshot
+            .sole_conversation()
+            .and_then(|conv| conv.author.as_ref())
+            .ok_or(StepError::InvalidInput)?;
         Ok(author.parents().to_vec())
     }
     pub async fn acknowledge(&mut self, entry_id: [u8; 32]) -> Result<CommandId, DriverError> {

@@ -903,14 +903,18 @@ impl Node {
             AfterDurable::Intent => {
                 let (_, position, digest) = self
                     .state
-                    .author
-                    .as_ref()
+                    .sole_conversation()
+                    .and_then(|conv| conv.author.as_ref())
                     .and_then(|author| author.pending_intent())
                     .ok_or(StepError::InvalidInput)?;
                 PersistAction::ReserveIntent { position, digest }
             }
             AfterDurable::Commit => {
-                let author = self.state.author.as_ref().ok_or(StepError::InvalidInput)?;
+                let author = self
+                    .state
+                    .sole_conversation()
+                    .and_then(|conv| conv.author.as_ref())
+                    .ok_or(StepError::InvalidInput)?;
                 let (intent, _, _) = author.pending_intent().ok_or(StepError::InvalidInput)?;
                 PersistAction::CommitExact {
                     intent,
@@ -1387,7 +1391,7 @@ impl Node {
         let mut shelves = Vec::new();
         let mut historical = Vec::new();
         let mut write_shelves = Vec::new();
-        if let Some(knowledge) = self.state.knowledge.as_ref() {
+        if let Some(knowledge) = self.state.sole_conversation().map(|conv| &conv.knowledge) {
             let live = knowledge.clock.held_epochs(wall);
             for row in &knowledge.writers {
                 for &epoch in &live {
@@ -2341,9 +2345,8 @@ impl Node {
         let mut effects = Vec::new();
         let current_epoch = self
             .state
-            .knowledge
-            .as_ref()
-            .map(|knowledge| knowledge.clock.epoch(now));
+            .sole_conversation()
+            .map(|conv| conv.knowledge.clock.epoch(now));
         let entries: Vec<_> = self
             .state
             .outbox
@@ -3606,10 +3609,12 @@ impl Node {
         if self.pending_open.contains_key(&boxed.id()) {
             return Ok(Vec::new());
         }
-        let Some(knowledge) = self.state.knowledge.as_ref() else {
+        let wall = self.current_wall();
+        let Some(conv) = self.state.sole_conversation_mut() else {
             return Ok(Vec::new());
         };
-        let recovery = knowledge.clock.recovery_epochs(self.current_wall());
+        let knowledge = &conv.knowledge;
+        let recovery = knowledge.clock.recovery_epochs(wall);
         // Clock advancement remains sliced; an authenticated piece can
         // derive across the bounded archive from the one retained base.
         let archive_span = recovery.end() - recovery.start();
@@ -3621,14 +3626,14 @@ impl Node {
             self.config.max_derive_ahead_epochs.max(archive_span),
         ) {
             let (cert, piece) = scanner.authenticated_piece();
-            let conflict = self.state.reader.record_piece(cert, piece).is_err();
+            let conflict = conv.reader.record_piece(cert, piece).is_err();
             let received = self
                 .state
                 .held
                 .iter()
                 .find(|(_, held, _)| held.id() == boxed.id())
                 .map(|(_, _, received)| *received)
-                .unwrap_or(self.current_wall());
+                .unwrap_or(wall);
             self.pending_open.insert(boxed.id(), (scanner, received));
             if conflict {
                 return Ok(vec![NodeEvent::ContentFlagged { author_cert: cert }]);
@@ -3637,19 +3642,27 @@ impl Node {
         Ok(Vec::new())
     }
     fn accept_opened(&mut self, opened: OpenedPiece) -> Result<Vec<NodeEvent>, StepError> {
+        if self.state.conversations.len() != 1 {
+            return Err(StepError::InvalidInput);
+        }
+        let conv = self
+            .state
+            .conversations
+            .values_mut()
+            .next()
+            .ok_or(StepError::InvalidInput)?;
         let mut events = vec![NodeEvent::PieceArrived {
             blob_ref: opened.piece.frag.blob_ref,
             index: opened.piece.frag.index,
             count: opened.piece.frag.count,
             kind: opened.piece.frag.kind,
         }];
-        let piece_conflict = self
-            .state
+        let piece_conflict = conv
             .reader
             .record_piece(opened.cert, &opened.piece)
             .is_err();
         for entry in opened.entries {
-            match self.state.reader.record_verified(&entry) {
+            match conv.reader.record_verified(&entry) {
                 Installation::Fork => events.push(NodeEvent::ContentFlagged {
                     author_cert: entry.author_cert,
                 }),
@@ -3839,11 +3852,12 @@ impl Node {
                 self.state.outbox.len(),
                 self.state.census.records.len(),
             );
-        if let Some(knowledge) = self.state.knowledge.as_mut() {
+        if let Some(conv) = self.state.sole_conversation_mut() {
+            let knowledge = &mut conv.knowledge;
             self.scrub_pending |= knowledge
                 .advance_clock(clock.wall, self.config.max_derive_ahead_epochs)
                 .map_err(|_| StepError::InvalidInput)?;
-            if let Some(author) = self.state.author.as_mut() {
+            if let Some(author) = conv.author.as_mut() {
                 self.scrub_pending |= author
                     .advance_clock(
                         knowledge.clock.epoch(clock.wall),
@@ -3854,9 +3868,8 @@ impl Node {
         }
         let recovery = self
             .state
-            .knowledge
-            .as_ref()
-            .map(|k| k.clock.recovery_epochs(clock.wall));
+            .sole_conversation()
+            .map(|conv| conv.knowledge.clock.recovery_epochs(clock.wall));
         self.pending_open.retain(|_, (scanner, received)| {
             recovery
                 .as_ref()
@@ -3972,11 +3985,17 @@ impl Node {
                 match verify_import_bundle(
                     &bytes,
                     author_fingerprint,
-                    self.state.knowledge.as_ref(),
+                    self.state.sole_conversation().map(|conv| &conv.knowledge),
                 ) {
                     Ok(knowledge) => {
                         let conv = knowledge.conv_id;
-                        self.state.knowledge = Some(knowledge);
+                        if let Some(held) = self.state.conversations.get_mut(&conv) {
+                            held.knowledge = knowledge;
+                        } else {
+                            self.state
+                                .conversations
+                                .insert(conv, crate::recovery::Conversation::new(knowledge, None));
+                        }
                         self.persist(AfterDurable::Imported(conv))
                     }
                     Err(IdentityError::Stale) => Ok(Vec::new()),
@@ -3985,12 +4004,6 @@ impl Node {
             }
             Command::Publish { payload } => {
                 let reject = StepError::CommandRejected;
-                let knowledge = self
-                    .state
-                    .knowledge
-                    .as_ref()
-                    .ok_or(reject(CommandRejection::MissingKnowledge))?;
-                let epoch = knowledge.clock.epoch(clock.wall);
                 let transaction = TransactionId(
                     self.state
                         .transaction
@@ -3998,14 +4011,18 @@ impl Node {
                         .checked_add(1)
                         .ok_or(reject(CommandRejection::TransactionExhausted))?,
                 );
-                let author = self
+                let conv = self
                     .state
+                    .sole_conversation_mut()
+                    .ok_or(reject(CommandRejection::MissingKnowledge))?;
+                let epoch = conv.knowledge.clock.epoch(clock.wall);
+                let author = conv
                     .author
                     .as_mut()
                     .ok_or(reject(CommandRejection::MissingAuthor))?;
                 author
                     .identity
-                    .validate(knowledge)
+                    .validate(&conv.knowledge)
                     .map_err(|error| reject(CommandRejection::WriterIdentity(error)))?;
                 author
                     .reserve_position(payload, epoch, transaction)
@@ -4185,19 +4202,17 @@ impl Node {
                         .checked_add(1)
                         .ok_or(StepError::InvalidInput)?,
                 );
-                let knowledge = self
+                let conv = self
                     .state
-                    .knowledge
-                    .as_ref()
+                    .sole_conversation_mut()
                     .ok_or(StepError::InvalidInput)?;
-                self.state
-                    .author
+                conv.author
                     .as_mut()
                     .ok_or(StepError::InvalidInput)?
                     .commit_entry(
                         transaction,
                         commit,
-                        knowledge,
+                        &conv.knowledge,
                         CommitContext {
                             read_depth: self.config.read_depth,
                             timestamp: clock.wall.0.as_secs(),
@@ -4213,8 +4228,8 @@ impl Node {
             AfterDurable::Commit => {
                 let entry = self
                     .state
-                    .author
-                    .as_mut()
+                    .sole_conversation_mut()
+                    .and_then(|conv| conv.author.as_mut())
                     .and_then(|author| author.place_committed(transaction))
                     .ok_or(StepError::InvalidInput)?;
                 self.state.outbox.push(entry);
@@ -4292,8 +4307,8 @@ impl Node {
                         self.message_validity
                             .get(&entry_id)
                             .is_some_and(|until| *until > self.current_wall())
-                            && self.state.knowledge.as_ref().is_some_and(|knowledge| {
-                                knowledge
+                            && self.state.sole_conversation().is_some_and(|conv| {
+                                conv.knowledge
                                     .clock
                                     .recovery_epochs(self.current_wall())
                                     .contains(&position.epoch)

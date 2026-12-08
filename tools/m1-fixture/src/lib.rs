@@ -161,11 +161,7 @@ pub fn write_post_genesis_fixture(paths: &FixturePaths, now: WallTime) -> Fixtur
         None,
         Vec::new(),
     );
-    let snapshot = Snapshot {
-        knowledge: Some(knowledge),
-        author: Some(author),
-        ..Snapshot::default()
-    };
+    let snapshot = Snapshot::with_conversation(knowledge, Some(author));
     let runtime = snapshot.encode(ByteLimit(fixture_limits().max_state_bytes))?;
     let _store = FileStore::open_exclusive(
         &paths.state,

@@ -204,16 +204,16 @@ pub(crate) fn sent_trace(datagram: &Datagram) -> Option<Trace> {
 }
 
 pub(crate) fn state_trace(snapshot: &Snapshot) -> impl Iterator<Item = Trace> + '_ {
+    let conversation = snapshot.sole_conversation();
     let state = Trace::State {
         airplane: snapshot.airplane,
-        conversation: snapshot
-            .knowledge
-            .as_ref()
-            .map(|knowledge| knowledge.conv_id),
-        author: snapshot.author.as_ref().map(|author| {
-            let cert = &author.identity.cert;
-            (cert.persona_pub, cert.device_pub)
-        }),
+        conversation: conversation.map(|conv| conv.knowledge.conv_id),
+        author: conversation
+            .and_then(|conv| conv.author.as_ref())
+            .map(|author| {
+                let cert = &author.identity.cert;
+                (cert.persona_pub, cert.device_pub)
+            }),
     };
     std::iter::once(state)
         .chain(snapshot.rings.iter().map(|ring| Trace::Ring {
