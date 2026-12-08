@@ -43,9 +43,21 @@ Start a message with `@ark `, `@antonych ` or `@windows ` to ask just that
 bot. It sees the text after its address. Without an address all three bots
 may reply. An unknown address does not fall back to broadcasting.
 
-The user service starts local control, not the Delta Chat adapter.
+The Architect user service starts local control. The separate
+`airgraph-chat-production-relay.service` uses its owner-only `control/room-input.sock`
+and the production OpenCode V2 overlay at runtime. Rooms 22, 23 and 24 map to
+Ark, Antonych and Windows. Its subscription and migration boundaries are
+specific to this four-node test. Do not run a manual relay alongside it.
 
-## Optional Delta Chat adapter
+The bridge stores its cursors in `control/production-relay.sqlite3`. Preserve
+that database with the append-only incoming log, writer state and CLI inbox.
+For an unconfirmed Delta Chat send, it checks exact own text in room history,
+then retries once if absent. A still-unconfirmed send pauses only that room
+and retains its cursor for inspection. Do not truncate or replace the log.
+`production_relay.py --dry-run` checks the live bindings and anchors without
+sending or subscribing.
+
+## Optional single-room development relay
 
 With the matching `airgraph` binary and `delta_chat.py` beside `chat.py`,
 add `--delta-chat` to Architect's normal launch command. The wrapper reads

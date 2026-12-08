@@ -1,0 +1,16 @@
+[Unit]
+Description=Airgraph production Delta Chat rooms
+Wants=airgraph-chat-architect.service
+After=airgraph-chat-architect.service
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/airgraph-chat-architect
+ExecStart=/usr/bin/python3 -B -u %h/.local/share/airgraph-chat-architect/production_relay.py
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

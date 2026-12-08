@@ -510,6 +510,10 @@ def run_chat(root, name, ip, port, delta_connection=None, *, local_control=False
         nodes = {role: start_node(stack, root, binary, role, f"{ip}:{port + i}", events)
                  for i, role in enumerate(roles)}
         incoming = start_local_control(stack, root, events) if local_control else None
+        room_receipts = {}
+        if local_control:
+            from room_input import start_room_input
+            start_room_input(stack, root / "control", events)
         if config is not None:
             db = stack.enter_context(closing(sqlite3.connect(root / "handled.sqlite3")))
             jobs = start_model_worker(stack, root, name, config, events, setup)
@@ -542,6 +546,13 @@ def run_chat(root, name, ip, port, delta_connection=None, *, local_control=False
             if role == "delta_publish":
                 send_command(nodes[WRITER], keyed_publish_command(*row))
                 continue
+            if role == "room_publish":
+                key, text, receipt = row
+                waiting = room_receipts.setdefault(key, [])
+                if not waiting:
+                    send_command(nodes[WRITER], keyed_publish_command(key, text))
+                waiting.append(receipt)
+                continue
             if role == "model_status":
                 writer_status_requests.append(row)
                 send_command(nodes[WRITER], "status")
@@ -558,6 +569,9 @@ def run_chat(root, name, ip, port, delta_connection=None, *, local_control=False
                 continue
             if row is None:
                 raise RuntimeError(f"{role} stopped; see logs/{role}.log")
+            if role == WRITER and row["event"] == "publish_committed":
+                for receipt in room_receipts.pop(row["key"], ()):
+                    receipt.put_nowait(row["key"])
             if setup is not None and role == WRITER and row["event"] == "status" and writer_status_requests:
                 receipt = writer_status_requests.popleft()
                 if receipt is not None:
