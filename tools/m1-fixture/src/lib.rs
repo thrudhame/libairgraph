@@ -1,6 +1,6 @@
 //! Developer-only provisioning. This executable/library is not linked into the
 //! product CLI and never grants writer authority through its public bundle.
-use airgraph_core::author::{Author, WriterIdentity};
+use airgraph_core::author::{Author, LocalIdentity, WriterIdentity};
 use airgraph_core::clock::FamilyClock;
 use airgraph_core::contract::{ByteLimit, WallTime};
 use airgraph_core::identity::{
@@ -152,9 +152,11 @@ pub fn write_post_genesis_fixture(paths: &FixturePaths, now: WallTime) -> Fixtur
         .map_err(|error| format!("import: {error:?}"))?;
     let author = Author::new(
         WriterIdentity {
-            persona_seed: persona,
-            device_seed: device,
-            cert,
+            local: std::sync::Arc::new(LocalIdentity {
+                persona_seed: persona,
+                device_seed: device,
+                cert,
+            }),
             stream_index,
         },
         Tip { epoch, chain },

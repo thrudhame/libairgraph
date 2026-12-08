@@ -211,7 +211,7 @@ pub(crate) fn state_trace(snapshot: &Snapshot) -> impl Iterator<Item = Trace> + 
         author: conversation
             .and_then(|conv| conv.author.as_ref())
             .map(|author| {
-                let cert = &author.identity.cert;
+                let cert = &author.identity.local.cert;
                 (cert.persona_pub, cert.device_pub)
             }),
     };

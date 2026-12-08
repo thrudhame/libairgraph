@@ -12,6 +12,7 @@ use airgraph_crypto::{CryptoError, Secret};
 use airgraph_wire::codec::{Value, encode_canonical};
 use airgraph_wire::schema::{BoxFrame, DeviceCert, FragHeader, InnerEnvelope, Piece, b, u};
 use airgraph_wire::v0::{AEAD_TAG_BYTES, NONCE_BYTES, TYPE_ENTRIES};
+use std::sync::Arc;
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -32,10 +33,27 @@ impl From<CryptoError> for AuthorError {
 }
 
 #[derive(Debug)]
-pub struct WriterIdentity {
+pub struct LocalIdentity {
     pub persona_seed: Secret<32>,
     pub device_seed: Secret<32>,
     pub cert: DeviceCert,
+}
+
+impl LocalIdentity {
+    pub fn validate(&self) -> Result<(), AuthorError> {
+        verify_device_cert(&self.cert).map_err(|_| AuthorError::Authority)?;
+        if public_key(&self.device_seed) != self.cert.device_pub
+            || public_key(&self.persona_seed) != self.cert.persona_pub
+        {
+            return Err(AuthorError::Authority);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct WriterIdentity {
+    pub local: Arc<LocalIdentity>,
     pub stream_index: [u8; 16],
 }
 
@@ -49,14 +67,10 @@ pub struct CommitContext {
 
 impl WriterIdentity {
     pub fn validate(&self, knowledge: &Knowledge) -> Result<(), AuthorError> {
-        verify_device_cert(&self.cert).map_err(|_| AuthorError::Authority)?;
-        let digest = cert_digest(&self.cert)?;
+        self.local.validate()?;
+        let digest = cert_digest(&self.local.cert)?;
         let row = knowledge.row(&digest).ok_or(AuthorError::Authority)?;
-        if !row.current_writer()
-            || row.stream_index != self.stream_index
-            || public_key(&self.device_seed) != self.cert.device_pub
-            || public_key(&self.persona_seed) != self.cert.persona_pub
-        {
+        if !row.current_writer() || row.stream_index != self.stream_index {
             return Err(AuthorError::Authority);
         }
         Ok(())
@@ -65,6 +79,7 @@ impl WriterIdentity {
 
 #[derive(Debug, Clone)]
 pub struct CommittedEntry {
+    pub conv_id: [u8; 32],
     pub transaction: TransactionId,
     pub position: Position,
     pub entry_id: [u8; 32],
@@ -175,6 +190,7 @@ impl Author {
         self.tip = tip;
         intent.payload.zeroize();
         let entry = CommittedEntry {
+            conv_id: knowledge.conv_id,
             transaction: commit_transaction,
             position: intent.position,
             entry_id: boxed.0,
@@ -279,7 +295,7 @@ fn build_entry(
         sender_sig: [0; 64],
     };
     let preimage = encode_inner_secret(&inner, false).map_err(|_| AuthorError::Crypto)?;
-    inner.sender_sig = sign(&identity.device_seed, &preimage);
+    inner.sender_sig = sign(&identity.local.device_seed, &preimage);
     let mut plaintext = encode_inner_secret(&inner, true).map_err(|_| AuthorError::Crypto)?;
     inner.payload.zeroize();
     let capacity = inner_capacity(frag, geometry.wire_piece_bytes)?;
@@ -300,7 +316,7 @@ fn build_entry(
     let entry_id = hash_raw(&encrypted);
     let mut piece = entries_piece(frag, encrypted, [0; 64]);
     piece.piece_sig = sign(
-        &identity.device_seed,
+        &identity.local.device_seed,
         &piece.signed_preimage().map_err(|_| AuthorError::Crypto)?,
     );
     let seal = stream_seal(&knowledge.secret, &identity.stream_index, position.epoch)?;
