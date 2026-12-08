@@ -71,6 +71,9 @@ impl Reassembler {
     pub fn next_deadline(&self) -> Option<Duration> {
         self.pending.values().map(|partial| partial.deadline).min()
     }
+    pub(crate) fn pending(&self, key: &MessageKey) -> bool {
+        self.pending.contains_key(key)
+    }
     pub fn admit(
         &mut self,
         key: MessageKey,
