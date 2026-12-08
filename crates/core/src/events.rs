@@ -1502,16 +1502,12 @@ impl Node {
                     break;
                 }
             }
-            let released = self.pulls[&id].pull.writes_released();
             let terminal = self
                 .pulls
                 .get_mut(&id)
                 .expect("pull")
                 .pull
                 .finish_if_terminal(&self.asks);
-            if !released && self.pulls[&id].pull.writes_released() {
-                effects.extend(self.release_outbox(entropy)?);
-            }
             if terminal {
                 let context = self.pulls[&id].pull.context;
                 self.observe(|| PolicyObservation::PullFinished {
@@ -1529,6 +1525,10 @@ impl Node {
                 repeat.insert(key);
             }
         }
+        // Both exact-commit acknowledgements reach this pass through
+        // begin_pulls, even if they reuse a pull whose gate is already open.
+        // Keep terminal pulls here until their final placement opportunity.
+        effects.extend(self.reconcile_outbox(entropy)?);
         self.pulls
             .retain(|_, discovery| discovery.pull.phase() != crate::pull::PullPhase::Complete);
         for key in repeat {
@@ -2145,7 +2145,7 @@ impl Node {
         }
         Ok(effects)
     }
-    fn release_outbox(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
+    fn reconcile_outbox(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
         if !self.online
             || self.state.airplane
             || !self
@@ -3075,7 +3075,10 @@ impl Node {
                 effects.extend(events.into_iter().map(|event| Self::emit(event, None)));
                 effects.extend(self.schedule_open_entries()?);
                 if released {
-                    effects.extend(self.release_outbox(entropy)?);
+                    // On DATA, preserve the write merge before the read
+                    // cascade and any waiter fingerprint. The pull pass
+                    // below also reconciles without relying on this edge.
+                    effects.extend(self.reconcile_outbox(entropy)?);
                 }
                 effects.extend(self.cascade_merge(ask.shelf, merged.new_boxes, false, entropy)?);
                 effects.extend(self.resume_waiters(entropy)?);
