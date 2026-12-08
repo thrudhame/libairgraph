@@ -11,6 +11,7 @@ name = "airgraph-m1-fixture"
 path = "src/main.rs"
 
 [dependencies]
+airgraph-chat-contacts.workspace = true
 airgraph-core.workspace = true
 airgraph-crypto.workspace = true
 airgraph-store.workspace = true

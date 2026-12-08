@@ -1,5 +1,6 @@
 //! Developer-only provisioning. This executable/library is not linked into the
 //! product CLI and never grants writer authority through its public bundle.
+use airgraph_chat_contacts::{Contacts, FILE_NAME, Id, validate_nickname};
 use airgraph_core::author::{Author, LocalIdentity, WriterIdentity};
 use airgraph_core::clock::FamilyClock;
 use airgraph_core::contract::{ByteLimit, WallTime};
@@ -254,10 +255,58 @@ fn fresh_output_paths(primary: &Path, peers: &[PathBuf]) -> FixtureResult<Vec<Pa
 /// Each output is a new private store, never an import into an existing node.
 pub fn write_pair_fixtures(primary: &Path, peers: &[PathBuf], now: WallTime) -> FixtureResult<()> {
     let states = fresh_output_paths(primary, peers)?;
+    provision_pairs(&states, now).map(|_| ())
+}
+
+/// Establish pairs in distinct kit directories and store reciprocal local names.
+pub fn write_chat_pair_fixtures(
+    primary: &Path,
+    peers: &[PathBuf],
+    now: WallTime,
+) -> FixtureResult<()> {
+    let states = fresh_output_paths(primary, peers)?;
+    let mut seen_names = BTreeSet::new();
+    let mut kits = Vec::new();
+    for state in &states {
+        if state.file_name().and_then(|name| name.to_str()) != Some("state") {
+            return Err("chat fixture state must be KIT/state".into());
+        }
+        let kit = state
+            .parent()
+            .ok_or("fixture state must have a kit directory")?;
+        let name = kit
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("expected a UTF-8 kit name")?;
+        validate_nickname(name)?;
+        if !seen_names.insert(name) {
+            return Err(format!("fixture kit names must be distinct: {name}").into());
+        }
+        let contacts = kit.join(FILE_NAME);
+        match fs::symlink_metadata(&contacts) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err(format!("refusing to overwrite {}", contacts.display()).into()),
+        }
+        kits.push((contacts, name));
+    }
+    let ids = provision_pairs(&states, now)?;
+    let mut own = Contacts::default();
+    let (path, name) = &kits[0];
+    for (id, (peer_path, peer_name)) in ids.into_iter().zip(&kits[1..]) {
+        own.set(&id, peer_name)?;
+        let mut peer = Contacts::default();
+        peer.set(&id, name)?;
+        peer.save(peer_path, false)?;
+    }
+    own.save(path, false)
+}
+
+fn provision_pairs(states: &[PathBuf], now: WallTime) -> FixtureResult<Vec<Id>> {
     let (own, own_card) = write_identity(&states[0].with_extension("vault"))?;
     let clock = FamilyClock::new(2, 2, 8192).ok_or("fixture family clock")?;
     let epoch = clock.epoch(now);
     let mut local = Snapshot::default();
+    let mut ids = Vec::new();
     for state in &states[1..] {
         let (peer, peer_card) = write_identity(&state.with_extension("vault"))?;
         let (id, secret, [own_chain, peer_chain]) = conversation_secrets()?;
@@ -289,8 +338,10 @@ pub fn write_pair_fixtures(primary: &Path, peers: &[PathBuf], now: WallTime) -> 
             state,
             &Snapshot::with_conversation(peer_knowledge, Some(peer_author)),
         )?;
+        ids.push(id);
     }
-    write_snapshot(&states[0], &local)
+    write_snapshot(&states[0], &local)?;
+    Ok(ids)
 }
 
 pub fn hex(bytes: &[u8]) -> String {

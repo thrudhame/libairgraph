@@ -13,6 +13,35 @@ to enumerate IDs and local writer availability.
 Use fresh M2a state and its app inbox; the earlier formats are not migrated.
 Fixtures create development state only, not first contact or a card import.
 
+### Terminal chat
+
+Run `airgraph-chat --data KIT --port PORT` (on Windows, `airgraph-chat.exe`).
+The kit contains `state/`, `seeds.txt` (one reachable test seed address and
+UDP port per line), and optionally `contacts.toml`. `--ip` overrides the
+interface selected by the seed route.
+
+Use `/list` to see names, eight-character IDs, and last message activity in
+this session. Use `/open <nickname or unique hex prefix>`, then type text.
+`/name <hex prefix> <nickname>` changes the name locally; `/quit` stops the
+node. Nicknames can contain spaces, must be unique, and are never sent to peers.
+The TOML file maps full 64-character IDs to strings. For example:
+
+```toml
+"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" = "Test peer"
+```
+
+To make disposable kits, create separate directories, then run the developer
+fixture tool. It writes reciprocal nicknames from the kit directory names:
+
+```sh
+mkdir Alice Bob Charlie
+airgraph-m1-fixture pair --participant Alice/state --peer Bob/state --peer Charlie/state
+```
+
+Add `seeds.txt` to each kit for the same isolated test ring. Keep each kit's
+private state on its own node, use different local ports for nodes on a shared
+machine, and do not mix these kits with existing M1 or live chat state.
+
 Standalone Rust library scaffold for Airgraph draft-10, with a planned C
 interface and a small CLI consumer. Package version `0.0.0` is unpublished
 local metadata, not a protocol version or release.

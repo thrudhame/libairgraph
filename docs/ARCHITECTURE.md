@@ -17,6 +17,8 @@ its internals. Application recipes and rendering do not enter core.
 | 6 | ffi | transport | Owned C handles, copy-on-entry, polling and explicit event release |
 | 7 | cli | ffi | Consumer of the exported C API, app inbox, profiles and rendering |
 | 8 | m1-fixture | core, store | Developer-only post-genesis fixture, not a product authoring API |
+| 9 | chat | transport, chat-contacts | Terminal rendering and explicit conversation selection |
+| 10 | chat-contacts | None (internal app format) | Local nickname mapping, also used by developer-only pair kit generation |
 
 The sole `core -> store` edge is a **dev-dependency** for P6's real-file
 harness. It is not available to production core source. Store has no
