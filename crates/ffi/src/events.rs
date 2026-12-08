@@ -129,6 +129,7 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> (AgEvent, Vec<u8>) {
             entry_id,
             position,
             payload,
+            ..
         } => {
             view.kind = AG_MESSAGE;
             view.id = entry_id;
@@ -163,7 +164,7 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> (AgEvent, Vec<u8>) {
             view.count = count;
             view.piece_kind = kind;
         }
-        NodeEvent::ContentFlagged { author_cert } => {
+        NodeEvent::ContentFlagged { author_cert, .. } => {
             view.kind = AG_CONTENT_FLAGGED;
             view.id = author_cert;
         }

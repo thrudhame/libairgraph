@@ -209,6 +209,7 @@ fn restore_versions(value: &Value) -> Result<BTreeMap<[u8; 32], Vec<u8>>, Receiv
 }
 
 pub struct OpenedPiece {
+    pub conv_id: [u8; 32],
     pub cert: [u8; 32],
     pub piece: Piece,
     pub epoch: u64,
@@ -235,6 +236,10 @@ pub struct EntryScanner {
 }
 
 impl EntryScanner {
+    pub fn conv_id(&self) -> [u8; 32] {
+        self.context.conv
+    }
+
     pub fn epoch(&self) -> u64 {
         self.context.tip.epoch
     }
@@ -293,6 +298,7 @@ impl EntryScanner {
         entries.sort_by_key(|entry| entry.position);
         self.finished = true;
         Ok(Some(OpenedPiece {
+            conv_id: self.context.conv,
             cert: self.context.cert,
             piece: self.context.piece.clone(),
             epoch: self.context.tip.epoch,
@@ -325,6 +331,7 @@ pub fn verify_open_entry(
     validate_batch(&entries)?;
     entries.sort_by_key(|entry| entry.position);
     Ok(OpenedPiece {
+        conv_id: context.conv,
         cert: context.cert,
         piece: context.piece,
         epoch: context.tip.epoch,

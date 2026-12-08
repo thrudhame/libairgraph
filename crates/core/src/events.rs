@@ -32,7 +32,7 @@ use std::time::Duration;
 use zeroize::Zeroize;
 
 pub const COMMAND_SCHEMA: SchemaVersion = SchemaVersion(3);
-pub const EVENT_SCHEMA: SchemaVersion = SchemaVersion(1);
+pub const EVENT_SCHEMA: SchemaVersion = SchemaVersion(2);
 pub const LOCAL_ADAPTER_SCHEMA: SchemaVersion = SchemaVersion(2);
 
 /// Trusted LOCAL adapter fact, not an app command or a peer-supplied address.
@@ -237,6 +237,8 @@ pub enum NodeEvent {
         position: Position,
     },
     Message {
+        conv_id: [u8; 32],
+        author_cert: [u8; 32],
         entry_id: [u8; 32],
         position: Position,
         payload: Vec<u8>,
@@ -257,6 +259,7 @@ pub enum NodeEvent {
         kind: u8,
     },
     ContentFlagged {
+        conv_id: [u8; 32],
         author_cert: [u8; 32],
     },
     CensusPressure {
@@ -368,6 +371,8 @@ fn event_value(event: &NodeEvent) -> Value {
             position.value(),
         ]),
         NodeEvent::Message {
+            conv_id,
+            author_cert,
             entry_id,
             position,
             payload,
@@ -376,6 +381,8 @@ fn event_value(event: &NodeEvent) -> Value {
             b(entry_id),
             position.value(),
             b(payload),
+            b(conv_id),
+            b(author_cert),
         ]),
         NodeEvent::Offline { airplane } => {
             Value::Array(vec![Value::Uint(5), Value::Bool(*airplane)])
@@ -404,9 +411,10 @@ fn event_value(event: &NodeEvent) -> Value {
             Value::Uint(*count),
             Value::Uint(u64::from(*kind)),
         ]),
-        NodeEvent::ContentFlagged { author_cert } => {
-            Value::Array(vec![Value::Uint(8), b(author_cert)])
-        }
+        NodeEvent::ContentFlagged {
+            conv_id,
+            author_cert,
+        } => Value::Array(vec![Value::Uint(8), b(author_cert), b(conv_id)]),
         NodeEvent::CensusPressure {
             cohort,
             weighted_sum,
@@ -459,10 +467,12 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
             blob_id: fields[2].fixed().map_err(bad)?,
             position: Position::from_value(&fields[3]).map_err(bad)?,
         }),
-        (4, 4) => Ok(NodeEvent::Message {
+        (4, 6) => Ok(NodeEvent::Message {
             entry_id: fields[1].fixed().map_err(bad)?,
             position: Position::from_value(&fields[2]).map_err(bad)?,
             payload: fields[3].bytes().map_err(bad)?.to_vec(),
+            conv_id: fields[4].fixed().map_err(bad)?,
+            author_cert: fields[5].fixed().map_err(bad)?,
         }),
         (5, 2) => {
             if let Value::Bool(airplane) = fields[1] {
@@ -492,8 +502,9 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
             kind: u8::try_from(fields[4].uint().map_err(bad)?)
                 .map_err(|_| StepError::InvalidInput)?,
         }),
-        (8, 2) => Ok(NodeEvent::ContentFlagged {
+        (8, 3) => Ok(NodeEvent::ContentFlagged {
             author_cert: fields[1].fixed().map_err(bad)?,
+            conv_id: fields[2].fixed().map_err(bad)?,
         }),
         (9, 4) => Ok(NodeEvent::CensusPressure {
             cohort: fields[1].uint().map_err(bad)?,
@@ -667,6 +678,12 @@ enum AfterDurable {
     Scrub(Effects),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct OpenKey {
+    blob: [u8; 32],
+    conversation: [u8; 32],
+}
+
 pub struct Node {
     config: NodeConfig,
     state: Snapshot,
@@ -698,7 +715,7 @@ pub struct Node {
     rejoin_pending: bool,
     scrub_pending: bool,
     validated_sessions: HashMap<(GenerationContext, Peer), [u8; 16]>,
-    pending_open: BTreeMap<[u8; 32], (EntryScanner, WallTime)>,
+    pending_open: BTreeMap<OpenKey, (EntryScanner, WallTime)>,
     open_turn: usize,
     copy_work: HashMap<CopyKey, CopyWork>,
     copy_consumers: HashMap<PullId, CopyKey>,
@@ -2815,6 +2832,18 @@ impl Node {
                 );
             }
             Verb::Ping => effects.push(self.reply(metadata, Response::Pong)?),
+            Verb::Get { .. }
+            | Verb::Index { .. }
+            | Verb::Register { .. }
+            | Verb::Deposit { .. }
+            | Verb::Forward { .. }
+                if !ready =>
+            {
+                // A mover delivery is not a semantic reply. If rejoin fences
+                // serving, close the remote attempt explicitly; silence would
+                // leave its background request owning the next pull.
+                effects.push(self.reply(metadata, Response::Refused { closer: Vec::new() })?);
+            }
             _ if !ready => {}
             Verb::Index { shelf, epoch } => {
                 if let Some(listing) = self.rings[&key]
@@ -3629,50 +3658,57 @@ impl Node {
         }))])
     }
     fn open_box(&mut self, boxed: &VerifiedBox) -> Result<Vec<NodeEvent>, StepError> {
-        if self.pending_open.contains_key(&boxed.id()) {
-            return Ok(Vec::new());
-        }
         let wall = self.current_wall();
-        let Some(conv) = self.state.sole_conversation_mut() else {
-            return Ok(Vec::new());
-        };
-        let knowledge = &conv.knowledge;
-        let recovery = knowledge.clock.recovery_epochs(wall);
-        // Clock advancement remains sliced; an authenticated piece can
-        // derive across the bounded archive from the one retained base.
-        let archive_span = recovery.end() - recovery.start();
-        let epochs: Vec<_> = recovery.rev().collect();
-        if let Ok(scanner) = EntryScanner::new(
-            knowledge,
-            boxed,
-            &epochs,
-            self.config.max_derive_ahead_epochs.max(archive_span),
-        ) {
-            let (cert, piece) = scanner.authenticated_piece();
-            let conflict = conv.reader.record_piece(cert, piece).is_err();
-            let received = self
-                .state
-                .held
-                .iter()
-                .find(|(_, held, _)| held.id() == boxed.id())
-                .map(|(_, _, received)| *received)
-                .unwrap_or(wall);
-            self.pending_open.insert(boxed.id(), (scanner, received));
-            if conflict {
-                return Ok(vec![NodeEvent::ContentFlagged { author_cert: cert }]);
+        let blob = boxed.id();
+        let received = self
+            .state
+            .held
+            .iter()
+            .find(|(_, held, _)| held.id() == blob)
+            .map(|(_, _, received)| *received)
+            .unwrap_or(wall);
+        let mut events = Vec::new();
+        // A transport shelf is a prefix shared by any number of local
+        // streams. Its discovery has one owner but yields all open contexts.
+        for (&conv_id, conv) in &mut self.state.conversations {
+            let key = OpenKey {
+                blob,
+                conversation: conv_id,
+            };
+            if self.pending_open.contains_key(&key) {
+                continue;
             }
+            let knowledge = &conv.knowledge;
+            let recovery = knowledge.clock.recovery_epochs(wall);
+            // As before, a verified piece can derive across the bounded
+            // archive even while calendar advancement is sliced.
+            let archive_span = recovery.end() - recovery.start();
+            let epochs: Vec<_> = recovery.rev().collect();
+            let Ok(scanner) = EntryScanner::new(
+                knowledge,
+                boxed,
+                &epochs,
+                self.config.max_derive_ahead_epochs.max(archive_span),
+            ) else {
+                continue;
+            };
+            let (cert, piece) = scanner.authenticated_piece();
+            if conv.reader.record_piece(cert, piece).is_err() {
+                events.push(NodeEvent::ContentFlagged {
+                    conv_id,
+                    author_cert: cert,
+                });
+            }
+            self.pending_open.insert(key, (scanner, received));
         }
-        Ok(Vec::new())
+        Ok(events)
     }
     fn accept_opened(&mut self, opened: OpenedPiece) -> Result<Vec<NodeEvent>, StepError> {
-        if self.state.conversations.len() != 1 {
-            return Err(StepError::InvalidInput);
-        }
+        let conv_id = opened.conv_id;
         let conv = self
             .state
             .conversations
-            .values_mut()
-            .next()
+            .get_mut(&conv_id)
             .ok_or(StepError::InvalidInput)?;
         let mut events = vec![NodeEvent::PieceArrived {
             blob_ref: opened.piece.frag.blob_ref,
@@ -3687,12 +3723,15 @@ impl Node {
         for entry in opened.entries {
             match conv.reader.record_verified(&entry) {
                 Installation::Fork => events.push(NodeEvent::ContentFlagged {
+                    conv_id,
                     author_cert: entry.author_cert,
                 }),
                 Installation::New | Installation::Older | Installation::Duplicate
                     if !piece_conflict && !self.state.acknowledged.contains(&entry.entry_id) =>
                 {
                     events.push(NodeEvent::Message {
+                        conv_id,
+                        author_cert: entry.author_cert,
                         entry_id: entry.entry_id,
                         position: entry.position,
                         payload: entry.payload.to_vec(),
@@ -3704,6 +3743,7 @@ impl Node {
         }
         if piece_conflict {
             events.push(NodeEvent::ContentFlagged {
+                conv_id,
                 author_cert: opened.cert,
             });
         }
@@ -3889,15 +3929,14 @@ impl Node {
                     .map_err(|_| StepError::InvalidInput)?;
             }
         }
-        let recovery = self
-            .state
-            .sole_conversation()
-            .map(|conv| conv.knowledge.clock.recovery_epochs(clock.wall));
+        let conversations = &self.state.conversations;
         self.pending_open.retain(|_, (scanner, received)| {
-            recovery
-                .as_ref()
-                .is_some_and(|epochs| epochs.contains(&scanner.epoch()))
-                && clock.wall.0 < received.0.saturating_add(Self::ttl())
+            conversations.get(&scanner.conv_id()).is_some_and(|conv| {
+                conv.knowledge
+                    .clock
+                    .recovery_epochs(clock.wall)
+                    .contains(&scanner.epoch())
+            }) && clock.wall.0 < received.0.saturating_add(Self::ttl())
         });
         self.message_validity.retain(|_, until| *until > clock.wall);
         let epoch = Self::network_epoch(clock);
@@ -4347,16 +4386,18 @@ impl Node {
                     .is_some_and(|work| work.ring.accepts(*context)),
                 Effect::Emit(event) if event.kind == EventKind::Data => {
                     if let Ok(NodeEvent::Message {
+                        conv_id,
                         entry_id,
                         position,
                         mut payload,
+                        ..
                     }) = decode_event(event)
                     {
                         payload.zeroize();
                         self.message_validity
                             .get(&entry_id)
                             .is_some_and(|until| *until > self.current_wall())
-                            && self.state.sole_conversation().is_some_and(|conv| {
+                            && self.state.conversations.get(&conv_id).is_some_and(|conv| {
                                 conv.knowledge
                                     .clock
                                     .recovery_epochs(self.current_wall())
@@ -4874,6 +4915,68 @@ mod observation_tests {
         Peer {
             id: [id; 32],
             pointer: std::net::SocketAddr::from(([192, 0, 2, id], 1700)),
+        }
+    }
+
+    #[test]
+    fn joining_ring_closes_validated_requests_without_serving_state() {
+        let (mut node, mut entropy, _, shelf) = pull_input();
+        let ring = node.config.rings[0].key;
+        let recipient = node.peer_for(ring).unwrap();
+        let context = node.context_for(ring).unwrap();
+        node.online = true;
+        assert_eq!(node.rings[&ring].ring.phase(), RingPhase::Joining);
+        let origin = holder_peer(44);
+        for (serial, verb) in [
+            Verb::Get {
+                shelf: shelf.placement(),
+                recognition: Recognition::Fingerprint([0; 16]),
+            },
+            Verb::Index {
+                shelf: shelf.placement(),
+                epoch: 0,
+            },
+            Verb::Wake {
+                shelf: shelf.placement(),
+                fingerprint: [0; 16],
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let request = RequestToken {
+                context,
+                id: RequestId([serial as u8; 32]),
+            };
+            let bytes = verb.encode().unwrap();
+            let limit = ByteLimit(bytes.len());
+            let effects = node
+                .network_input(
+                    NetworkEnvelope {
+                        metadata: NetworkMetadata {
+                            request,
+                            origin,
+                            recipient,
+                            path: NetworkPath::Direct,
+                            origin_validation: OriginValidation::ReturnRoutable,
+                            reverse_path: Some(ReversePathToken([1; 32])),
+                        },
+                        body: BoundedBytes::new(bytes, limit).unwrap(),
+                    },
+                    &mut entropy,
+                )
+                .unwrap();
+            if serial == 2 {
+                assert!(effects.is_empty());
+            } else {
+                let response = only_send(&effects);
+                assert_eq!(response.metadata.request, request);
+                assert_eq!(response.metadata.recipient, origin);
+                assert_eq!(
+                    Response::decode(response.body.as_slice()).unwrap(),
+                    Response::Refused { closer: vec![] }
+                );
+            }
         }
     }
 

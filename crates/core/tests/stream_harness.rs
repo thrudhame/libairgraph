@@ -642,6 +642,96 @@ fn network_config(index: u8, seeds: Vec<std::net::SocketAddr>) -> NodeConfig {
     config.state_limit = ByteLimit(16 * 1024 * 1024);
     config
 }
+
+#[test]
+fn two_pairs_exchange_and_resume_with_verified_author_and_conversation() {
+    use kernel::Kernel;
+    let root = tempfile::tempdir().unwrap();
+    let now = wall(72000);
+    let a = fixture_identity(10);
+    let b = fixture_identity(20);
+    let c = fixture_identity(30);
+    let (mut node_a, node_b) = established_pair(12, 2, &a, &b, now);
+    let (mut second, node_c) = established_pair(32, 2, &a, &c, now);
+    node_a.conversations.append(&mut second.conversations);
+    let cert_a = cert_digest(&a.cert).unwrap();
+    let cert_b = cert_digest(&b.cert).unwrap();
+    let cert_c = cert_digest(&c.cert).unwrap();
+    // A depth-zero read shelf forces all four streams to share one pull.
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![
+            network_config(1, vec![]),
+            network_config(2, vec![peer(1).pointer]),
+            network_config(3, vec![peer(1).pointer]),
+        ],
+        vec![node_a, node_b, node_c],
+        now,
+    );
+    for node in 0..3 {
+        kernel.command(node, Command::Start);
+        kernel.until(|kernel| ready(kernel, node));
+    }
+    for round in 0..2 {
+        if round == 1 {
+            let before = kernel.events.len();
+            kernel.restart(0, network_config(1, vec![]));
+            kernel.command(0, Command::Start);
+            kernel.until(|kernel| {
+                kernel.events[before..].iter().any(|(owner, event)| {
+                    *owner == 0 && matches!(event, NodeEvent::LocalReady { .. })
+                })
+            });
+        }
+        for (from, to, id, cert, label) in [
+            (0, 1, 12, cert_a, "A to B"),
+            (1, 0, 12, cert_b, "B to A"),
+            (0, 2, 32, cert_a, "A to C"),
+            (2, 0, 32, cert_c, "C to A"),
+        ] {
+            let payload = format!("{label}, round {round}").into_bytes();
+            let conv_id = [id; 32];
+            let before = kernel.events.len();
+            kernel.command(
+                from,
+                Command::PublishTo {
+                    conv_id,
+                    payload: payload.clone(),
+                },
+            );
+            kernel.until(|kernel| kernel.events[before..].iter().any(|(owner, event)| {
+                *owner == to && matches!(event, NodeEvent::Message { payload: received, .. } if received == &payload)
+            }));
+            kernel.drain();
+            for (owner, event) in &kernel.events[before..] {
+                if let NodeEvent::Message {
+                    conv_id: actual,
+                    author_cert,
+                    position,
+                    payload: received,
+                    ..
+                } = event
+                    && received == &payload
+                {
+                    assert!(
+                        *owner == from || *owner == to,
+                        "unrelated node received {label}"
+                    );
+                    assert_eq!(
+                        (*actual, *author_cert, position.counter),
+                        (conv_id, cert, round)
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        !kernel
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, NodeEvent::ContentFlagged { .. }))
+    );
+}
 fn listener(writer: &Snapshot) -> Snapshot {
     let knowledge = knowledge(writer);
     Snapshot::with_conversation(
@@ -1110,6 +1200,7 @@ fn listing_order(listing_first: bool) {
                 entry_id,
                 position,
                 payload,
+                ..
             } if *node == READER && *position == entry.position => {
                 Some((*entry_id, payload.as_slice()))
             }
@@ -1200,6 +1291,7 @@ fn node_publish_pull_decrypt_and_restart_follow_actual_store_receipts() {
                 entry_id,
                 position: received,
                 payload,
+                ..
             } if *owner == 1 => {
                 assert_eq!(*received, position);
                 assert_eq!(payload, b"kernel to listener");
@@ -1377,7 +1469,7 @@ fn late_listener_recovers_retained_content_after_a_network_edition_turn() {
     assert!(
         kernel.events.iter().any(|(node, event)| {
             *node == 1
-                && matches!(event, NodeEvent::Message { entry_id, position, payload: actual }
+                && matches!(event, NodeEvent::Message { entry_id, position, payload: actual, .. }
             if *entry_id == entry.entry_id && *position == entry.position && actual == payload)
         }),
         "the old shelf's verified DATA must open with the original grant"
