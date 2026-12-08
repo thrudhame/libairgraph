@@ -550,7 +550,10 @@ fn late_durable_write(census: bool) {
         },
     );
     kernel.drain();
-    assert_eq!(kernel.replies.pop(), Some((WRITER, Response::Accepted)));
+    assert!(matches!(
+        kernel.replies.pop(),
+        Some((WRITER, _, Response::Accepted))
+    ));
 
     let cut = kernel.trace.len();
     kernel.fire(WRITER, cadence);
@@ -638,7 +641,8 @@ fn late_durable_write(census: bool) {
             },
         );
         kernel.drain();
-        let Some((WRITER, Response::Data(Verb::Data { boxes, .. }))) = kernel.replies.pop() else {
+        let Some((WRITER, _, Response::Data(Verb::Data { boxes, .. }))) = kernel.replies.pop()
+        else {
             panic!("expected DATA from the writer shelf");
         };
         boxes
@@ -741,7 +745,13 @@ fn listing_order(listing_first: bool) {
             },
         );
         kernel.drain();
-        assert_eq!(kernel.replies.pop(), Some((to, Response::Accepted)));
+        assert_eq!(
+            kernel
+                .replies
+                .pop()
+                .map(|(node, _, response)| (node, response)),
+            Some((to, Response::Accepted))
+        );
     };
     start(&mut kernel, INDEXER);
     start(&mut kernel, HOLDER);
@@ -1630,6 +1640,114 @@ fn node_census_persists_once_then_pulls_before_merge_and_survives_pointer_rejoin
     let state = kernel.recovered(0);
     assert_eq!(state.census.records.len(), 1);
     assert_eq!(state.census.records[0].boxed.bytes(), exact);
+}
+
+#[test]
+fn deposit_batch_replies_once_after_durable_and_duplicate_batch_does_not_write() {
+    use airgraph_core::directory::Directory;
+    use airgraph_wire::recognition::{fingerprint_from_digest, set_fingerprint_preimage};
+    use airgraph_wire::schema::{Response, Verb};
+    use kernel::{Kernel, Trace};
+
+    let (_, first) = commit(b"first deposit", 1);
+    let (_, second) = commit(b"second deposit", 2);
+    let shelf = first.boxed.placement();
+    assert_eq!(shelf, second.boxed.placement());
+    assert_ne!(first.boxed.id(), second.boxed.id());
+    let snapshot = fingerprint_from_digest(
+        hash_canonical(&set_fingerprint_preimage([
+            first.boxed.id(),
+            second.boxed.id(),
+        ]))
+        .unwrap(),
+    );
+    let deposit = Verb::Deposit {
+        shelf: shelf.placement(),
+        epoch: 0,
+        snapshot,
+        boxes: vec![first.boxed.bytes().to_vec(), second.boxed.bytes().to_vec()],
+    };
+    let mut holder = network_config(1, Vec::new());
+    // Ancestor copying has its own harness case.
+    holder.read_depth = shelf.depth();
+    holder.minimum_depth = shelf.depth();
+    let capacity = holder.deposit_capacity;
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![holder, network_config(2, Vec::new())],
+        vec![Snapshot::default(), Snapshot::default()],
+        wall(72000),
+    );
+    for node in 0..2 {
+        kernel.command(node, Command::Start);
+    }
+    kernel.until(|kernel| ready(kernel, 0) && ready(kernel, 1));
+    kernel.drain();
+
+    let cut = kernel.trace.len();
+    let request = kernel.request(1, 0, deposit.clone());
+    let reply = |request: NetworkMetadata| {
+        (
+            0,
+            NetworkMetadata {
+                origin: request.recipient,
+                recipient: request.origin,
+                ..request
+            },
+            Response::Accepted,
+        )
+    };
+    kernel.until(|kernel| {
+        kernel.trace[cut..].iter().any(|step| {
+            matches!(
+                step,
+                Trace::Durable {
+                    node: 0,
+                    operation: "replace"
+                }
+            )
+        })
+    });
+    // The write is real, but its Durable input is still queued at this cut.
+    assert!(
+        kernel.replies.is_empty(),
+        "reply preceded the Durable input"
+    );
+    kernel.drain();
+    assert_eq!(
+        kernel.replies,
+        [reply(request)],
+        "one reply for both new boxes"
+    );
+
+    let persisted = kernel.recovered(0);
+    let directory = Directory::restore(&persisted.indexers[0].1, 16, 128, capacity).unwrap();
+    let held = directory.held_deposits(shelf);
+    assert_eq!(held.len(), 2);
+    for entry in [&first, &second] {
+        assert!(
+            held.iter()
+                .any(|boxed| boxed.bytes() == entry.boxed.bytes())
+        );
+    }
+
+    kernel.replies.clear();
+    let cut = kernel.trace.len();
+    let duplicate = kernel.request(1, 0, deposit);
+    assert_ne!(request.request, duplicate.request);
+    kernel.drain();
+    assert_eq!(
+        kernel.replies,
+        [reply(duplicate)],
+        "one reply for both duplicates"
+    );
+    assert!(
+        !kernel.trace[cut..]
+            .iter()
+            .any(|step| matches!(step, Trace::Durable { node: 0, .. }))
+    );
+    assert_eq!(kernel.recovered(0).transaction, persisted.transaction);
 }
 
 #[test]

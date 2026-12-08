@@ -1,6 +1,7 @@
 //! Owned C events; no consumer sees Rust storage layouts.
 
 use crate::{AG_INTERNAL_ERROR, AgAddress, AgBytes, Failure, release};
+use airgraph_transport::provenance::{AdmissionOutcome, TransferAdmission};
 use airgraph_transport::trace::{AskKind, PolicyObservation, Trace};
 use airgraph_transport::udp::SocketError;
 use airgraph_transport::{NodeEvent, OwnedEvent};
@@ -30,6 +31,7 @@ pub const AG_TRACE_STATE: u32 = 21;
 pub const AG_TRACE_RING: u32 = 22;
 pub const AG_TRACE_EXACT: u32 = 23;
 pub const AG_POLL_WARNING: u32 = 24;
+pub const AG_TRANSFER_ADMISSION: u32 = 25;
 
 /// Read-only view, valid until `ag_event_free`; independent of node lifetime.
 /// Absent members are zero, except `command_id` is UINT64_MAX when absent.
@@ -346,6 +348,36 @@ pub(crate) fn own_warning(warning: SocketError) -> Result<*const AgEvent, Failur
     )
 }
 
+pub(crate) fn own_transfer_admission(
+    admission: TransferAdmission,
+) -> Result<*const AgEvent, Failure> {
+    allocate_transfer_admission(
+        admission.original.request.id.0,
+        admission.original.open.round,
+        admission.outcome,
+        admission.to_string(),
+    )
+}
+
+fn allocate_transfer_admission(
+    token: [u8; 32],
+    round: u64,
+    outcome: AdmissionOutcome,
+    detail: String,
+) -> Result<*const AgEvent, Failure> {
+    allocate_event(
+        AgEvent {
+            kind: AG_TRANSFER_ADMISSION,
+            command_id: u64::MAX,
+            request: token,
+            index: round,
+            count: u64::from(outcome == AdmissionOutcome::Conflict),
+            ..AgEvent::default()
+        },
+        detail.into_bytes(),
+    )
+}
+
 /// Release the event and payload together. Null is a no-op.
 ///
 /// # Safety
@@ -384,6 +416,29 @@ mod tests {
                 "UDP recv_from: ConnectionReset: r\u{e9}seau"
             );
             ag_event_free(warning);
+        }
+    }
+
+    #[test]
+    fn transfer_admission_c_event_owns_both_enqueuers_until_free() {
+        let detail = "original {input=Network step=8 effect_index=0}; competing {input=Durable step=9 effect_index=1}";
+        for (outcome, count) in [
+            (AdmissionOutcome::Duplicate, 0),
+            (AdmissionOutcome::Conflict, 1),
+        ] {
+            let event =
+                allocate_transfer_admission([0x29; 32], 17, outcome, detail.into()).unwrap();
+            unsafe {
+                let view = &*event;
+                assert_eq!(view.kind, AG_TRANSFER_ADMISSION);
+                assert_eq!(view.command_id, u64::MAX);
+                assert_eq!(view.request, [0x29; 32]);
+                assert_eq!((view.index, view.count), (17, count));
+                let bytes =
+                    std::slice::from_raw_parts(view.payload.data, view.payload.len as usize);
+                assert_eq!(std::str::from_utf8(bytes).unwrap(), detail);
+                ag_event_free(event);
+            }
         }
     }
 

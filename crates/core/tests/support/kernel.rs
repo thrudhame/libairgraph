@@ -66,7 +66,7 @@ pub struct Kernel {
     entropy: FixedEntropy,
     pub trace: Vec<Trace>,
     external: HashSet<(usize, RequestId)>,
-    pub replies: Vec<(usize, airgraph_wire::schema::Response)>,
+    pub replies: Vec<(usize, NetworkMetadata, Response)>,
 }
 fn limits() -> StoreLimits {
     StoreLimits {
@@ -151,7 +151,7 @@ impl Kernel {
         self.queue.push_front(Work::Input(node, input));
     }
     /// A deliberately controlled authenticated network fact, not a mover proof.
-    pub fn request(&mut self, from: usize, to: usize, verb: airgraph_wire::schema::Verb) {
+    pub fn request(&mut self, from: usize, to: usize, verb: Verb) -> NetworkMetadata {
         let context = self.nodes[to]
             .core
             .context_for(super::context().ring)
@@ -188,6 +188,7 @@ impl Kernel {
             }),
             original: metadata,
         });
+        metadata
     }
     fn persist(&mut self, node: usize, persist: Persist) {
         let transaction = persist.transaction;
@@ -303,10 +304,15 @@ impl Kernel {
     fn send(&mut self, from: usize, envelope: NetworkEnvelope) {
         let verb = decode_verb(envelope.body.as_slice());
         if verb.is_err() {
-            if self.external.remove(&(from, envelope.metadata.request.id)) {
+            // Record every reply for the test requester, including duplicates.
+            if self
+                .external
+                .contains(&(from, envelope.metadata.request.id))
+            {
                 self.replies.push((
                     from,
-                    airgraph_wire::schema::Response::decode(envelope.body.as_slice()).unwrap(),
+                    envelope.metadata,
+                    Response::decode(envelope.body.as_slice()).unwrap(),
                 ));
                 return;
             }

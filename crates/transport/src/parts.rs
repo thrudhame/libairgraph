@@ -332,6 +332,17 @@ impl SendWindow {
     pub fn complete(&self) -> bool {
         self.parts.iter().all(|p| p.acknowledged)
     }
+    /// Compare the exact packed bytes, not just the retransmit subset. The
+    /// original parts remain immutable even after their ACK bits are set.
+    pub(crate) fn same_body(&self, bytes: &[u8]) -> bool {
+        let chunks = bytes.chunks(PART_PAYLOAD_BYTES);
+        self.parts.len() == chunks.len()
+            && self
+                .parts
+                .iter()
+                .zip(chunks)
+                .all(|(part, chunk)| part.bytes == chunk)
+    }
     pub fn next_deadline(&self) -> Option<Duration> {
         self.parts
             .iter()
@@ -412,5 +423,31 @@ impl SendWindow {
             });
         }
         Ok(ready)
+    }
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::*;
+
+    #[test]
+    fn exact_body_comparison_includes_acked_prefix_and_unacked_suffix() {
+        let bytes = vec![42; PART_PAYLOAD_BYTES + 2];
+        let mut window = SendWindow::new(&bytes, Duration::ZERO).unwrap();
+        window.poll(Duration::ZERO).unwrap();
+        window
+            .acknowledge(SelectiveAck { base: 0, bits: 1 })
+            .unwrap();
+        assert!(window.same_body(&bytes));
+        for index in [0, PART_PAYLOAD_BYTES + 1] {
+            let mut changed = bytes.clone();
+            changed[index] ^= 1;
+            assert!(!window.same_body(&changed));
+        }
+        assert!(!window.same_body(&bytes[..bytes.len() - 1]));
+        window
+            .acknowledge(SelectiveAck { base: 0, bits: 3 })
+            .unwrap();
+        assert!(window.complete() && window.same_body(&bytes));
     }
 }

@@ -7,6 +7,7 @@
 use crate::parts::{
     Admission, Assembly, MessageKey, Reassembler, SendWindow, part_round, retransmission_timeout,
 };
+use crate::provenance::{AdmissionOutcome, Enqueuer, Producer, TransferAdmission};
 use crate::session::{
     AuthenticatedFrame, CookieJar, Initiator, OriginProbe, ReversePath, Session, accept_confirm,
     classify_delivery, validate_reverse_path,
@@ -421,6 +422,7 @@ pub(crate) async fn dispatch_datagrams(
 pub enum MoverEvent {
     Network(NetworkEnvelope),
     Completion(NetworkCompletion),
+    TransferAdmission(Box<TransferAdmission>),
     ObservedPointer {
         context: GenerationContext,
         pointer: SocketAddr,
@@ -442,6 +444,7 @@ pub struct MoverOutput {
 pub(crate) enum QueueAdmission {
     Queued,
     AtCapacity(Option<Box<NetworkCompletion>>),
+    Reused(Box<TransferAdmission>),
 }
 
 fn abandoned_send(metadata: NetworkMetadata, reply: bool) -> Option<NetworkCompletion> {
@@ -477,16 +480,97 @@ struct HandshakeAttempt {
 #[derive(Debug)]
 struct Queued {
     metadata: NetworkMetadata,
-    body: Vec<u8>,
+    body: BoundedBytes,
+    wire: PendingKey,
+    open: MessageOpen,
+    origin: EnqueueOrigin,
+}
+
+/// Until a session is known, only the same target can share a transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingKey {
+    target: SocketAddr,
+    token: Digest,
     reply: bool,
-    forwarded_for: Option<SocketAddr>,
     round: u64,
+}
+
+impl PendingKey {
+    fn resolve(self, session: [u8; 16]) -> MessageKey {
+        MessageKey {
+            session,
+            token: self.token,
+            reply: self.reply,
+            round: self.round,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EnqueueOrigin {
+    producer: Producer,
+    verb: &'static str,
+}
+
+impl EnqueueOrigin {
+    fn describe(
+        self,
+        metadata: NetworkMetadata,
+        target: SocketAddr,
+        open: &MessageOpen,
+    ) -> Enqueuer {
+        Enqueuer {
+            producer: self.producer,
+            verb: self.verb,
+            request: metadata.request,
+            recipient: metadata.recipient,
+            path: metadata.path,
+            target,
+            open: open.clone(),
+        }
+    }
+}
+
+impl Queued {
+    fn enqueuer(&self) -> Enqueuer {
+        self.origin
+            .describe(self.metadata, self.wire.target, &self.open)
+    }
+
+    fn collision(
+        &self,
+        original: Enqueuer,
+        key: Option<MessageKey>,
+        same_body: bool,
+    ) -> Box<TransferAdmission> {
+        // A coincident key cannot redirect the original's immutable route or
+        // header, even if the application bytes happen to match.
+        let outcome = if same_body
+            && self.wire.target == original.target
+            && self.open == original.open
+            && self.metadata.recipient == original.recipient
+            && self.metadata.path == original.path
+        {
+            AdmissionOutcome::Duplicate
+        } else {
+            AdmissionOutcome::Conflict
+        };
+        Box::new(TransferAdmission {
+            outcome,
+            key,
+            reply: self.wire.reply,
+            original,
+            competing: self.enqueuer(),
+        })
+    }
 }
 
 #[derive(Debug)]
 struct Outbound {
     metadata: NetworkMetadata,
     open: MessageOpen,
+    target: SocketAddr,
+    origin: EnqueueOrigin,
     window: SendWindow,
     admitted: bool,
     open_last: Option<Duration>,
@@ -496,6 +580,16 @@ struct Outbound {
     delivery_last: Option<Duration>,
     outcome: Option<NetworkOutcome>,
     born: Duration,
+}
+
+impl Outbound {
+    fn collision(&self, key: MessageKey, candidate: &Queued) -> Box<TransferAdmission> {
+        candidate.collision(
+            self.origin.describe(self.metadata, self.target, &self.open),
+            Some(key),
+            self.window.same_body(candidate.body.as_slice()),
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -672,11 +766,18 @@ impl UdpMover {
             });
         }
     }
+    fn current_session_id(&self, peer: SocketAddr, now: Duration) -> Option<[u8; 16]> {
+        self.peers
+            .get(&peer)
+            .copied()
+            .filter(|id| self.sessions.get(id).is_some_and(|s| s.is_current(now)))
+    }
+    fn has_session_budget(&self, id: [u8; 16]) -> bool {
+        self.session_sent.get(&id).copied().unwrap_or(0) < MAX_SESSION_MESSAGES
+    }
     fn session_id(&self, peer: SocketAddr, now: Duration) -> Option<[u8; 16]> {
-        self.peers.get(&peer).copied().filter(|id| {
-            self.sessions.get(id).is_some_and(|s| s.is_current(now))
-                && self.session_sent.get(id).copied().unwrap_or(0) < MAX_SESSION_MESSAGES
-        })
+        self.current_session_id(peer, now)
+            .filter(|id| self.has_session_budget(*id))
     }
     fn try_ensure_handshake(
         &mut self,
@@ -701,15 +802,20 @@ impl UdpMover {
         Ok(true)
     }
     pub fn queue(&mut self, envelope: NetworkEnvelope, now: Duration) -> Result<(), MoverError> {
-        match self.queue_effect(envelope, now)? {
+        match self.queue_effect(envelope, now, Producer::MoverApi)? {
             QueueAdmission::Queued => Ok(()),
             QueueAdmission::AtCapacity(_) => Err(MoverError::Limit),
+            QueueAdmission::Reused(admission) => match admission.outcome {
+                AdmissionOutcome::Duplicate => Ok(()),
+                AdmissionOutcome::Conflict => Err(MoverError::Conflict),
+            },
         }
     }
     pub(crate) fn queue_effect(
         &mut self,
         envelope: NetworkEnvelope,
         now: Duration,
+        producer: Producer,
     ) -> Result<QueueAdmission, MoverError> {
         if self.socket.is_none() {
             return Err(MoverError::Offline);
@@ -719,11 +825,13 @@ impl UdpMover {
             return Err(MoverError::Expired);
         }
         let verb = decode_verb(envelope.body.as_slice()).ok();
-        let reply = if verb.is_some() {
-            false
+        let (reply, verb_name) = if let Some(verb) = &verb {
+            (false, request_verb(verb))
         } else {
-            Response::decode(envelope.body.as_slice())?;
-            true
+            (
+                true,
+                reply_verb(&Response::decode(envelope.body.as_slice())?),
+            )
         };
         let mut metadata = envelope.metadata;
         let mut track_owner = false;
@@ -823,6 +931,36 @@ impl UdpMover {
         if body_len == 0 || body_len > REASSEMBLY_BYTES {
             return Err(MoverError::Limit);
         }
+        let candidate = Queued {
+            metadata,
+            body: envelope.body,
+            wire: PendingKey {
+                target,
+                token: metadata.request.id.0,
+                reply,
+                round,
+            },
+            open: MessageOpen {
+                sender_id: metadata.origin.id,
+                recipient_id: match metadata.path {
+                    NetworkPath::Carried { carrier } if !reply && forwarded_for.is_none() => {
+                        carrier.id
+                    }
+                    _ => metadata.recipient.id,
+                },
+                forwarded_for,
+                carrier_id: forwarded_for.map(|_| local),
+                body_bytes: body_len,
+                round,
+            },
+            origin: EnqueueOrigin {
+                producer,
+                verb: verb_name,
+            },
+        };
+        if let Some(admission) = self.queued_collision(&candidate, now) {
+            return Ok(QueueAdmission::Reused(admission));
+        }
         let bytes = self
             .queued_bytes
             .checked_add(self.outgoing_bytes)
@@ -859,14 +997,41 @@ impl UdpMover {
             self.rounds.insert(metadata.request, (next, now));
         }
         self.queued_bytes += body_len;
-        self.queued.push_back(Queued {
-            metadata,
-            body: envelope.body.into_vec(),
-            reply,
-            forwarded_for,
-            round,
-        });
+        self.queued.push_back(candidate);
         Ok(QueueAdmission::Queued)
+    }
+
+    fn queued_collision(
+        &self,
+        candidate: &Queued,
+        now: Duration,
+    ) -> Option<Box<TransferAdmission>> {
+        let key = self
+            .current_session_id(candidate.wire.target, now)
+            .map(|id| candidate.wire.resolve(id));
+        // A full session still owns existing transfers and must not cause a
+        // second reservation merely to compare a live key.
+        if let Some(key) = key
+            && let Some(active) = self.outgoing.get(&key)
+        {
+            return Some(active.collision(key, candidate));
+        }
+        self.queued
+            .iter()
+            .find(|pending| {
+                pending.wire == candidate.wire
+                    || key.is_some_and(|key| {
+                        self.current_session_id(pending.wire.target, now)
+                            .is_some_and(|id| pending.wire.resolve(id) == key)
+                    })
+            })
+            .map(|pending| {
+                candidate.collision(
+                    pending.enqueuer(),
+                    key,
+                    pending.body.as_slice() == candidate.body.as_slice(),
+                )
+            })
     }
     /// Raw IO only; ingestion samples the clocks after the await in the driver.
     pub async fn receive_datagram(&self) -> Result<(Vec<u8>, SocketAddr), MoverError> {
@@ -1688,7 +1853,7 @@ impl UdpMover {
             self.handshakes.remove(&peer);
             let mut keep = VecDeque::new();
             while let Some(queued) = self.queued.pop_front() {
-                let target = queued_target(&queued);
+                let target = queued.wire.target;
                 if target == peer {
                     self.queued_bytes -= queued.body.len();
                     output
@@ -1717,63 +1882,54 @@ impl UdpMover {
         }
         let mut wait = VecDeque::new();
         while let Some(queued) = self.queued.pop_front() {
-            let target = queued_target(&queued);
-            let Some(session) = self.session_id(target, now) else {
+            let target = queued.wire.target;
+            let key = self
+                .current_session_id(target, now)
+                .map(|id| queued.wire.resolve(id));
+            // A pending route can acquire a concrete key only now. Recheck
+            // against the owner first, even if this session cannot admit more.
+            if let Some(key) = key
+                && let Some(original) = self.outgoing.get(&key)
+            {
+                self.queued_bytes -= queued.body.len();
+                output.events.push(MoverEvent::TransferAdmission(
+                    original.collision(key, &queued),
+                ));
+                continue;
+            }
+            let Some(key) = key.filter(|key| self.has_session_budget(key.session)) else {
                 if self.try_ensure_handshake(target, now)? {
                     wait.push_back(queued);
                 } else {
                     self.queued_bytes -= queued.body.len();
                     output.events.extend(
-                        abandoned_send(queued.metadata, queued.reply).map(MoverEvent::Completion),
+                        abandoned_send(queued.metadata, queued.wire.reply)
+                            .map(MoverEvent::Completion),
                     );
                 }
                 continue;
             };
-            let key = MessageKey {
-                session,
-                token: queued.metadata.request.id.0,
-                reply: queued.reply,
-                round: queued.round,
-            };
-            if self.outgoing.contains_key(&key) {
-                return Err(MoverError::Conflict);
-            }
-            let (_, local) = self.owner.ok_or(MoverError::Unvalidated)?;
-            let wire_recipient = if queued.forwarded_for.is_none() && !queued.reply {
-                match queued.metadata.path {
-                    NetworkPath::Direct => queued.metadata.recipient.id,
-                    NetworkPath::Carried { carrier } => carrier.id,
-                }
-            } else {
-                queued.metadata.recipient.id
-            };
-            let open = MessageOpen {
-                sender_id: queued.metadata.origin.id,
-                recipient_id: wire_recipient,
-                forwarded_for: queued.forwarded_for,
-                carrier_id: queued.forwarded_for.map(|_| local),
-                body_bytes: queued.body.len(),
-                round: key.round,
-            };
             let rtt = self
                 .sessions
-                .get(&session)
+                .get(&key.session)
                 .ok_or(MoverError::Unvalidated)?
                 .rtt();
-            let window = SendWindow::new(&queued.body, rtt)?;
+            let window = SendWindow::new(queued.body.as_slice(), rtt)?;
             self.queued_bytes -= queued.body.len();
             self.outgoing_bytes += queued.body.len();
-            *self.session_sent.entry(session).or_default() += 1;
+            *self.session_sent.entry(key.session).or_default() += 1;
             self.outgoing.insert(
                 key,
                 Outbound {
                     metadata: queued.metadata,
-                    open,
+                    open: queued.open,
+                    target,
+                    origin: queued.origin,
                     window,
                     admitted: false,
                     open_last: None,
                     open_attempts: 0,
-                    reply: queued.reply,
+                    reply: key.reply,
                     delivery_last: None,
                     outcome: None,
                     born: now,
@@ -1969,14 +2125,29 @@ impl UdpMover {
     }
 }
 
-fn queued_target(queued: &Queued) -> SocketAddr {
-    if queued.reply || queued.forwarded_for.is_some() {
-        queued.metadata.recipient.pointer
-    } else {
-        match queued.metadata.path {
-            NetworkPath::Direct => queued.metadata.recipient.pointer,
-            NetworkPath::Carried { carrier } => carrier.pointer,
-        }
+fn request_verb(verb: &Verb) -> &'static str {
+    match verb {
+        Verb::Get { .. } => "GET",
+        Verb::Data { .. } => "DATA",
+        Verb::Deposit { .. } => "DEPOSIT",
+        Verb::Register { .. } => "REGISTER",
+        Verb::Index { .. } => "INDEX",
+        Verb::Wake { .. } => "WAKE",
+        Verb::FindNode { .. } => "FIND_NODE",
+        Verb::Ping => "PING",
+        Verb::Forward { .. } => "FORWARD",
+    }
+}
+
+fn reply_verb(reply: &Response) -> &'static str {
+    match reply {
+        Response::Accepted => "ACCEPTED",
+        Response::Refused { .. } => "REFUSED",
+        Response::Nodes(_) => "NODES",
+        Response::Listing { .. } => "LISTING",
+        Response::Data(_) => "DATA",
+        Response::RecognitionChallenge { .. } => "RECOGNITION_CHALLENGE",
+        Response::Pong => "PONG",
     }
 }
 
@@ -2008,8 +2179,307 @@ fn decode_transfer(bytes: &[u8]) -> Result<(bool, u64), MoverError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::provenance::CoreInput;
+
+    const NOW: Duration = Duration::from_secs(1);
+
+    fn transfer_pair() -> (UdpMover, NetworkMetadata, [u8; 16]) {
+        let mut mover = UdpMover::offline("127.0.0.1:0".parse().unwrap()).unwrap();
+        mover.start().unwrap();
+        let context = GenerationContext {
+            ring: RingKey {
+                connection: ConnectionId(1),
+                family: AddressFamily::Ipv4,
+            },
+            generation: Generation(1),
+        };
+        mover.activate(context, [2; 32]).unwrap();
+        let (metadata, session) = seed_reply_test(&mut mover, NOW);
+        (mover, metadata, session)
+    }
+
+    pub(crate) fn seed_reply_test(a: &mut UdpMover, now: Duration) -> (NetworkMetadata, [u8; 16]) {
+        let (context, id) = a.owner.unwrap();
+        let local = Peer {
+            id,
+            pointer: a.local_addr().unwrap(),
+        };
+        let mut b = UdpMover::offline("127.0.0.1:0".parse().unwrap()).unwrap();
+        let remote = Peer {
+            id: [3; 32],
+            pointer: b.start().unwrap(),
+        };
+        b.activate(context, remote.id).unwrap();
+        a.try_ensure_handshake(remote.pointer, now).unwrap();
+        let hello = a
+            .tick(now)
+            .unwrap()
+            .datagrams
+            .into_iter()
+            .find(|datagram| datagram.to == remote.pointer)
+            .unwrap();
+        let challenge = b
+            .ingest(&hello.bytes, local.pointer, 300, now)
+            .unwrap()
+            .datagrams
+            .pop()
+            .unwrap();
+        let confirm = a
+            .ingest(&challenge.bytes, remote.pointer, 300, now)
+            .unwrap()
+            .datagrams
+            .pop()
+            .unwrap();
+        let ready = b
+            .ingest(&confirm.bytes, local.pointer, 300, now)
+            .unwrap()
+            .datagrams
+            .pop()
+            .unwrap();
+        a.ingest(&ready.bytes, remote.pointer, 300, now).unwrap();
+        let session = a.peers[&remote.pointer];
+        let request = RequestToken {
+            context,
+            id: RequestId([1; 32]),
+        };
+        let reverse = ReversePath::direct(request, remote, &a.sessions[&session], now).unwrap();
+        let metadata = NetworkMetadata {
+            request,
+            origin: remote,
+            recipient: local,
+            path: NetworkPath::Direct,
+            origin_validation: OriginValidation::ReturnRoutable,
+            reverse_path: Some(reverse.token()),
+        };
+        a.incoming.insert(
+            MessageKey {
+                session,
+                token: request.id.0,
+                reply: false,
+                round: 7,
+            },
+            Incoming {
+                metadata,
+                open: MessageOpen {
+                    sender_id: remote.id,
+                    recipient_id: local.id,
+                    forwarded_for: None,
+                    carrier_id: None,
+                    body_bytes: 1,
+                    round: 7,
+                },
+                reply: false,
+                path: reverse,
+                accepted: None,
+                body_delivered: true,
+                forward: false,
+                carrier_refusal: None,
+            },
+        );
+        (metadata, session)
+    }
+
+    pub(crate) fn response(metadata: NetworkMetadata, response: Response) -> NetworkEnvelope {
+        NetworkEnvelope {
+            metadata,
+            body: BoundedBytes::new(response.encode().unwrap(), ByteLimit(64)).unwrap(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pending_transfer_admits_only_one_owner() {
+        let (mut mover, ask, _) = transfer_pair();
+        mover.peers.remove(&ask.origin.pointer);
+        let original = Producer::Core {
+            input: CoreInput::Network(ask.request),
+            step: 10,
+            effect: 1,
+        };
+        assert!(matches!(
+            mover
+                .queue_effect(response(ask, Response::Pong), NOW, original)
+                .unwrap(),
+            QueueAdmission::Queued
+        ));
+        let reserved = mover.queued_bytes;
+        let competing = Producer::Core {
+            input: CoreInput::Durable(TransactionId(42)),
+            step: 11,
+            effect: 2,
+        };
+        for (body, outcome) in [
+            (Response::Pong, AdmissionOutcome::Duplicate),
+            (Response::Accepted, AdmissionOutcome::Conflict),
+        ] {
+            let QueueAdmission::Reused(fact) = mover
+                .queue_effect(response(ask, body), NOW, competing)
+                .unwrap()
+            else {
+                panic!("must reuse pending key")
+            };
+            assert_eq!(fact.outcome, outcome);
+            assert!(fact.key.is_none());
+            assert_eq!(fact.original.producer, original);
+            assert_eq!(fact.competing.producer, competing);
+            assert_eq!(fact.original.verb, "PONG");
+        }
+        assert_eq!(
+            mover.queued.len(),
+            1,
+            "same pending key must not allocate twice"
+        );
+        assert_eq!(mover.queued_bytes, reserved);
+        assert!(mover.attempt_owners.is_empty() && mover.rounds.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn active_transfer_preserves_acknowledged_bytes_and_owner() {
+        let (mut mover, ask, session) = transfer_pair();
+        mover.queue(response(ask, Response::Pong), NOW).unwrap();
+        mover.tick(NOW).unwrap();
+        let key = MessageKey {
+            session,
+            token: ask.request.id.0,
+            reply: true,
+            round: 7,
+        };
+        let original = mover.outgoing.get_mut(&key).unwrap();
+        original.window.poll(NOW).unwrap();
+        original
+            .window
+            .acknowledge(SelectiveAck { base: 0, bits: 1 })
+            .unwrap();
+        let header = original.open.clone();
+        let reserved = mover.outgoing_bytes;
+        mover.session_sent.insert(session, MAX_SESSION_MESSAGES);
+        mover.queue(response(ask, Response::Pong), NOW).unwrap();
+        assert!(matches!(
+            mover.queue(response(ask, Response::Accepted), NOW),
+            Err(MoverError::Conflict)
+        ));
+        assert!(
+            mover.queued.is_empty(),
+            "same active key must not allocate in pending"
+        );
+        assert!(mover.outgoing[&key].window.complete());
+        assert_eq!(mover.outgoing[&key].open, header);
+        assert_eq!(mover.outgoing_bytes, reserved);
+        assert_eq!(mover.session_sent[&session], MAX_SESSION_MESSAGES);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn promotion_conflict_does_not_drop_waiters_or_following_transfer() {
+        let (mut mover, ask, session) = transfer_pair();
+        mover.queue(response(ask, Response::Pong), NOW).unwrap();
+        mover.tick(NOW).unwrap();
+        let winner = MessageKey {
+            session,
+            token: ask.request.id.0,
+            reply: true,
+            round: 7,
+        };
+        mover.peers.remove(&ask.origin.pointer);
+        let other = Peer {
+            pointer: "127.0.0.2:19000".parse().unwrap(),
+            ..ask.origin
+        };
+        let local_request = |recipient, token| NetworkEnvelope {
+            metadata: NetworkMetadata {
+                request: RequestToken {
+                    id: RequestId([token; 32]),
+                    ..ask.request
+                },
+                origin: ask.recipient,
+                recipient,
+                reverse_path: None,
+                ..ask
+            },
+            body: BoundedBytes::new(Verb::Ping.encode().unwrap(), ByteLimit(64)).unwrap(),
+        };
+        mover.queue(local_request(other, 8), NOW).unwrap();
+        mover.queue(response(ask, Response::Accepted), NOW).unwrap();
+        mover.queue(local_request(ask.origin, 9), NOW).unwrap();
+        mover.peers.insert(ask.origin.pointer, session);
+        let output = mover
+            .tick(NOW)
+            .expect("promotion collision is local, never fatal");
+        assert!(
+            output
+                .events
+                .iter()
+                .all(|event| !matches!(event, MoverEvent::Completion(_)))
+        );
+        assert!(output.events.iter().any(
+            |event| matches!(event, MoverEvent::TransferAdmission(event)
+            if event.outcome == AdmissionOutcome::Conflict && event.key == Some(winner)
+                && event.original.verb == "PONG" && event.competing.verb == "ACCEPTED")
+        ));
+        assert_eq!(mover.queued.len(), 1);
+        assert_eq!(mover.queued_bytes, mover.queued[0].body.len());
+        assert_eq!(mover.outgoing.len(), 2);
+        assert_eq!(mover.outgoing[&winner].open_attempts, 1);
+        assert_eq!(mover.session_sent[&session], 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_token_keeps_independent_locally_assigned_rounds() {
+        let (mut mover, ask, session) = transfer_pair();
+        let metadata = NetworkMetadata {
+            origin: ask.recipient,
+            recipient: ask.origin,
+            reverse_path: None,
+            ..ask
+        };
+        for _ in 0..2 {
+            mover
+                .queue(
+                    NetworkEnvelope {
+                        metadata,
+                        body: BoundedBytes::new(Verb::Ping.encode().unwrap(), ByteLimit(64))
+                            .unwrap(),
+                    },
+                    NOW,
+                )
+                .unwrap();
+        }
+        let output = mover.tick(NOW).unwrap();
+        assert!(output.events.is_empty());
+        for round in 0..2 {
+            assert!(mover.outgoing.contains_key(&MessageKey {
+                session,
+                token: ask.request.id.0,
+                reply: false,
+                round
+            }));
+        }
+        assert_eq!(mover.rounds[&ask.request].0, 2);
+        assert_eq!(mover.attempt_owners[&ask.request].metadata, metadata);
+        assert_eq!(mover.session_sent[&session], 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn equal_body_with_incompatible_wire_header_cannot_redirect_winner() {
+        let (mut mover, ask, session) = transfer_pair();
+        mover.queue(response(ask, Response::Pong), NOW).unwrap();
+        mover.tick(NOW).unwrap();
+        let inbound = mover.incoming.values_mut().next().unwrap();
+        // Simulate a competing origin identity on the same validated target.
+        inbound.path.origin.id = [0x55; 32];
+        let QueueAdmission::Reused(fact) = mover
+            .queue_effect(response(ask, Response::Pong), NOW, Producer::MoverApi)
+            .unwrap()
+        else {
+            panic!("must reuse concrete key")
+        };
+        assert_eq!(fact.outcome, AdmissionOutcome::Conflict);
+        assert_eq!(fact.original.open.recipient_id, ask.origin.id);
+        assert_eq!(fact.competing.open.recipient_id, [0x55; 32]);
+        assert_eq!(mover.outgoing[&fact.key.unwrap()].open, fact.original.open);
+        assert_eq!(mover.session_sent[&session], 1);
+        assert!(mover.queued.is_empty());
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn queue_refusal_leaves_request_tracking_unchanged() {
@@ -2052,7 +2522,7 @@ mod tests {
             outcome: NetworkOutcome::GaveUp,
         };
         assert!(matches!(
-            mover.queue_effect(ping(metadata), now).unwrap(),
+            mover.queue_effect(ping(metadata), now, Producer::MoverApi).unwrap(),
             QueueAdmission::AtCapacity(Some(completion)) if *completion == refused
         ));
         assert!(mover.rounds.is_empty());
@@ -2083,7 +2553,7 @@ mod tests {
             ..metadata
         };
         assert!(matches!(
-            mover.queue_effect(ping(wrong_family), now),
+            mover.queue_effect(ping(wrong_family), now, Producer::MoverApi),
             Err(MoverError::WrongPeer)
         ));
     }

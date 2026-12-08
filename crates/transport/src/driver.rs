@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
     IoDetail, MoverError,
+    provenance::{CoreInput, Producer, TransferAdmission},
     trace::{Trace, sent_trace, state_trace},
     udp::{
         DatagramRead, DatagramSent, MoverEvent, MoverOutput, QueueAdmission, SocketError, UdpMover,
@@ -376,6 +377,19 @@ pub enum Output {
     Event(OwnedEvent),
     Observation(Trace),
     PollWarning(SocketError),
+    TransferAdmission(Box<TransferAdmission>),
+}
+
+impl Output {
+    fn is_poll_diagnostic(&self) -> bool {
+        matches!(self, Self::PollWarning(_) | Self::TransferAdmission(_))
+    }
+}
+
+struct ProducedEffects {
+    input: CoreInput,
+    step: u64,
+    effects: Effects,
 }
 
 enum PollState {
@@ -404,6 +418,7 @@ pub struct Node {
     entropy: OsEntropy,
     clock: SystemClock,
     next_command: u64,
+    step_sequence: u64,
     running: bool,
     durable_airplane: bool,
     fenced: bool,
@@ -448,6 +463,7 @@ impl Node {
             entropy: OsEntropy,
             clock,
             next_command: 0,
+            step_sequence: 0,
             running: false,
             durable_airplane,
             fenced: true,
@@ -457,9 +473,7 @@ impl Node {
             #[cfg(test)]
             injected_datagram: None,
         };
-        let effects = node
-            .core
-            .step(Input::Restore(restored), sample, &mut node.entropy)?;
+        let effects = node.step_at(Input::Restore(restored), CoreInput::Restore, sample)?;
         node.drive_effects(effects)?;
         Ok(node)
     }
@@ -477,11 +491,29 @@ impl Node {
         let effects = self.step(input)?;
         self.drive_effects(effects)
     }
-    fn step(&mut self, input: Input) -> Result<Effects, DriverError> {
-        let clock = self.clock.sample()?;
+    fn step(&mut self, input: Input) -> Result<ProducedEffects, DriverError> {
+        let origin = CoreInput::from(&input);
+        self.step_at(input, origin, self.clock.sample()?)
+    }
+    fn input_adapter(&mut self, input: Input, origin: CoreInput) -> Result<(), DriverError> {
+        let effects = self.step_at(input, origin, self.clock.sample()?)?;
+        self.drive_effects(effects)
+    }
+    fn step_at(
+        &mut self,
+        input: Input,
+        origin: CoreInput,
+        clock: ClockSample,
+    ) -> Result<ProducedEffects, DriverError> {
+        // Local diagnostic ordering only; this never allocates a protocol ID.
+        self.step_sequence = self.step_sequence.saturating_add(1);
         let effects = self.core.step(input, clock, &mut self.entropy);
         self.collect_policy(effects.is_ok());
-        Ok(effects?)
+        Ok(ProducedEffects {
+            input: origin,
+            step: self.step_sequence,
+            effects: effects?,
+        })
     }
     pub fn enable_observations(&mut self) {
         self.observe = true;
@@ -517,69 +549,85 @@ impl Node {
     }
     /// Drain each effect list before feeding store or local network completions
     /// back to core, in the order they occurred.
-    fn drive_effects(&mut self, effects: Effects) -> Result<(), DriverError> {
-        let mut effects: VecDeque<_> = effects.into();
+    fn drive_effects(&mut self, effects: ProducedEffects) -> Result<(), DriverError> {
+        let mut batch = Some(effects);
         let mut completions = VecDeque::new();
         loop {
-            while let Some(effect) = effects.pop_front() {
-                match effect {
-                    Effect::Send(envelope) => {
-                        if let Some(completion) = self.queue_send(*envelope)? {
-                            completions.push_back(EffectCompletion::Network(completion));
-                        }
-                    }
-                    Effect::ArmDeadline(deadline) => {
-                        if let DeadlineScope::Ring(context) = deadline.token.scope
-                            && self.core.context_for(context.ring) != Some(context)
-                        {
-                            continue;
-                        }
-                        self.deadlines.arm(deadline);
-                    }
-                    Effect::CancelDeadline(token) => self.deadlines.cancel(token),
-                    Effect::Emit(event) => {
-                        let decoded = decode_event(&event)?;
-                        self.events.push_back(Output::Event(OwnedEvent {
-                            command: event.command,
-                            event: decoded,
-                        }));
-                    }
-                    Effect::Persist(persist) => match self.durable.execute(&persist, self.fence) {
-                        Ok(completion) => {
-                            completions.push_back(EffectCompletion::Durable(completion));
-                        }
-                        Err(error) => {
-                            self.suspend_network()?;
-                            let failure = persistence_failure(&error);
-                            // Real error, same core token, and never a Durable input.
-                            let clock = self.clock.sample()?;
-                            let failed = self.core.step(
-                                Input::PersistenceFailed {
-                                    transaction: persist.transaction,
-                                    failure,
+            if let Some(ProducedEffects {
+                input,
+                step,
+                effects,
+            }) = batch
+            {
+                for (effect, work) in effects.into_iter().enumerate() {
+                    match work {
+                        Effect::Send(envelope) => {
+                            if let Some(completion) = self.queue_send(
+                                *envelope,
+                                Producer::Core {
+                                    input,
+                                    step,
+                                    effect,
                                 },
-                                clock,
-                                &mut self.entropy,
-                            )?;
-                            for effect in failed {
-                                if let Effect::CancelDeadline(token) = effect {
-                                    self.deadlines.cancel(token);
+                            )? {
+                                completions.push_back(EffectCompletion::Network(completion));
+                            }
+                        }
+                        Effect::ArmDeadline(deadline) => {
+                            if let DeadlineScope::Ring(context) = deadline.token.scope
+                                && self.core.context_for(context.ring) != Some(context)
+                            {
+                                continue;
+                            }
+                            self.deadlines.arm(deadline);
+                        }
+                        Effect::CancelDeadline(token) => self.deadlines.cancel(token),
+                        Effect::Emit(event) => {
+                            let decoded = decode_event(&event)?;
+                            self.events.push_back(Output::Event(OwnedEvent {
+                                command: event.command,
+                                event: decoded,
+                            }));
+                        }
+                        Effect::Persist(persist) => {
+                            match self.durable.execute(&persist, self.fence) {
+                                Ok(completion) => {
+                                    completions.push_back(EffectCompletion::Durable(completion));
+                                }
+                                Err(error) => {
+                                    self.suspend_network()?;
+                                    let failure = persistence_failure(&error);
+                                    // Real error, same core token, and never a Durable input.
+                                    let clock = self.clock.sample()?;
+                                    let failed = self.core.step(
+                                        Input::PersistenceFailed {
+                                            transaction: persist.transaction,
+                                            failure,
+                                        },
+                                        clock,
+                                        &mut self.entropy,
+                                    )?;
+                                    for effect in failed {
+                                        if let Effect::CancelDeadline(token) = effect {
+                                            self.deadlines.cancel(token);
+                                        }
+                                    }
+                                    return Err(error);
                                 }
                             }
-                            return Err(error);
                         }
-                    },
+                    }
                 }
             }
             let Some(completion) = completions.pop_front() else {
                 break;
             };
-            effects.extend(match completion {
+            batch = match completion {
                 EffectCompletion::Durable(completion) => self.finish_durable(completion)?,
                 EffectCompletion::Network(completion) => {
-                    self.step(Input::NetworkCompletion(*completion))?
+                    Some(self.step(Input::NetworkCompletion(*completion))?)
                 }
-            });
+            };
         }
         self.sync_network()?;
         Ok(())
@@ -587,6 +635,7 @@ impl Node {
     fn queue_send(
         &mut self,
         envelope: NetworkEnvelope,
+        origin: Producer,
     ) -> Result<Option<Box<NetworkCompletion>>, DriverError> {
         let context = envelope.metadata.request.context;
         if !self.network_permitted() || self.core.context_for(context.ring) != Some(context) {
@@ -598,21 +647,40 @@ impl Node {
             .movers
             .get_mut(&context.ring)
             .ok_or(DriverError::PersistenceProtocol)?
-            .queue_effect(envelope, now)?;
+            .queue_effect(envelope, now, origin)?;
         Ok(match admission {
             QueueAdmission::Queued => None,
             QueueAdmission::AtCapacity(completion) => completion,
+            QueueAdmission::Reused(admission) => {
+                self.events.push_back(Output::TransferAdmission(admission));
+                None
+            }
         })
     }
-    fn finish_durable(&mut self, completion: DurableCompletion) -> Result<Effects, DriverError> {
+    fn finish_durable(
+        &mut self,
+        completion: DurableCompletion,
+    ) -> Result<Option<ProducedEffects>, DriverError> {
         if !self.durable.finish_durable(&completion) {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         self.durable_airplane = completion.airplane;
         if completion.fence == self.fence {
             self.fenced = false;
         }
-        self.step(Input::Durable(completion.core))
+        self.step(Input::Durable(completion.core)).map(Some)
+    }
+
+    fn input_validated_session(
+        &mut self,
+        context: GenerationContext,
+        peer: Peer,
+        session: Option<[u8; 16]>,
+    ) -> Result<(), DriverError> {
+        self.input_adapter(
+            validated_session_input(context, peer, session)?,
+            CoreInput::ValidatedSession(context, peer.pointer, session),
+        )
     }
     fn network_permitted(&self) -> bool {
         self.running && !self.durable_airplane && !self.fenced
@@ -646,7 +714,7 @@ impl Node {
                 session,
             } = fact
             {
-                self.input(validated_session_input(context, peer, session)?)?;
+                self.input_validated_session(context, peer, session)?;
             }
         }
         Ok(())
@@ -675,7 +743,7 @@ impl Node {
                 session,
             } = fact
             {
-                self.input(validated_session_input(context, peer, session)?)?;
+                self.input_validated_session(context, peer, session)?;
             }
         }
         if let Some(error) = first {
@@ -785,7 +853,10 @@ impl Node {
                     MoverEvent::ObservedPointer { context, pointer } => {
                         // Preserve the event's ORIGINAL generation; core alone
                         // decides whether it is current and orders the rejoin.
-                        self.input(observed_pointer_input(context, pointer)?)?;
+                        self.input_adapter(
+                            observed_pointer_input(context, pointer)?,
+                            CoreInput::ObservedPointer(context, pointer),
+                        )?;
                     }
                     MoverEvent::Completion(completion) => {
                         self.input(Input::NetworkCompletion(completion))?
@@ -794,7 +865,10 @@ impl Node {
                         context,
                         peer,
                         session,
-                    } => self.input(validated_session_input(context, peer, session)?)?,
+                    } => self.input_validated_session(context, peer, session)?,
+                    MoverEvent::TransferAdmission(admission) => {
+                        self.events.push_back(Output::TransferAdmission(admission));
+                    }
                     MoverEvent::Network(envelope) => {
                         let metadata = envelope.metadata;
                         if self.core.context_for(ring) != Some(metadata.request.context)
@@ -930,7 +1004,9 @@ impl Node {
                 .await?
             {
                 Some(Output::Event(event)) => return Ok(Some(event)),
-                Some(Output::Observation(_) | Output::PollWarning(_)) => continue,
+                Some(
+                    Output::Observation(_) | Output::PollWarning(_) | Output::TransferAdmission(_),
+                ) => continue,
                 None => return Ok(None),
             }
         }
@@ -965,11 +1041,7 @@ impl Node {
         match drive(self, wait).await {
             Ok(output) => Ok(output),
             Err(error) => {
-                if let Some(last) = self
-                    .events
-                    .iter()
-                    .rposition(|event| matches!(event, Output::PollWarning(_)))
-                {
+                if let Some(last) = self.events.iter().rposition(Output::is_poll_diagnostic) {
                     self.events.truncate(last + 1);
                     self.poll_state = PollState::Draining(error);
                     Ok(self.events.pop_front())
@@ -984,11 +1056,7 @@ impl Node {
     async fn drive_poll(&mut self, wait: Duration) -> Result<Option<Output>, DriverError> {
         let until = Instant::now().checked_add(wait).ok_or(DriverError::Clock)?;
         // Drain already queued warnings before performing more fallible work.
-        if (self.observe
-            || self
-                .events
-                .iter()
-                .any(|event| matches!(event, Output::PollWarning(_))))
+        if (self.observe || self.events.iter().any(Output::is_poll_diagnostic))
             && let Some(output) = self.events.pop_front()
         {
             return Ok(Some(output));
@@ -1160,6 +1228,102 @@ mod tests {
             token,
             at: DeadlineAt::Monotonic(MonotonicTime(Duration::ZERO)),
         });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn transfer_admission_keeps_effect_order_and_real_failure_without_trace() {
+        use crate::{
+            provenance::AdmissionOutcome,
+            udp::tests::{response, seed_reply_test},
+        };
+        use airgraph_wire::schema::Response;
+
+        let root = tempfile::tempdir().unwrap();
+        let ring = context(0).ring;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pointer = socket.local_addr().unwrap();
+        drop(socket);
+        let mut node = network_node(
+            root.path().join("node"),
+            RingConfig {
+                key: ring,
+                pointer,
+                seeds: vec![],
+            },
+        );
+        node.start().await.unwrap();
+        node.events.clear();
+        let now = node.clock.sample().unwrap().monotonic.0;
+        let (ask, _) = seed_reply_test(node.movers.get_mut(&ring).unwrap(), now);
+
+        let first_id = CommandId(70);
+        let next_id = CommandId(71);
+        let mut first = node
+            .step(Command::Status.encode(first_id).unwrap())
+            .unwrap();
+        let first_step = first.step;
+        let send = |body| Effect::Send(Box::new(response(ask, body)));
+        let original_index = first.effects.len();
+        first.effects.push(send(Response::Pong));
+        node.drive_effects(first).unwrap();
+
+        let mut next = node.step(Command::Status.encode(next_id).unwrap()).unwrap();
+        let next_step = next.step;
+        next.effects
+            .splice(0..0, [send(Response::Pong), send(Response::Accepted)]);
+        node.drive_effects(next).unwrap();
+        assert!(!node.observe);
+        assert!(
+            matches!(node.poll_output(Duration::ZERO).await.unwrap(), Some(Output::Event(OwnedEvent {command: Some(id), ..})) if id == first_id)
+        );
+
+        // A later real failure does not erase already queued diagnostics.
+        let mut result = node
+            .poll_with(Duration::ZERO, async |_, _| {
+                Err(DriverError::Mover(MoverError::WrongPeer))
+            })
+            .await
+            .unwrap();
+        for (effect, outcome) in [AdmissionOutcome::Duplicate, AdmissionOutcome::Conflict]
+            .into_iter()
+            .enumerate()
+        {
+            let Some(Output::TransferAdmission(fact)) = result else {
+                panic!("expected admission before fatal error")
+            };
+            assert_eq!(fact.outcome, outcome);
+            assert_eq!(
+                fact.original.producer,
+                Producer::Core {
+                    input: CoreInput::Command(first_id),
+                    step: first_step,
+                    effect: original_index
+                }
+            );
+            assert_eq!(
+                fact.competing.producer,
+                Producer::Core {
+                    input: CoreInput::Command(next_id),
+                    step: next_step,
+                    effect
+                }
+            );
+            let detail = fact.to_string();
+            assert!(
+                detail.contains("original {input=Command")
+                    && detail.contains("competing {input=Command")
+            );
+            assert!(detail.contains("verb=PONG") && detail.contains("length="));
+            if outcome == AdmissionOutcome::Duplicate {
+                result = node.poll_output(Duration::ZERO).await.unwrap();
+            } else {
+                break;
+            }
+        }
+        assert!(matches!(
+            node.poll_output(Duration::ZERO).await,
+            Err(DriverError::Mover(MoverError::WrongPeer))
+        ));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1592,7 +1756,11 @@ mod tests {
         node.running = true;
         node.suspend_network().unwrap();
         let fence = node.fence;
-        assert!(node.finish_durable(receipt).unwrap().is_empty());
+        assert!(
+            node.finish_durable(receipt)
+                .unwrap()
+                .is_none_or(|batch| batch.effects.is_empty())
+        );
         assert_eq!(node.fence, fence);
         assert!(node.fenced);
         assert!(!node.network_permitted());

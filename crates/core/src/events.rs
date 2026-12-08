@@ -2498,6 +2498,47 @@ impl Node {
         };
         self.dispatch_request(metadata, verb, entropy)
     }
+    fn admit_deposit_batch(
+        &mut self,
+        key: RingKey,
+        depositor: [u8; 32],
+        shelf: Shelf,
+        epoch: u64,
+        boxes: Vec<Vec<u8>>,
+    ) -> Result<(Option<Response>, bool), StepError> {
+        let book = self.rings[&key]
+            .ring
+            .book()
+            .nearest(&shelf.key(), usize::MAX);
+        let mut response = None;
+        let mut changed = false;
+        for bytes in boxes {
+            let Ok(boxed) = VerifiedBox::verify(bytes, shelf) else {
+                continue;
+            };
+            let result = self
+                .rings
+                .get_mut(&key)
+                .expect("ring")
+                .directory
+                .admit_deposit(shelf, epoch, boxed.clone(), &book);
+            match result {
+                Admission::Accepted => {
+                    changed = true;
+                    self.begin_ancestor_copies(key, depositor, shelf, epoch, boxed)?;
+                    response.get_or_insert(Response::Accepted);
+                }
+                Admission::Duplicate => {
+                    response.get_or_insert(Response::Accepted);
+                }
+                // Proximity depends on the shared shelf and book, not the box.
+                Admission::Refused(closer) => response = Some(Response::Refused { closer }),
+                _ => {}
+            }
+        }
+        Ok((response, changed))
+    }
+
     fn dispatch_request(
         &mut self,
         metadata: NetworkMetadata,
@@ -2641,42 +2682,15 @@ impl Node {
                 boxes,
                 ..
             } => {
-                let shelf = Shelf::from_placement(shelf);
-                let book = self.rings[&key]
-                    .ring
-                    .book()
-                    .nearest(&shelf.key(), usize::MAX);
-                let mut changed = false;
-                for bytes in boxes {
-                    let Ok(boxed) = VerifiedBox::verify(bytes, shelf) else {
-                        continue;
-                    };
-                    let result = self
-                        .rings
-                        .get_mut(&key)
-                        .expect("ring")
-                        .directory
-                        .admit_deposit(shelf, epoch, boxed.clone(), &book);
-                    match result {
-                        Admission::Accepted => {
-                            changed = true;
-                            self.begin_ancestor_copies(
-                                key,
-                                metadata.origin.id,
-                                shelf,
-                                epoch,
-                                boxed,
-                            )?;
-                            effects.push(self.reply(metadata, Response::Accepted)?);
-                        }
-                        Admission::Duplicate => {
-                            effects.push(self.reply(metadata, Response::Accepted)?)
-                        }
-                        Admission::Refused(closer) => {
-                            effects.push(self.reply(metadata, Response::Refused { closer })?)
-                        }
-                        _ => {}
-                    }
+                let (response, changed) = self.admit_deposit_batch(
+                    key,
+                    metadata.origin.id,
+                    Shelf::from_placement(shelf),
+                    epoch,
+                    boxes,
+                )?;
+                if let Some(response) = response {
+                    effects.push(self.reply(metadata, response)?);
                 }
                 if changed {
                     effects.extend(self.advance_copies(key, entropy)?);
@@ -4578,6 +4592,66 @@ mod observation_tests {
             id: [id; 32],
             pointer: std::net::SocketAddr::from(([192, 0, 2, id], 1700)),
         }
+    }
+
+    #[test]
+    fn deposit_batch_admission_preserves_partial_fit_and_proximity() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        let key = node.config.rings[0].key;
+        let context = node.context_for(key).unwrap();
+        let own = node.peer_for(key).unwrap();
+        let closer = holder_peer(0);
+        let shelf = Shelf::cut(0, [0; 32]).unwrap();
+        let first = make_heartbeat(0, 1, &mut entropy).unwrap();
+        let second = make_heartbeat(0, 1, &mut entropy).unwrap();
+        assert_ne!(first.id(), second.id());
+        let first_bytes = first.bytes().to_vec();
+        let second_bytes = second.bytes().to_vec();
+        node.rings.get_mut(&key).unwrap().directory =
+            Directory::new(0, own, 1, 32, first_bytes.len());
+
+        let mut admit = |boxes| {
+            node.admit_deposit_batch(key, closer.id, shelf, 0, boxes)
+                .unwrap()
+        };
+        assert_eq!(
+            admit(vec![first_bytes.clone(), second_bytes.clone()]),
+            (Some(Response::Accepted), true)
+        );
+        assert_eq!(
+            admit(vec![second_bytes.clone(), Vec::new()]),
+            (None, false),
+            "capacity and invalid boxes by themselves stay silent"
+        );
+        assert_eq!(
+            admit(vec![first_bytes.clone(), second_bytes.clone()]),
+            (Some(Response::Accepted), false),
+            "already held bytes still count as accepted at capacity"
+        );
+        let ring = node.rings.get_mut(&key).unwrap();
+        assert_eq!(ring.directory.held_deposits(shelf), vec![&first]);
+        ring.ring.observe_contact(
+            context,
+            Contact {
+                peer: closer,
+                namer: None,
+                first_hand: true,
+            },
+        );
+        assert_eq!(
+            node.admit_deposit_batch(key, closer.id, shelf, 0, vec![first_bytes, second_bytes])
+                .unwrap(),
+            (
+                Some(Response::Refused {
+                    closer: vec![closer.id]
+                }),
+                false
+            )
+        );
+        assert_eq!(
+            node.rings[&key].directory.held_deposits(shelf),
+            vec![&first]
+        );
     }
 
     fn receive_answer(
