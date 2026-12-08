@@ -259,6 +259,7 @@ pub enum NodeEvent {
 /// wire field. The driver drains observations after each core input.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PolicyObservation {
+    AskPath(AskPath),
     JoinAccepted {
         token: RequestToken,
         peer: Peer,
@@ -297,6 +298,37 @@ pub enum PolicyObservation {
         shelf: Shelf,
         boxes: Vec<[u8; 32]>,
     },
+}
+
+/// Identifier-only view: unlike `Ask`, this cannot carry recognition bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AskPath {
+    pub context: GenerationContext,
+    pub pull: PullId,
+    pub shelf: Shelf,
+    pub remote: NodeId,
+    pub index: bool,
+    pub copy: bool,
+    pub decision: AskDecision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskDecision {
+    Asked,
+    RouteStarted,
+    RouteWaiting,
+    RouteFailed,
+    RouteQuery(RequestToken, SocketAddr),
+    Resolved(SocketAddr),
+    Reserved(RequestToken),
+    Shared(RequestToken),
+    RemoteBusy(RequestToken),
+    ForegroundFull { occupied: usize, bound: usize },
+    Resumed,
+    Stale,
+    Retired(RequestToken),
+    Answered(RequestToken),
+    Failed(RequestToken),
 }
 
 fn event_value(event: &NodeEvent) -> Value {
@@ -508,7 +540,7 @@ struct Discovery {
     lookup: Lookup,
     pull: Pull,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ResolutionWaiter {
     consumer: PullId,
     shelf: Shelf,
@@ -535,6 +567,8 @@ struct HolderResolution {
     // second long-lived book. Each consumer still computes its own GET.
     resolved: Option<Contact>,
 }
+
+type AskTraceKey = (GenerationContext, NodeId, ResolutionWaiter);
 
 #[derive(Debug, Clone)]
 enum Pending {
@@ -660,6 +694,7 @@ pub struct Node {
     calendar_events: Vec<NodeEvent>,
     message_validity: HashMap<[u8; 32], WallTime>,
     observations: Option<Vec<PolicyObservation>>,
+    ask_wait_trace: Option<HashMap<AskTraceKey, AskDecision>>,
 }
 
 impl Node {
@@ -719,10 +754,90 @@ impl Node {
             calendar_events: Vec::new(),
             message_validity: HashMap::new(),
             observations: None,
+            ask_wait_trace: None,
         })
     }
     pub fn enable_observations(&mut self) {
         self.observations.get_or_insert_with(Vec::new);
+    }
+    pub fn enable_request_observations(&mut self) {
+        self.enable_observations();
+        self.ask_wait_trace.get_or_insert_with(HashMap::new);
+    }
+    fn observe_ask(&mut self, pull: PullId, ask: Ask, decision: AskDecision) {
+        let waiter = ResolutionWaiter::new(pull, ask);
+        self.observe_ask_path(ask.context, ask.remote, waiter, decision);
+    }
+    fn observe_ask_path(
+        &mut self,
+        context: GenerationContext,
+        remote: NodeId,
+        waiter: ResolutionWaiter,
+        decision: AskDecision,
+    ) {
+        let Some(waiting) = &mut self.ask_wait_trace else {
+            return;
+        };
+        let key = (context, remote, waiter);
+        match decision {
+            AskDecision::Asked if waiting.contains_key(&key) => return,
+            AskDecision::Resolved(_)
+                if matches!(
+                    waiting.get(&key),
+                    Some(AskDecision::ForegroundFull { .. } | AskDecision::RemoteBusy(_))
+                ) =>
+            {
+                return;
+            }
+            AskDecision::RouteStarted
+            | AskDecision::RouteWaiting
+            | AskDecision::RemoteBusy(_)
+            | AskDecision::ForegroundFull { .. } => {
+                if waiting.insert(key, decision) == Some(decision) {
+                    return;
+                }
+            }
+            AskDecision::RouteQuery(..) => {}
+            _ => {
+                waiting.remove(&key);
+            }
+        }
+        let copy = self.copy_consumers.contains_key(&waiter.consumer);
+        self.observe(|| {
+            PolicyObservation::AskPath(AskPath {
+                context,
+                pull: waiter.consumer,
+                shelf: waiter.shelf,
+                remote,
+                index: waiter.index,
+                copy,
+                decision,
+            })
+        });
+    }
+    fn prune_ask_observations(&mut self) {
+        if let Some(waiting) = &mut self.ask_wait_trace {
+            waiting.retain(|(_, _, waiter), _| {
+                self.pulls.contains_key(&waiter.consumer)
+                    || self.copy_consumers.contains_key(&waiter.consumer)
+            });
+        }
+    }
+    fn observe_retired_asks(&mut self, context: Option<GenerationContext>) {
+        if self.ask_wait_trace.is_none() {
+            return;
+        }
+        let owners: Vec<_> = self
+            .asks
+            .trace_owners()
+            .filter(|(_, ask, _)| context.is_none_or(|ctx| ctx == ask.context))
+            .collect();
+        for (pull, ask, token) in owners {
+            self.observe_ask(pull, ask, AskDecision::Retired(token));
+        }
+        if let Some(waiting) = &mut self.ask_wait_trace {
+            waiting.retain(|(ctx, _, _), _| context.is_some_and(|retired| *ctx != retired));
+        }
     }
     pub fn take_observations(&mut self) -> Vec<PolicyObservation> {
         self.observations
@@ -1555,6 +1670,7 @@ impl Node {
         effects.extend(self.reconcile_outbox(entropy)?);
         self.pulls
             .retain(|_, discovery| discovery.pull.phase() != crate::pull::PullPhase::Complete);
+        self.prune_ask_observations();
         for key in repeat {
             effects.extend(self.begin_pulls(key, entropy)?);
         }
@@ -1568,12 +1684,14 @@ impl Node {
         entropy: &mut dyn Entropy,
         effects: &mut Effects,
     ) -> Result<bool, StepError> {
+        self.observe_ask(id, ask, AskDecision::Asked);
         let key = ask.context.ring;
         let Some(work) = self
             .rings
             .get(&key)
             .filter(|work| work.ring.accepts(ask.context))
         else {
+            self.observe_ask(id, ask, AskDecision::Stale);
             return Ok(false);
         };
         let resolution = self.holder_resolutions.get(&(ask.context, ask.remote));
@@ -1626,9 +1744,11 @@ impl Node {
         let Some(route) = route else {
             return self.resolve_holder(id, ask, entropy, effects);
         };
+        self.observe_ask(id, ask, AskDecision::Resolved(route.peer.pointer));
         let token = self.token(ask.context, entropy)?;
         match self.asks.reserve_remote_ask(id, ask, token) {
             Reservation::Started(token) => {
+                self.observe_ask(id, ask, AskDecision::Reserved(token));
                 let verb = match ask.kind {
                     AskKind::Index { epoch } => Verb::Index {
                         shelf: ask.shelf.placement(),
@@ -1651,9 +1771,28 @@ impl Node {
                 self.mark_ask_issued(id, ask, token);
             }
             Reservation::Shared(token) => {
+                self.observe_ask(id, ask, AskDecision::Shared(token));
                 self.mark_ask_issued(id, ask, token);
             }
-            Reservation::Waiting | Reservation::Budget => {}
+            Reservation::Waiting => {
+                if self.ask_wait_trace.is_some()
+                    && let Some(owner) = self.asks.remote_owner(ask)
+                {
+                    self.observe_ask(id, ask, AskDecision::RemoteBusy(owner));
+                }
+            }
+            Reservation::Budget => {
+                if self.ask_wait_trace.is_some() {
+                    self.observe_ask(
+                        id,
+                        ask,
+                        AskDecision::ForegroundFull {
+                            occupied: self.asks.foreground(),
+                            bound: self.asks.foreground_budget(),
+                        },
+                    );
+                }
+            }
         }
         Ok(false)
     }
@@ -1697,8 +1836,10 @@ impl Node {
             if !resolution.waiters.contains(&waiter) {
                 resolution.waiters.push(waiter);
             }
+            self.observe_ask(id, ask, AskDecision::RouteWaiting);
             return Ok(false);
         }
+        self.observe_ask(id, ask, AskDecision::RouteStarted);
         let book = self.rings[&ask.context.ring].ring.book();
         let seeds = book.nearest(&ask.remote, v0::K_REPLY);
         let namers = book
@@ -1742,14 +1883,29 @@ impl Node {
         queries
             .into_iter()
             .map(|(peer, namer)| {
-                self.send_request(
+                let effect = self.send_request(
                     context.ring,
                     peer,
                     Verb::FindNode { target },
                     Pending::ResolveHolder(target),
                     namer,
                     entropy,
-                )
+                )?;
+                if self.ask_wait_trace.is_some()
+                    && let Effect::Send(envelope) = &effect
+                {
+                    let count = self.holder_resolutions[&key].waiters.len();
+                    for index in 0..count {
+                        let waiter = self.holder_resolutions[&key].waiters[index];
+                        self.observe_ask_path(
+                            context,
+                            target,
+                            waiter,
+                            AskDecision::RouteQuery(envelope.metadata.request, peer.pointer),
+                        );
+                    }
+                }
+                Ok(effect)
             })
             .collect()
     }
@@ -1766,6 +1922,7 @@ impl Node {
             return;
         };
         for waiter in resolution.waiters {
+            self.observe_ask_path(key.0, target, waiter, AskDecision::RouteFailed);
             self.asks.retain_waiters(|pending| {
                 pending.ask.context != key.0
                     || pending.ask.remote != target
@@ -1945,6 +2102,7 @@ impl Node {
                 self.copy_consumers.remove(&work.consumer);
             }
         }
+        self.prune_ask_observations();
         Ok(effects)
     }
     fn finish_copy_consumers(
@@ -2977,6 +3135,7 @@ impl Node {
                     }
                 }
                 for consumer in self.asks.close(token) {
+                    self.observe_ask(consumer, ask, AskDecision::Answered(token));
                     if let Some(discovery) = self.pulls.get_mut(&consumer) {
                         discovery.pull.observe_listing(listing.clone());
                     }
@@ -3012,6 +3171,14 @@ impl Node {
                         Ok(boxed) => verified.push(boxed),
                         Err(_) => all_valid = false,
                     }
+                }
+                for &consumer in &consumers {
+                    let decision = if !all_valid && self.copy_consumers.contains_key(&consumer) {
+                        AskDecision::Failed(token)
+                    } else {
+                        AskDecision::Answered(token)
+                    };
+                    self.observe_ask(consumer, ask, decision);
                 }
                 if all_valid {
                     effects.extend(
@@ -3238,6 +3405,7 @@ impl Node {
     fn close_failed_reader(&mut self, token: RequestToken) {
         if let Some(ask) = self.asks.ask(token) {
             for consumer in self.asks.close(token) {
+                self.observe_ask(consumer, ask, AskDecision::Failed(token));
                 if let Some(discovery) = self.pulls.get_mut(&consumer)
                     && matches!(ask.kind, AskKind::Get { .. })
                 {
@@ -3330,6 +3498,7 @@ impl Node {
         let mut effects = Vec::new();
         while let Some(wait) = self.asks.take_ready_waiter() {
             let mut ask = wait.ask;
+            self.observe_ask(wait.consumer, ask, AskDecision::Resumed);
             if matches!(ask.kind, AskKind::Get { .. }) {
                 ask.kind = AskKind::Get {
                     fingerprint: if self.copy_consumers.contains_key(&wait.consumer) {
@@ -3585,6 +3754,7 @@ impl Node {
 
 impl Node {
     fn cancel_network(&mut self) -> Effects {
+        self.observe_retired_asks(None);
         self.attempts.clear();
         self.pulls.clear();
         self.holder_resolutions.clear();
@@ -3713,9 +3883,10 @@ impl Node {
             .map(|(key, _)| *key)
             .collect();
         for key in changed {
+            let old = self.rings[&key].ring.context();
+            self.observe_retired_asks(Some(old));
             self.retire_copy_ring(key);
             let work = self.rings.get_mut(&key).expect("ring");
-            let old = work.ring.context();
             let pointer = work.ring.peer().pointer;
             work.directory.turn(epoch);
             work.helper.invalidate();
@@ -3901,6 +4072,7 @@ impl Node {
         work.directory.replace_identity(work.ring.peer());
         work.join = Lookup::new(work.ring.peer().id, Vec::new());
         work.seed_pending = 0;
+        self.observe_retired_asks(Some(context));
         self.asks.retire(context);
         self.attempts.retain(|token, _| token.context != context);
         self.pulls
@@ -4580,6 +4752,134 @@ mod observation_tests {
             id: [id; 32],
             pointer: std::net::SocketAddr::from(([192, 0, 2, id], 1700)),
         }
+    }
+
+    #[test]
+    fn request_path_core_waits_for_actual_owner_and_preserves_entropy() {
+        let run = |trace| {
+            let (mut node, mut entropy, pull, shelf) = pull_input();
+            let ring = node.config.rings[0].key;
+            let context = node.context_for(ring).unwrap();
+            let remote = node.peer_for(ring).unwrap().id;
+            if trace {
+                node.enable_request_observations();
+            }
+            let ask = Ask {
+                context,
+                remote,
+                shelf,
+                kind: AskKind::Index { epoch: 0 },
+            };
+            let mut effects = vec![];
+            node.schedule_ask(pull, ask, &mut entropy, &mut effects)
+                .unwrap();
+            let first = only_send(&effects).metadata.request;
+            node.schedule_ask(PullId(1), ask, &mut entropy, &mut effects)
+                .unwrap();
+            let conflict = Ask {
+                kind: AskKind::Get {
+                    fingerprint: [0x99; 16],
+                },
+                ..ask
+            };
+            node.schedule_ask(PullId(2), conflict, &mut entropy, &mut effects)
+                .unwrap();
+            let before = node.take_observations();
+            node.schedule_ask(PullId(2), conflict, &mut entropy, &mut effects)
+                .unwrap();
+            assert!(
+                node.take_observations().is_empty(),
+                "unchanged wait must not flood"
+            );
+            node.close_failed_reader(first);
+            let next = node.resume_waiters(&mut entropy).unwrap();
+            let second = only_send(&next).metadata.request;
+            let rows = before
+                .into_iter()
+                .chain(node.take_observations())
+                .filter_map(|fact| match fact {
+                    PolicyObservation::AskPath(fact) => Some((fact.pull, fact.decision)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if trace {
+                let decisions = |pull| {
+                    rows.iter()
+                        .filter(|(owner, _)| *owner == pull)
+                        .map(|(_, decision)| *decision)
+                        .collect::<Vec<_>>()
+                };
+                assert!(
+                    matches!(decisions(pull).as_slice(), [AskDecision::Asked, AskDecision::Resolved(_), AskDecision::Reserved(t), AskDecision::Failed(f)] if *t == first && t == f)
+                );
+                assert!(
+                    matches!(decisions(PullId(1)).as_slice(), [AskDecision::Asked, AskDecision::Resolved(_), AskDecision::Shared(t), AskDecision::Failed(f)] if *t == first && t == f)
+                );
+                assert!(
+                    matches!(decisions(PullId(2)).as_slice(), [AskDecision::Asked, AskDecision::Resolved(_), AskDecision::RemoteBusy(t), AskDecision::Resumed, AskDecision::Asked, AskDecision::Resolved(_), AskDecision::Reserved(n)] if *t == first && *n == second)
+                );
+            } else {
+                assert!(rows.is_empty());
+            }
+            let sends = [only_send(&effects), only_send(&next)]
+                .map(|envelope| (envelope.metadata, envelope.body.as_slice().to_vec()));
+            (sends, entropy.0)
+        };
+        assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn request_path_core_names_foreground_budget_and_route_failure() {
+        let (mut node, mut entropy, pull, shelf) = pull_input();
+        node.enable_request_observations();
+        node.asks = AskPool::new(0);
+        let ring = node.config.rings[0].key;
+        let context = node.context_for(ring).unwrap();
+        let own = node.peer_for(ring).unwrap().id;
+        let ask = Ask {
+            context,
+            remote: own,
+            shelf,
+            kind: AskKind::Index { epoch: 0 },
+        };
+        let mut effects = vec![];
+        node.schedule_ask(pull, ask, &mut entropy, &mut effects)
+            .unwrap();
+        node.schedule_ask(pull, ask, &mut entropy, &mut effects)
+            .unwrap();
+        node.schedule_ask(
+            pull,
+            Ask {
+                remote: [0x99; 32],
+                ..ask
+            },
+            &mut entropy,
+            &mut effects,
+        )
+        .unwrap();
+        assert!(effects.is_empty());
+        let decisions = node
+            .take_observations()
+            .into_iter()
+            .filter_map(|fact| match fact {
+                PolicyObservation::AskPath(fact) => Some(fact.decision),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            decisions.as_slice(),
+            [
+                AskDecision::Asked,
+                AskDecision::Resolved(_),
+                AskDecision::ForegroundFull {
+                    occupied: 0,
+                    bound: 0
+                },
+                AskDecision::Asked,
+                AskDecision::RouteStarted,
+                AskDecision::RouteFailed
+            ]
+        ));
     }
 
     #[test]

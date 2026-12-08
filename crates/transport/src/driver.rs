@@ -11,7 +11,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::{
     IoDetail, MoverError,
     provenance::{CoreInput, Producer, TransferAdmission},
-    trace::{Trace, sent_trace, state_trace},
+    trace::{
+        RequestObservation, Trace, datagram_observation, mover_reason, outcome_reason, sent_trace,
+        state_trace,
+    },
     udp::{
         DatagramRead, DatagramSent, MoverEvent, MoverOutput, QueueAdmission, SocketError, UdpMover,
     },
@@ -384,6 +387,9 @@ impl Output {
     fn is_poll_diagnostic(&self) -> bool {
         matches!(self, Self::PollWarning(_) | Self::TransferAdmission(_))
     }
+    fn keep_before_fatal(&self) -> bool {
+        self.is_poll_diagnostic() || matches!(self, Self::Observation(Trace::Request(_)))
+    }
 }
 
 struct ProducedEffects {
@@ -507,6 +513,16 @@ impl Node {
     ) -> Result<ProducedEffects, DriverError> {
         // Local diagnostic ordering only; this never allocates a protocol ID.
         self.step_sequence = self.step_sequence.saturating_add(1);
+        if self.observe
+            && let Input::NetworkCompletion(completion) = &input
+        {
+            self.events
+                .push_back(request_fact(RequestObservation::envelope(
+                    "completion",
+                    outcome_reason(completion.outcome),
+                    completion.metadata,
+                )));
+        }
         let effects = self.core.step(input, clock, &mut self.entropy);
         self.collect_policy(effects.is_ok());
         Ok(ProducedEffects {
@@ -517,7 +533,10 @@ impl Node {
     }
     pub fn enable_observations(&mut self) {
         self.observe = true;
-        self.core.enable_observations();
+        self.core.enable_request_observations();
+        for mover in self.movers.values_mut() {
+            mover.enable_observations();
+        }
     }
     fn collect_policy(&mut self, successful: bool) {
         if self.observe {
@@ -639,15 +658,50 @@ impl Node {
     ) -> Result<Option<Box<NetworkCompletion>>, DriverError> {
         let context = envelope.metadata.request.context;
         if !self.network_permitted() || self.core.context_for(context.ring) != Some(context) {
+            if self.observe {
+                let reason = if !self.network_permitted() {
+                    "network_suspended"
+                } else {
+                    "stale_generation"
+                };
+                self.events
+                    .push_back(request_fact(RequestObservation::envelope(
+                        "driver_skipped",
+                        reason,
+                        envelope.metadata,
+                    )));
+            }
             return Ok(None);
         }
         self.sync_network()?;
         let now = self.clock.sample()?.monotonic.0;
-        let admission = self
+        let metadata = envelope.metadata;
+        let mover = self
             .movers
             .get_mut(&context.ring)
-            .ok_or(DriverError::PersistenceProtocol)?
-            .queue_effect(envelope, now, origin)?;
+            .ok_or(DriverError::PersistenceProtocol)?;
+        if self.observe {
+            self.events
+                .push_back(request_fact(RequestObservation::envelope(
+                    "driver_handoff",
+                    "queue_effect",
+                    metadata,
+                )));
+        }
+        let admission = mover.queue_effect(envelope, now, origin);
+        if self.observe {
+            self.events
+                .extend(mover.take_observations().into_iter().map(request_fact));
+            if let Err(error) = &admission {
+                self.events
+                    .push_back(request_fact(RequestObservation::envelope(
+                        "mover_rejected",
+                        mover_reason(error),
+                        metadata,
+                    )));
+            }
+        }
+        let admission = admission?;
         Ok(match admission {
             QueueAdmission::Queued => None,
             QueueAdmission::AtCapacity(completion) => completion,
@@ -697,6 +751,10 @@ impl Node {
                     mover.suspend_network()?;
                 }
                 facts.extend(mover.take_session_events());
+                if self.observe {
+                    self.events
+                        .extend(mover.take_observations().into_iter().map(request_fact));
+                }
                 continue;
             }
             if let (Some(context), Some(peer)) = (context, peer) {
@@ -706,6 +764,10 @@ impl Node {
                 mover.activate(context, peer.id)?;
             }
             facts.extend(mover.take_session_events());
+            if self.observe {
+                self.events
+                    .extend(mover.take_observations().into_iter().map(request_fact));
+            }
         }
         for fact in facts {
             if let MoverEvent::ValidatedSession {
@@ -735,6 +797,10 @@ impl Node {
                 first = Some(error);
             }
             facts.extend(mover.take_session_events());
+            if self.observe {
+                self.events
+                    .extend(mover.take_observations().into_iter().map(request_fact));
+            }
         }
         for fact in facts {
             if let MoverEvent::ValidatedSession {
@@ -848,6 +914,16 @@ impl Node {
     ) -> Result<(), DriverError> {
         let mut outputs = VecDeque::from([(ring, before, output)]);
         while let Some((ring, before, MoverOutput { datagrams, events })) = outputs.pop_front() {
+            if self.observe {
+                self.events.extend(
+                    datagrams
+                        .iter()
+                        .filter_map(|packet| {
+                            datagram_observation("udp_prepared", before, packet.to, &packet.bytes)
+                        })
+                        .map(request_fact),
+                );
+            }
             for event in events {
                 match event {
                     MoverEvent::ObservedPointer { context, pointer } => {
@@ -912,9 +988,18 @@ impl Node {
                 let observe = self.observe;
                 mover
                     .dispatch_poll(&datagrams, |result| {
-                        record_datagram_sent(events, observe, result)
+                        record_datagram_sent(events, observe, before, result)
                     })
                     .await?;
+            } else if self.observe {
+                self.events.extend(
+                    datagrams
+                        .iter()
+                        .filter_map(|packet| {
+                            datagram_observation("udp_discarded", before, packet.to, &packet.bytes)
+                        })
+                        .map(request_fact),
+                );
             }
         }
         Ok(())
@@ -931,8 +1016,12 @@ impl Node {
                 .get_mut(&ring)
                 .ok_or(DriverError::PersistenceProtocol)?;
             let before = mover.active_context();
-            let output = mover.tick(now)?;
-            self.handle_output(ring, before, output).await?;
+            let output = mover.tick(now);
+            if self.observe {
+                self.events
+                    .extend(mover.take_observations().into_iter().map(request_fact));
+            }
+            self.handle_output(ring, before, output?).await?;
         }
         Ok(())
     }
@@ -981,9 +1070,26 @@ impl Node {
                     .get_mut(&ring)
                     .ok_or(DriverError::PersistenceProtocol)?;
                 let before = mover.active_context();
-                match mover.ingest(&bytes, observed, clock.wall.0.as_secs(), clock.monotonic.0) {
+                let ingested =
+                    mover.ingest(&bytes, observed, clock.wall.0.as_secs(), clock.monotonic.0);
+                if self.observe {
+                    self.events
+                        .extend(mover.take_observations().into_iter().map(request_fact));
+                }
+                match ingested {
                     Ok(output) => self.handle_output(ring, before, output).await?,
-                    Err(error) if peer_rejection(&error) => {}
+                    Err(error) if peer_rejection(&error) => {
+                        if self.observe
+                            && let Some(fact) =
+                                datagram_observation("inbound_rejected", before, observed, &bytes)
+                        {
+                            // Frame type is already identified on the sender's UDP rows.
+                            self.events.push_back(request_fact(RequestObservation {
+                                reason: mover_reason(&error),
+                                ..fact
+                            }));
+                        }
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -1041,7 +1147,7 @@ impl Node {
         match drive(self, wait).await {
             Ok(output) => Ok(output),
             Err(error) => {
-                if let Some(last) = self.events.iter().rposition(Output::is_poll_diagnostic) {
+                if let Some(last) = self.events.iter().rposition(Output::keep_before_fatal) {
                     self.events.truncate(last + 1);
                     self.poll_state = PollState::Draining(error);
                     Ok(self.events.pop_front())
@@ -1117,13 +1223,38 @@ async fn receive_any(movers: &HashMap<RingKey, UdpMover>, start: usize) -> Ready
     .await
 }
 
-fn record_datagram_sent(events: &mut VecDeque<Output>, observe: bool, result: DatagramSent<'_>) {
+fn request_fact(fact: RequestObservation) -> Output {
+    Output::Observation(Trace::Request(fact))
+}
+
+fn record_datagram_sent(
+    events: &mut VecDeque<Output>,
+    observe: bool,
+    before: Option<GenerationContext>,
+    result: DatagramSent<'_>,
+) {
+    if observe {
+        let (stage, datagram, os_error) = match &result {
+            DatagramSent::Sent(datagram) => ("udp_sent", datagram, None),
+            DatagramSent::Warning(datagram, error) => {
+                ("udp_warning", datagram, error.error.raw_os_error())
+            }
+            DatagramSent::Failed(datagram, error) => {
+                ("udp_failed", datagram, error.error.raw_os_error())
+            }
+        };
+        if let Some(mut fact) = datagram_observation(stage, before, datagram.to, &datagram.bytes) {
+            fact.os_error = os_error;
+            events.push_back(request_fact(fact));
+        }
+    }
     match result {
         DatagramSent::Sent(datagram) if observe => {
             events.extend(sent_trace(datagram).map(Output::Observation))
         }
         DatagramSent::Sent(_) => {}
-        DatagramSent::Warning(warning) => events.push_back(Output::PollWarning(warning)),
+        DatagramSent::Warning(_, warning) => events.push_back(Output::PollWarning(warning)),
+        DatagramSent::Failed(_, _) => {}
     }
 }
 
@@ -1228,6 +1359,238 @@ mod tests {
             token,
             at: DeadlineAt::Monotonic(MonotonicTime(Duration::ZERO)),
         });
+    }
+
+    async fn request_path_nodes(
+        trace: bool,
+    ) -> (tempfile::TempDir, Node, UdpMover, GenerationContext, Peer) {
+        let root = tempfile::tempdir().unwrap();
+        let ring = context(0).ring;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pointer = socket.local_addr().unwrap();
+        drop(socket);
+        let mut peer = UdpMover::offline("127.0.0.1:0".parse().unwrap()).unwrap();
+        let remote = Peer {
+            id: [0x43; 32],
+            pointer: peer.start().unwrap(),
+        };
+        let mut node = network_node(
+            root.path().join("trace"),
+            RingConfig {
+                key: ring,
+                pointer,
+                seeds: vec![],
+            },
+        );
+        node.start().await.unwrap();
+        let ctx = node.core.context_for(ring).unwrap();
+        peer.activate(ctx, remote.id).unwrap();
+        node.events.clear();
+        if trace {
+            node.enable_observations();
+        }
+        (root, node, peer, ctx, remote)
+    }
+
+    fn request_path_queue(
+        node: &mut Node,
+        ctx: GenerationContext,
+        remote: Peer,
+    ) -> Option<Box<NetworkCompletion>> {
+        use airgraph_wire::schema::Verb;
+        let bytes = Verb::Ping.encode().unwrap();
+        let length = bytes.len();
+        node.queue_send(
+            NetworkEnvelope {
+                metadata: NetworkMetadata {
+                    request: RequestToken {
+                        context: ctx,
+                        id: RequestId([0x32; 32]),
+                    },
+                    origin: node.core.peer_for(ctx.ring).unwrap(),
+                    recipient: remote,
+                    path: NetworkPath::Direct,
+                    origin_validation: OriginValidation::Unvalidated,
+                    reverse_path: None,
+                },
+                body: BoundedBytes::new(bytes, ByteLimit(length)).unwrap(),
+            },
+            Producer::MoverApi,
+        )
+        .unwrap()
+    }
+
+    fn request_path_facts(node: &Node) -> Vec<RequestObservation> {
+        node.events
+            .iter()
+            .filter_map(|output| match output {
+                Output::Observation(Trace::Request(fact)) => Some(*fact),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn request_path_driver_orders_handoff_handshake_open_first_part_and_completion() {
+        use airgraph_wire::mover_frame::{FrameKind, decode_frame};
+        for trace in [false, true] {
+            let (_root, mut node, mut peer, ctx, remote) = request_path_nodes(trace).await;
+            assert!(request_path_queue(&mut node, ctx, remote).is_none());
+            let mut packets = vec![];
+            node.flush_movers().await.unwrap();
+            for expected in [
+                FrameKind::Hello,
+                FrameKind::Confirm,
+                FrameKind::RequestOpen,
+                FrameKind::RequestPart,
+            ] {
+                // Socket receives only exact packets previously sent by handle_output.
+                let (bytes, observed) = peer.receive_datagram().await.unwrap();
+                let frame = decode_frame(&bytes).unwrap();
+                packets.push(frame.kind);
+                assert_eq!(frame.kind, expected);
+                let now = node.clock.sample().unwrap();
+                let mut output = peer
+                    .ingest(&bytes, observed, now.wall.0.as_secs(), now.monotonic.0)
+                    .unwrap();
+                for event in output.events {
+                    if let MoverEvent::Network(envelope) = event {
+                        output.datagrams.extend(
+                            peer.finish_request(envelope.metadata, true, now.monotonic.0)
+                                .unwrap()
+                                .datagrams,
+                        );
+                    }
+                }
+                peer.dispatch(&output.datagrams).await.unwrap();
+                for _ in output.datagrams {
+                    let mover = &node.movers[&ctx.ring];
+                    let packet = mover.receive_datagram().await.unwrap();
+                    node.ingest_received(ctx.ring, Ok(DatagramRead::Received(packet.0, packet.1)))
+                        .await
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                packets,
+                [
+                    FrameKind::Hello,
+                    FrameKind::Confirm,
+                    FrameKind::RequestOpen,
+                    FrameKind::RequestPart
+                ]
+            );
+            let facts = request_path_facts(&node);
+            if !trace {
+                assert!(facts.is_empty());
+                continue;
+            }
+            let find = |stage, reason| {
+                facts
+                    .iter()
+                    .position(|fact| fact.stage == stage && fact.reason == reason)
+                    .unwrap_or_else(|| panic!("missing {stage}/{reason}: {facts:?}"))
+            };
+            let expected = [
+                ("driver_handoff", "queue_effect"),
+                ("mover_queued", "handshake_pending"),
+                ("handshake_attempt", "hello"),
+                ("udp_prepared", "hello"),
+                ("udp_sent", "hello"),
+                ("udp_prepared", "confirm"),
+                ("udp_sent", "confirm"),
+                ("session_established", "ready"),
+                ("transfer_reserved", "session_available"),
+                ("udp_prepared", "open"),
+                ("udp_sent", "open"),
+                ("remote_admitted", "message_admitted"),
+                ("udp_prepared", "first_part"),
+                ("udp_sent", "first_part"),
+                ("completion", "final_delivered"),
+            ];
+            assert!(
+                expected
+                    .map(|(stage, reason)| find(stage, reason))
+                    .windows(2)
+                    .all(|i| i[0] < i[1])
+            );
+            let session = facts[find("session_established", "ready")].session;
+            assert!(session.is_some());
+            for (stage, reason) in &expected[8..14] {
+                let fact = facts[find(stage, reason)];
+                assert_eq!(
+                    (fact.token, fact.session, fact.round),
+                    (Some([0x32; 32]), session, Some(0))
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn request_path_driver_orders_capacity_refusal_and_unanswered_handshake() {
+        let (_root, mut node, _silent, ctx, remote) = request_path_nodes(true).await;
+        node.movers
+            .get_mut(&ctx.ring)
+            .unwrap()
+            .fill_queue_byte_budget_for_test();
+        let completion = request_path_queue(&mut node, ctx, remote).unwrap();
+        node.input(Input::NetworkCompletion(*completion)).unwrap();
+        let facts = request_path_facts(&node);
+        assert_eq!(
+            facts
+                .iter()
+                .map(|fact| (fact.stage, fact.reason))
+                .collect::<Vec<_>>(),
+            [
+                ("driver_handoff", "queue_effect"),
+                ("mover_refused", "queue_bytes"),
+                ("completion", "gave_up"),
+            ]
+        );
+        assert!(facts.iter().all(|fact| fact.token == Some([0x32; 32])));
+        assert_eq!(facts[1].occupied, facts[1].bound);
+
+        let (_root, mut node, _silent, ctx, remote) = request_path_nodes(true).await;
+        assert!(request_path_queue(&mut node, ctx, remote).is_none());
+        let attempts = u64::from(airgraph_wire::v0::MOVER_RETRIES) + 1;
+        for tick in 0..=attempts {
+            let mover = node.movers.get_mut(&ctx.ring).unwrap();
+            let output = mover.tick(Duration::from_secs(10 * (tick + 1))).unwrap();
+            node.events
+                .extend(mover.take_observations().into_iter().map(request_fact));
+            node.handle_output(ctx.ring, Some(ctx), output)
+                .await
+                .unwrap();
+        }
+        let facts = request_path_facts(&node);
+        let prefix = [
+            ("driver_handoff", "queue_effect"),
+            ("mover_queued", "handshake_pending"),
+        ];
+        let attempt = [
+            ("handshake_attempt", "hello"),
+            ("udp_prepared", "hello"),
+            ("udp_sent", "hello"),
+        ];
+        let suffix = [
+            ("handshake_expired", "retries"),
+            ("mover_retired", "handshake_expired"),
+            ("completion", "direct_unreachable"),
+        ];
+        let expected = prefix
+            .into_iter()
+            .chain(attempt.repeat(attempts as usize))
+            .chain(suffix)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            facts
+                .iter()
+                .map(|fact| (fact.stage, fact.reason))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(facts[1].session, facts[facts.len() - 2].session);
+        assert_eq!(facts[facts.len() - 1].token, Some([0x32; 32]));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1445,7 +1808,7 @@ mod tests {
                             )),
                         }
                     },
-                    |result| record_datagram_sent(&mut node.events, false, result),
+                    |result| record_datagram_sent(&mut node.events, false, None, result),
                 )
                 .await?;
                 unreachable!("fault must stop the send loop");

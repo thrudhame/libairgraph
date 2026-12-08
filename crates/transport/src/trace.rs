@@ -1,16 +1,23 @@
 //! Opt-in diagnostic facts without protocol secrets or plaintext.
 use crate::udp::Datagram;
-use airgraph_core::contract::{GenerationContext, Peer, RequestToken};
+use airgraph_core::contract::{
+    GenerationContext, NetworkMetadata, NetworkOutcome, NetworkPath, Peer, RequestToken,
+};
 use airgraph_core::recovery::Snapshot;
 use airgraph_crypto::digest::hash_raw;
-use airgraph_wire::mover_frame::{FrameKind, decode_frame};
+use airgraph_wire::mover_frame::{FrameKind, MessageOpen, decode_frame};
 use std::net::SocketAddr;
 
-pub use airgraph_core::{events::PolicyObservation, pull::AskKind};
+pub use airgraph_core::contract::AddressFamily;
+pub use airgraph_core::{
+    events::{AskDecision, AskPath, PolicyObservation},
+    pull::AskKind,
+};
 
 #[derive(Debug)]
 pub enum Trace {
     Policy(PolicyObservation),
+    Request(RequestObservation),
     UdpSent {
         token: [u8; 32],
         to: SocketAddr,
@@ -37,6 +44,145 @@ pub enum Trace {
         epoch: u64,
         counter: u64,
     },
+}
+
+/// Trace-only identifiers and counters. No protocol payload or credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestObservation {
+    pub stage: &'static str,
+    pub reason: &'static str,
+    pub context: Option<GenerationContext>,
+    pub token: Option<[u8; 32]>,
+    pub pointer: SocketAddr,
+    pub session: Option<[u8; 16]>,
+    pub reply: Option<bool>,
+    pub round: Option<u64>,
+    pub occupied: Option<usize>,
+    pub bound: Option<usize>,
+    pub os_error: Option<i32>,
+}
+
+impl RequestObservation {
+    pub(crate) fn new(
+        stage: &'static str,
+        reason: &'static str,
+        pointer: SocketAddr,
+        context: Option<GenerationContext>,
+    ) -> Self {
+        Self {
+            stage,
+            reason,
+            context,
+            pointer,
+            token: None,
+            session: None,
+            reply: None,
+            round: None,
+            occupied: None,
+            bound: None,
+            os_error: None,
+        }
+    }
+    pub(crate) fn envelope(
+        stage: &'static str,
+        reason: &'static str,
+        metadata: NetworkMetadata,
+    ) -> Self {
+        let pointer = match metadata.path {
+            NetworkPath::Direct => metadata.recipient.pointer,
+            NetworkPath::Carried { carrier } => carrier.pointer,
+        };
+        Self {
+            token: Some(metadata.request.id.0),
+            ..Self::new(stage, reason, pointer, Some(metadata.request.context))
+        }
+    }
+    pub(crate) fn occupancy(mut self, occupied: usize, bound: usize) -> Self {
+        self.occupied = Some(occupied);
+        self.bound = Some(bound);
+        self
+    }
+}
+
+pub(crate) fn outcome_reason(outcome: NetworkOutcome) -> &'static str {
+    match outcome {
+        NetworkOutcome::DirectUnreachable => "direct_unreachable",
+        NetworkOutcome::IntermediateAccepted { .. } => "intermediate_accepted",
+        NetworkOutcome::FinalDelivered => "final_delivered",
+        NetworkOutcome::Refused => "refused",
+        NetworkOutcome::GaveUp => "gave_up",
+    }
+}
+
+pub(crate) fn mover_reason(error: &crate::MoverError) -> &'static str {
+    use crate::MoverError::*;
+    match error {
+        Socket(_) => "socket",
+        Wire(_) => "wire",
+        Crypto(_) => "crypto",
+        Unvalidated => "unvalidated",
+        WrongPeer => "wrong_peer",
+        Replay => "replay",
+        Expired => "expired",
+        Limit => "limit",
+        Conflict => "conflict",
+        UnknownRequest => "unknown_request",
+        Exhausted => "exhausted",
+        Offline => "offline",
+        InvalidState => "invalid_state",
+    }
+}
+
+pub(crate) fn datagram_observation(
+    stage: &'static str,
+    context: Option<GenerationContext>,
+    to: SocketAddr,
+    bytes: &[u8],
+) -> Option<RequestObservation> {
+    let frame = decode_frame(bytes).ok()?;
+    let (reason, reply, round) = match frame.kind {
+        FrameKind::Hello => ("hello", None, None),
+        FrameKind::Challenge => ("challenge", None, None),
+        FrameKind::Confirm => ("confirm", None, None),
+        FrameKind::Ready => ("ready", None, None),
+        FrameKind::RequestOpen | FrameKind::ReplyOpen => (
+            "open",
+            Some(frame.kind == FrameKind::ReplyOpen),
+            MessageOpen::decode(&frame.payload)
+                .ok()
+                .map(|open| open.round),
+        ),
+        FrameKind::RequestPart | FrameKind::ReplyPart
+            if frame.part_index == 0
+                || matches!(stage, "udp_failed" | "udp_warning" | "inbound_rejected") =>
+        {
+            (
+                if frame.part_index == 0 {
+                    "first_part"
+                } else {
+                    "later_part"
+                },
+                Some(frame.kind == FrameKind::ReplyPart),
+                crate::parts::part_round(&frame).ok(),
+            )
+        }
+        FrameKind::MessageAdmitted if stage == "inbound_rejected" => {
+            let (reply, round) = crate::udp::decode_transfer(&frame.payload).ok().unzip();
+            ("message_admitted", reply, round)
+        }
+        _ => return None,
+    };
+    Some(RequestObservation {
+        token: (!matches!(
+            frame.kind,
+            FrameKind::Hello | FrameKind::Challenge | FrameKind::Confirm | FrameKind::Ready
+        ))
+        .then_some(frame.token),
+        session: Some(frame.session),
+        reply,
+        round,
+        ..RequestObservation::new(stage, reason, to, context)
+    })
 }
 
 pub(crate) fn sent_trace(datagram: &Datagram) -> Option<Trace> {

@@ -72,6 +72,21 @@ impl AskPool {
     pub fn foreground(&self) -> usize {
         self.open.values().filter(|ask| ask.foreground).count()
     }
+    pub(crate) fn foreground_budget(&self) -> usize {
+        self.budget
+    }
+    pub(crate) fn remote_owner(&self, ask: Ask) -> Option<RequestToken> {
+        self.open
+            .get(&(ask.context.ring, ask.remote))
+            .map(|open| open.token)
+    }
+    pub(crate) fn trace_owners(&self) -> impl Iterator<Item = (PullId, Ask, RequestToken)> + '_ {
+        self.open.values().flat_map(|open| {
+            open.consumers
+                .iter()
+                .map(|pull| (*pull, open.ask, open.token))
+        })
+    }
     pub fn owns(&self, pull: PullId) -> bool {
         self.open.values().any(|ask| ask.consumers.contains(&pull))
             || self.waiting.iter().any(|ask| ask.consumer == pull)

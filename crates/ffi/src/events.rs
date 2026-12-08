@@ -2,7 +2,9 @@
 
 use crate::{AG_INTERNAL_ERROR, AgAddress, AgBytes, Failure, release};
 use airgraph_transport::provenance::{AdmissionOutcome, TransferAdmission};
-use airgraph_transport::trace::{AskKind, PolicyObservation, Trace};
+use airgraph_transport::trace::{
+    AskDecision, AskKind, AskPath, PolicyObservation, RequestObservation, Trace,
+};
 use airgraph_transport::udp::SocketError;
 use airgraph_transport::{NodeEvent, OwnedEvent};
 use std::ptr;
@@ -32,6 +34,16 @@ pub const AG_TRACE_RING: u32 = 22;
 pub const AG_TRACE_EXACT: u32 = 23;
 pub const AG_POLL_WARNING: u32 = 24;
 pub const AG_TRANSFER_ADMISSION: u32 = 25;
+pub const AG_TRACE_REQUEST: u32 = 26;
+
+pub const AG_REQUEST_CONTEXT: u64 = 1;
+pub const AG_REQUEST_TOKEN: u64 = 2;
+pub const AG_REQUEST_ASK: u64 = 4;
+pub const AG_REQUEST_OWNER: u64 = 8;
+pub const AG_REQUEST_SESSION: u64 = 16;
+pub const AG_REQUEST_ROUND: u64 = 32;
+pub const AG_REQUEST_OCCUPANCY: u64 = 64;
+pub const AG_REQUEST_OS_ERROR: u64 = 128;
 
 /// Read-only view, valid until `ag_event_free`; independent of node lifetime.
 /// Absent members are zero, except `command_id` is UINT64_MAX when absent.
@@ -186,6 +198,7 @@ pub(crate) fn own_event(event: OwnedEvent, ring_family: u8) -> Result<*const AgE
 
 fn encode_policy(fact: PolicyObservation, view: &mut AgEvent) -> Vec<u8> {
     match fact {
+        PolicyObservation::AskPath(fact) => return encode_ask_path(fact, view),
         PolicyObservation::JoinAccepted { token, peer } => {
             view.kind = AG_TRACE_JOIN;
             view.request = token.id.0;
@@ -272,6 +285,114 @@ fn encode_policy(fact: PolicyObservation, view: &mut AgEvent) -> Vec<u8> {
     Vec::new()
 }
 
+fn request_labels(view: &mut AgEvent, stage: &str, reason: &str) -> Vec<u8> {
+    view.kind = AG_TRACE_REQUEST;
+    let mut labels = Vec::with_capacity(stage.len() + 1 + reason.len());
+    labels.extend(stage.bytes());
+    labels.push(0);
+    labels.extend(reason.bytes());
+    labels
+}
+
+fn request_family(ipv4: bool) -> u8 {
+    if ipv4 { 4 } else { 6 }
+}
+
+fn encode_ask_path(fact: AskPath, view: &mut AgEvent) -> Vec<u8> {
+    use AskDecision::*;
+    view.cohort = AG_REQUEST_CONTEXT | AG_REQUEST_ASK;
+    view.connection_id = fact.context.ring.connection.0;
+    view.generation = fact.context.generation.0;
+    view.ring_family = request_family(matches!(
+        fact.context.ring.family,
+        airgraph_transport::trace::AddressFamily::Ipv4
+    ));
+    view.id = fact.remote;
+    view.pull_id = fact.pull.0;
+    (view.shelf, view.shelf_depth) = (fact.shelf.key(), fact.shelf.depth());
+    view.piece_kind = if fact.index { 1 } else { 2 };
+    view.online = u8::from(fact.copy);
+    let (stage, reason) = match fact.decision {
+        Asked => ("asked", "scheduled"),
+        RouteStarted => ("route_wait", "lookup_started"),
+        RouteWaiting => ("route_wait", "lookup_shared"),
+        RouteFailed => ("route_failed", "lookup_settled"),
+        RouteQuery(token, pointer) => {
+            view.pointer = AgAddress::from_socket(pointer);
+            view.request = token.id.0;
+            view.cohort |= AG_REQUEST_TOKEN;
+            ("route_query", "find_node")
+        }
+        Resolved(pointer) => {
+            view.pointer = AgAddress::from_socket(pointer);
+            ("route_resolved", "contact")
+        }
+        Reserved(token) | Shared(token) | Retired(token) | Answered(token) | Failed(token) => {
+            view.request = token.id.0;
+            view.cohort |= AG_REQUEST_TOKEN;
+            match fact.decision {
+                Reserved(_) => ("reserved", "new_owner"),
+                Shared(_) => ("reserved", "shared_owner"),
+                Retired(_) => ("ask_retired", "generation"),
+                Answered(_) => ("ask_closed", "answer"),
+                _ => ("ask_closed", "failure"),
+            }
+        }
+        RemoteBusy(owner) => {
+            view.blob_id = owner.id.0;
+            view.position_epoch = owner.context.generation.0;
+            view.cohort |= AG_REQUEST_OWNER;
+            ("reservation_wait", "remote_owner")
+        }
+        ForegroundFull { occupied, bound } => {
+            view.count = occupied as u64;
+            view.held_boxes = bound as u64;
+            view.cohort |= AG_REQUEST_OCCUPANCY;
+            ("reservation_wait", "foreground_b")
+        }
+        Resumed => ("ask_resumed", "remote_released"),
+        Stale => ("ask_skipped", "stale_generation"),
+    };
+    request_labels(view, stage, reason)
+}
+
+fn encode_request(fact: RequestObservation, view: &mut AgEvent) -> Vec<u8> {
+    view.ring_family = request_family(fact.pointer.is_ipv4());
+    view.pointer = AgAddress::from_socket(fact.pointer);
+    if let Some(context) = fact.context {
+        view.connection_id = context.ring.connection.0;
+        view.generation = context.generation.0;
+        view.ring_family = request_family(matches!(
+            context.ring.family,
+            airgraph_transport::trace::AddressFamily::Ipv4
+        ));
+        view.cohort |= AG_REQUEST_CONTEXT;
+    }
+    if let Some(token) = fact.token {
+        view.request = token;
+        view.cohort |= AG_REQUEST_TOKEN;
+    }
+    if let Some(session) = fact.session {
+        view.exact_digest[..16].copy_from_slice(&session);
+        view.cohort |= AG_REQUEST_SESSION;
+    }
+    if let Some(round) = fact.round {
+        view.index = round;
+        view.cohort |= AG_REQUEST_ROUND;
+    }
+    if let Some(occupied) = fact.occupied {
+        view.count = occupied as u64;
+        view.held_boxes = fact.bound.unwrap_or(0) as u64;
+        view.cohort |= AG_REQUEST_OCCUPANCY;
+    }
+    if let Some(error) = fact.os_error {
+        view.position_counter = i64::from(error) as u64;
+        view.cohort |= AG_REQUEST_OS_ERROR;
+    }
+    view.piece_kind = fact.reply.map_or(0, |reply| if reply { 2 } else { 1 });
+    request_labels(view, fact.stage, fact.reason)
+}
+
 pub(crate) fn own_trace(trace: Trace) -> Result<*const AgEvent, Failure> {
     let mut view = AgEvent {
         command_id: u64::MAX,
@@ -280,6 +401,7 @@ pub(crate) fn own_trace(trace: Trace) -> Result<*const AgEvent, Failure> {
     let mut data = Vec::new();
     match trace {
         Trace::Policy(fact) => data = encode_policy(fact, &mut view),
+        Trace::Request(fact) => data = encode_request(fact, &mut view),
         Trace::UdpSent { token, to, reply } => {
             view.kind = AG_TRACE_UDP_SENT;
             view.request = token;
@@ -397,6 +519,42 @@ mod tests {
     use super::*;
     use airgraph_transport::udp::SocketOperation;
     use std::io;
+
+    #[test]
+    fn request_path_c_event_owns_only_labels_and_structured_fields() {
+        let pointer = "127.0.0.1:1234".parse().unwrap();
+        let event = own_trace(Trace::Request(RequestObservation {
+            stage: "udp_failed",
+            reason: "open",
+            context: None,
+            token: Some([0; 32]),
+            pointer,
+            session: Some([7; 16]),
+            reply: Some(false),
+            round: Some(0),
+            occupied: None,
+            bound: None,
+            os_error: Some(-17),
+        }))
+        .unwrap();
+        unsafe {
+            let view = &*event;
+            assert_eq!(view.kind, AG_TRACE_REQUEST);
+            assert_eq!(
+                view.cohort,
+                AG_REQUEST_TOKEN | AG_REQUEST_SESSION | AG_REQUEST_ROUND | AG_REQUEST_OS_ERROR
+            );
+            assert_eq!((view.request, view.index, view.piece_kind), ([0; 32], 0, 1));
+            assert_eq!(view.exact_digest[..16], [7; 16]);
+            assert_eq!(view.exact_digest[16..], [0; 16]);
+            assert_eq!(view.position_counter as i64, -17);
+            assert_eq!(
+                std::slice::from_raw_parts(view.payload.data, view.payload.len as usize),
+                b"udp_failed\0open"
+            );
+            ag_event_free(event);
+        }
+    }
 
     #[test]
     fn poll_warning_owns_utf8_until_event_free() {
