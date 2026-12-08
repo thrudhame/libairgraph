@@ -67,6 +67,20 @@ pub struct MoverOutput {
     pub events: Vec<MoverEvent>,
 }
 
+#[derive(Debug)]
+pub(crate) enum QueueAdmission {
+    Queued,
+    AtCapacity(Option<Box<NetworkCompletion>>),
+}
+
+fn abandoned_send(metadata: NetworkMetadata, reply: bool) -> Option<NetworkCompletion> {
+    // Replies do not own a core attempt; only the peer can decide to retry.
+    (!reply).then_some(NetworkCompletion {
+        metadata,
+        outcome: NetworkOutcome::GaveUp,
+    })
+}
+
 impl MoverOutput {
     fn packet(&mut self, to: SocketAddr, frame: Frame) -> Result<(), MoverError> {
         self.datagrams.push(Datagram {
@@ -232,6 +246,11 @@ impl UdpMover {
     pub fn reassembly_bytes(&self) -> usize {
         self.assembly.reserved_bytes()
     }
+    #[cfg(test)]
+    pub(crate) fn fill_queue_byte_budget_for_test(&mut self) {
+        assert!(self.queued.is_empty() && self.outgoing.is_empty());
+        self.queued_bytes = REASSEMBLY_BYTES;
+    }
     pub fn suspend_network(&mut self) -> Result<(), MoverError> {
         self.socket.take();
         self.owner = None;
@@ -286,12 +305,16 @@ impl UdpMover {
                 && self.session_sent.get(id).copied().unwrap_or(0) < MAX_SESSION_MESSAGES
         })
     }
-    fn ensure_handshake(&mut self, peer: SocketAddr, now: Duration) -> Result<(), MoverError> {
+    fn try_ensure_handshake(
+        &mut self,
+        peer: SocketAddr,
+        now: Duration,
+    ) -> Result<bool, MoverError> {
         if self.session_id(peer, now).is_some() || self.handshakes.contains_key(&peer) {
-            return Ok(());
+            return Ok(true);
         }
         if self.handshakes.len() + self.sessions.len() >= MAX_SESSIONS {
-            return Err(MoverError::Limit);
+            return Ok(false);
         }
         self.handshakes.insert(
             peer,
@@ -302,9 +325,19 @@ impl UdpMover {
                 confirm: None,
             },
         );
-        Ok(())
+        Ok(true)
     }
     pub fn queue(&mut self, envelope: NetworkEnvelope, now: Duration) -> Result<(), MoverError> {
+        match self.queue_effect(envelope, now)? {
+            QueueAdmission::Queued => Ok(()),
+            QueueAdmission::AtCapacity(_) => Err(MoverError::Limit),
+        }
+    }
+    pub(crate) fn queue_effect(
+        &mut self,
+        envelope: NetworkEnvelope,
+        now: Duration,
+    ) -> Result<QueueAdmission, MoverError> {
         if self.socket.is_none() {
             return Err(MoverError::Offline);
         }
@@ -320,6 +353,7 @@ impl UdpMover {
             true
         };
         let mut metadata = envelope.metadata;
+        let mut track_owner = false;
         if !reply && metadata.origin.id == local {
             if let Some(Verb::Forward { to, .. }) = &verb {
                 let original = self
@@ -338,46 +372,31 @@ impl UdpMover {
                     ..metadata
                 };
             } else {
-                if self.attempt_owners.len() >= MAX_SESSION_MESSAGES * MAX_SESSIONS
-                    && !self.attempt_owners.contains_key(&metadata.request)
-                {
-                    return Err(MoverError::Limit);
-                }
-                self.attempt_owners.insert(
-                    metadata.request,
-                    AttemptOwner {
-                        metadata,
-                        last: now,
-                    },
-                );
+                track_owner = true;
             }
         }
-        let round = if reply || metadata.origin.id != local {
+        let (round, next_round) = if reply || metadata.origin.id != local {
             let reverse = metadata.reverse_path.ok_or(MoverError::Unvalidated)?;
-            self.incoming
+            let round = self
+                .incoming
                 .iter()
                 .find(|(_, incoming)| {
                     incoming.path.token() == reverse
                         && incoming.metadata.request == metadata.request
                 })
                 .map(|(key, _)| key.round)
-                .ok_or(MoverError::UnknownRequest)?
+                .ok_or(MoverError::UnknownRequest)?;
+            (round, None)
         } else {
-            if !self.rounds.contains_key(&metadata.request)
-                && self.rounds.len() >= MAX_SESSION_MESSAGES * MAX_SESSIONS
-            {
-                return Err(MoverError::Limit);
-            }
-            let next = self
+            let round = self
                 .rounds
                 .get(&metadata.request)
                 .map(|(round, _)| *round)
                 .unwrap_or(0);
-            self.rounds.insert(
-                metadata.request,
-                (next.checked_add(1).ok_or(MoverError::Exhausted)?, now),
-            );
-            next
+            (
+                round,
+                Some(round.checked_add(1).ok_or(MoverError::Exhausted)?),
+            )
         };
         let forwarded_for = if reply {
             let reverse = metadata.reverse_path.ok_or(MoverError::Unvalidated)?;
@@ -427,27 +446,54 @@ impl UdpMover {
         if target.is_ipv4() != self.bind.is_ipv4() {
             return Err(MoverError::WrongPeer);
         }
-        let body = envelope.body.into_vec();
-        if body.is_empty()
-            || self
-                .queued_bytes
-                .checked_add(self.outgoing_bytes)
-                .and_then(|n| n.checked_add(body.len()))
-                .is_none_or(|n| n > REASSEMBLY_BYTES)
-            || self.queued.len() + self.outgoing.len() >= MAX_SESSION_MESSAGES
-        {
+        let body_len = envelope.body.len();
+        if body_len == 0 || body_len > REASSEMBLY_BYTES {
             return Err(MoverError::Limit);
         }
-        self.ensure_handshake(target, now)?;
-        self.queued_bytes += body.len();
+        let bytes = self
+            .queued_bytes
+            .checked_add(self.outgoing_bytes)
+            .and_then(|n| n.checked_add(body_len))
+            .ok_or(MoverError::InvalidState)?;
+        // Validate first, then admit all resources before changing request state.
+        let tracking_limit = MAX_SESSION_MESSAGES * MAX_SESSIONS;
+        if (track_owner
+            && self.attempt_owners.len() >= tracking_limit
+            && !self.attempt_owners.contains_key(&metadata.request))
+            || (next_round.is_some()
+                && self.rounds.len() >= tracking_limit
+                && !self.rounds.contains_key(&metadata.request))
+            || bytes > REASSEMBLY_BYTES
+            || self.queued.len() + self.outgoing.len() >= MAX_SESSION_MESSAGES
+            || !self.try_ensure_handshake(target, now)?
+        {
+            // The effect's metadata still names the recipient core chose (the
+            // carrier itself for a fallback), not our rewritten wire route.
+            return Ok(QueueAdmission::AtCapacity(
+                abandoned_send(envelope.metadata, reply).map(Box::new),
+            ));
+        }
+        if track_owner {
+            self.attempt_owners.insert(
+                metadata.request,
+                AttemptOwner {
+                    metadata,
+                    last: now,
+                },
+            );
+        }
+        if let Some(next) = next_round {
+            self.rounds.insert(metadata.request, (next, now));
+        }
+        self.queued_bytes += body_len;
         self.queued.push_back(Queued {
             metadata,
-            body,
+            body: envelope.body.into_vec(),
             reply,
             forwarded_for,
             round,
         });
-        Ok(())
+        Ok(QueueAdmission::Queued)
     }
     /// Raw IO only; ingestion samples the clocks after the await in the driver.
     pub async fn receive_datagram(&self) -> Result<(Vec<u8>, SocketAddr), MoverError> {
@@ -817,7 +863,9 @@ impl UdpMover {
                 return Err(MoverError::InvalidState);
             };
             let probe = OriginProbe::begin(metadata.request, remote, carrier, key.round, now)?;
-            self.ensure_handshake(origin, now)?;
+            if !self.try_ensure_handshake(origin, now)? {
+                return Err(MoverError::Limit);
+            }
             self.pending_origins.insert(
                 key,
                 PendingOrigin {
@@ -1281,8 +1329,14 @@ impl UdpMover {
         while let Some(queued) = self.queued.pop_front() {
             let target = queued_target(&queued);
             let Some(session) = self.session_id(target, now) else {
-                self.ensure_handshake(target, now)?;
-                wait.push_back(queued);
+                if self.try_ensure_handshake(target, now)? {
+                    wait.push_back(queued);
+                } else {
+                    self.queued_bytes -= queued.body.len();
+                    output.events.extend(
+                        abandoned_send(queued.metadata, queued.reply).map(MoverEvent::Completion),
+                    );
+                }
                 continue;
             };
             let key = MessageKey {
@@ -1561,4 +1615,86 @@ fn decode_transfer(bytes: &[u8]) -> Result<(bool, u64), MoverError> {
                 .map_err(|_| MoverError::InvalidState)?,
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn queue_refusal_leaves_request_tracking_unchanged() {
+        let mut mover = UdpMover::offline("127.0.0.1:0".parse().unwrap()).unwrap();
+        let local = mover.start().unwrap();
+        let metadata = NetworkMetadata {
+            request: RequestToken {
+                context: GenerationContext {
+                    ring: RingKey {
+                        connection: ConnectionId(1),
+                        family: AddressFamily::Ipv4,
+                    },
+                    generation: Generation(1),
+                },
+                id: RequestId([1; 32]),
+            },
+            origin: Peer {
+                id: [2; 32],
+                pointer: local,
+            },
+            recipient: Peer {
+                id: [3; 32],
+                pointer: "127.0.0.2:19000".parse().unwrap(),
+            },
+            path: NetworkPath::Direct,
+            origin_validation: OriginValidation::Unvalidated,
+            reverse_path: None,
+        };
+        mover
+            .activate(metadata.request.context, metadata.origin.id)
+            .unwrap();
+        mover.fill_queue_byte_budget_for_test();
+        let ping = |metadata| NetworkEnvelope {
+            metadata,
+            body: BoundedBytes::new(Verb::Ping.encode().unwrap(), ByteLimit(64)).unwrap(),
+        };
+        let now = Duration::from_secs(1);
+        let refused = NetworkCompletion {
+            metadata,
+            outcome: NetworkOutcome::GaveUp,
+        };
+        assert!(matches!(
+            mover.queue_effect(ping(metadata), now).unwrap(),
+            QueueAdmission::AtCapacity(Some(completion)) if *completion == refused
+        ));
+        assert!(mover.rounds.is_empty());
+        assert!(mover.attempt_owners.is_empty());
+        assert!(mover.handshakes.is_empty());
+        assert!(mover.queued.is_empty());
+
+        let previous = Duration::ZERO;
+        mover.rounds.insert(metadata.request, (1, previous));
+        mover.attempt_owners.insert(
+            metadata.request,
+            AttemptOwner {
+                metadata,
+                last: previous,
+            },
+        );
+        assert!(matches!(
+            mover.queue(ping(metadata), now),
+            Err(MoverError::Limit)
+        ));
+        assert_eq!(mover.rounds[&metadata.request], (1, previous));
+        assert_eq!(mover.attempt_owners[&metadata.request].last, previous);
+        let wrong_family = NetworkMetadata {
+            recipient: Peer {
+                pointer: "[::1]:19000".parse().unwrap(),
+                ..metadata.recipient
+            },
+            ..metadata
+        };
+        assert!(matches!(
+            mover.queue_effect(ping(wrong_family), now),
+            Err(MoverError::WrongPeer)
+        ));
+    }
 }
