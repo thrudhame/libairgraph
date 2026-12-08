@@ -155,10 +155,16 @@ fn empty_node_shows_no_unverified_content_and_stops() {
         rows.iter()
             .any(|row| row["event"] == "show" && row["items"] == serde_json::json!([]))
     );
-    assert!(
-        rows.iter()
-            .any(|row| row["event"] == "status" && row["online"] == true)
-    );
+    let status = rows.iter().find(|row| row["event"] == "status").unwrap();
+    assert_eq!(status["online"], true);
+    let movers = status["session_slots"].as_array().unwrap();
+    assert_eq!(movers.len(), 1);
+    assert_eq!(movers[0]["family"], 4);
+    assert!(movers[0]["generation"].is_u64());
+    assert_eq!(movers[0]["occupied"], 0);
+    assert!(movers[0]["limit"].as_u64().unwrap() > 0);
+    assert_eq!(movers[0]["slots"], serde_json::json!([]));
+    assert!(!rows.iter().any(|row| row["event"] == "session_slots"));
     assert!(!rows.iter().any(|row| row["event"] == "message"));
     assert_eq!(rows.last().unwrap()["event"], "stopped");
 }

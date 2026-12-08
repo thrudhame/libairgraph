@@ -2,9 +2,11 @@
 
 use crate::{
     AG_INVALID_INPUT, AG_NO_EVENT, AG_NODE_ERROR, AG_STORE_ERROR, AG_WORKER_ERROR, AgBytes,
-    AgEvent, AgResult, Diagnostic, Failure, boundary, diagnostic_ptr,
+    AgEvent, AgResult, AgSessionSlots, Diagnostic, Failure, boundary, diagnostic_ptr,
     events::{own_event, own_trace, own_transfer_admission, own_warning},
-    release, thread_diagnostic,
+    release,
+    session_slots::SessionSlotsAllocation,
+    thread_diagnostic,
 };
 use airgraph_transport::blocking::{
     BlockingError, BlockingNode, BlockingOptions, BlockingRing, ReaderLevers,
@@ -308,6 +310,26 @@ pub unsafe extern "C" fn ag_node_status(handle: *mut AgNode, out: *mut AgNodeSta
             let out = output(out)?;
             let status = require_node(live)?.0.status()?;
             out.write(status_from(status));
+            Ok(())
+        })
+    }
+}
+
+/// Return an owned snapshot without polling, changing deadlines, or consuming
+/// events. Failure leaves `out` unchanged. Release with `ag_session_slots_free`.
+///
+/// # Safety
+/// Pass a live, exclusively used handle and a disjoint aligned writable `out`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ag_node_session_slots(
+    handle: *mut AgNode,
+    out: *mut *const AgSessionSlots,
+) -> AgResult {
+    unsafe {
+        node_boundary("ag_node_session_slots", handle, |live| {
+            let out = output(out)?;
+            let allocation = SessionSlotsAllocation::new(require_node(live)?.0.session_slots()?)?;
+            out.write(Box::into_raw(Box::new(allocation)).cast());
             Ok(())
         })
     }

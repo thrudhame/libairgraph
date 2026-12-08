@@ -3,6 +3,7 @@
 use crate::driver::{
     DriverError, Node, NodeConfig, NodeStatus, OpenOptions, Output, OwnedEvent, RingConfig,
 };
+use crate::udp::SessionSlotsSnapshot;
 use airgraph_core::contract::{
     AddressFamily, ByteLimit, CommandRejection, ConnectionId, RingKey, StepError,
 };
@@ -222,6 +223,11 @@ impl BlockingNode {
 
     pub fn status(&mut self) -> Result<NodeStatus, BlockingError> {
         self.call(|rt, node| rt.block_on(node.status()))
+    }
+
+    /// Read the owner's current mover slots without polling.
+    pub fn session_slots(&mut self) -> Result<Vec<(RingKey, SessionSlotsSnapshot)>, BlockingError> {
+        self.call(|_, node| Ok(node.session_slots()))
     }
 
     pub fn set_airplane(&mut self, on: bool) -> Result<u64, BlockingError> {

@@ -3917,6 +3917,17 @@ impl Node {
         }
         Ok(())
     }
+    fn status_effect(&self, command: CommandId) -> Effect {
+        Self::emit(
+            NodeEvent::Status {
+                online: self.online,
+                airplane: self.state.airplane,
+                held_boxes: self.state.held.len(),
+                open_foreground: self.asks.foreground(),
+            },
+            Some(command),
+        )
+    }
     fn handle_command(
         &mut self,
         envelope: CommandEnvelope,
@@ -3953,15 +3964,7 @@ impl Node {
                     self.persist(AfterDurable::Start)
                 }
             }
-            Command::Status => Ok(vec![Self::emit(
-                NodeEvent::Status {
-                    online: self.online,
-                    airplane: self.state.airplane,
-                    held_boxes: self.state.held.len(),
-                    open_foreground: self.asks.foreground(),
-                },
-                Some(envelope.id),
-            )]),
+            Command::Status => Ok(vec![self.status_effect(envelope.id)]),
             Command::ImportBundle {
                 bytes,
                 author_fingerprint,
@@ -4472,6 +4475,13 @@ impl CoreStep for Node {
         if self.poisoned {
             return Err(StepError::InvalidInput);
         }
+        // Diagnostics observe the current owner, including a pending durable
+        // transition. Sampling must not run calendar work or queue a command.
+        if let Input::Command(envelope) = &input
+            && matches!(Command::decode(envelope), Ok(Command::Status))
+        {
+            return Ok(vec![self.status_effect(envelope.id)]);
+        }
         self.last_clock = clock;
         self.calendar(clock, entropy)?;
         if self.pending.is_some()
@@ -4540,6 +4550,55 @@ impl CoreStep for Node {
 #[cfg(test)]
 mod observation_tests {
     use super::*;
+
+    #[test]
+    fn status_only_emits_even_during_a_pending_durable_transition() {
+        let mut node = Node::new(pull_input().0.config).unwrap();
+        let mut entropy = Sequence(0);
+        let now = ClockSample {
+            wall: WallTime(Duration::from_secs(72000)),
+            monotonic: MonotonicTime(Duration::ZERO),
+        };
+        node.step(
+            Command::Start.encode(CommandId(1)).unwrap(),
+            now,
+            &mut entropy,
+        )
+        .unwrap();
+        assert!(node.pending.is_some());
+        let state = node.state.encode(ByteLimit(usize::MAX)).unwrap();
+        let pending = node.pending.as_ref().map(|(id, _)| *id);
+        let queued = node.queued.len();
+        let last_clock = node.last_clock;
+        let effects = node
+            .step(
+                Command::Status.encode(CommandId(2)).unwrap(),
+                ClockSample {
+                    wall: WallTime(Duration::from_secs(72000 * 100)),
+                    monotonic: MonotonicTime(Duration::from_secs(72000)),
+                },
+                &mut PhaseEntropy(None),
+            )
+            .unwrap();
+        let [Effect::Emit(event)] = effects.as_slice() else {
+            panic!("status emitted non-diagnostic work")
+        };
+        assert!(matches!(
+            decode_event(event).unwrap(),
+            NodeEvent::Status { .. }
+        ));
+        assert_eq!(
+            node.state
+                .encode(ByteLimit(usize::MAX))
+                .unwrap()
+                .bytes
+                .as_slice(),
+            state.bytes.as_slice()
+        );
+        assert_eq!(node.pending.as_ref().map(|(id, _)| *id), pending);
+        assert_eq!(node.queued.len(), queued);
+        assert_eq!(node.last_clock, last_clock);
+    }
 
     struct Sequence(u8);
 

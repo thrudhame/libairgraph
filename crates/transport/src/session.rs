@@ -307,6 +307,25 @@ pub struct Session {
 }
 
 impl Session {
+    #[cfg(test)]
+    pub(crate) fn slot_fixture(id: [u8; 16], peer: SocketAddr, now: Duration) -> Self {
+        Self {
+            id,
+            peer,
+            observed_local: None,
+            send_key: Secret::new([0; 32]),
+            receive_key: Secret::new([0; 32]),
+            next_sequence: 0,
+            replay: ReplayWindow::default(),
+            born: now,
+            activity: now,
+            cookie_epoch: None,
+            confirmed: false,
+            superseded: None,
+            rtt: Duration::ZERO,
+        }
+    }
+
     pub fn id(&self) -> [u8; 16] {
         self.id
     }
@@ -322,12 +341,18 @@ impl Session {
     pub fn record_rtt(&mut self, sample: Duration) {
         self.rtt = sample;
     }
+    pub(crate) fn age(&self, now: Duration) -> Duration {
+        now.saturating_sub(self.born)
+    }
     pub(crate) fn expires_at(&self) -> Duration {
         self.born
             .saturating_add(Duration::from_secs(SESSION_LIFETIME_SECS))
     }
     pub(crate) fn confirm_peer_using(&mut self) -> bool {
         !std::mem::replace(&mut self.confirmed, true)
+    }
+    pub(crate) fn peer_is_using(&self) -> bool {
+        self.confirmed
     }
     pub(crate) fn supersede(&mut self, now: Duration) {
         self.superseded.get_or_insert(now);
@@ -512,6 +537,9 @@ impl Initiator {
     }
     pub fn id(&self) -> [u8; 16] {
         self.id
+    }
+    pub(crate) fn age(&self, now: Duration) -> Duration {
+        now.saturating_sub(self.born)
     }
     pub fn hello(&self) -> &Frame {
         &self.hello

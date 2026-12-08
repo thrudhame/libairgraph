@@ -2,9 +2,11 @@
 
 mod events;
 mod handle;
+mod session_slots;
 
 pub use events::*;
 pub use handle::*;
+pub use session_slots::*;
 
 use std::cell::RefCell;
 use std::ffi::{CString, c_char};
