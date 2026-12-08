@@ -16,7 +16,8 @@ use crate::{
         state_trace,
     },
     udp::{
-        DatagramRead, DatagramSent, MoverEvent, MoverOutput, QueueAdmission, SocketError, UdpMover,
+        DatagramRead, DatagramSent, MoverEvent, MoverOutput, QueueAdmission, SessionSlotsSnapshot,
+        SocketError, UdpMover,
     },
 };
 use airgraph_core::contract::*;
@@ -110,6 +111,10 @@ impl Default for SystemClock {
     }
 }
 impl SystemClock {
+    fn monotonic(&self) -> MonotonicTime {
+        MonotonicTime(self.origin.elapsed())
+    }
+
     pub fn sample(&self) -> Result<ClockSample, DriverError> {
         // Independent sources: wall-clock adjustment never manufactures elapsed time.
         let wall = SystemTime::now()
@@ -117,7 +122,7 @@ impl SystemClock {
             .map_err(|_| DriverError::Clock)?;
         Ok(ClockSample {
             wall: WallTime(wall),
-            monotonic: MonotonicTime(self.origin.elapsed()),
+            monotonic: self.monotonic(),
         })
     }
 }
@@ -388,7 +393,11 @@ impl Output {
         matches!(self, Self::PollWarning(_) | Self::TransferAdmission(_))
     }
     fn keep_before_fatal(&self) -> bool {
-        self.is_poll_diagnostic() || matches!(self, Self::Observation(Trace::Request(_)))
+        self.is_poll_diagnostic()
+            || matches!(
+                self,
+                Self::Observation(Trace::Request(_) | Trace::SessionSlots { .. })
+            )
     }
 }
 
@@ -690,8 +699,7 @@ impl Node {
         }
         let admission = mover.queue_effect(envelope, now, origin);
         if self.observe {
-            self.events
-                .extend(mover.take_observations().into_iter().map(request_fact));
+            collect_mover_observations(&mut self.events, context.ring, mover);
             if let Err(error) = &admission {
                 self.events
                     .push_back(request_fact(RequestObservation::envelope(
@@ -752,8 +760,7 @@ impl Node {
                 }
                 facts.extend(mover.take_session_events());
                 if self.observe {
-                    self.events
-                        .extend(mover.take_observations().into_iter().map(request_fact));
+                    collect_mover_observations(&mut self.events, *ring, mover);
                 }
                 continue;
             }
@@ -765,8 +772,7 @@ impl Node {
             }
             facts.extend(mover.take_session_events());
             if self.observe {
-                self.events
-                    .extend(mover.take_observations().into_iter().map(request_fact));
+                collect_mover_observations(&mut self.events, *ring, mover);
             }
         }
         for fact in facts {
@@ -790,7 +796,7 @@ impl Node {
         // Drop ALL owned sockets before returning even if fresh cookie entropy fails.
         let mut first = None;
         let mut facts = Vec::new();
-        for mover in self.movers.values_mut() {
+        for (&ring, mover) in &mut self.movers {
             if let Err(error) = mover.suspend_network()
                 && first.is_none()
             {
@@ -798,8 +804,7 @@ impl Node {
             }
             facts.extend(mover.take_session_events());
             if self.observe {
-                self.events
-                    .extend(mover.take_observations().into_iter().map(request_fact));
+                collect_mover_observations(&mut self.events, ring, mover);
             }
         }
         for fact in facts {
@@ -905,6 +910,23 @@ impl Node {
             peers,
             bound,
         })
+    }
+    /// Snapshot the current tables without issuing a core command, touching
+    /// the event queue, or driving sockets or deadlines.
+    pub fn session_slots(&self) -> Vec<(RingKey, SessionSlotsSnapshot)> {
+        let now = self.clock.monotonic().0;
+        let mut snapshots = self
+            .movers
+            .iter()
+            .map(|(&ring, mover)| (ring, mover.session_slots(now)))
+            .collect::<Vec<_>>();
+        snapshots.sort_unstable_by_key(|(ring, _)| {
+            (
+                ring.connection.0,
+                matches!(ring.family, AddressFamily::Ipv6),
+            )
+        });
+        snapshots
     }
     fn advance_calendar(&mut self) -> Result<(), DriverError> {
         self.input(Input::ClockAdvanced)?;
@@ -1026,8 +1048,7 @@ impl Node {
             let before = mover.active_context();
             let output = mover.tick(now);
             if self.observe {
-                self.events
-                    .extend(mover.take_observations().into_iter().map(request_fact));
+                collect_mover_observations(&mut self.events, ring, mover);
             }
             self.handle_output(ring, before, output?).await?;
         }
@@ -1081,8 +1102,7 @@ impl Node {
                 let ingested =
                     mover.ingest(&bytes, observed, clock.wall.0.as_secs(), clock.monotonic.0);
                 if self.observe {
-                    self.events
-                        .extend(mover.take_observations().into_iter().map(request_fact));
+                    collect_mover_observations(&mut self.events, ring, mover);
                 }
                 match ingested {
                     Ok(output) => self.handle_output(ring, before, output).await?,
@@ -1233,6 +1253,13 @@ async fn receive_any(movers: &HashMap<RingKey, UdpMover>, start: usize) -> Ready
 
 fn request_fact(fact: RequestObservation) -> Output {
     Output::Observation(Trace::Request(fact))
+}
+
+fn collect_mover_observations(events: &mut VecDeque<Output>, ring: RingKey, mover: &mut UdpMover) {
+    events.extend(mover.take_observations().into_iter().map(request_fact));
+    if let Some(snapshot) = mover.take_slot_refusal_snapshot() {
+        events.push_back(Output::Observation(Trace::SessionSlots { ring, snapshot }));
+    }
 }
 
 fn record_datagram_sent(
@@ -1439,6 +1466,39 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn session_slots_reads_live_reservations_without_driving_the_node() {
+        use crate::udp::SessionSlotState;
+        use airgraph_wire::mover_frame::decode_frame;
+
+        let (_root, mut node, peer, ctx, remote) = request_path_nodes(true).await;
+        assert!(request_path_queue(&mut node, ctx, remote).is_none());
+        let before_events = node.events.len();
+        let before_step = node.step_sequence;
+        let deadlines = node.deadlines.entries.clone();
+        let snapshots = node.session_slots();
+        assert_eq!(snapshots.len(), 1);
+        let (ring, snapshot) = &snapshots[0];
+        assert_eq!(*ring, ctx.ring);
+        assert_eq!(snapshot.context, Some(ctx));
+        assert_eq!(snapshot.slots.len(), 1);
+        let slot = snapshot.slots[0];
+        assert_eq!(slot.pointer, remote.pointer);
+        assert_eq!(slot.state, SessionSlotState::Hello);
+        let second = node.session_slots()[0].1.slots[0];
+        assert_eq!(second.id, slot.id);
+        assert_eq!(second.state, slot.state);
+        assert!(second.age >= slot.age);
+        assert_eq!(node.step_sequence, before_step);
+        assert_eq!(node.events.len(), before_events);
+        assert_eq!(node.deadlines.entries, deadlines);
+        assert!(peer.try_datagram().unwrap().is_none());
+
+        node.flush_movers().await.unwrap();
+        let (packet, _) = peer.receive_datagram().await.unwrap();
+        assert_eq!(decode_frame(&packet).unwrap().session, slot.id);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn request_path_driver_orders_handoff_handshake_open_first_part_and_completion() {
         use airgraph_wire::mover_frame::{FrameKind, decode_frame};
         for trace in [false, true] {
@@ -1564,8 +1624,7 @@ mod tests {
         for tick in 0..=attempts {
             let mover = node.movers.get_mut(&ctx.ring).unwrap();
             let output = mover.tick(Duration::from_secs(10 * (tick + 1))).unwrap();
-            node.events
-                .extend(mover.take_observations().into_iter().map(request_fact));
+            collect_mover_observations(&mut node.events, ctx.ring, mover);
             node.handle_output(ctx.ring, Some(ctx), output)
                 .await
                 .unwrap();

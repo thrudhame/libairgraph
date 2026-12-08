@@ -158,6 +158,69 @@ impl Chat {
         );
         (slots, transfers)
     }
+
+    fn scripted_pump(
+        &mut self,
+        mut wire: VecDeque<(usize, Datagram)>,
+        held: &mut Vec<(usize, Datagram)>,
+        mut delay: impl FnMut(usize, usize, &Frame) -> bool,
+    ) -> Vec<(usize, NetworkMetadata, Vec<u8>)> {
+        let mut inputs = Vec::new();
+        for (src, mover) in self.movers.iter_mut().enumerate() {
+            let output = mover.tick(self.now).unwrap();
+            wire.extend(output.datagrams.into_iter().map(|packet| (src, packet)));
+        }
+        while let Some((src, packet)) = wire.pop_front() {
+            let dst = self
+                .peers
+                .iter()
+                .position(|peer| peer.pointer == packet.to)
+                .unwrap();
+            let frame = decode_frame(&packet.bytes).unwrap();
+            if delay(src, dst, &frame) {
+                held.push((src, packet));
+                continue;
+            }
+            let mover = &mut self.movers[dst];
+            let mut output = mover
+                .ingest(&packet.bytes, self.peers[src].pointer, 300, self.now)
+                .unwrap();
+            for event in std::mem::take(&mut output.events) {
+                match event {
+                    MoverEvent::Network(input) => {
+                        output.append(
+                            mover
+                                .finish_request(input.metadata, true, self.now)
+                                .unwrap(),
+                        );
+                        if input.body.as_slice() == self.bodies[0] {
+                            mover
+                                .queue(
+                                    NetworkEnvelope {
+                                        metadata: input.metadata,
+                                        body: BoundedBytes::new(
+                                            self.bodies[1].clone(),
+                                            ByteLimit(self.bodies[1].len()),
+                                        )
+                                        .unwrap(),
+                                    },
+                                    self.now,
+                                )
+                                .unwrap();
+                            output.append(mover.tick(self.now).unwrap());
+                        }
+                        inputs.push((dst, input.metadata, input.body.into_vec()));
+                    }
+                    MoverEvent::Completion(completion) => {
+                        assert_eq!(completion.outcome, NetworkOutcome::FinalDelivered)
+                    }
+                    _ => {}
+                }
+            }
+            wire.extend(output.datagrams.into_iter().map(|packet| (dst, packet)));
+        }
+        inputs
+    }
 }
 
 #[tokio::test]
@@ -309,6 +372,258 @@ fn confirm(
         .pop()
         .unwrap();
     (initiator, confirm, ready)
+}
+
+fn authenticate_probe(
+    responder: &mut UdpMover,
+    session: &mut Session,
+    pointer: SocketAddr,
+    now: Duration,
+) {
+    let payload = encode_canonical(&Value::Array(vec![
+        b(&[1; 32]),
+        b(&[2; 32]),
+        b(&[3; 32]),
+        Value::Uint(0),
+    ]));
+    let frame = session
+        .control(FrameKind::OriginChallenge, [1; 32], payload, now)
+        .unwrap();
+    responder
+        .ingest(&frame.encode().unwrap(), pointer, 300, now)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn displaced_authenticated_candidates_return_to_peer_baseline() {
+    let mut chat = Chat::new();
+    let ptr = chat.peers[0].pointer;
+    let responder = &mut chat.movers[1];
+    let server = responder.bind;
+    let now = chat.now;
+    let (first, retired_confirm, ready) = confirm(responder, ptr, now);
+    let mut delayed = first
+        .finish_ready(server, &decode_frame(&ready.bytes).unwrap(), now)
+        .unwrap();
+    let baseline = responder.session_slots(now).slots.len();
+    assert_eq!(baseline, 1);
+    // Each replacement overtakes authenticated use of its predecessor. All
+    // admitted keys receive real authenticated traffic, as in the Mac trace.
+    for _ in 0..MAX_SESSIONS - 1 {
+        let (next, _, ready) = confirm(responder, ptr, now);
+        authenticate_probe(responder, &mut delayed, ptr, now);
+        delayed = next
+            .finish_ready(server, &decode_frame(&ready.bytes).unwrap(), now)
+            .unwrap();
+    }
+    let drain = now + Duration::from_secs(REQUEST_LIFETIME_SECS);
+    eprintln!(
+        "before drain: {:?}",
+        responder
+            .session_slots(now)
+            .slots
+            .iter()
+            .fold([0usize; 3], |mut n, s| {
+                match s.state {
+                    SessionSlotState::Established { draining: true, .. } => n[0] += 1,
+                    SessionSlotState::Established {
+                        preferred: false,
+                        proven: false,
+                        candidate: false,
+                        ..
+                    } => n[1] += 1,
+                    _ => n[2] += 1,
+                };
+                n
+            })
+    );
+    responder.tick(drain).unwrap();
+    eprintln!("after drain: {} occupied", responder.sessions.len());
+    assert!(
+        responder.sessions.len() <= 2,
+        "only the send key and pending candidate may retain slots after drain"
+    );
+    authenticate_probe(responder, &mut delayed, ptr, drain);
+    let settled = drain + Duration::from_secs(REQUEST_LIFETIME_SECS);
+    responder.tick(settled).unwrap();
+    assert_eq!(responder.session_slots(settled).slots.len(), baseline);
+    eprintln!(
+        "settled: {} occupied (baseline {baseline})",
+        responder.sessions.len()
+    );
+    assert!(matches!(
+        responder.ingest(&retired_confirm.encode().unwrap(), ptr, 300, settled),
+        Err(MoverError::Replay)
+    ));
+    confirm(responder, ptr, settled);
+}
+
+#[tokio::test]
+async fn chat_session_turnover_under_asymmetric_load_preserves_get() {
+    let mut chat = Chat::new();
+    chat.get(1).unwrap();
+    let (requests, _) = chat.pump(false);
+    chat.reply(requests[0]);
+    chat.pump(true);
+    let old_key = chat.movers[0].peers[&chat.peers[1].pointer];
+    let ptr = chat.peers[0].pointer;
+    let mut delayed = None;
+    let mut retired_confirm = None;
+    for _ in 0..MAX_SESSIONS - 1 {
+        let responder = &mut chat.movers[1];
+        let (next, confirm_frame, ready) = confirm(responder, ptr, chat.now);
+        retired_confirm.get_or_insert(confirm_frame);
+        if let Some(mut old) = delayed.take() {
+            authenticate_probe(responder, &mut old, ptr, chat.now);
+        }
+        delayed = Some(
+            next.finish_ready(
+                responder.bind,
+                &decode_frame(&ready.bytes).unwrap(),
+                chat.now,
+            )
+            .unwrap(),
+        );
+    }
+    assert_eq!(chat.movers[1].sessions.len(), MAX_SESSIONS);
+    chat.now += Duration::from_secs(REQUEST_LIFETIME_SECS);
+    // Eligible slots must be reclaimed at admission, not only by a prior tick.
+    let (_next, _, _delayed_ready) = confirm(&mut chat.movers[1], ptr, chat.now);
+    // The real reader still has its validated independent old path.
+    for _ in 0..MAX_SESSION_MESSAGES - 2 {
+        chat.get(1).unwrap();
+    }
+    let (requests, delivered) = chat.pump(false);
+    assert_eq!(delivered, MAX_SESSION_MESSAGES - 2);
+    for request in requests {
+        chat.reply(request);
+    }
+    chat.pump(true);
+    chat.get(1).unwrap();
+    let (requests, _) = chat.pump(false);
+    let old_token = requests[0].1.request.id;
+    let old_data = chat.bodies[1].clone();
+    chat.reply(requests[0]);
+    let mut held = Vec::new();
+    let mut inputs = chat.scripted_pump(VecDeque::new(), &mut held, |_, _, frame| {
+        frame.kind == FrameKind::ReplyPart && frame.token == old_token.0
+    });
+    assert!(
+        !held.is_empty(),
+        "delay actual old DATA parts, not a core GET intent"
+    );
+    assert_eq!(chat.movers[0].session_sent[&old_key], MAX_SESSION_MESSAGES);
+    chat.bodies[1] = Response::Data(Verb::Data {
+        shelf: Placement::new([0; 32], 0).unwrap(),
+        snapshot: [0x77; FINGERPRINT_BYTES],
+        boxes: vec![vec![
+            0x6a;
+            airgraph_wire::schema::derive_box_geometry()
+                .unwrap()
+                .box_bytes
+        ]],
+    })
+    .encode()
+    .unwrap();
+    chat.get(1).unwrap();
+    let fresh_token = RequestId({
+        let mut id = [0; 32];
+        id[..8].copy_from_slice(&chat.id.to_be_bytes());
+        id
+    });
+    chat.get_from(1, 0).unwrap();
+    chat.get_from(2, 3).unwrap();
+    let mut ready = Vec::new();
+    inputs.extend(
+        chat.scripted_pump(VecDeque::new(), &mut ready, |src, dst, frame| {
+            src == 1 && dst == 0 && frame.kind == FrameKind::Ready
+        }),
+    );
+    assert!(
+        !ready.is_empty(),
+        "exercise delayed READY during crossed turnover"
+    );
+    let ready_id = decode_frame(&ready[0].1.bytes).unwrap().session;
+    inputs.extend(chat.scripted_pump(ready.into(), &mut Vec::new(), |_, _, _| false));
+    assert!(
+        chat.movers[0].sessions.contains_key(&ready_id),
+        "the intended renewal reached READY"
+    );
+    inputs.extend(chat.scripted_pump(held.into(), &mut Vec::new(), |_, _, _| false));
+    assert_eq!(
+        inputs
+            .iter()
+            .filter(|(dst, metadata, body)| *dst == 1
+                && metadata.request.id == fresh_token
+                && body == &chat.bodies[0])
+            .count(),
+        1,
+        "GET body reached writer"
+    );
+    assert_eq!(
+        inputs
+            .iter()
+            .filter(|(dst, metadata, body)| *dst == 0
+                && metadata.request.id == fresh_token
+                && body == &chat.bodies[1])
+            .count(),
+        1,
+        "exact fresh DATA reached reader once"
+    );
+    assert_eq!(
+        inputs
+            .iter()
+            .filter(|(dst, metadata, body)| *dst == 0
+                && metadata.request.id == old_token
+                && body == &old_data)
+            .count(),
+        1,
+        "delayed old DATA survived turnover once"
+    );
+    assert_eq!(
+        chat.now,
+        Duration::from_secs(1 + REQUEST_LIFETIME_SECS),
+        "no next pull cadence was advanced"
+    );
+    assert!(matches!(
+        chat.movers[1].ingest(
+            &retired_confirm.unwrap().encode().unwrap(),
+            ptr,
+            300,
+            chat.now
+        ),
+        Err(MoverError::Replay)
+    ));
+    let anchors = chat.movers.each_ref().map(|mover| {
+        mover
+            .sessions
+            .values()
+            .filter(|s| {
+                UdpMover::is_session_anchor(
+                    mover.peers.get(&s.peer()).copied(),
+                    mover.responder.get(&s.peer()),
+                    s.id(),
+                )
+            })
+            .count()
+    });
+    while chat
+        .movers
+        .iter()
+        .zip(anchors)
+        .any(|(m, count)| m.sessions.len() > count)
+    {
+        let wake = chat
+            .movers
+            .iter()
+            .filter_map(|m| m.next_deadline(chat.now))
+            .min()
+            .unwrap();
+        assert!(wake >= chat.now);
+        chat.now = wake;
+        chat.scripted_pump(VecDeque::new(), &mut Vec::new(), |_, _, _| false);
+    }
+    assert_eq!(chat.movers.each_ref().map(|m| m.sessions.len()), anchors);
 }
 
 #[tokio::test]

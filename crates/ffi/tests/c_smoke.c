@@ -13,6 +13,7 @@ static void assert_state(const char *path) {
     AgNodeStatus status = {0};
     AgNode *node = NULL;
     const AgEvent *event = NULL;
+    const AgSessionSlots *slots = NULL;
     opts.state_path = (AgBytes){(const uint8_t *)path, (uint32_t)strlen(path)};
     opts.read_depth = 4;
     opts.minimum_depth = 4;
@@ -23,14 +24,18 @@ static void assert_state(const char *path) {
     assert(strstr(ag_last_error(node), "no event available"));
     assert(ag_node_status(node, &status) == AG_OK && !status.online);
     assert(!ag_last_error(node));
+    assert(ag_node_session_slots(node, &slots) == AG_OK && slots);
     assert(ag_node_start(node) == AG_OK);
     assert(ag_node_status(node, &status) == AG_OK && status.online);
     assert(ag_set_airplane(node, 1) == AG_OK);
     assert(ag_node_stop(node) == AG_OK);
     assert(ag_poll_event(node, 0, &event) == AG_OK && event);
     ag_node_free(node);
+    assert(slots->mover_count == 0 && !slots->movers);
+    ag_session_slots_free(slots);
     assert(event->kind == AG_OFFLINE && event->airplane == 1);
     assert(event->payload.len == 0 && !event->payload.data);
+    assert(!ag_event_session_slots(event));
     ag_event_free(event);
     opts.create = 0;
     assert(ag_node_open(&opts, &node) == AG_OK && node);
@@ -44,6 +49,8 @@ int main(int argc, char **argv) {
     assert(ag_node_start(NULL) == AG_INVALID_INPUT);
     assert(strstr(ag_last_error(NULL), "ag_node_start"));
     ag_event_free(NULL);
+    ag_session_slots_free(NULL);
+    assert(!ag_event_session_slots(NULL));
     assert(strstr(ag_last_error(NULL), "ag_node_start"));
     assert_state(argv[1]);
     puts("ABI PASS");

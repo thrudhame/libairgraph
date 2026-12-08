@@ -1,5 +1,5 @@
 //! Opt-in diagnostic facts without protocol secrets or plaintext.
-use crate::udp::Datagram;
+use crate::udp::{Datagram, SessionSlotsSnapshot};
 use airgraph_core::contract::{
     GenerationContext, NetworkMetadata, NetworkOutcome, NetworkPath, Peer, RequestToken,
 };
@@ -8,7 +8,7 @@ use airgraph_crypto::digest::hash_raw;
 use airgraph_wire::mover_frame::{FrameKind, MessageOpen, decode_frame};
 use std::net::SocketAddr;
 
-pub use airgraph_core::contract::AddressFamily;
+pub use airgraph_core::contract::{AddressFamily, RingKey};
 pub use airgraph_core::{
     events::{AskDecision, AskPath, PolicyObservation},
     pull::AskKind,
@@ -18,6 +18,10 @@ pub use airgraph_core::{
 pub enum Trace {
     Policy(PolicyObservation),
     Request(RequestObservation),
+    SessionSlots {
+        ring: RingKey,
+        snapshot: SessionSlotsSnapshot,
+    },
     UdpSent {
         token: [u8; 32],
         to: SocketAddr,

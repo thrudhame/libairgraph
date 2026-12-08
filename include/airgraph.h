@@ -39,6 +39,8 @@
  * token), position_epoch (owner generation). SESSION: first 16 bytes of
  * exact_digest. ROUND: index. OCCUPANCY: count (occupied), held_boxes (bound).
  * OS_ERROR: position_counter holds the sign-extended OS error code.
+ * TRACE_SESSION_SLOTS: first refusal in a full-table episode for one mover.
+ * Read the typed snapshot with ag_event_session_slots; no byte payload.
  */
 
 
@@ -106,6 +108,8 @@
 
 #define AG_TRACE_REQUEST 26
 
+#define AG_TRACE_SESSION_SLOTS 27
+
 #define AG_REQUEST_CONTEXT 1
 
 #define AG_REQUEST_TOKEN 2
@@ -121,6 +125,20 @@
 #define AG_REQUEST_OCCUPANCY 64
 
 #define AG_REQUEST_OS_ERROR 128
+
+#define AG_SLOT_HELLO 1
+
+#define AG_SLOT_CONFIRM 2
+
+#define AG_SLOT_PREFERRED 4
+
+#define AG_SLOT_PROVEN 8
+
+#define AG_SLOT_CANDIDATE 16
+
+#define AG_SLOT_DRAINING 32
+
+#define AG_SLOT_UNOWNED 64
 
 /*
  Owned opaque handle. One caller at a time, including poll, stop and free.
@@ -138,6 +156,44 @@ typedef struct AgAddress {
   uint8_t family;
   uint8_t reserved;
 } AgAddress;
+
+/*
+ Read-only slot. Roles are an AG_SLOT_* bitmask. HELLO and CONFIRM are
+ exclusive handshake reservation phases. PROVEN denotes the responder's
+ proven anchor. DRAINING means marked for drain, not necessarily reclaimable.
+ UNOWNED means neither anchored nor marked to drain; work can still pin it.
+ Age is monotonic, in whole milliseconds since handshake or key creation.
+ */
+typedef struct AgSessionSlot {
+  uint8_t id[16];
+  struct AgAddress pointer;
+  uint64_t age_ms;
+  uint8_t roles;
+} AgSessionSlot;
+
+/*
+ Read-only mover view. The slots array has `occupied` entries (null when
+ empty). `generation` is meaningful only when `has_generation` is 1.
+ */
+typedef struct AgMoverSessionSlots {
+  const struct AgSessionSlot *slots;
+  uint32_t occupied;
+  uint32_t limit;
+  uint64_t connection_id;
+  uint64_t generation;
+  uint8_t ring_family;
+  uint8_t has_generation;
+} AgMoverSessionSlots;
+
+/*
+ Read-only snapshot. The movers array has `mover_count` entries (null when
+ empty). A status snapshot is owned until `ag_session_slots_free`; a trace
+ snapshot is borrowed until `ag_event_free`. Neither depends on node life.
+ */
+typedef struct AgSessionSlots {
+  const struct AgMoverSessionSlots *movers;
+  uint32_t mover_count;
+} AgSessionSlots;
 
 /*
  An input slice (borrowed for the call) or an output event's borrowed view.
@@ -233,7 +289,16 @@ extern "C" {
 #endif // __cplusplus
 
 /*
- Release the event and payload together. Null is a no-op.
+ Borrow the typed slot snapshot from a trace event. Returns null for null or
+ a different event kind. The snapshot expires with the event; do not free it.
+
+ # Safety
+ Pass null or a still-live event pointer returned by `ag_poll_event`.
+ */
+const struct AgSessionSlots *ag_event_session_slots(const struct AgEvent *event);
+
+/*
+ Release the event and all borrowed views together. Null is a no-op.
 
  # Safety
  Pass null or the unique pointer returned by `ag_poll_event` once. Do not
@@ -266,6 +331,15 @@ AgResult ag_node_start(struct AgNode *handle);
  Pass a live, exclusively used handle and a disjoint aligned writable `out`.
  */
 AgResult ag_node_status(struct AgNode *handle, struct AgNodeStatus *out);
+
+/*
+ Return an owned snapshot without polling, changing deadlines, or consuming
+ events. Failure leaves `out` unchanged. Release with `ag_session_slots_free`.
+
+ # Safety
+ Pass a live, exclusively used handle and a disjoint aligned writable `out`.
+ */
+AgResult ag_node_session_slots(struct AgNode *handle, const struct AgSessionSlots **out);
 
 /*
  Stop and close sockets. The handle is still owned until `ag_node_free`.
@@ -352,6 +426,15 @@ AgResult ag_enable_trace(struct AgNode *handle);
  valid during the call.
  */
 AgResult ag_ack_entry(struct AgNode *handle, struct AgBytes entry_id);
+
+/*
+ Release an owned status snapshot; null is a no-op.
+
+ # Safety
+ Pass null or the unique pointer returned by `ag_node_session_slots` once.
+ Do not pass a snapshot borrowed from an event or access any view after free.
+ */
+void ag_session_slots_free(const struct AgSessionSlots *snapshot);
 
 #ifdef __cplusplus
 }  // extern "C"

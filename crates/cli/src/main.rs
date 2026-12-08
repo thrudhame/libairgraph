@@ -211,6 +211,16 @@ impl Node {
         Ok(status)
     }
 
+    fn session_slots(&mut self) -> io::Result<Vec<Value>> {
+        let mut snapshot = ptr::null();
+        self.checked("session slots", unsafe {
+            ag_node_session_slots(self.0, &mut snapshot)
+        })?;
+        let snapshot = OwnedSessionSlots(snapshot);
+        // The snapshot and both levels of arrays are owned until drop below.
+        Ok(unsafe { session_slots_json(&*snapshot.0) })
+    }
+
     fn poll(&mut self, wait: u32) -> io::Result<Option<Event>> {
         let mut event = ptr::null();
         let code = unsafe { ag_poll_event(self.0, wait, &mut event) };
@@ -232,6 +242,14 @@ impl Drop for Node {
     }
 }
 
+struct OwnedSessionSlots(*const AgSessionSlots);
+
+impl Drop for OwnedSessionSlots {
+    fn drop(&mut self) {
+        unsafe { ag_session_slots_free(self.0) };
+    }
+}
+
 struct Event(*const AgEvent);
 
 impl Event {
@@ -244,6 +262,19 @@ impl Event {
             &[]
         } else {
             unsafe { std::slice::from_raw_parts(bytes.data, bytes.len as usize) }
+        }
+    }
+
+    fn row(&self) -> io::Result<Option<Value>> {
+        if self.view().kind == AG_TRACE_SESSION_SLOTS {
+            // The typed view and its arrays are borrowed from this live event.
+            let snapshot = unsafe { ag_event_session_slots(self.0).as_ref() }
+                .ok_or_else(|| io::Error::other("missing session-slot trace view"))?;
+            Ok(Some(
+                json!({"event":"session_slots", "movers":unsafe { session_slots_json(snapshot) }}),
+            ))
+        } else {
+            event_row(self.view(), self.data())
         }
     }
 }
@@ -326,6 +357,47 @@ fn request_row(v: &AgEvent, data: &[u8]) -> io::Result<Value> {
         "bound": has(AG_REQUEST_OCCUPANCY).then_some(v.held_boxes),
         "os_error": has(AG_REQUEST_OS_ERROR).then_some(v.position_counter as i64),
     }))
+}
+
+fn slot_roles(roles: u8) -> impl Iterator<Item = &'static str> {
+    [
+        (AG_SLOT_HELLO, "hello"),
+        (AG_SLOT_CONFIRM, "confirm"),
+        (AG_SLOT_PREFERRED, "preferred"),
+        (AG_SLOT_PROVEN, "proven"),
+        (AG_SLOT_CANDIDATE, "candidate"),
+        (AG_SLOT_DRAINING, "draining"),
+        (AG_SLOT_UNOWNED, "unowned"),
+    ]
+    .into_iter()
+    .filter_map(move |(mask, role)| (roles & mask != 0).then_some(role))
+}
+
+// The caller keeps the ABI view and its arrays alive for the call.
+unsafe fn session_slots_json(snapshot: &AgSessionSlots) -> Vec<Value> {
+    if snapshot.mover_count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(snapshot.movers, snapshot.mover_count as usize) }
+        .iter()
+        .map(|mover| {
+            let slots = if mover.occupied == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(mover.slots, mover.occupied as usize) }
+            };
+            let slots: Vec<_> = slots
+                .iter()
+                .map(|slot| {
+                    json!({"id":hex(&slot.id), "pointer":text_address(slot.pointer),
+                        "age_ms":slot.age_ms, "roles":slot_roles(slot.roles).collect::<Vec<_>>()})
+                })
+                .collect();
+            json!({"connection":mover.connection_id, "family":mover.ring_family,
+                "generation":(mover.has_generation != 0).then_some(mover.generation),
+                "occupied":mover.occupied, "limit":mover.limit, "slots":slots})
+        })
+        .collect()
 }
 
 fn event_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
@@ -427,7 +499,7 @@ fn drain_events(
             })
         })?
     } else {
-        event_row(view, event.data())?
+        event.row()?
     };
     if let Some(row) = row {
         output.emit(row)?;
@@ -483,9 +555,11 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
         match parse_line(&line) {
             Ok(Some(Line::Status)) => {
                 let status = node.status()?;
+                let session_slots = node.session_slots()?;
                 output.emit(json!({"event":"status", "online":status.online != 0, "airplane":status.airplane != 0,
                     "held_boxes":status.held_boxes, "foreground":status.open_foreground, "bound":text_address(status.bound),
-                    "ring_id":(status.own_pointer.family != 0).then(|| hex(&status.own_id)), "pointer":text_address(status.own_pointer)}))?;
+                    "ring_id":(status.own_pointer.family != 0).then(|| hex(&status.own_id)), "pointer":text_address(status.own_pointer),
+                    "session_slots":session_slots}))?;
             }
             Ok(Some(Line::Airplane(on))) => {
                 node.checked("airplane", unsafe { ag_set_airplane(node.0, u8::from(on)) })?;
@@ -599,6 +673,50 @@ mod tests {
         assert_eq!(row["ask"], "get");
         assert_eq!(row["owner_token"], hex(&[9; 32]));
         assert!(row.get("text").is_none());
+    }
+
+    #[test]
+    fn session_slots_json_renders_nonempty_typed_snapshot() {
+        let pointer = encode_address("127.0.0.1:1700".parse().unwrap()).unwrap();
+        let slots = [
+            AgSessionSlot {
+                id: [0x22; 16],
+                pointer,
+                age_ms: 27,
+                roles: AG_SLOT_CONFIRM,
+            },
+            AgSessionSlot {
+                id: [0x33; 16],
+                pointer,
+                age_ms: 410,
+                roles: AG_SLOT_PREFERRED | AG_SLOT_CANDIDATE,
+            },
+        ];
+        let movers = [AgMoverSessionSlots {
+            slots: slots.as_ptr(),
+            occupied: slots.len() as u32,
+            limit: 128,
+            connection_id: 7,
+            generation: 0,
+            ring_family: 4,
+            has_generation: 1,
+        }];
+        let snapshot = AgSessionSlots {
+            movers: movers.as_ptr(),
+            mover_count: movers.len() as u32,
+        };
+        assert_eq!(
+            unsafe { session_slots_json(&snapshot) },
+            vec![json!({
+                "connection": 7, "family": 4, "generation": 0, "occupied": 2, "limit": 128,
+                "slots": [
+                    {"id": "22".repeat(16), "pointer": "127.0.0.1:1700", "age_ms": 27,
+                     "roles": ["confirm"]},
+                    {"id": "33".repeat(16), "pointer": "127.0.0.1:1700", "age_ms": 410,
+                     "roles": ["preferred", "candidate"]},
+                ]
+            })]
+        );
     }
 
     #[test]

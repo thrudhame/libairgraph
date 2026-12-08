@@ -1,6 +1,9 @@
 //! Owned C events; no consumer sees Rust storage layouts.
 
-use crate::{AG_INTERNAL_ERROR, AgAddress, AgBytes, Failure, release};
+use crate::{
+    AG_INTERNAL_ERROR, AgAddress, AgBytes, AgSessionSlots, Failure, release,
+    session_slots::SessionSlotsAllocation,
+};
 use airgraph_transport::provenance::{AdmissionOutcome, TransferAdmission};
 use airgraph_transport::trace::{
     AskDecision, AskKind, AskPath, PolicyObservation, RequestObservation, Trace,
@@ -35,6 +38,7 @@ pub const AG_TRACE_EXACT: u32 = 23;
 pub const AG_POLL_WARNING: u32 = 24;
 pub const AG_TRANSFER_ADMISSION: u32 = 25;
 pub const AG_TRACE_REQUEST: u32 = 26;
+pub const AG_TRACE_SESSION_SLOTS: u32 = 27;
 
 pub const AG_REQUEST_CONTEXT: u64 = 1;
 pub const AG_REQUEST_TOKEN: u64 = 2;
@@ -83,6 +87,7 @@ struct EventAllocation {
     // First field so the stable view has the same address as the allocation.
     view: AgEvent,
     data: Box<[u8]>,
+    session_slots: Option<Box<SessionSlotsAllocation>>,
 }
 
 fn encode_event(event: OwnedEvent, ring_family: u8) -> (AgEvent, Vec<u8>) {
@@ -176,7 +181,15 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> (AgEvent, Vec<u8>) {
     (view, data)
 }
 
-fn allocate_event(mut view: AgEvent, data: Vec<u8>) -> Result<*const AgEvent, Failure> {
+fn allocate_event(view: AgEvent, data: Vec<u8>) -> Result<*const AgEvent, Failure> {
+    allocate_event_with_slots(view, data, None)
+}
+
+fn allocate_event_with_slots(
+    mut view: AgEvent,
+    data: Vec<u8>,
+    session_slots: Option<Box<SessionSlotsAllocation>>,
+) -> Result<*const AgEvent, Failure> {
     let data = data.into_boxed_slice();
     view.payload = AgBytes {
         data: if data.is_empty() {
@@ -188,7 +201,12 @@ fn allocate_event(mut view: AgEvent, data: Vec<u8>) -> Result<*const AgEvent, Fa
             Failure::new(AG_INTERNAL_ERROR, "event data exceeds the ABI length limit")
         })?,
     };
-    Ok(Box::into_raw(Box::new(EventAllocation { view, data })).cast())
+    Ok(Box::into_raw(Box::new(EventAllocation {
+        view,
+        data,
+        session_slots,
+    }))
+    .cast())
 }
 
 pub(crate) fn own_event(event: OwnedEvent, ring_family: u8) -> Result<*const AgEvent, Failure> {
@@ -402,6 +420,11 @@ pub(crate) fn own_trace(trace: Trace) -> Result<*const AgEvent, Failure> {
     match trace {
         Trace::Policy(fact) => data = encode_policy(fact, &mut view),
         Trace::Request(fact) => data = encode_request(fact, &mut view),
+        Trace::SessionSlots { ring, snapshot } => {
+            view.kind = AG_TRACE_SESSION_SLOTS;
+            let slots = SessionSlotsAllocation::new([(ring, snapshot)])?;
+            return allocate_event_with_slots(view, data, Some(Box::new(slots)));
+        }
         Trace::UdpSent { token, to, reply } => {
             view.kind = AG_TRACE_UDP_SENT;
             view.request = token;
@@ -500,7 +523,24 @@ fn allocate_transfer_admission(
     )
 }
 
-/// Release the event and payload together. Null is a no-op.
+/// Borrow the typed slot snapshot from a trace event. Returns null for null or
+/// a different event kind. The snapshot expires with the event; do not free it.
+///
+/// # Safety
+/// Pass null or a still-live event pointer returned by `ag_poll_event`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ag_event_session_slots(event: *const AgEvent) -> *const AgSessionSlots {
+    if event.is_null() || unsafe { (*event).kind } != AG_TRACE_SESSION_SLOTS {
+        return ptr::null();
+    }
+    let allocation = unsafe { &*event.cast::<EventAllocation>() };
+    allocation
+        .session_slots
+        .as_deref()
+        .map_or(ptr::null(), |slots| &raw const slots.view)
+}
+
+/// Release the event and all borrowed views together. Null is a no-op.
 ///
 /// # Safety
 /// Pass null or the unique pointer returned by `ag_poll_event` once. Do not
@@ -517,8 +557,57 @@ pub unsafe extern "C" fn ag_event_free(event: *const AgEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use airgraph_transport::udp::SocketOperation;
+    use airgraph_transport::blocking::{BlockingNode, BlockingOptions, BlockingRing, ReaderLevers};
+    use airgraph_transport::udp::{SessionSlot, SessionSlotState, SocketOperation};
     use std::io;
+    use std::time::Duration;
+
+    #[test]
+    fn session_slots_trace_owns_its_typed_view_without_a_byte_payload() {
+        let root = tempfile::tempdir().unwrap();
+        // An offline ring supplies the real ring type without binding a socket.
+        let pointer = "127.0.0.1:1700".parse().unwrap();
+        let mut node = BlockingNode::open(BlockingOptions {
+            path: root.path().join("node"),
+            create: true,
+            ring: Some(BlockingRing {
+                bind: pointer,
+                seeds: vec![],
+            }),
+            levers: ReaderLevers {
+                ask_while_discovering: false,
+                withhold: false,
+            },
+            read_depth: 4,
+            minimum_depth: 4,
+        })
+        .unwrap();
+        let (ring, mut snapshot) = node.session_slots().unwrap().pop().unwrap();
+        snapshot.slots.push(SessionSlot {
+            id: [9; 16],
+            pointer,
+            age: Duration::from_millis(12),
+            state: SessionSlotState::Hello,
+        });
+        let event = own_trace(Trace::SessionSlots { ring, snapshot }).unwrap();
+        drop(node);
+
+        unsafe {
+            let view = &*event;
+            assert_eq!(view.kind, AG_TRACE_SESSION_SLOTS);
+            assert_eq!(view.command_id, u64::MAX);
+            assert!(view.payload.data.is_null());
+            let snapshot = ag_event_session_slots(event).as_ref().unwrap();
+            assert_eq!(snapshot.mover_count, 1);
+            let mover = &*snapshot.movers;
+            assert_eq!((mover.ring_family, mover.has_generation), (4, 0));
+            assert_eq!(mover.occupied, 1);
+            let slot = &*mover.slots;
+            assert_eq!(slot.id, [9; 16]);
+            assert_eq!((slot.age_ms, slot.roles), (12, crate::AG_SLOT_HELLO));
+            ag_event_free(event);
+        }
+    }
 
     #[test]
     fn request_path_c_event_owns_only_labels_and_structured_fields() {

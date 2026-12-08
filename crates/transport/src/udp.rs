@@ -491,6 +491,40 @@ struct HandshakeAttempt {
     confirm: Option<Frame>,
 }
 
+/// An owned, point-in-time view of the mover's slot table, including entries
+/// that have expired by the sampled time but have not yet been reclaimed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSlotsSnapshot {
+    pub context: Option<GenerationContext>,
+    pub limit: usize,
+    /// The number of entries is the occupancy; each consumes one slot.
+    pub slots: Vec<SessionSlot>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionSlot {
+    pub id: [u8; 16],
+    pub pointer: SocketAddr,
+    /// Monotonic time since the handshake or session key was created.
+    pub age: Duration,
+    pub state: SessionSlotState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionSlotState {
+    Hello,
+    Confirm,
+    /// An admitted slot. All flags false means unowned by the peer anchors
+    /// and not marked for drain; in-flight work may still reference it.
+    Established {
+        preferred: bool,
+        /// The responder's proven anchor, not just proof of reachability.
+        proven: bool,
+        candidate: bool,
+        draining: bool,
+    },
+}
+
 #[derive(Debug)]
 struct Queued {
     metadata: NetworkMetadata,
@@ -720,6 +754,8 @@ pub struct UdpMover {
     announced: HashMap<(GenerationContext, Peer), [u8; 16]>,
     invalidations: Vec<MoverEvent>,
     observations: Option<Vec<RequestObservation>>,
+    slot_refusal_snapshot: Option<SessionSlotsSnapshot>,
+    traced_full_slots: bool,
 }
 
 impl UdpMover {
@@ -748,6 +784,8 @@ impl UdpMover {
             announced: HashMap::new(),
             invalidations: Vec::new(),
             observations: None,
+            slot_refusal_snapshot: None,
+            traced_full_slots: false,
         })
     }
     pub(crate) fn enable_observations(&mut self) {
@@ -758,6 +796,9 @@ impl UdpMover {
             .as_mut()
             .map(std::mem::take)
             .unwrap_or_default()
+    }
+    pub(crate) fn take_slot_refusal_snapshot(&mut self) -> Option<SessionSlotsSnapshot> {
+        self.slot_refusal_snapshot.take()
     }
     pub fn start(&mut self) -> Result<SocketAddr, MoverError> {
         if self.socket.is_some() {
@@ -794,6 +835,64 @@ impl UdpMover {
     pub fn active_context(&self) -> Option<GenerationContext> {
         self.owner.map(|(context, _)| context)
     }
+    /// Inspect occupancy without ticking the mover or touching its queues.
+    pub fn session_slots(&self, now: Duration) -> SessionSlotsSnapshot {
+        let mut slots = Vec::with_capacity(self.session_slots_occupied());
+        slots.extend(self.handshakes.iter().map(|(&pointer, attempt)| {
+            // An attempt is removed from the table before taking its initiator.
+            let initiator = attempt.initiator.as_ref().expect("reserved handshake");
+            SessionSlot {
+                id: initiator.id(),
+                pointer,
+                age: initiator.age(now),
+                state: if attempt.confirm.is_some() {
+                    SessionSlotState::Confirm
+                } else {
+                    SessionSlotState::Hello
+                },
+            }
+        }));
+        slots.extend(self.sessions.iter().map(|(&id, session)| {
+            let pointer = session.peer();
+            let responder = self.responder.get(&pointer);
+            SessionSlot {
+                id,
+                pointer,
+                age: session.age(now),
+                state: SessionSlotState::Established {
+                    preferred: self.peers.get(&pointer) == Some(&id),
+                    proven: responder.is_some_and(|r| r.proven == Some(id)),
+                    candidate: responder.is_some_and(|r| r.candidate == Some(id)),
+                    // A drain mark can still have work pinning the session.
+                    draining: session.drain_deadline().is_some(),
+                },
+            }
+        }));
+        slots.sort_unstable_by_key(|slot| (slot.pointer, slot.id));
+        SessionSlotsSnapshot {
+            context: self.active_context(),
+            limit: MAX_SESSIONS,
+            slots,
+        }
+    }
+    fn session_slots_occupied(&self) -> usize {
+        self.handshakes.len() + self.sessions.len()
+    }
+    fn trace_slot_refusal(&mut self, now: Duration) {
+        if self.observations.is_some() && !self.traced_full_slots {
+            // Keep at most one pending snapshot even if a standalone mover is
+            // not draining observations like the driver does.
+            if self.slot_refusal_snapshot.is_none() {
+                self.slot_refusal_snapshot = Some(self.session_slots(now));
+            }
+            self.traced_full_slots = true;
+        }
+    }
+    fn reset_slot_refusal_if_room(&mut self) {
+        if self.traced_full_slots && self.session_slots_occupied() < MAX_SESSIONS {
+            self.traced_full_slots = false;
+        }
+    }
     pub fn reassembly_bytes(&self) -> usize {
         self.assembly.reserved_bytes()
     }
@@ -811,6 +910,7 @@ impl UdpMover {
         self.responder.clear();
         self.handshakes.clear();
         self.session_sent.clear();
+        self.reset_slot_refusal_if_room();
         // Retire cookies too: a pre-sleep confirm cannot revive an old session.
         self.cookies = CookieJar::generate()?;
         Ok(())
@@ -865,10 +965,23 @@ impl UdpMover {
         }
     }
     fn current_session_id(&self, peer: SocketAddr, now: Duration) -> Option<[u8; 16]> {
-        self.peers
+        let preferred = self
+            .peers
             .get(&peer)
             .copied()
-            .filter(|id| self.sessions.get(id).is_some_and(|s| s.is_current(now)))
+            .filter(|id| self.sessions.get(id).is_some_and(|s| s.is_current(now)));
+        preferred
+            .filter(|id| self.has_session_budget(*id))
+            .or_else(|| {
+                self.responder
+                    .get(&peer)
+                    .and_then(|r| r.proven)
+                    .filter(|id| {
+                        self.sessions.get(id).is_some_and(|s| s.is_current(now))
+                            && self.has_session_budget(*id)
+                    })
+            })
+            .or(preferred)
     }
     fn confirm_session_use(
         &mut self,
@@ -883,6 +996,11 @@ impl UdpMover {
         let successor_expiry = session.expires_at();
         if let Some(responder) = self.responder.get_mut(&peer) {
             if responder.candidate == Some(id) {
+                // Follow a proven responder replacement, but do not discard
+                // an independent initiator key from a crossed handshake.
+                if preferred == responder.proven {
+                    self.peers.insert(peer, id);
+                }
                 responder.proven = responder.candidate.take();
                 switch = true;
             } else if started_transfer
@@ -900,13 +1018,17 @@ impl UdpMover {
             }
         }
         if switch {
-            let responder = self.responder.get(&peer);
-            for older in self.sessions.values_mut() {
-                if older.peer() == peer
-                    && !Self::is_session_anchor(preferred, responder, older.id())
-                {
-                    older.supersede(now);
-                }
+            self.retire_displaced_sessions(peer, now);
+        }
+    }
+    fn retire_displaced_sessions(&mut self, peer: SocketAddr, now: Duration) {
+        let preferred = self.peers.get(&peer).copied();
+        let responder = self.responder.get(&peer);
+        for session in self.sessions.values_mut() {
+            if session.peer() == peer
+                && !Self::is_session_anchor(preferred, responder, session.id())
+            {
+                session.supersede(now);
             }
         }
     }
@@ -919,6 +1041,19 @@ impl UdpMover {
         // Keep the peer-initiated path until a newer one is proven usable.
         preferred == Some(id)
             || responder.is_some_and(|r| r.proven == Some(id) || r.candidate == Some(id))
+    }
+    fn install_responder_session(&mut self, session: Session, now: Duration) {
+        let peer = session.peer();
+        let id = session.id();
+        // Confirm alone does not prove receipt of Ready. Keep a usable send
+        // key until authenticated traffic proves the candidate is installed.
+        let usable = self
+            .session_id(peer, now)
+            .filter(|id| self.sessions.get(id).is_some_and(Session::peer_is_using));
+        self.responder.entry(peer).or_default().candidate = Some(id);
+        self.peers.insert(peer, usable.unwrap_or(id));
+        self.sessions.insert(id, session);
+        self.retire_displaced_sessions(peer, now);
     }
     fn drain_deadline(&self, session: &Session, now: Duration) -> Option<Duration> {
         let deadline = session.drain_deadline()?;
@@ -957,12 +1092,16 @@ impl UdpMover {
         peer: SocketAddr,
         now: Duration,
     ) -> Result<bool, MoverError> {
+        let retired = self.reclaim_sessions(now);
+        self.invalidations.extend(retired);
         if self.session_id(peer, now).is_some() || self.handshakes.contains_key(&peer) {
             return Ok(true);
         }
-        if self.handshakes.len() + self.sessions.len() >= MAX_SESSIONS {
+        if self.session_slots_occupied() >= MAX_SESSIONS {
+            self.trace_slot_refusal(now);
             return Ok(false);
         }
+        self.reset_slot_refusal_if_room();
         self.handshakes.insert(
             peer,
             HandshakeAttempt {
@@ -1171,11 +1310,7 @@ impl UdpMover {
                 MAX_SESSION_MESSAGES,
             ))
         } else if !self.try_ensure_handshake(target, now)? {
-            Some((
-                "session_slots",
-                self.handshakes.len() + self.sessions.len(),
-                MAX_SESSIONS,
-            ))
+            Some(("session_slots", self.session_slots_occupied(), MAX_SESSIONS))
         } else {
             None
         };
@@ -1416,6 +1551,8 @@ impl UdpMover {
                     wall_secs,
                     now,
                 )?;
+                let retired = self.reclaim_sessions(now);
+                self.invalidations.extend(retired);
                 if let Some(existing) = self.sessions.get_mut(&candidate.id()) {
                     if existing.peer() != observed {
                         return Err(MoverError::WrongPeer);
@@ -1425,7 +1562,9 @@ impl UdpMover {
                     let ready = existing.control(FrameKind::Ready, [0; 32], vec![], now)?;
                     output.packet(observed, ready)?;
                 } else {
-                    if self.sessions.len() + self.handshakes.len() >= MAX_SESSIONS {
+                    let occupied = self.session_slots_occupied();
+                    if occupied >= MAX_SESSIONS {
+                        self.trace_slot_refusal(now);
                         if let Some(events) = &mut self.observations {
                             events.push(
                                 RequestObservation {
@@ -1437,19 +1576,15 @@ impl UdpMover {
                                         self.owner.map(|(ctx, _)| ctx),
                                     )
                                 }
-                                .occupancy(
-                                    self.sessions.len() + self.handshakes.len(),
-                                    MAX_SESSIONS,
-                                ),
+                                .occupancy(occupied, MAX_SESSIONS),
                             );
                         }
                         return Err(MoverError::Limit);
                     }
+                    self.reset_slot_refusal_if_room();
                     let id = candidate.id();
                     self.cookies.record_confirm(&candidate)?;
-                    self.responder.entry(observed).or_default().candidate = Some(id);
-                    self.peers.insert(observed, id);
-                    self.sessions.insert(id, candidate);
+                    self.install_responder_session(candidate, now);
                     if let Some(events) = &mut self.observations {
                         events.push(RequestObservation {
                             session: Some(id),
@@ -1479,7 +1614,9 @@ impl UdpMover {
                     .ok_or(MoverError::UnknownRequest)?;
                 let initiator = handshake.initiator.take().ok_or(MoverError::InvalidState)?;
                 let session = initiator.finish_ready(observed, &frame, now)?;
-                if self.sessions.len() + self.handshakes.len() >= MAX_SESSIONS {
+                let occupied = self.session_slots_occupied();
+                if occupied >= MAX_SESSIONS {
+                    self.trace_slot_refusal(now);
                     if let Some(events) = &mut self.observations {
                         events.push(
                             RequestObservation {
@@ -1491,7 +1628,7 @@ impl UdpMover {
                                     self.owner.map(|(ctx, _)| ctx),
                                 )
                             }
-                            .occupancy(self.sessions.len() + self.handshakes.len(), MAX_SESSIONS),
+                            .occupancy(occupied, MAX_SESSIONS),
                         );
                     }
                     return Err(MoverError::Limit);
@@ -1517,6 +1654,7 @@ impl UdpMover {
                 let id = session.id();
                 self.sessions.insert(id, session);
                 self.confirm_session_use(observed, id, false, now);
+                self.retire_displaced_sessions(observed, now);
                 output.append(self.tick(now)?);
                 return Ok(output);
             }
@@ -1764,6 +1902,24 @@ impl UdpMover {
             };
             let probe = OriginProbe::begin(metadata.request, remote, carrier, key.round, now)?;
             if !self.try_ensure_handshake(origin, now)? {
+                let occupied = self.session_slots_occupied();
+                if let Some(events) = &mut self.observations {
+                    events.push(
+                        RequestObservation {
+                            token: Some(key.token),
+                            session: Some(key.session),
+                            reply: Some(key.reply),
+                            round: Some(key.round),
+                            ..RequestObservation::new(
+                                "open_refused",
+                                "session_slots",
+                                origin,
+                                Some(context),
+                            )
+                        }
+                        .occupancy(occupied, MAX_SESSIONS),
+                    );
+                }
                 return Err(MoverError::Limit);
             }
             self.pending_origins.insert(
@@ -2140,15 +2296,8 @@ impl UdpMover {
             })],
         })
     }
-    pub fn tick(&mut self, now: Duration) -> Result<MoverOutput, MoverError> {
-        if self.socket.is_none() {
-            return Err(MoverError::Offline);
-        }
-        let mut output = MoverOutput {
-            datagrams: Vec::new(),
-            events: self.take_session_events(),
-        };
-        let rto = retransmission_timeout(Duration::ZERO);
+    fn reclaim_sessions(&mut self, now: Duration) -> Vec<MoverEvent> {
+        let mut events = Vec::new();
         let expired = self
             .sessions
             .iter()
@@ -2167,7 +2316,7 @@ impl UdpMover {
                 .collect::<Vec<_>>();
             for (context, peer) in facts {
                 self.announced.remove(&(context, peer));
-                output.events.push(MoverEvent::ValidatedSession {
+                events.push(MoverEvent::ValidatedSession {
                     context,
                     peer,
                     session: None,
@@ -2203,15 +2352,26 @@ impl UdpMover {
                     if outgoing.reply {
                         continue;
                     }
-                    output
-                        .events
-                        .push(MoverEvent::Completion(NetworkCompletion {
-                            metadata: outgoing.metadata,
-                            outcome: NetworkOutcome::GaveUp,
-                        }));
+                    events.push(MoverEvent::Completion(NetworkCompletion {
+                        metadata: outgoing.metadata,
+                        outcome: NetworkOutcome::GaveUp,
+                    }));
                 }
             }
         }
+        self.reset_slot_refusal_if_room();
+        events
+    }
+    pub fn tick(&mut self, now: Duration) -> Result<MoverOutput, MoverError> {
+        if self.socket.is_none() {
+            return Err(MoverError::Offline);
+        }
+        let mut output = MoverOutput {
+            datagrams: Vec::new(),
+            events: self.take_session_events(),
+        };
+        output.events.extend(self.reclaim_sessions(now));
+        let rto = retransmission_timeout(Duration::ZERO);
         self.rounds.retain(|_, (_, last)| {
             now >= *last && now - *last < Duration::from_secs(REQUEST_LIFETIME_SECS)
         });
@@ -2323,6 +2483,7 @@ impl UdpMover {
                 }
             }
         }
+        self.reset_slot_refusal_if_room();
         let mut wait = VecDeque::new();
         while let Some(queued) = self.queued.pop_front() {
             let target = queued.wire.target;
@@ -2352,6 +2513,7 @@ impl UdpMover {
                     wait.push_back(queued);
                 } else {
                     self.queued_bytes -= queued.body.len();
+                    let occupied = self.session_slots_occupied();
                     if let Some(events) = &mut self.observations {
                         events.push(
                             queued
@@ -2360,10 +2522,7 @@ impl UdpMover {
                                     "session_slots",
                                     key.map(|key| key.session),
                                 )
-                                .occupancy(
-                                    self.handshakes.len() + self.sessions.len(),
-                                    MAX_SESSIONS,
-                                ),
+                                .occupancy(occupied, MAX_SESSIONS),
                         );
                     }
                     output.events.extend(
@@ -2700,6 +2859,150 @@ pub(crate) mod tests {
         mover.activate(context, [2; 32]).unwrap();
         let (metadata, session) = seed_reply_test(&mut mover, NOW);
         (mover, metadata, session)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn displaced_session_roles_settle_to_peer_baseline() {
+        let mut mover = UdpMover::offline("127.0.0.1:0".parse().unwrap()).unwrap();
+        mover.start().unwrap();
+        let peer = "127.0.0.1:1701".parse().unwrap();
+        let t = Duration::from_secs(1);
+        let proven = [1; 16];
+        let displaced = [2; 16];
+        let candidate = [3; 16];
+        mover.install_responder_session(Session::slot_fixture(proven, peer, t), t);
+        mover.confirm_session_use(peer, proven, true, t);
+        let baseline = mover.session_slots(t).slots.len();
+
+        mover.install_responder_session(Session::slot_fixture(displaced, peer, t), t);
+        mover.install_responder_session(Session::slot_fixture(candidate, peer, t), t);
+        assert_eq!(mover.session_slots(t).slots.len(), baseline + 2);
+        let deadline = mover.next_deadline(t).unwrap();
+        mover.tick(deadline).unwrap();
+        let occupied: Vec<_> = mover
+            .session_slots(deadline)
+            .slots
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(
+            occupied,
+            [proven, candidate],
+            "only live selection roles may retain slots after drain"
+        );
+
+        mover.confirm_session_use(peer, candidate, true, deadline);
+        let settled = mover.next_deadline(deadline).unwrap();
+        mover.tick(settled).unwrap();
+        let slots = mover.session_slots(settled).slots;
+        assert_eq!(slots.len(), baseline);
+        assert_eq!(slots[0].id, candidate);
+    }
+
+    #[tokio::test]
+    async fn session_capacity_trace_snapshots_once_per_full_episode() {
+        let (mut mover, metadata, established) = transfer_pair();
+        let context = metadata.request.context;
+        let local = mover.local_addr().unwrap();
+        let peers: Vec<_> = (0..MAX_SESSIONS - 1)
+            .map(|offset| SocketAddr::from(([127, 0, 0, 2], 30000 + offset as u16)))
+            .collect();
+        for &peer in &peers {
+            assert!(mover.try_ensure_handshake(peer, NOW).unwrap());
+        }
+
+        // Advance one reservation to Confirm, without delivering Ready.
+        let confirming = peers[0];
+        let hello = mover.handshakes[&confirming]
+            .initiator
+            .as_ref()
+            .unwrap()
+            .hello();
+        let challenge = CookieJar::generate()
+            .unwrap()
+            .challenge(confirming, local, hello, 300)
+            .unwrap();
+        mover
+            .ingest(&challenge.encode().unwrap(), confirming, 300, NOW)
+            .unwrap();
+
+        // A valid inbound Confirm needs another slot. The Hello is stateless.
+        let incoming = "127.0.0.3:1700".parse().unwrap();
+        let now = NOW + Duration::from_secs(1);
+        let mut initiator = Initiator::begin(local, now).unwrap();
+        let challenge = mover
+            .ingest(&initiator.hello().encode().unwrap(), incoming, 300, now)
+            .unwrap()
+            .datagrams
+            .pop()
+            .unwrap();
+        let confirm = initiator
+            .accept_challenge(local, &decode_frame(&challenge.bytes).unwrap(), now)
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert!(matches!(
+            mover.ingest(&confirm, incoming, 300, now),
+            Err(MoverError::Limit)
+        ));
+        assert!(mover.take_slot_refusal_snapshot().is_none());
+        assert!(mover.take_observations().is_empty());
+
+        mover.enable_observations();
+        assert!(matches!(
+            mover.ingest(&confirm, incoming, 300, now),
+            Err(MoverError::Limit)
+        ));
+        let snapshot = mover.take_slot_refusal_snapshot().unwrap();
+        assert_eq!(snapshot.context, Some(context));
+        assert_eq!(snapshot.limit, MAX_SESSIONS);
+        assert_eq!(snapshot.slots.len(), MAX_SESSIONS);
+        assert!(snapshot.slots.iter().all(|slot| slot.age == now - NOW));
+        assert!(snapshot.slots.iter().all(|slot| slot.pointer != incoming));
+        assert!(
+            snapshot.slots.iter().any(|slot| {
+                slot.pointer == confirming && slot.state == SessionSlotState::Confirm
+            })
+        );
+        assert!(snapshot.slots.iter().any(|slot| {
+            slot.id == established
+                && matches!(
+                    slot.state,
+                    SessionSlotState::Established {
+                        preferred: true,
+                        ..
+                    }
+                )
+        }));
+        assert_eq!(mover.session_slots(now), snapshot);
+        assert!(matches!(
+            mover.ingest(&confirm, incoming, 300, now),
+            Err(MoverError::Limit)
+        ));
+        assert!(mover.take_slot_refusal_snapshot().is_none());
+        let refusals = mover.take_observations();
+        assert_eq!(refusals.len(), 2);
+        assert!(refusals.iter().all(|fact| {
+            fact.stage == "session_refused"
+                && fact.reason == "session_slots"
+                && fact.occupied == Some(MAX_SESSIONS)
+                && fact.session == Some(initiator.id())
+        }));
+
+        // Expire the reservations via their normal retry deadlines, then fill
+        // the same mover again. The next refusal has a new trace snapshot.
+        for attempt in 0..=u64::from(MOVER_RETRIES) + 1 {
+            mover.tick(now + Duration::from_secs(attempt)).unwrap();
+        }
+        assert!(mover.handshakes.is_empty());
+        let later = now + Duration::from_secs(10);
+        for &peer in &peers {
+            assert!(mover.try_ensure_handshake(peer, later).unwrap());
+        }
+        assert!(!mover.try_ensure_handshake(incoming, later).unwrap());
+        let next = mover.take_slot_refusal_snapshot().unwrap();
+        assert_eq!(next.slots.len(), MAX_SESSIONS);
+        assert_ne!(next, snapshot);
     }
 
     pub(crate) fn seed_reply_test(a: &mut UdpMover, now: Duration) -> (NetworkMetadata, [u8; 16]) {

@@ -48,5 +48,7 @@ header = """
  * token), position_epoch (owner generation). SESSION: first 16 bytes of
  * exact_digest. ROUND: index. OCCUPANCY: count (occupied), held_boxes (bound).
  * OS_ERROR: position_counter holds the sign-extended OS error code.
+ * TRACE_SESSION_SLOTS: first refusal in a full-table episode for one mover.
+ * Read the typed snapshot with ag_event_session_slots; no byte payload.
  */
 """
