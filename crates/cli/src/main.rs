@@ -283,6 +283,36 @@ fn digest_list(payload: &[u8]) -> io::Result<Vec<String>> {
     Ok(payload.chunks_exact(32).map(hex).collect())
 }
 
+fn request_row(v: &AgEvent, data: &[u8]) -> io::Result<Value> {
+    let labels = std::str::from_utf8(data).map_err(io::Error::other)?;
+    let (stage, reason) = labels
+        .split_once('\0')
+        .ok_or_else(|| io::Error::other("invalid request trace labels"))?;
+    let has = |flag| v.cohort & flag != 0;
+    Ok(json!({
+        "event": "request_path", "stage": stage, "reason": reason,
+        "connection": has(AG_REQUEST_CONTEXT).then_some(v.connection_id),
+        "family": (v.ring_family != 0).then_some(v.ring_family),
+        "generation": has(AG_REQUEST_CONTEXT).then_some(v.generation),
+        "token": has(AG_REQUEST_TOKEN).then(|| hex(&v.request)),
+        "pull": has(AG_REQUEST_ASK).then_some(v.pull_id),
+        "shelf": has(AG_REQUEST_ASK).then(|| hex(&v.shelf)),
+        "depth": has(AG_REQUEST_ASK).then_some(v.shelf_depth),
+        "peer": has(AG_REQUEST_ASK).then(|| hex(&v.id)),
+        "ask": has(AG_REQUEST_ASK).then_some(if v.piece_kind == 1 {"index"} else {"get"}),
+        "consumer": has(AG_REQUEST_ASK).then_some(if v.online == 0 {"reader"} else {"copy"}),
+        "owner_token": has(AG_REQUEST_OWNER).then(|| hex(&v.blob_id)),
+        "owner_generation": has(AG_REQUEST_OWNER).then_some(v.position_epoch),
+        "pointer": text_address(v.pointer),
+        "session": has(AG_REQUEST_SESSION).then(|| hex(&v.exact_digest[..16])),
+        "direction": (!has(AG_REQUEST_ASK) && v.piece_kind != 0).then_some(if v.piece_kind == 1 {"request"} else {"reply"}),
+        "round": has(AG_REQUEST_ROUND).then_some(v.index),
+        "occupied": has(AG_REQUEST_OCCUPANCY).then_some(v.count),
+        "bound": has(AG_REQUEST_OCCUPANCY).then_some(v.held_boxes),
+        "os_error": has(AG_REQUEST_OS_ERROR).then_some(v.position_counter as i64),
+    }))
+}
+
 fn event_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
     let id = || hex(&v.id);
     let token = || hex(&v.request);
@@ -337,6 +367,7 @@ fn event_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
         AG_TRACE_EXACT => {
             json!({"event":"durable_exact", "entry_id":id(), "blob_id":hex(&v.blob_id), "digest":hex(&v.exact_digest), "epoch":v.position_epoch, "position":v.position_counter})
         }
+        AG_TRACE_REQUEST => request_row(v, data)?,
         AG_PIECE_ARRIVED => {
             json!({"event":"piece_arrived", "blob_ref":hex(&v.blob_id), "index":v.index, "count":v.count, "kind":v.piece_kind})
         }
@@ -522,6 +553,33 @@ mod tests {
         assert!(row.get("text").is_none());
         assert_eq!(fingerprint(&hex(&[42; 32])).unwrap(), [42; 32]);
         assert!(fingerprint("xx").is_err());
+    }
+
+    #[test]
+    fn request_path_json_distinguishes_absent_token_from_zero_fields() {
+        let view = AgEvent {
+            kind: AG_TRACE_REQUEST,
+            cohort: AG_REQUEST_CONTEXT | AG_REQUEST_ASK | AG_REQUEST_OWNER,
+            ring_family: 4,
+            connection_id: 1,
+            generation: 2,
+            pull_id: 0,
+            id: [4; 32],
+            blob_id: [9; 32],
+            position_epoch: 2,
+            piece_kind: 2,
+            ..AgEvent::default()
+        };
+        let row = event_row(&view, b"reservation_wait\0remote_owner")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row["event"], "request_path");
+        assert_eq!(row["reason"], "remote_owner");
+        assert!(row["token"].is_null());
+        assert_eq!(row["pull"], 0);
+        assert_eq!(row["ask"], "get");
+        assert_eq!(row["owner_token"], hex(&[9; 32]));
+        assert!(row.get("text").is_none());
     }
 
     #[test]

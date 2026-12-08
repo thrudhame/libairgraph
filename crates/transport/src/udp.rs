@@ -12,6 +12,7 @@ use crate::session::{
     AuthenticatedFrame, CookieJar, Initiator, OriginProbe, ReversePath, Session, accept_confirm,
     classify_delivery, validate_reverse_path,
 };
+use crate::trace::RequestObservation;
 use crate::{IoDetail, MoverError};
 use airgraph_core::contract::*;
 use airgraph_wire::codec::{Value, decode_strict, encode_canonical};
@@ -187,7 +188,8 @@ impl DatagramRead {
 
 pub(crate) enum DatagramSent<'a> {
     Sent(&'a Datagram),
-    Warning(SocketError),
+    Warning(&'a Datagram, SocketError),
+    Failed(&'a Datagram, &'a SocketError),
 }
 
 #[cfg(test)]
@@ -328,7 +330,8 @@ mod socket_tests {
             },
             |result| match result {
                 DatagramSent::Sent(datagram) => reported.push(Ok(datagram.bytes[0])),
-                DatagramSent::Warning(warning) => reported.push(Err(warning.error.kind())),
+                DatagramSent::Warning(_, warning) => reported.push(Err(warning.error.kind())),
+                DatagramSent::Failed(_, _) => {}
             },
         )
         .await;
@@ -404,15 +407,25 @@ pub(crate) async fn dispatch_datagrams(
         validate_datagram(datagram, ipv4)?;
         match send(datagram).await {
             Ok(sent) => {
-                check_sent(datagram, sent)?;
+                if let Err(error) = check_sent(datagram, sent) {
+                    if let MoverError::Socket(detail) = &error {
+                        record(DatagramSent::Failed(datagram, detail));
+                    }
+                    return Err(error);
+                }
                 record(DatagramSent::Sent(datagram));
             }
             // Tokio send_to waits through WouldBlock; actual socket errors
             // describe this attempt only, not the remaining datagrams.
-            Err(error) => record(DatagramSent::Warning(datagram_fault(
-                SocketOperation::Send,
-                error,
-            )?)),
+            Err(error) => match datagram_fault(SocketOperation::Send, error) {
+                Ok(warning) => record(DatagramSent::Warning(datagram, warning)),
+                Err(error) => {
+                    if let MoverError::Socket(detail) = &error {
+                        record(DatagramSent::Failed(datagram, detail));
+                    }
+                    return Err(error);
+                }
+            },
         }
     }
     Ok(())
@@ -484,6 +497,28 @@ struct Queued {
     wire: PendingKey,
     open: MessageOpen,
     origin: EnqueueOrigin,
+}
+
+impl Queued {
+    fn observe(
+        &self,
+        stage: &'static str,
+        reason: &'static str,
+        session: Option<[u8; 16]>,
+    ) -> RequestObservation {
+        RequestObservation {
+            token: Some(self.wire.token),
+            session,
+            reply: Some(self.wire.reply),
+            round: Some(self.wire.round),
+            ..RequestObservation::new(
+                stage,
+                reason,
+                self.wire.target,
+                Some(self.metadata.request.context),
+            )
+        }
+    }
 }
 
 /// Until a session is known, only the same target can share a transfer.
@@ -583,6 +618,25 @@ struct Outbound {
 }
 
 impl Outbound {
+    fn observe(
+        &self,
+        key: MessageKey,
+        stage: &'static str,
+        reason: &'static str,
+    ) -> RequestObservation {
+        RequestObservation {
+            token: Some(key.token),
+            session: Some(key.session),
+            reply: Some(key.reply),
+            round: Some(key.round),
+            ..RequestObservation::new(
+                stage,
+                reason,
+                self.target,
+                Some(self.metadata.request.context),
+            )
+        }
+    }
     fn collision(&self, key: MessageKey, candidate: &Queued) -> Box<TransferAdmission> {
         candidate.collision(
             self.origin.describe(self.metadata, self.target, &self.open),
@@ -648,6 +702,7 @@ pub struct UdpMover {
     assembly: Reassembler,
     announced: HashMap<(GenerationContext, Peer), [u8; 16]>,
     invalidations: Vec<MoverEvent>,
+    observations: Option<Vec<RequestObservation>>,
 }
 
 impl UdpMover {
@@ -673,7 +728,17 @@ impl UdpMover {
             assembly: Reassembler::default(),
             announced: HashMap::new(),
             invalidations: Vec::new(),
+            observations: None,
         })
+    }
+    pub(crate) fn enable_observations(&mut self) {
+        self.observations.get_or_insert_with(Vec::new);
+    }
+    pub(crate) fn take_observations(&mut self) -> Vec<RequestObservation> {
+        self.observations
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
     pub fn start(&mut self) -> Result<SocketAddr, MoverError> {
         if self.socket.is_some() {
@@ -731,6 +796,18 @@ impl UdpMover {
         Ok(())
     }
     fn retire_requests(&mut self) {
+        if let Some(events) = &mut self.observations {
+            events.extend(
+                self.queued
+                    .iter()
+                    .map(|entry| entry.observe("mover_retired", "generation", None)),
+            );
+            events.extend(
+                self.outgoing
+                    .iter()
+                    .map(|(key, entry)| entry.observe(*key, "mover_retired", "generation")),
+            );
+        }
         for ((context, peer), _) in self.announced.drain() {
             self.invalidations.push(MoverEvent::ValidatedSession {
                 context,
@@ -959,6 +1036,13 @@ impl UdpMover {
             },
         };
         if let Some(admission) = self.queued_collision(&candidate, now) {
+            if let Some(events) = &mut self.observations {
+                let reason = match admission.outcome {
+                    AdmissionOutcome::Duplicate => "duplicate",
+                    AdmissionOutcome::Conflict => "conflict",
+                };
+                events.push(candidate.observe("mover_reused", reason, None));
+            }
             return Ok(QueueAdmission::Reused(admission));
         }
         let bytes = self
@@ -968,16 +1052,45 @@ impl UdpMover {
             .ok_or(MoverError::InvalidState)?;
         // Validate first, then admit all resources before changing request state.
         let tracking_limit = MAX_SESSION_MESSAGES * MAX_SESSIONS;
-        if (track_owner
+        let limit = if track_owner
             && self.attempt_owners.len() >= tracking_limit
-            && !self.attempt_owners.contains_key(&metadata.request))
-            || (next_round.is_some()
-                && self.rounds.len() >= tracking_limit
-                && !self.rounds.contains_key(&metadata.request))
-            || bytes > REASSEMBLY_BYTES
-            || self.queued.len() + self.outgoing.len() >= MAX_SESSION_MESSAGES
-            || !self.try_ensure_handshake(target, now)?
+            && !self.attempt_owners.contains_key(&metadata.request)
         {
+            Some(("attempt_owners", self.attempt_owners.len(), tracking_limit))
+        } else if next_round.is_some()
+            && self.rounds.len() >= tracking_limit
+            && !self.rounds.contains_key(&metadata.request)
+        {
+            Some(("rounds", self.rounds.len(), tracking_limit))
+        } else if bytes > REASSEMBLY_BYTES {
+            Some((
+                "queue_bytes",
+                self.queued_bytes + self.outgoing_bytes,
+                REASSEMBLY_BYTES,
+            ))
+        } else if self.queued.len() + self.outgoing.len() >= MAX_SESSION_MESSAGES {
+            Some((
+                "queue_count",
+                self.queued.len() + self.outgoing.len(),
+                MAX_SESSION_MESSAGES,
+            ))
+        } else if !self.try_ensure_handshake(target, now)? {
+            Some((
+                "session_slots",
+                self.handshakes.len() + self.sessions.len(),
+                MAX_SESSIONS,
+            ))
+        } else {
+            None
+        };
+        if let Some((reason, occupied, bound)) = limit {
+            if let Some(events) = &mut self.observations {
+                events.push(
+                    candidate
+                        .observe("mover_refused", reason, None)
+                        .occupancy(occupied, bound),
+                );
+            }
             // Report the same route as a queued transfer would, even when it
             // cannot be admitted. Core correlates the attempted hop by path.
             return Ok(QueueAdmission::AtCapacity(
@@ -997,6 +1110,44 @@ impl UdpMover {
             self.rounds.insert(metadata.request, (next, now));
         }
         self.queued_bytes += body_len;
+        if self.observations.is_some() {
+            let session = self.current_session_id(target, now);
+            let reason = match session {
+                Some(id) if self.has_session_budget(id) => "session_available",
+                Some(_) => "session_budget",
+                None => "handshake_pending",
+            };
+            let linked_session = session
+                .filter(|id| self.has_session_budget(*id))
+                .or_else(|| {
+                    self.handshakes.get(&target).and_then(|attempt| {
+                        attempt
+                            .confirm
+                            .as_ref()
+                            .map(|frame| frame.session)
+                            .or_else(|| {
+                                attempt
+                                    .initiator
+                                    .as_ref()
+                                    .map(|initiator| initiator.hello().session)
+                            })
+                    })
+                });
+            if let Some(events) = &mut self.observations {
+                let fact = candidate.observe("mover_queued", reason, linked_session);
+                events.push(if reason == "session_budget" {
+                    fact.occupancy(
+                        self.session_sent
+                            .get(&session.unwrap())
+                            .copied()
+                            .unwrap_or(0),
+                        MAX_SESSION_MESSAGES,
+                    )
+                } else {
+                    fact
+                });
+            }
+        }
         self.queued.push_back(candidate);
         Ok(QueueAdmission::Queued)
     }
@@ -1179,11 +1330,36 @@ impl UdpMover {
                     output.packet(observed, ready)?;
                 } else {
                     if self.sessions.len() >= MAX_SESSIONS {
+                        if let Some(events) = &mut self.observations {
+                            events.push(
+                                RequestObservation {
+                                    session: Some(candidate.id()),
+                                    ..RequestObservation::new(
+                                        "session_refused",
+                                        "session_slots",
+                                        observed,
+                                        self.owner.map(|(ctx, _)| ctx),
+                                    )
+                                }
+                                .occupancy(self.sessions.len(), MAX_SESSIONS),
+                            );
+                        }
                         return Err(MoverError::Limit);
                     }
                     let id = candidate.id();
                     self.peers.insert(observed, id);
                     self.sessions.insert(id, candidate);
+                    if let Some(events) = &mut self.observations {
+                        events.push(RequestObservation {
+                            session: Some(id),
+                            ..RequestObservation::new(
+                                "session_established",
+                                "confirm",
+                                observed,
+                                self.owner.map(|(ctx, _)| ctx),
+                            )
+                        });
+                    }
                     output.packet(observed, ready)?;
                 }
                 return Ok(output);
@@ -1196,6 +1372,20 @@ impl UdpMover {
                 let initiator = handshake.initiator.take().ok_or(MoverError::InvalidState)?;
                 let session = initiator.finish_ready(observed, &frame, now)?;
                 if self.sessions.len() >= MAX_SESSIONS {
+                    if let Some(events) = &mut self.observations {
+                        events.push(
+                            RequestObservation {
+                                session: Some(session.id()),
+                                ..RequestObservation::new(
+                                    "session_refused",
+                                    "session_slots",
+                                    observed,
+                                    self.owner.map(|(ctx, _)| ctx),
+                                )
+                            }
+                            .occupancy(self.sessions.len(), MAX_SESSIONS),
+                        );
+                    }
                     return Err(MoverError::Limit);
                 }
                 if let (Some((context, _)), Some(pointer)) = (self.owner, session.observed_local())
@@ -1205,6 +1395,17 @@ impl UdpMover {
                         .push(MoverEvent::ObservedPointer { context, pointer });
                 }
                 self.peers.insert(observed, session.id());
+                if let Some(events) = &mut self.observations {
+                    events.push(RequestObservation {
+                        session: Some(session.id()),
+                        ..RequestObservation::new(
+                            "session_established",
+                            "ready",
+                            observed,
+                            self.owner.map(|(ctx, _)| ctx),
+                        )
+                    });
+                }
                 self.sessions.insert(session.id(), session);
                 output.append(self.tick(now)?);
                 return Ok(output);
@@ -1226,10 +1427,16 @@ impl UdpMover {
                     reply,
                     round,
                 };
-                self.outgoing
+                let outgoing = self
+                    .outgoing
                     .get_mut(&key)
-                    .ok_or(MoverError::UnknownRequest)?
-                    .admitted = true;
+                    .ok_or(MoverError::UnknownRequest)?;
+                if !outgoing.admitted
+                    && let Some(events) = &mut self.observations
+                {
+                    events.push(outgoing.observe(key, "remote_admitted", "message_admitted"));
+                }
+                outgoing.admitted = true;
                 self.tick(now)
             }
             FrameKind::RequestPart | FrameKind::ReplyPart => self.receive_part(&authenticated, now),
@@ -1409,6 +1616,23 @@ impl UdpMover {
         };
         if let Some(origin) = open.forwarded_for {
             if self.pending_origins.len() >= MAX_SESSION_MESSAGES {
+                if let Some(events) = &mut self.observations {
+                    events.push(
+                        RequestObservation {
+                            token: Some(key.token),
+                            session: Some(key.session),
+                            reply: Some(key.reply),
+                            round: Some(key.round),
+                            ..RequestObservation::new(
+                                "open_refused",
+                                "pending_origins",
+                                authenticated.path().peer(),
+                                Some(context),
+                            )
+                        }
+                        .occupancy(self.pending_origins.len(), MAX_SESSION_MESSAGES),
+                    );
+                }
                 return Err(MoverError::Limit);
             }
             if self.pending_origins.contains_key(&key) {
@@ -1465,6 +1689,23 @@ impl UdpMover {
             carrier_refusal,
         } = incoming;
         if self.incoming.len() >= MAX_SESSION_MESSAGES * MAX_SESSIONS {
+            if let Some(events) = &mut self.observations {
+                events.push(
+                    RequestObservation {
+                        token: Some(key.token),
+                        session: Some(key.session),
+                        reply: Some(key.reply),
+                        round: Some(key.round),
+                        ..RequestObservation::new(
+                            "open_refused",
+                            "incoming_count",
+                            path.origin().pointer,
+                            Some(metadata.request.context),
+                        )
+                    }
+                    .occupancy(self.incoming.len(), MAX_SESSION_MESSAGES * MAX_SESSIONS),
+                );
+            }
             return Err(MoverError::Limit);
         }
         let session = self
@@ -1513,6 +1754,20 @@ impl UdpMover {
             now,
         )?;
         output.packet(session.peer(), frame)?;
+        if let Some(events) = &mut self.observations {
+            events.push(RequestObservation {
+                token: Some(key.token),
+                session: Some(key.session),
+                reply: Some(key.reply),
+                round: Some(key.round),
+                ..RequestObservation::new(
+                    "open_admitted",
+                    "incoming_reserved",
+                    session.peer(),
+                    Some(metadata.request.context),
+                )
+            });
+        }
         Ok(output)
     }
     fn receive_part(
@@ -1805,9 +2060,13 @@ impl UdpMover {
                 .copied()
                 .collect::<Vec<_>>();
             for key in keys {
-                if let Some(outgoing) = self.remove_outgoing(key)
-                    && !outgoing.reply
-                {
+                if let Some(outgoing) = self.remove_outgoing(key) {
+                    if let Some(events) = &mut self.observations {
+                        events.push(outgoing.observe(key, "mover_retired", "session_expired"));
+                    }
+                    if outgoing.reply {
+                        continue;
+                    }
                     output
                         .events
                         .push(MoverEvent::Completion(NetworkCompletion {
@@ -1845,17 +2104,65 @@ impl UdpMover {
                     .hello()
                     .clone()
             };
+            if let Some(events) = &mut self.observations {
+                events.push(RequestObservation {
+                    session: Some(frame.session),
+                    occupied: Some(usize::from(attempt.attempts) + 1),
+                    bound: Some(usize::from(MOVER_RETRIES) + 1),
+                    ..RequestObservation::new(
+                        "handshake_attempt",
+                        if frame.kind == FrameKind::Hello {
+                            "hello"
+                        } else {
+                            "confirm"
+                        },
+                        *peer,
+                        self.owner.map(|(ctx, _)| ctx),
+                    )
+                });
+            }
             output.packet(*peer, frame)?;
             attempt.attempts += 1;
             attempt.last = Some(now);
         }
         for peer in failed {
-            self.handshakes.remove(&peer);
+            let attempt = self.handshakes.remove(&peer);
+            let session = self
+                .observations
+                .as_ref()
+                .and(attempt.as_ref())
+                .and_then(|attempt| {
+                    attempt
+                        .confirm
+                        .as_ref()
+                        .map(|frame| frame.session)
+                        .or_else(|| {
+                            attempt
+                                .initiator
+                                .as_ref()
+                                .map(|initiator| initiator.hello().session)
+                        })
+                });
+            drop(attempt);
+            if let Some(events) = &mut self.observations {
+                events.push(RequestObservation {
+                    session,
+                    ..RequestObservation::new(
+                        "handshake_expired",
+                        "retries",
+                        peer,
+                        self.owner.map(|(ctx, _)| ctx),
+                    )
+                });
+            }
             let mut keep = VecDeque::new();
             while let Some(queued) = self.queued.pop_front() {
                 let target = queued.wire.target;
                 if target == peer {
                     self.queued_bytes -= queued.body.len();
+                    if let Some(events) = &mut self.observations {
+                        events.push(queued.observe("mover_retired", "handshake_expired", session));
+                    }
                     output
                         .events
                         .push(MoverEvent::Completion(NetworkCompletion {
@@ -1891,6 +2198,13 @@ impl UdpMover {
             if let Some(key) = key
                 && let Some(original) = self.outgoing.get(&key)
             {
+                if let Some(events) = &mut self.observations {
+                    events.push(queued.observe(
+                        "mover_reused",
+                        "promotion_collision",
+                        Some(key.session),
+                    ));
+                }
                 self.queued_bytes -= queued.body.len();
                 output.events.push(MoverEvent::TransferAdmission(
                     original.collision(key, &queued),
@@ -1902,6 +2216,20 @@ impl UdpMover {
                     wait.push_back(queued);
                 } else {
                     self.queued_bytes -= queued.body.len();
+                    if let Some(events) = &mut self.observations {
+                        events.push(
+                            queued
+                                .observe(
+                                    "mover_retired",
+                                    "session_slots",
+                                    key.map(|key| key.session),
+                                )
+                                .occupancy(
+                                    self.handshakes.len() + self.sessions.len(),
+                                    MAX_SESSIONS,
+                                ),
+                        );
+                    }
                     output.events.extend(
                         abandoned_send(queued.metadata, queued.wire.reply)
                             .map(MoverEvent::Completion),
@@ -1918,6 +2246,13 @@ impl UdpMover {
             self.queued_bytes -= queued.body.len();
             self.outgoing_bytes += queued.body.len();
             *self.session_sent.entry(key.session).or_default() += 1;
+            if let Some(events) = &mut self.observations {
+                events.push(
+                    queued
+                        .observe("transfer_reserved", "session_available", Some(key.session))
+                        .occupancy(self.session_sent[&key.session], MAX_SESSION_MESSAGES),
+                );
+            }
             self.outgoing.insert(
                 key,
                 Outbound {
@@ -1938,11 +2273,18 @@ impl UdpMover {
         }
         self.queued = wait;
         let mut give_up = Vec::new();
+        let mut retire_reasons = self.observations.as_ref().map(|_| Vec::new());
+        let mut retire = |key, reason| {
+            give_up.push(key);
+            if let Some(reasons) = &mut retire_reasons {
+                reasons.push(reason);
+            }
+        };
         for (key, outgoing) in &mut self.outgoing {
             if now < outgoing.born
                 || now - outgoing.born >= Duration::from_secs(REQUEST_LIFETIME_SECS)
             {
-                give_up.push(*key);
+                retire(*key, "request_lifetime");
                 continue;
             }
             let session = self
@@ -1958,7 +2300,7 @@ impl UdpMover {
                     continue;
                 }
                 if outgoing.open_attempts > MOVER_RETRIES {
-                    give_up.push(*key);
+                    retire(*key, "open_retries");
                     continue;
                 }
                 let kind = if outgoing.reply {
@@ -1975,7 +2317,7 @@ impl UdpMover {
             let parts = match outgoing.window.poll(now) {
                 Ok(parts) => parts,
                 Err(MoverError::Exhausted) => {
-                    give_up.push(*key);
+                    retire(*key, "part_retries");
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -2001,7 +2343,7 @@ impl UdpMover {
                 output.packet(session.peer(), frame)?;
             }
             if outgoing.reply && outgoing.window.complete() {
-                give_up.push(*key);
+                retire(*key, "reply_parts_acked");
                 continue;
             }
             if outgoing.window.complete() && outgoing.delivery_last.is_none() {
@@ -2012,7 +2354,7 @@ impl UdpMover {
                     .is_none_or(|last| now >= last && now - last >= rto)
                 {
                     if outgoing.open_attempts > MOVER_RETRIES {
-                        give_up.push(*key);
+                        retire(*key, "delivery_retries");
                         continue;
                     }
                     let kind = if outgoing.reply {
@@ -2027,10 +2369,14 @@ impl UdpMover {
                 }
             }
         }
-        for key in give_up {
-            if let Some(outgoing) = self.remove_outgoing(key)
-                && !outgoing.reply
-            {
+        for (index, key) in give_up.into_iter().enumerate() {
+            if let Some(outgoing) = self.remove_outgoing(key) {
+                if let (Some(events), Some(reasons)) = (&mut self.observations, &retire_reasons) {
+                    events.push(outgoing.observe(key, "mover_retired", reasons[index]));
+                }
+                if outgoing.reply {
+                    continue;
+                }
                 output
                     .events
                     .push(MoverEvent::Completion(NetworkCompletion {
@@ -2164,7 +2510,7 @@ fn transfer_bytes(reply: bool, round: u64) -> Vec<u8> {
     bytes.extend(round.to_be_bytes());
     bytes
 }
-fn decode_transfer(bytes: &[u8]) -> Result<(bool, u64), MoverError> {
+pub(crate) fn decode_transfer(bytes: &[u8]) -> Result<(bool, u64), MoverError> {
     if bytes.len() != 9 {
         return Err(MoverError::InvalidState);
     }

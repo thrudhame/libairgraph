@@ -30,6 +30,15 @@
  * persona and device public keys, exactly 32 bytes each for an author).
  * TRACE_RING: id (local ring id), pointer, generation, network_epoch.
  * TRACE_EXACT: id (entry), blob_id, position, exact_digest (stored box bytes).
+ * TRACE_REQUEST: payload (UTF-8 stage, a NUL separator, UTF-8 reason; no
+ * trailing NUL). cohort is an AG_REQUEST_* presence mask. pointer is the
+ * locally observed hop, if present. CONTEXT: ring_family (4/6), connection_id,
+ * generation. TOKEN: request. ASK: pull_id, shelf, shelf_depth, id (remote),
+ * online (1 copy, 0 reader), piece_kind (1 INDEX, 2 GET); otherwise piece_kind
+ * is direction (0 unknown, 1 request, 2 reply). OWNER: blob_id (conflicting
+ * token), position_epoch (owner generation). SESSION: first 16 bytes of
+ * exact_digest. ROUND: index. OCCUPANCY: count (occupied), held_boxes (bound).
+ * OS_ERROR: position_counter holds the sign-extended OS error code.
  */
 
 
@@ -94,6 +103,24 @@
 #define AG_POLL_WARNING 24
 
 #define AG_TRANSFER_ADMISSION 25
+
+#define AG_TRACE_REQUEST 26
+
+#define AG_REQUEST_CONTEXT 1
+
+#define AG_REQUEST_TOKEN 2
+
+#define AG_REQUEST_ASK 4
+
+#define AG_REQUEST_OWNER 8
+
+#define AG_REQUEST_SESSION 16
+
+#define AG_REQUEST_ROUND 32
+
+#define AG_REQUEST_OCCUPANCY 64
+
+#define AG_REQUEST_OS_ERROR 128
 
 /*
  Owned opaque handle. One caller at a time, including poll, stop and free.
