@@ -402,6 +402,26 @@ pub unsafe extern "C" fn ag_publish(handle: *mut AgNode, payload: AgBytes) -> Ag
     }
 }
 
+/// Rust-only CLI recovery witness; not part of the public C ABI.
+///
+/// # Safety
+/// Pass a live node handle and serialize access to it.
+pub unsafe fn writer_commit_head(handle: *mut AgNode) -> Result<Vec<[u8; 32]>, AgResult> {
+    let mut head = Vec::new();
+    let code = unsafe {
+        node_boundary("writer_commit_head", handle, |live| {
+            let (node, _) = require_node(live)?;
+            head = node.writer_commit_head()?;
+            Ok(())
+        })
+    };
+    if code == crate::AG_OK {
+        Ok(head)
+    } else {
+        Err(code)
+    }
+}
+
 /// Persist airplane mode (0 or 1). On entry to airplane, close all UDP sockets.
 ///
 /// # Safety

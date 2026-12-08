@@ -243,6 +243,11 @@ impl BlockingNode {
         self.call(move |rt, node| rt.block_on(node.publish(bytes)).map(|id| id.0))
     }
 
+    /// Query the exclusive writer's durable author head, not its reservations.
+    pub fn writer_commit_head(&mut self) -> Result<Vec<[u8; 32]>, BlockingError> {
+        self.call(|_, node| node.writer_commit_head())
+    }
+
     pub fn acknowledge(&mut self, entry_id: [u8; 32]) -> Result<u64, BlockingError> {
         self.call(move |rt, node| rt.block_on(node.acknowledge(entry_id)).map(|id| id.0))
     }

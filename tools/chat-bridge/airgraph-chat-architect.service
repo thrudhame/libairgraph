@@ -1,0 +1,15 @@
+[Unit]
+Description=Airgraph test chat Architect relay
+ConditionPathExists=%h/.local/share/airgraph-chat-architect/state/writer/current.agstore
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/airgraph-chat-architect
+ExecStart=/bin/sh %h/.local/share/airgraph-chat-architect/start-architect.sh
+StandardInput=null
+UMask=0077
+LimitCORE=0
+# Let the wrapper stop the writer and readers before killing the process group.
+KillMode=mixed
+KillSignal=SIGINT
+TimeoutStopSec=45s

@@ -30,6 +30,7 @@ pub enum Line<'a> {
     Status,
     Airplane(bool),
     Publish(&'a str),
+    PublishOnce(u64, String),
     Show,
     Quit,
 }
@@ -44,6 +45,22 @@ pub fn parse_line(line: &str) -> Result<Option<Line<'_>>, &'static str> {
         "airplane off" => Line::Airplane(false),
         "show" => Line::Show,
         "quit" => Line::Quit,
+        _ if trimmed.starts_with("publish-once ") => {
+            let (id, text) = trimmed["publish-once ".len()..]
+                .split_once(' ')
+                .ok_or("expected publish-once ID JSON_TEXT")?;
+            let id = id
+                .parse::<u64>()
+                .ok()
+                .filter(|id| *id > 0)
+                .ok_or("expected positive publication ID")?;
+            let text =
+                serde_json::from_str::<String>(text).map_err(|_| "expected a JSON string")?;
+            if text.is_empty() {
+                return Err("empty publication text");
+            }
+            Line::PublishOnce(id, text)
+        }
         _ => match line.trim_start().strip_prefix("publish ") {
             Some(text) if !text.is_empty() => Line::Publish(text),
             _ => return Err("expected status, airplane on|off, publish TEXT, show, or quit"),

@@ -31,6 +31,32 @@ names above. `--port` overrides the first UDP port (default 1701 on Architect,
 `/status` to inspect the processes, or `/quit` to stop. Each role writes a
 separate file in `logs/`.
 
+## Architect on Delta Chat
+
+With the matching `airgraph` binary and `delta_chat.py` beside `chat.py`,
+add `--delta-chat` to Architect's normal launch command. The wrapper reads
+the URL and bearer header at runtime from `delta-chat-live` in
+`~/.config/opencode/opencode.jsonc` regardless of OpenCode's tool toggle. It
+does not change that file or copy credentials into the kit. It creates or
+reuses the dedicated `Ark` + em dash + `airgraph chat` group with Architect
+(contact 11), not the existing room 21. Only text messages are relayed.
+Bot replies appear as `bot: text`; the CLI terminal can still publish or
+stop the wrapper. An absent terminal does not stop Delta Chat mode.
+
+Delta Chat IDs are ordered by room history, not by their numbers. The bridge
+persists processed IDs in `state/delta-chat.sqlite3` and revisits history,
+including late arrivals before previously processed messages. It records an
+Architect ID only after the CLI's `publish_committed` receipt. The CLI's
+`state/writer.cli-inbox/publications.journal` reconciles interruptions against
+the last durably authored entry; deleting it or reverting writer state
+independently makes recovery unsafe. Airgraph-to-Delta Chat replays saved
+bot messages when necessary; an interrupted MCP send can duplicate a bot
+message if its acceptance was not recorded locally.
+
+The prepared user-service layout uses `~/.local/share/airgraph-chat-architect`
+for the private kit and ports UDP 1711-1714 on Ark, away from the local bot.
+Do not run the service and another copy of the Architect kit at the same time.
+
 For a bot, add `model.json` alongside the script with the local OpenCode
 launcher argv and the selected model. The local deployments use IDs in the
 `chat-lan` provider. Supply the provider config to the launcher, either as

@@ -849,6 +849,14 @@ impl Node {
     pub async fn publish(&mut self, payload: Vec<u8>) -> Result<CommandId, DriverError> {
         self.command(Command::Publish { payload })
     }
+    /// The exact author commit image advances this head before placement. An
+    /// abandoned intent and calendar/outbox maintenance leave it unchanged.
+    pub(crate) fn writer_commit_head(&self) -> Result<Vec<[u8; 32]>, DriverError> {
+        let state = self.durable.store.recover_current()?.state;
+        let snapshot = Snapshot::decode(to_core(&state, ByteLimit(state.as_slice().len()))?)?;
+        let author = snapshot.author.ok_or(StepError::InvalidInput)?;
+        Ok(author.parents().to_vec())
+    }
     pub async fn acknowledge(&mut self, entry_id: [u8; 32]) -> Result<CommandId, DriverError> {
         self.command(Command::Acknowledge { entry_id })
     }

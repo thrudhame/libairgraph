@@ -1,0 +1,159 @@
+//! CLI-owned idempotency journal, serialized by the writer's exclusive lock.
+use crate::inbox::{sync_directory, write_atomic};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub type Head = Vec<[u8; 32]>;
+
+#[derive(Deserialize, Serialize)]
+struct Pending {
+    id: u64,
+    text: String,
+    before: Head,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Record {
+    committed: BTreeSet<u64>,
+    pending: Option<Pending>,
+}
+
+pub struct Publications {
+    directory: PathBuf,
+    record: Record,
+}
+
+impl Publications {
+    pub fn open(directory: &Path) -> io::Result<Self> {
+        let record = match File::open(directory.join("publications.journal")) {
+            Ok(file) => {
+                let record = serde_json::from_reader(file)?;
+                sync_directory(directory)?;
+                record
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Record::default(),
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            directory: directory.to_owned(),
+            record,
+        })
+    }
+
+    fn save(&self) -> io::Result<()> {
+        write_atomic(
+            &self.directory.join("publications.stage"),
+            &self.directory.join("publications.journal"),
+            &self.record,
+        )
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.record.pending.is_some()
+    }
+
+    fn prepare(&mut self, id: u64, text: String, before: Head) -> io::Result<()> {
+        if self.has_pending() {
+            return Err(io::Error::other("unreconciled keyed publication"));
+        }
+        self.record.pending = Some(Pending { id, text, before });
+        self.save()
+    }
+
+    /// No other publication command may run between prepare and finish, nor
+    /// before startup recovery. Census and expiry do not update the author head.
+    pub fn recover(&mut self, writer: &mut impl Writer) -> io::Result<()> {
+        let Some(pending) = self.record.pending.as_ref() else {
+            return Ok(());
+        };
+        if writer.head()? == pending.before {
+            writer.publish(&pending.text)?;
+            if writer.head()? == pending.before {
+                return Err(io::Error::other("keyed publish did not commit"));
+            }
+        }
+        self.record.committed.insert(pending.id);
+        self.record.pending = None;
+        self.save()
+    }
+
+    pub fn publish_once(
+        &mut self,
+        writer: &mut impl Writer,
+        id: u64,
+        text: String,
+    ) -> io::Result<()> {
+        if !self.record.committed.contains(&id) {
+            self.prepare(id, text, writer.head()?)?;
+            self.recover(writer)?;
+        }
+        Ok(())
+    }
+}
+
+pub trait Writer {
+    fn head(&mut self) -> io::Result<Head>;
+    fn publish(&mut self, text: &str) -> io::Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct TestWriter(Vec<String>);
+
+    impl Writer for TestWriter {
+        fn head(&mut self) -> io::Result<Head> {
+            Ok(vec![[self.0.len() as u8; 32]])
+        }
+
+        fn publish(&mut self, text: &str) -> io::Result<()> {
+            self.0.push(text.to_string());
+            Ok(())
+        }
+    }
+
+    fn recover_cut(committed: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = TestWriter::default();
+        let mut journal = Publications::open(dir.path()).unwrap();
+        journal
+            .prepare(411, "Architect\non line two".into(), writer.head().unwrap())
+            .unwrap();
+        if committed {
+            writer.publish("Architect\non line two").unwrap();
+        }
+        drop(journal);
+
+        let mut journal = Publications::open(dir.path()).unwrap();
+        assert!(journal.has_pending());
+        journal.recover(&mut writer).unwrap();
+        drop(journal);
+        let mut journal = Publications::open(dir.path()).unwrap();
+        journal
+            .publish_once(&mut writer, 411, "Architect\non line two".into())
+            .unwrap();
+        journal
+            .publish_once(&mut writer, 309, "Architect\non line two".into())
+            .unwrap();
+        assert_eq!(
+            writer.0,
+            ["Architect\non line two", "Architect\non line two"]
+        );
+        assert!(!journal.has_pending());
+    }
+
+    #[test]
+    fn crash_before_exact_commit_retries_once() {
+        recover_cut(false);
+    }
+
+    #[test]
+    fn crash_after_exact_commit_does_not_publish_again() {
+        recover_cut(true);
+    }
+}
