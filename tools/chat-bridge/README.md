@@ -1,0 +1,58 @@
+# M1 chat bridge
+
+This is hands-on test tooling, not a library API. It uses Python 3.9+ and the
+M1 CLI. Each role has its own CLI process, state directory and UDP port.
+The CLI verifies imports and messages using the pinned author bundle for
+each reader. The wrapper labels incoming messages by the reader process, not
+by any claimed sender in the message body.
+
+Run the unit tests from this directory in the project VM:
+
+```sh
+python3 -B -m unittest -v
+```
+
+An operator directory contains `chat.py`, `airgraph` (or `airgraph.exe`),
+`seeds.txt`, fixture-produced `state/writer/`, and separate folders
+`bundles/<author>/` containing `author.txt` and `knowledge.cbor`. Architect
+reads `ark`, `antonych` and `windows`; each bot reads only `architect`. The
+wrapper imports each bundle once. Never reuse a reader state directory for
+another identity, or run two copies of one writer's state.
+
+When staging a writer on Windows, protect its storage directory and each
+file with the account's owner-only, non-inherited NTFS DACL. A POSIX tarball
+can transfer the contents but not that ACL. Match the DACL on a directory
+and files made by `airgraph.exe import` as the same account; do not weaken
+the store's private-file checks.
+
+Run `python3 -u chat.py --ip LAN_IPV4 --name NAME`, with `NAME` from the node
+names above. `--port` overrides the first UDP port (default 1701 on Architect,
+1700 on peers); later roles use consecutive ports. Type text to publish,
+`/status` to inspect the processes, or `/quit` to stop. Each role writes a
+separate file in `logs/`.
+
+For a bot, add `model.json` alongside the script with the local OpenCode
+launcher argv and the selected model. The local deployments use IDs in the
+`chat-lan` provider. Supply the provider config to the launcher, either as
+`OPENCODE_CONFIG_CONTENT` in the container or as `opencode.json` in the
+native `model-workspace`. Set an OpenAI-compatible base URL and disable
+model tool calls. For example, a native deployment's launcher config is:
+
+```json
+{
+  "argv": ["/path/to/opencode"],
+  "model": "chat-lan/gemma-4-12b-it-Q4_K_M"
+}
+```
+
+Set `timeout_seconds` to a positive integer if the model needs longer to
+load or reply. The default is 180 seconds. Antonych uses 600 seconds.
+
+The bridge starts a fresh standalone OpenCode session per attempt. A single
+FIFO worker on each peer handles queued Architect messages in order. The
+bridge stores a claim before queueing so a replayed entry cannot trigger a
+second reply. HTTP 429 gets at most three total attempts and 30 seconds of
+cumulative backoff. If the provider's wait exceeds the budget or attempts
+run out, the bridge logs the failure and sends nothing. Use a new message
+after the provider recovers. OpenCode's ordinary defaults apply. Use only
+harmless test text: Architect messages become prompts to the provider.

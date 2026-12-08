@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::{
     MoverError,
     trace::{Trace, sent_trace, state_trace},
-    udp::{MoverEvent, MoverOutput, UdpMover},
+    udp::{MoverEvent, MoverOutput, QueueAdmission, UdpMover},
 };
 use airgraph_core::contract::*;
 use airgraph_core::events::{
@@ -146,6 +146,11 @@ struct DurableCompletion {
     serial: u64,
     airplane: bool,
     fence: u64,
+}
+
+enum EffectCompletion {
+    Durable(DurableCompletion),
+    Network(Box<NetworkCompletion>),
 }
 
 struct Durability {
@@ -429,10 +434,14 @@ impl Node {
         Ok(id)
     }
     fn input(&mut self, input: Input) -> Result<(), DriverError> {
+        let effects = self.step(input)?;
+        self.drive_effects(effects)
+    }
+    fn step(&mut self, input: Input) -> Result<Effects, DriverError> {
         let clock = self.clock.sample()?;
         let effects = self.core.step(input, clock, &mut self.entropy);
         self.collect_policy(effects.is_ok());
-        self.drive_effects(effects?)
+        Ok(effects?)
     }
     pub fn enable_observations(&mut self) {
         self.observe = true;
@@ -466,8 +475,8 @@ impl Node {
         self.events
             .extend(state_trace(&snapshot).map(Output::Observation));
     }
-    /// Iterative draining preserves each effect list's order. Store success is
-    /// fed as a separate input only after its list has drained, never on creation.
+    /// Drain each effect list before feeding store or local network completions
+    /// back to core, in the order they occurred.
     fn drive_effects(&mut self, effects: Effects) -> Result<(), DriverError> {
         let mut effects: VecDeque<_> = effects.into();
         let mut completions = VecDeque::new();
@@ -475,18 +484,9 @@ impl Node {
             while let Some(effect) = effects.pop_front() {
                 match effect {
                     Effect::Send(envelope) => {
-                        let context = envelope.metadata.request.context;
-                        if !self.network_permitted()
-                            || self.core.context_for(context.ring) != Some(context)
-                        {
-                            continue;
+                        if let Some(completion) = self.queue_send(*envelope)? {
+                            completions.push_back(EffectCompletion::Network(completion));
                         }
-                        self.sync_network()?;
-                        let now = self.clock.sample()?.monotonic.0;
-                        self.movers
-                            .get_mut(&context.ring)
-                            .ok_or(DriverError::PersistenceProtocol)?
-                            .queue(*envelope, now)?;
                     }
                     Effect::ArmDeadline(deadline) => {
                         if let DeadlineScope::Ring(context) = deadline.token.scope
@@ -505,7 +505,9 @@ impl Node {
                         }));
                     }
                     Effect::Persist(persist) => match self.durable.execute(&persist, self.fence) {
-                        Ok(completion) => completions.push_back(completion),
+                        Ok(completion) => {
+                            completions.push_back(EffectCompletion::Durable(completion));
+                        }
                         Err(error) => {
                             self.suspend_network()?;
                             let failure = persistence_failure(&error);
@@ -532,10 +534,35 @@ impl Node {
             let Some(completion) = completions.pop_front() else {
                 break;
             };
-            effects.extend(self.finish_durable(completion)?);
+            effects.extend(match completion {
+                EffectCompletion::Durable(completion) => self.finish_durable(completion)?,
+                EffectCompletion::Network(completion) => {
+                    self.step(Input::NetworkCompletion(*completion))?
+                }
+            });
         }
         self.sync_network()?;
         Ok(())
+    }
+    fn queue_send(
+        &mut self,
+        envelope: NetworkEnvelope,
+    ) -> Result<Option<Box<NetworkCompletion>>, DriverError> {
+        let context = envelope.metadata.request.context;
+        if !self.network_permitted() || self.core.context_for(context.ring) != Some(context) {
+            return Ok(None);
+        }
+        self.sync_network()?;
+        let now = self.clock.sample()?.monotonic.0;
+        let admission = self
+            .movers
+            .get_mut(&context.ring)
+            .ok_or(DriverError::PersistenceProtocol)?
+            .queue_effect(envelope, now)?;
+        Ok(match admission {
+            QueueAdmission::Queued => None,
+            QueueAdmission::AtCapacity(completion) => completion,
+        })
     }
     fn finish_durable(&mut self, completion: DurableCompletion) -> Result<Effects, DriverError> {
         if !self.durable.finish_durable(&completion) {
@@ -545,12 +572,7 @@ impl Node {
         if completion.fence == self.fence {
             self.fenced = false;
         }
-        let clock = self.clock.sample()?;
-        let effects = self
-            .core
-            .step(Input::Durable(completion.core), clock, &mut self.entropy);
-        self.collect_policy(effects.is_ok());
-        Ok(effects?)
+        self.step(Input::Durable(completion.core))
     }
     fn network_permitted(&self) -> bool {
         self.running && !self.durable_airplane && !self.fenced
@@ -989,6 +1011,61 @@ mod tests {
             },
             generation: Generation(generation),
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn outgoing_capacity_does_not_abort_poll() {
+        let directory = tempfile::tempdir().unwrap();
+        let ring = context(0).ring;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pointer = socket.local_addr().unwrap();
+        drop(socket);
+        let mut node = Node::open(OpenOptions {
+            path: directory.path().join("node"),
+            create: true,
+            core: NodeConfig {
+                rings: vec![RingConfig {
+                    key: ring,
+                    pointer,
+                    seeds: vec!["127.0.0.2:19000".parse().unwrap()],
+                }],
+                levers: ReaderLevers {
+                    ask_while_discovering: true,
+                    withhold: false,
+                },
+                read_depth: 4,
+                minimum_depth: 4,
+                tenant_capacity: 1024 * 1024,
+                deposit_capacity: 1024 * 1024,
+                registration_capacity: 1024,
+                state_limit: ByteLimit(1024 * 1024),
+                max_derive_ahead_epochs: 128,
+                max_counter_trials: 1024,
+            },
+            store_limits: limits(),
+        })
+        .unwrap();
+        node.start().await.unwrap();
+        let current = node.core.context_for(ring).unwrap();
+        let token = *node
+            .deadlines
+            .entries
+            .keys()
+            .find(|token| token.scope == DeadlineScope::Ring(current))
+            .unwrap();
+        // Trigger the real join ask without a wall clock wait or any datagrams.
+        node.deadlines.arm(Deadline {
+            token,
+            at: DeadlineAt::Monotonic(MonotonicTime(Duration::ZERO)),
+        });
+        node.movers
+            .get_mut(&ring)
+            .unwrap()
+            .fill_queue_byte_budget_for_test();
+
+        let ready = node.poll_event(Duration::ZERO).await.unwrap().unwrap();
+        assert!(matches!(ready.event, NodeEvent::LocalReady { ring: key, .. } if key == ring));
+        assert!(node.poll_event(Duration::ZERO).await.unwrap().is_none());
     }
 
     #[test]
