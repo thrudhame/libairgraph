@@ -60,7 +60,10 @@ fn command_rejections_keep_bundle_and_no_writer_causes() {
             ag_node_open(&options(path.to_str().unwrap().as_bytes(), true), &mut node),
             AG_OK
         );
-        assert_eq!(ag_publish(node, bytes(b"fixture")), AG_INVALID_INPUT);
+        assert_eq!(
+            ag_publish(node, bytes(&[0; 32]), bytes(b"fixture")),
+            AG_INVALID_INPUT
+        );
         assert!(error(node).unwrap().contains("no writer is configured"));
         assert_eq!(
             ag_import_bundle(node, bytes(&[0]), bytes(&fingerprint)),
@@ -92,7 +95,16 @@ fn command_rejections_keep_bundle_and_no_writer_causes() {
             ag_import_bundle(node, bytes(&valid), bytes(&fingerprint)),
             AG_OK
         );
-        assert_eq!(ag_publish(node, bytes(b"fixture")), AG_INVALID_INPUT);
+        let mut row = AgConversation::default();
+        let mut count = 0;
+        assert_eq!(ag_list_conversations(node, &mut row, 1, &mut count), AG_OK);
+        assert_eq!(count, 1);
+        assert_eq!(row.has_writer, 0);
+        assert_eq!(row.local_author, [0; 32]);
+        assert_eq!(
+            ag_publish(node, bytes(&row.conv_id), bytes(b"fixture")),
+            AG_INVALID_INPUT
+        );
         assert!(
             error(node)
                 .unwrap()
@@ -101,6 +113,7 @@ fn command_rejections_keep_bundle_and_no_writer_causes() {
         let mut event = ptr::null();
         assert_eq!(ag_poll_event(node, 0, &mut event), AG_OK);
         assert_eq!((*event).kind, AG_IMPORTED);
+        assert_eq!((*event).conv_id, row.conv_id);
         ag_event_free(event);
         assert_eq!(
             ag_import_bundle(node, bytes(&valid), bytes(&fingerprint)),
@@ -244,6 +257,7 @@ fn external_shapes_own_state_and_event_across_reopen() {
         assert_eq!(
             ag_publish(
                 node,
+                bytes(&[0; 32]),
                 AgBytes {
                     data: ptr::null(),
                     len: 1
@@ -251,7 +265,20 @@ fn external_shapes_own_state_and_event_across_reopen() {
             ),
             AG_INVALID_INPUT
         );
-        assert_eq!(ag_publish(node, bytes(b"no writer")), AG_INVALID_INPUT);
+        assert_eq!(
+            ag_publish(node, bytes(&[0; 32]), bytes(b"no writer")),
+            AG_INVALID_INPUT
+        );
+        let mut count = u64::MAX;
+        assert_eq!(
+            ag_list_conversations(node, ptr::null_mut(), 0, &mut count),
+            AG_OK
+        );
+        assert_eq!(count, 0);
+        assert_eq!(
+            ag_list_conversations(node, ptr::null_mut(), 1, &mut count),
+            AG_INVALID_INPUT
+        );
         assert_eq!(
             ag_import_bundle(node, bytes(&[0]), bytes(&[0; 32])),
             AG_INVALID_INPUT

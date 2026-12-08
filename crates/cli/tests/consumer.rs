@@ -55,7 +55,7 @@ fn publish_without_writer_reports_the_missing_prerequisite() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"publish fixture\n")
+        .write_all(format!("publish {} fixture\n", "00".repeat(32)).as_bytes())
         .unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());

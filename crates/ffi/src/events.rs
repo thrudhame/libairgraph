@@ -80,6 +80,8 @@ pub struct AgEvent {
     pub generation: u64,
     pub pull_id: u64,
     pub exact_digest: [u8; 32],
+    pub conv_id: [u8; 32],
+    pub author_cert: [u8; 32],
 }
 
 #[repr(C)]
@@ -97,6 +99,7 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> (AgEvent, Vec<u8>) {
     };
     let mut data = Vec::new();
     match event.event {
+        NodeEvent::Conversations(_) => unreachable!("the driver owns list command replies"),
         NodeEvent::LocalReady { ring, id, epoch } => {
             view.kind = AG_LOCAL_READY;
             view.ring_family = ring_family;
@@ -114,24 +117,30 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> (AgEvent, Vec<u8>) {
         NodeEvent::Imported { conv_id } => {
             view.kind = AG_IMPORTED;
             view.id = conv_id;
+            view.conv_id = conv_id;
         }
         NodeEvent::ContentPlaced {
+            conv_id,
             entry_id,
             blob_id,
             position,
         } => {
             view.kind = AG_CONTENT_PLACED;
+            view.conv_id = conv_id;
             view.id = entry_id;
             view.blob_id = blob_id;
             (view.position_epoch, view.position_counter) = (position.epoch, position.counter);
         }
         NodeEvent::Message {
+            conv_id,
+            author_cert,
             entry_id,
             position,
             payload,
-            ..
         } => {
             view.kind = AG_MESSAGE;
+            view.conv_id = conv_id;
+            view.author_cert = author_cert;
             view.id = entry_id;
             (view.position_epoch, view.position_counter) = (position.epoch, position.counter);
             data = payload;
@@ -164,8 +173,13 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> (AgEvent, Vec<u8>) {
             view.count = count;
             view.piece_kind = kind;
         }
-        NodeEvent::ContentFlagged { author_cert, .. } => {
+        NodeEvent::ContentFlagged {
+            conv_id,
+            author_cert,
+        } => {
             view.kind = AG_CONTENT_FLAGGED;
+            view.conv_id = conv_id;
+            view.author_cert = author_cert;
             view.id = author_cert;
         }
         NodeEvent::CensusPressure {
@@ -447,6 +461,7 @@ pub(crate) fn own_trace(trace: Trace) -> Result<*const AgEvent, Failure> {
             view.airplane = u8::from(airplane);
             if let Some(conversation) = conversation {
                 view.id = conversation;
+                view.conv_id = conversation;
                 view.count = 1;
             }
             if let Some((persona, device)) = author {
@@ -467,6 +482,7 @@ pub(crate) fn own_trace(trace: Trace) -> Result<*const AgEvent, Failure> {
             view.pointer = AgAddress::from_socket(own.pointer);
         }
         Trace::Exact {
+            conv_id,
             entry,
             blob,
             digest,
@@ -474,6 +490,7 @@ pub(crate) fn own_trace(trace: Trace) -> Result<*const AgEvent, Failure> {
             counter,
         } => {
             view.kind = AG_TRACE_EXACT;
+            view.conv_id = conv_id;
             view.id = entry;
             view.blob_id = blob;
             view.exact_digest = digest;

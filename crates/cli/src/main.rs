@@ -97,16 +97,37 @@ fn bytes(value: &[u8]) -> io::Result<AgBytes> {
 }
 
 impl Writer for Node {
-    fn head(&mut self) -> io::Result<Head> {
-        unsafe { writer_commit_head(self.0) }
+    fn head(&mut self, conv_id: [u8; 32]) -> io::Result<Head> {
+        unsafe { writer_commit_head(self.0, conv_id) }
             .map_err(|code| io::Error::other(format!("writer commit head: result {code}")))
     }
 
-    fn publish(&mut self, text: &str) -> io::Result<()> {
+    fn publish(&mut self, conv_id: [u8; 32], text: &str) -> io::Result<()> {
         self.checked("publish", unsafe {
-            ag_publish(self.0, bytes(text.as_bytes())?)
+            ag_publish(self.0, bytes(&conv_id)?, bytes(text.as_bytes())?)
         })
     }
+}
+
+fn list_conversations(node: &Node) -> io::Result<Value> {
+    let mut count = 0;
+    node.checked("list conversations", unsafe {
+        ag_list_conversations(node.0, ptr::null_mut(), 0, &mut count)
+    })?;
+    let mut rows = vec![AgConversation::default(); count.try_into().map_err(io::Error::other)?];
+    node.checked("list conversations", unsafe {
+        ag_list_conversations(node.0, rows.as_mut_ptr(), count, &mut count)
+    })?;
+    let list: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "conv_id": hex(&row.conv_id),
+                "local_author": (row.has_writer != 0).then(|| hex(&row.local_author)),
+            })
+        })
+        .collect();
+    Ok(json!({"event":"conversations", "conversations":list}))
 }
 
 fn encode_address(pointer: SocketAddr) -> io::Result<AgAddress> {
@@ -308,7 +329,7 @@ fn import(
 
 fn render_content(kind: &str, item: &Item) -> Value {
     let text = std::str::from_utf8(&item.payload).ok();
-    json!({"event":kind, "entry_id":item.entry_id, "epoch":item.epoch, "position":item.counter,
+    json!({"event":kind, "entry_id":item.entry_id, "conv_id":item.conv_id, "author_cert":item.author_cert, "epoch":item.epoch, "position":item.counter,
         "text":text, "payload_hex":text.is_none().then(|| hex(&item.payload))})
 }
 
@@ -408,7 +429,10 @@ fn event_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
         AG_LOCAL_READY => json!({"event":"local_ready", "ring_id":id(), "edition":v.network_epoch}),
         AG_REMOTE_JOINED => json!({"event":"remote_joined", "peer":id(), "pointer":pointer()}),
         AG_CONTENT_PLACED => {
-            json!({"event":"content_placed", "entry_id":id(), "blob_id":hex(&v.blob_id), "epoch":v.position_epoch, "position":v.position_counter})
+            json!({"event":"content_placed", "entry_id":id(), "conv_id":hex(&v.conv_id), "blob_id":hex(&v.blob_id), "epoch":v.position_epoch, "position":v.position_counter})
+        }
+        AG_CONTENT_FLAGGED => {
+            json!({"event":"content_flagged", "conv_id":hex(&v.conv_id), "author_cert":hex(&v.author_cert)})
         }
         AG_OFFLINE => json!({"event":"offline", "airplane":v.airplane != 0}),
         AG_POLL_WARNING => {
@@ -452,13 +476,12 @@ fn event_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
             json!({"event":"durable_ring", "ring_id":id(), "pointer":pointer(), "generation":v.generation, "edition":v.network_epoch})
         }
         AG_TRACE_EXACT => {
-            json!({"event":"durable_exact", "entry_id":id(), "blob_id":hex(&v.blob_id), "digest":hex(&v.exact_digest), "epoch":v.position_epoch, "position":v.position_counter})
+            json!({"event":"durable_exact", "entry_id":id(), "conv_id":hex(&v.conv_id), "blob_id":hex(&v.blob_id), "digest":hex(&v.exact_digest), "epoch":v.position_epoch, "position":v.position_counter})
         }
         AG_TRACE_REQUEST => request_row(v, data)?,
         AG_PIECE_ARRIVED => {
             json!({"event":"piece_arrived", "blob_ref":hex(&v.blob_id), "index":v.index, "count":v.count, "kind":v.piece_kind})
         }
-        AG_CONTENT_FLAGGED => json!({"event":"content_flagged", "author_cert":id()}),
         AG_CENSUS_PRESSURE => {
             json!({"event":"census_pressure", "cohort":v.cohort, "shelf_keys":v.count, "weighted_sum":hex(data)})
         }
@@ -488,6 +511,8 @@ fn drain_events(
     let view = event.view();
     let row = if view.kind == AG_MESSAGE {
         let item = Item {
+            conv_id: hex(&view.conv_id),
+            author_cert: hex(&view.author_cert),
             entry_id: hex(&view.id),
             epoch: view.position_epoch,
             counter: view.position_counter,
@@ -532,7 +557,7 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
     publications.recover(&mut node)?;
     output.emit(json!({"event":"started", "profile":args.profile, "ask_while_discovering":recipe.ask_while_discovering,
         "withhold":recipe.withhold, "bind":args.bind.to_string(), "trace":args.trace}))?;
-    eprintln!("airgraph> status | airplane on|off | publish TEXT | show | quit");
+    eprintln!("airgraph> status | airplane on|off | list | publish CONV_ID TEXT | show | quit");
     let (send, receive) = mpsc::sync_channel(1);
     // Only stdin is on this thread. The ABI handle and stdout have one owner.
     let _reader = thread::Builder::new()
@@ -565,13 +590,18 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
                 node.checked("airplane", unsafe { ag_set_airplane(node.0, u8::from(on)) })?;
                 output.emit(json!({"event":"airplane_set", "on":on}))?;
             }
-            Ok(Some(Line::Publish(text))) => {
-                node.publish(text)?;
-                output.emit(json!({"event":"publish_submitted"}))?;
+            Ok(Some(Line::List)) => {
+                output.emit(list_conversations(&node)?)?;
             }
-            Ok(Some(Line::PublishOnce(id, text))) => {
-                publications.publish_once(&mut node, id, text)?;
-                output.emit(json!({"event":"publish_committed", "key":id}))?;
+            Ok(Some(Line::Publish(conv_id, text))) => {
+                node.publish(conv_id, text)?;
+                output.emit(json!({"event":"publish_submitted", "conv_id":hex(&conv_id)}))?;
+            }
+            Ok(Some(Line::PublishOnce(conv_id, id, text))) => {
+                publications.publish_once(&mut node, conv_id, id, text)?;
+                output.emit(
+                    json!({"event":"publish_committed", "conv_id":hex(&conv_id), "key":id}),
+                )?;
             }
             Ok(Some(Line::Show)) => {
                 let items: Vec<_> = inbox
@@ -615,6 +645,8 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let item = Item {
             entry_id: "a1".repeat(32),
+            conv_id: "b2".repeat(32),
+            author_cert: "c3".repeat(32),
             epoch: 2,
             counter: 1,
             payload: b"checked".to_vec(),

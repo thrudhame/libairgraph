@@ -245,13 +245,20 @@ impl BlockingNode {
         })
     }
 
-    pub fn publish(&mut self, bytes: Vec<u8>) -> Result<u64, BlockingError> {
-        self.call(move |rt, node| rt.block_on(node.publish(bytes)).map(|id| id.0))
+    pub fn publish(&mut self, conv_id: [u8; 32], bytes: Vec<u8>) -> Result<u64, BlockingError> {
+        self.call(move |rt, node| rt.block_on(node.publish(conv_id, bytes)).map(|id| id.0))
+    }
+
+    pub fn list_conversations(&mut self) -> Result<Vec<crate::ConversationInfo>, BlockingError> {
+        self.call(|rt, node| rt.block_on(node.list_conversations()))
     }
 
     /// Query the exclusive writer's durable author head, not its reservations.
-    pub fn writer_commit_head(&mut self) -> Result<Vec<[u8; 32]>, BlockingError> {
-        self.call(|_, node| node.writer_commit_head())
+    pub fn writer_commit_head(
+        &mut self,
+        conv_id: [u8; 32],
+    ) -> Result<Vec<[u8; 32]>, BlockingError> {
+        self.call(move |_, node| node.writer_commit_head(conv_id))
     }
 
     pub fn acknowledge(&mut self, entry_id: [u8; 32]) -> Result<u64, BlockingError> {
@@ -415,7 +422,7 @@ mod tests {
             Err(BlockingError::CommandRejected(CommandRejection::Import(_)))
         ));
         assert!(matches!(
-            node.publish(b"no writer".to_vec()),
+            node.publish([0; 32], b"no writer".to_vec()),
             Err(BlockingError::CommandRejected(
                 CommandRejection::MissingKnowledge
             ))
