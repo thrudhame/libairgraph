@@ -5,7 +5,7 @@ use airgraph_core::contract::*;
 use airgraph_core::events::{
     Command, Node, NodeConfig, NodeEvent, PolicyObservation, decode_event, validated_session_input,
 };
-use airgraph_core::recovery::{PersistOperation, Snapshot, decode_persist};
+use airgraph_core::recovery::{AuthorIntent, PersistOperation, Snapshot, decode_persist};
 use airgraph_store::{DurableBytes, FileStore, OpenMode, Reservation, StoreLimits, Transaction};
 use airgraph_wire::schema::{Response, Verb, decode_verb};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -52,7 +52,7 @@ pub enum Trace {
 pub struct KernelNode {
     pub core: Node,
     store: FileStore,
-    intents: HashMap<TransactionId, Reservation>,
+    intents: HashMap<TransactionId, (Reservation, AuthorIntent)>,
     commits: HashMap<TransactionId, Transaction>,
     path: PathBuf,
 }
@@ -202,20 +202,26 @@ impl Kernel {
             PersistOperation::ProcessMarker { .. } => "marker",
         };
         match operation {
-            PersistOperation::ReserveIntent { state, intent } => {
+            PersistOperation::ReserveIntent {
+                scope,
+                state,
+                intent,
+            } => {
                 owned.store.replace_durable(durable(state)).unwrap();
                 let reservation = owned.store.reserve_intent(durable(intent)).unwrap();
-                owned.intents.insert(transaction, reservation);
+                owned.intents.insert(transaction, (reservation, scope));
             }
             PersistOperation::CommitExact {
+                scope,
                 intent,
                 exact,
                 state,
             } => {
-                let reservation = owned
+                let (reservation, reserved_scope) = owned
                     .intents
                     .remove(&intent)
                     .expect("original intent mapping");
+                assert_eq!(scope, reserved_scope);
                 let receipt = owned
                     .store
                     .commit_exact(reservation, durable(exact), durable(state))

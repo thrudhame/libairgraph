@@ -80,6 +80,7 @@ impl WriterIdentity {
 #[derive(Debug, Clone)]
 pub struct CommittedEntry {
     pub conv_id: [u8; 32],
+    pub stream_index: [u8; 16],
     pub transaction: TransactionId,
     pub position: Position,
     pub entry_id: [u8; 32],
@@ -191,6 +192,7 @@ impl Author {
         intent.payload.zeroize();
         let entry = CommittedEntry {
             conv_id: knowledge.conv_id,
+            stream_index: self.identity.stream_index,
             transaction: commit_transaction,
             position: intent.position,
             entry_id: boxed.0,
