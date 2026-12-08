@@ -575,6 +575,30 @@ struct Attempt {
     via: Option<(Peer, u8)>,
     foreground: bool,
 }
+impl Attempt {
+    fn owns_completion(&self, metadata: NetworkMetadata) -> bool {
+        let (recipient, path) = match (self.via, self.metadata.path) {
+            // The mover retains the final recipient for a locally originated
+            // FORWARD, and identifies the attempted hop in the carried path.
+            (Some((carrier, _)), NetworkPath::Direct) => {
+                (self.metadata.recipient, NetworkPath::Carried { carrier })
+            }
+            // When relaying someone else's request, the path identifies us
+            // as carrier and the recipient is the peer actually dialled.
+            (Some((hop, _)), path) => (hop, path),
+            (None, path) => (self.metadata.recipient, path),
+        };
+        metadata.recipient == recipient && metadata.path == path
+    }
+
+    fn fallback(&self) -> Option<(Peer, u8)> {
+        let hops_left = match self.purpose {
+            Pending::Forward { hops_left, .. } => hops_left,
+            _ => v0::MAX_HELPERS,
+        };
+        self.namer.zip((hops_left > 0).then_some(hops_left))
+    }
+}
 #[derive(Debug)]
 enum Task {
     Join(RingKey),
@@ -4116,9 +4140,7 @@ impl Node {
         let Some(attempt) = self.attempts.get(&token) else {
             return Ok(Vec::new());
         };
-        if attempt.metadata.recipient != completion.metadata.recipient
-            && attempt.via.map(|(peer, _)| peer) != Some(completion.metadata.recipient)
-        {
+        if !attempt.owns_completion(completion.metadata) {
             return Ok(Vec::new());
         }
         if self
@@ -4128,111 +4150,77 @@ impl Node {
         {
             return Ok(Vec::new());
         }
-        let consumers = self.asks.consumers(token);
+        let handshake_failed = completion.outcome == NetworkOutcome::DirectUnreachable;
+        let fallback = if handshake_failed {
+            attempt.fallback()
+        } else {
+            None
+        };
         let ask = self.asks.ask(token);
-        let progress = self.asks.offer_reach_event(token, completion.outcome);
-        if matches!(
-            progress,
-            ReachProgress::Advance | ReachProgress::CarryAndAdvance
-        ) && let Some(ask) = ask
+        if handshake_failed
+            && attempt.via.is_none()
+            && let Some(ask) = ask
         {
-            for consumer in &consumers {
-                if let Some(discovery) = self.pulls.get_mut(consumer)
-                    && matches!(ask.kind, AskKind::Get { .. })
-                {
-                    discovery.pull.holder_moved_background(ask.remote);
-                }
+            let key = (ask.context, ask.remote);
+            if self
+                .holder_resolutions
+                .get(&key)
+                .and_then(|work| work.resolved)
+                .is_some_and(|route| route.peer == attempt.metadata.recipient)
+            {
+                // Invalidate the temporary resolution path for waiting
+                // consumers, not an ask that can still be carried.
+                self.fail_holder_resolution(key);
             }
         }
         let mut effects = Vec::new();
-        match completion.outcome {
-            NetworkOutcome::DirectUnreachable => {
-                if let Some(ask) = ask {
-                    let key = (ask.context, ask.remote);
-                    if self
-                        .holder_resolutions
-                        .get(&key)
-                        .and_then(|work| work.resolved)
-                        .is_some_and(|route| route.peer == self.attempts[&token].metadata.recipient)
-                    {
-                        // Invalidate only the temporary resolution path for
-                        // waiting consumers, not the issued ask's reply ownership.
-                        self.fail_holder_resolution(key);
+        if (handshake_failed && fallback.is_none())
+            || matches!(
+                completion.outcome,
+                NetworkOutcome::Refused | NetworkOutcome::GaveUp
+            )
+        {
+            // Close via the owning purpose while the reader ask and all its
+            // consumers are still available to the failure transition.
+            let attempt = self.attempts.remove(&token).expect("attempt");
+            effects.extend(self.fail_purpose(attempt.purpose, attempt.metadata, entropy)?);
+        } else {
+            let progress = self.asks.offer_reach_event(token, completion.outcome);
+            if matches!(
+                progress,
+                ReachProgress::Advance | ReachProgress::CarryAndAdvance
+            ) && let Some(ask) = ask
+                && matches!(ask.kind, AskKind::Get { .. })
+            {
+                for consumer in self.asks.consumers(token) {
+                    if let Some(discovery) = self.pulls.get_mut(&consumer) {
+                        discovery.pull.holder_moved_background(ask.remote);
                     }
                 }
-                let attempt = self.attempts.get_mut(&token).expect("attempt");
+            }
+            let attempt = self.attempts.get_mut(&token).expect("attempt");
+            if handshake_failed || completion.outcome == NetworkOutcome::FinalDelivered {
                 attempt.foreground = false;
-                let helpers = match attempt.purpose {
-                    Pending::Forward { hops_left, .. } => hops_left,
-                    _ => v0::MAX_HELPERS,
+            }
+            if let Some((namer, hops_left)) = fallback {
+                let verb = Verb::Forward {
+                    to: attempt.metadata.recipient.pointer,
+                    hops_left,
+                    message: Box::new(attempt.verb.clone()),
                 };
-                if let Some(namer) = attempt.namer.take() {
-                    if helpers == 0 {
-                        if let Pending::Forward { upstream, .. } = &attempt.purpose {
-                            let upstream = **upstream;
-                            effects.push(
-                                self.reply(upstream, Response::Refused { closer: Vec::new() })?,
-                            );
-                        }
-                        return Ok(effects);
-                    }
-                    let verb = Verb::Forward {
-                        to: attempt.metadata.recipient.pointer,
-                        hops_left: helpers,
-                        message: Box::new(attempt.verb.clone()),
-                    };
-                    attempt.via = Some((namer, helpers));
-                    let bytes = verb.encode().map_err(|_| StepError::InvalidInput)?;
-                    let limit = bytes.len();
-                    let metadata = NetworkMetadata {
+                let bytes = verb.encode().map_err(|_| StepError::InvalidInput)?;
+                let limit = bytes.len();
+                attempt.namer = None;
+                attempt.via = Some((namer, hops_left));
+                effects.push(Effect::Send(Box::new(NetworkEnvelope {
+                    metadata: NetworkMetadata {
                         recipient: namer,
                         ..attempt.metadata
-                    };
-                    effects.push(Effect::Send(Box::new(NetworkEnvelope {
-                        metadata,
-                        body: BoundedBytes::new(bytes, ByteLimit(limit))
-                            .map_err(|_| StepError::InvalidInput)?,
-                    })));
-                } else if attempt
-                    .via
-                    .is_none_or(|(carrier, _)| carrier == completion.metadata.recipient)
-                {
-                    // The mover abandoned this undelivered path, with no further
-                    // route. Use the owner's normal failure transition, not a
-                    // permanent foreground/background entry. A late result for
-                    // an old direct path must not retire an active carrier.
-                    let attempt = self.attempts.remove(&token).expect("attempt");
-                    effects.extend(self.fail_purpose(
-                        attempt.purpose,
-                        attempt.metadata,
-                        entropy,
-                    )?);
-                }
+                    },
+                    body: BoundedBytes::new(bytes, ByteLimit(limit))
+                        .map_err(|_| StepError::InvalidInput)?,
+                })));
             }
-            NetworkOutcome::FinalDelivered => {
-                if let Some(attempt) = self.attempts.get_mut(&token) {
-                    attempt.foreground = false;
-                }
-            }
-            NetworkOutcome::Refused | NetworkOutcome::GaveUp => {
-                let attempt = self.attempts.remove(&token).expect("attempt");
-                if matches!(attempt.purpose, Pending::Reader) {
-                    if let Some(ask) = ask {
-                        for consumer in consumers {
-                            if let Some(discovery) = self.pulls.get_mut(&consumer) {
-                                discovery.pull.holder_failed(ask.remote);
-                            }
-                        }
-                    }
-                } else {
-                    effects.extend(self.fail_purpose(
-                        attempt.purpose,
-                        attempt.metadata,
-                        entropy,
-                    )?);
-                }
-            }
-            NetworkOutcome::IntermediateAccepted { .. } => {}
         }
         effects.extend(self.resume_waiters(entropy)?);
         effects.extend(self.advance_pulls(entropy)?);
@@ -4717,6 +4705,189 @@ mod observation_tests {
         );
         let query = holder_query(&effects, seed, target);
         (node, entropy, pull, seed, query)
+    }
+
+    fn index_with_namer(carrier: Peer) -> (Node, Sequence, PullId, Shelf, NetworkMetadata, Verb) {
+        let (mut node, mut entropy, pull, shelf) = pull_input();
+        node.online = true;
+        let key = node.config.rings[0].key;
+        let context = node.context_for(key).unwrap();
+        let own = node.peer_for(key).unwrap();
+        let target = holder_peer(9);
+        let ring = &mut node.rings.get_mut(&key).unwrap().ring;
+        assert!(ring.joined(context));
+        assert!(ring.registrations_scheduled(context));
+        ring.observe_contact(
+            context,
+            Contact {
+                peer: target,
+                namer: Some(carrier),
+                first_hand: false,
+            },
+        );
+        node.tenants
+            .insert(shelf, Tenant::new(shelf, Node::ttl(), 1024));
+        node.next_pull = pull.0 + 1;
+        let reader = &mut node.pulls.get_mut(&pull).unwrap().pull;
+        *reader = Pull::new(pull, context, shelf, 0, node.config.levers, vec![]);
+        reader.discover_members(&[target.id], true);
+        reader.index_issued(own.id);
+        let first = node.advance_pulls(&mut entropy).unwrap();
+        let index = only_send(&first);
+        assert_eq!(index.metadata.recipient, target);
+        assert_eq!(index.metadata.path, NetworkPath::Direct);
+        let verb = airgraph_wire::decode_verb(index.body.as_slice()).unwrap();
+        assert!(matches!(verb, Verb::Index { .. }));
+        (node, entropy, pull, shelf, index.metadata, verb)
+    }
+
+    fn step_completion(
+        node: &mut Node,
+        entropy: &mut Sequence,
+        completion: NetworkCompletion,
+    ) -> Effects {
+        node.step(
+            Input::NetworkCompletion(completion),
+            node.last_clock,
+            entropy,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn carried_index_handshake_failure_releases_pull_for_next_cadence() {
+        let carrier = holder_peer(2);
+        let (mut node, mut entropy, pull, shelf, index, verb) = index_with_namer(carrier);
+        let target = index.recipient;
+        let direct_dead = NetworkCompletion {
+            metadata: index,
+            outcome: NetworkOutcome::DirectUnreachable,
+        };
+        let token = index.request;
+
+        let fallback = step_completion(&mut node, &mut entropy, direct_dead);
+        let forward = only_send(&fallback);
+        assert_eq!(forward.metadata.request, token);
+        assert_eq!(forward.metadata.recipient, carrier);
+        assert_eq!(
+            airgraph_wire::decode_verb(forward.body.as_slice()).unwrap(),
+            Verb::Forward {
+                to: target.pointer,
+                hops_left: v0::MAX_HELPERS,
+                message: Box::new(verb),
+            }
+        );
+        assert!(step_completion(&mut node, &mut entropy, direct_dead).is_empty());
+        assert!(node.asks.owns(pull), "stale direct failure closed the ask");
+        assert!(node.attempts.contains_key(&token));
+
+        // UdpMover retains the final recipient in the queued metadata after
+        // rewriting the FORWARD route, even when its handshake never promotes.
+        let carrier_dead = NetworkCompletion {
+            metadata: NetworkMetadata {
+                path: NetworkPath::Carried { carrier },
+                ..index
+            },
+            ..direct_dead
+        };
+        assert!(step_completion(&mut node, &mut entropy, carrier_dead).is_empty());
+        assert!(
+            !node.asks.owns(pull),
+            "carrier handshake failure pinned the ask"
+        );
+        assert!(!node.attempts.contains_key(&token));
+        assert!(!node.pulls.contains_key(&pull));
+
+        let Effect::ArmDeadline(cadence) = node.arm_pull_cadence(Duration::ZERO).unwrap() else {
+            panic!("expected pull cadence");
+        };
+        let next = node
+            .step(
+                Input::Deadline(cadence.token),
+                node.last_clock,
+                &mut entropy,
+            )
+            .unwrap();
+        let query = next
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Send(send) if send.metadata.recipient == target => Some(send),
+                _ => None,
+            })
+            .expect("next cadence must start a fresh discovery");
+        assert!(matches!(
+            airgraph_wire::decode_verb(query.body.as_slice()).unwrap(),
+            Verb::FindNode { target } if target == shelf.key()
+        ));
+        let next_asks = receive_answer(
+            &mut node,
+            query.metadata,
+            Response::Nodes(vec![]),
+            &mut entropy,
+        );
+        let fresh = only_send(&next_asks);
+        assert_eq!(fresh.metadata.recipient, target);
+        assert_ne!(fresh.metadata.request, token);
+        assert!(matches!(
+            airgraph_wire::decode_verb(fresh.body.as_slice()).unwrap(),
+            Verb::Index { .. }
+        ));
+    }
+
+    #[test]
+    fn carried_index_keeps_reply_ownership_until_semantic_reply() {
+        let carrier = holder_peer(2);
+        let (mut node, mut entropy, pull, _, index, _) = index_with_namer(carrier);
+        let direct = NetworkCompletion {
+            metadata: index,
+            outcome: NetworkOutcome::DirectUnreachable,
+        };
+        let forwarded = step_completion(&mut node, &mut entropy, direct);
+        assert_eq!(only_send(&forwarded).metadata.recipient, carrier);
+        for outcome in [NetworkOutcome::Refused, NetworkOutcome::GaveUp] {
+            assert!(
+                step_completion(
+                    &mut node,
+                    &mut entropy,
+                    NetworkCompletion { outcome, ..direct }
+                )
+                .is_empty()
+            );
+            assert!(node.asks.owns(pull));
+        }
+        let carried = NetworkMetadata {
+            path: NetworkPath::Carried { carrier },
+            ..index
+        };
+        for outcome in [
+            NetworkOutcome::IntermediateAccepted { by: carrier },
+            NetworkOutcome::FinalDelivered,
+        ] {
+            assert!(
+                step_completion(
+                    &mut node,
+                    &mut entropy,
+                    NetworkCompletion {
+                        metadata: carried,
+                        outcome
+                    }
+                )
+                .is_empty()
+            );
+            assert!(node.asks.owns(pull), "delivery is not a semantic reply");
+        }
+        let done = receive_answer(
+            &mut node,
+            index,
+            Response::Listing {
+                entries: vec![],
+                holder: None,
+            },
+            &mut entropy,
+        );
+        assert!(done.is_empty());
+        assert!(!node.asks.owns(pull));
+        assert!(node.pulls.is_empty());
     }
 
     #[test]
