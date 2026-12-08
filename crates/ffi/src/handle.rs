@@ -407,18 +407,74 @@ pub unsafe extern "C" fn ag_import_bundle(
     }
 }
 
-/// Copy and submit content. Success is not placement; poll for ContentPlaced.
+/// Fixed-width conversation metadata. `has_writer == 0` means read-only;
+/// in that case `local_author` is zero. Author identifiers are cert digests.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AgConversation {
+    pub conv_id: [u8; 32],
+    pub local_author: [u8; 32],
+    pub has_writer: u8,
+}
+
+/// Write an ordered list into caller storage. Use null rows and zero capacity
+/// to query its length. The handle does not retain the caller buffers.
+///
+/// # Safety
+/// The handle must be live and exclusively used. `count` points to writable
+/// storage. Non-null `rows` points to `capacity` writable rows, disjoint from
+/// both the handle and `count`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ag_list_conversations(
+    handle: *mut AgNode,
+    rows: *mut AgConversation,
+    capacity: u64,
+    count: *mut u64,
+) -> AgResult {
+    unsafe {
+        node_boundary("ag_list_conversations", handle, |live| {
+            let (node, _) = require_node(live)?;
+            if count.is_null() || (rows.is_null() && capacity != 0) {
+                return Err(Failure::invalid("conversation list output"));
+            }
+            let list = node.list_conversations()?;
+            count.write(list.len() as u64);
+            if rows.is_null() {
+                return Ok(());
+            }
+            if (list.len() as u64) > capacity {
+                return Err(Failure::invalid("conversation list capacity"));
+            }
+            for (index, item) in list.into_iter().enumerate() {
+                rows.add(index).write(AgConversation {
+                    conv_id: item.conv_id,
+                    local_author: item.local_author.unwrap_or_default(),
+                    has_writer: u8::from(item.local_author.is_some()),
+                });
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Copy and submit content to the given conversation ID. Success is not
+/// placement; poll for ContentPlaced.
 ///
 /// # Safety
 /// Pass a live exclusively used handle and an initialized non-aliasing input
 /// slice valid during the call. No referenced input storage is retained.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ag_publish(handle: *mut AgNode, payload: AgBytes) -> AgResult {
+pub unsafe extern "C" fn ag_publish(
+    handle: *mut AgNode,
+    conv_id: AgBytes,
+    payload: AgBytes,
+) -> AgResult {
     unsafe {
         node_boundary("ag_publish", handle, |live| {
             let (node, _) = require_node(live)?;
+            let conv_id = digest("conversation ID", conv_id)?;
             let bytes = copy_array("payload", payload.data, payload.len)?;
-            node.publish(bytes)?;
+            node.publish(conv_id, bytes)?;
             Ok(())
         })
     }
@@ -428,12 +484,15 @@ pub unsafe extern "C" fn ag_publish(handle: *mut AgNode, payload: AgBytes) -> Ag
 ///
 /// # Safety
 /// Pass a live node handle and serialize access to it.
-pub unsafe fn writer_commit_head(handle: *mut AgNode) -> Result<Vec<[u8; 32]>, AgResult> {
+pub unsafe fn writer_commit_head(
+    handle: *mut AgNode,
+    conv_id: [u8; 32],
+) -> Result<Vec<[u8; 32]>, AgResult> {
     let mut head = Vec::new();
     let code = unsafe {
         node_boundary("writer_commit_head", handle, |live| {
             let (node, _) = require_node(live)?;
-            head = node.writer_commit_head()?;
+            head = node.writer_commit_head(conv_id)?;
             Ok(())
         })
     };

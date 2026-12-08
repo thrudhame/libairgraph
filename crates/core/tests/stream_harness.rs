@@ -964,7 +964,8 @@ fn late_durable_write(census: bool) {
     } else {
         kernel.command(
             WRITER,
-            Command::Publish {
+            Command::PublishTo {
+                conv_id: [6; 32],
                 payload: b"after empty DATA".to_vec(),
             },
         );
@@ -1127,7 +1128,8 @@ fn listing_order(listing_first: bool) {
     let cut = kernel.trace.len();
     kernel.command(
         WRITER,
-        Command::Publish {
+        Command::PublishTo {
+            conv_id: [6; 32],
             payload: PAYLOAD.to_vec(),
         },
     );
@@ -1321,7 +1323,8 @@ fn node_publish_pull_decrypt_and_restart_follow_actual_store_receipts() {
     kernel.until(|kernel| ready(kernel, 0));
     kernel.command(
         0,
-        Command::Publish {
+        Command::PublishTo {
+            conv_id: [6; 32],
             payload: b"kernel to listener".to_vec(),
         },
     );
@@ -1495,7 +1498,8 @@ fn late_listener_recovers_retained_content_after_a_network_edition_turn() {
     let old_peer = kernel.nodes[0].core.peer_for(context().ring).unwrap();
     kernel.command(
         0,
-        Command::Publish {
+        Command::PublishTo {
+            conv_id: [6; 32],
             payload: payload.to_vec(),
         },
     );
@@ -1580,7 +1584,8 @@ fn actual_33_box_pull_delivers_every_payload_after_first_batch_of_32() {
     for index in 0..33usize {
         kernel.command(
             0,
-            Command::Publish {
+            Command::PublishTo {
+                conv_id: [6; 32],
                 payload: format!("box-{index}").into_bytes(),
             },
         );

@@ -31,8 +31,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use zeroize::Zeroize;
 
-pub const COMMAND_SCHEMA: SchemaVersion = SchemaVersion(3);
-pub const EVENT_SCHEMA: SchemaVersion = SchemaVersion(2);
+pub const COMMAND_SCHEMA: SchemaVersion = SchemaVersion(4);
+pub const EVENT_SCHEMA: SchemaVersion = SchemaVersion(3);
 pub const LOCAL_ADAPTER_SCHEMA: SchemaVersion = SchemaVersion(2);
 
 /// Trusted LOCAL adapter fact, not an app command or a peer-supplied address.
@@ -123,9 +123,7 @@ pub enum Command {
         bytes: Vec<u8>,
         author_fingerprint: [u8; 32],
     },
-    Publish {
-        payload: Vec<u8>,
-    },
+    ListConversations,
     PublishTo {
         conv_id: [u8; 32],
         payload: Vec<u8>,
@@ -150,7 +148,7 @@ impl Command {
                 Value::Bytes(bytes),
                 b(&author_fingerprint),
             ]),
-            Self::Publish { payload } => Value::Array(vec![Value::Uint(5), Value::Bytes(payload)]),
+            Self::ListConversations => Value::Array(vec![Value::Uint(7)]),
             Self::PublishTo { conv_id, payload } => {
                 Value::Array(vec![Value::Uint(5), b(&conv_id), Value::Bytes(payload)])
             }
@@ -203,9 +201,7 @@ fn decode_command_value(value: &Value) -> Result<Command, StepError> {
             bytes: fields[1].bytes().map_err(bad)?.to_vec(),
             author_fingerprint: fields[2].fixed().map_err(bad)?,
         }),
-        (5, 2) => Ok(Command::Publish {
-            payload: fields[1].bytes().map_err(bad)?.to_vec(),
-        }),
+        (7, 1) => Ok(Command::ListConversations),
         (5, 3) => Ok(Command::PublishTo {
             conv_id: fields[1].fixed().map_err(bad)?,
             payload: fields[2].bytes().map_err(bad)?.to_vec(),
@@ -218,7 +214,14 @@ fn decode_command_value(value: &Value) -> Result<Command, StepError> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationInfo {
+    pub conv_id: [u8; 32],
+    pub local_author: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeEvent {
+    Conversations(Vec<ConversationInfo>),
     LocalReady {
         ring: RingKey,
         id: [u8; 32],
@@ -232,6 +235,7 @@ pub enum NodeEvent {
         conv_id: [u8; 32],
     },
     ContentPlaced {
+        conv_id: [u8; 32],
         entry_id: [u8; 32],
         blob_id: [u8; 32],
         position: Position,
@@ -347,6 +351,19 @@ pub enum AskDecision {
 
 fn event_value(event: &NodeEvent) -> Value {
     match event {
+        NodeEvent::Conversations(rows) => Value::Array(vec![
+            Value::Uint(10),
+            Value::Array(
+                rows.iter()
+                    .map(|row| {
+                        Value::Array(vec![
+                            b(&row.conv_id),
+                            row.local_author.map(|id| b(&id)).unwrap_or(Value::Null),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ]),
         NodeEvent::LocalReady { ring, id, epoch } => Value::Array(vec![
             Value::Uint(0),
             ring_value(*ring),
@@ -361,6 +378,7 @@ fn event_value(event: &NodeEvent) -> Value {
         ]),
         NodeEvent::Imported { conv_id } => Value::Array(vec![Value::Uint(2), b(conv_id)]),
         NodeEvent::ContentPlaced {
+            conv_id,
             entry_id,
             blob_id,
             position,
@@ -369,6 +387,7 @@ fn event_value(event: &NodeEvent) -> Value {
             b(entry_id),
             b(blob_id),
             position.value(),
+            b(conv_id),
         ]),
         NodeEvent::Message {
             conv_id,
@@ -462,7 +481,8 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
         (2, 2) => Ok(NodeEvent::Imported {
             conv_id: fields[1].fixed().map_err(bad)?,
         }),
-        (3, 4) => Ok(NodeEvent::ContentPlaced {
+        (3, 5) => Ok(NodeEvent::ContentPlaced {
+            conv_id: fields[4].fixed().map_err(bad)?,
             entry_id: fields[1].fixed().map_err(bad)?,
             blob_id: fields[2].fixed().map_err(bad)?,
             position: Position::from_value(&fields[3]).map_err(bad)?,
@@ -506,6 +526,24 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
             author_cert: fields[1].fixed().map_err(bad)?,
             conv_id: fields[2].fixed().map_err(bad)?,
         }),
+        (10, 2) => Ok(NodeEvent::Conversations(
+            fields[1]
+                .array()
+                .map_err(bad)?
+                .iter()
+                .map(|row| {
+                    let row = tuple(row, 2).map_err(bad)?;
+                    Ok(ConversationInfo {
+                        conv_id: row[0].fixed().map_err(bad)?,
+                        local_author: if row[1] == Value::Null {
+                            None
+                        } else {
+                            Some(row[1].fixed().map_err(bad)?)
+                        },
+                    })
+                })
+                .collect::<Result<_, StepError>>()?,
+        )),
         (9, 4) => Ok(NodeEvent::CensusPressure {
             cohort: fields[1].uint().map_err(bad)?,
             weighted_sum: fields[2].bytes().map_err(bad)?.to_vec(),
@@ -2432,6 +2470,7 @@ impl Node {
                 self.withhold_merge(shelf, &[entry.boxed.id()], entropy)?;
                 effects.push(Self::emit(
                     NodeEvent::ContentPlaced {
+                        conv_id: entry.conv_id,
                         entry_id: entry.entry_id,
                         blob_id: entry.boxed.id(),
                         position: entry.position,
@@ -4084,18 +4123,7 @@ impl Node {
                     Err(error) => Err(StepError::CommandRejected(CommandRejection::Import(error))),
                 }
             }
-            Command::Publish { payload } => {
-                // Keep existing M1-facing adapters green until they get an
-                // explicit conversation argument. Never choose among several.
-                let conv_id = self
-                    .state
-                    .sole_conversation()
-                    .map(|conv| conv.knowledge.conv_id)
-                    .ok_or(StepError::CommandRejected(
-                        CommandRejection::MissingKnowledge,
-                    ))?;
-                self.publish_to(conv_id, payload, clock.wall)
-            }
+            Command::ListConversations => self.conversation_output(envelope.id),
             Command::PublishTo { conv_id, payload } => {
                 self.publish_to(conv_id, payload, clock.wall)
             }
@@ -4105,6 +4133,27 @@ impl Node {
             }
         }
     }
+    fn conversation_output(&self, id: CommandId) -> Result<Effects, StepError> {
+        let rows = self
+            .state
+            .conversations
+            .iter()
+            .map(|(&conv_id, conv)| {
+                let local_author = conv
+                    .author
+                    .as_ref()
+                    .map(|author| crate::identity::cert_digest(&author.identity.local.cert))
+                    .transpose()
+                    .map_err(|_| StepError::InvalidInput)?;
+                Ok(ConversationInfo {
+                    conv_id,
+                    local_author,
+                })
+            })
+            .collect::<Result<_, StepError>>()?;
+        Ok(vec![Self::emit(NodeEvent::Conversations(rows), Some(id))])
+    }
+
     fn publish_to(
         &mut self,
         conv_id: [u8; 32],
@@ -4602,6 +4651,11 @@ impl CoreStep for Node {
             && matches!(Command::decode(envelope), Ok(Command::Status))
         {
             return Ok(vec![self.status_effect(envelope.id)]);
+        }
+        if let Input::Command(envelope) = &input
+            && matches!(Command::decode(envelope), Ok(Command::ListConversations))
+        {
+            return self.conversation_output(envelope.id);
         }
         self.last_clock = clock;
         self.calendar(clock, entropy)?;

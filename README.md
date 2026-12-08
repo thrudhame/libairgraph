@@ -1,5 +1,18 @@
 # libairgraph
 
+## M2a conversation API
+
+One node can hold several fixture-established 1:1 conversations. The `node`
+console's `list` shows their IDs; use `publish CONV_ID TEXT` or
+`publish-once CONV_ID ID JSON_TEXT` to select one explicitly. `CONV_ID` is
+64 hex characters. Message rows carry `conv_id` and the verified device
+`author_cert` digest. Placement rows also carry `conv_id`. The C ABI likewise
+requires the conversation ID on `ag_publish`, with `ag_list_conversations`
+to enumerate IDs and local writer availability.
+
+Use fresh M2a state and its app inbox; the earlier formats are not migrated.
+Fixtures create development state only, not first contact or a card import.
+
 Standalone Rust library scaffold for Airgraph draft-10, with a planned C
 interface and a small CLI consumer. Package version `0.0.0` is unpublished
 local metadata, not a protocol version or release.

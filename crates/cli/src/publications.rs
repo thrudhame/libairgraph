@@ -10,6 +10,7 @@ pub type Head = Vec<[u8; 32]>;
 
 #[derive(Deserialize, Serialize)]
 struct Pending {
+    conv_id: [u8; 32],
     id: u64,
     text: String,
     before: Head,
@@ -17,7 +18,7 @@ struct Pending {
 
 #[derive(Default, Deserialize, Serialize)]
 struct Record {
-    committed: BTreeSet<u64>,
+    committed: BTreeSet<([u8; 32], u64)>,
     pending: Option<Pending>,
 }
 
@@ -55,11 +56,22 @@ impl Publications {
         self.record.pending.is_some()
     }
 
-    fn prepare(&mut self, id: u64, text: String, before: Head) -> io::Result<()> {
+    fn prepare(
+        &mut self,
+        conv_id: [u8; 32],
+        id: u64,
+        text: String,
+        before: Head,
+    ) -> io::Result<()> {
         if self.has_pending() {
             return Err(io::Error::other("unreconciled keyed publication"));
         }
-        self.record.pending = Some(Pending { id, text, before });
+        self.record.pending = Some(Pending {
+            conv_id,
+            id,
+            text,
+            before,
+        });
         self.save()
     }
 
@@ -69,13 +81,13 @@ impl Publications {
         let Some(pending) = self.record.pending.as_ref() else {
             return Ok(());
         };
-        if writer.head()? == pending.before {
-            writer.publish(&pending.text)?;
-            if writer.head()? == pending.before {
+        if writer.head(pending.conv_id)? == pending.before {
+            writer.publish(pending.conv_id, &pending.text)?;
+            if writer.head(pending.conv_id)? == pending.before {
                 return Err(io::Error::other("keyed publish did not commit"));
             }
         }
-        self.record.committed.insert(pending.id);
+        self.record.committed.insert((pending.conv_id, pending.id));
         self.record.pending = None;
         self.save()
     }
@@ -83,11 +95,12 @@ impl Publications {
     pub fn publish_once(
         &mut self,
         writer: &mut impl Writer,
+        conv_id: [u8; 32],
         id: u64,
         text: String,
     ) -> io::Result<()> {
-        if !self.record.committed.contains(&id) {
-            self.prepare(id, text, writer.head()?)?;
+        if !self.record.committed.contains(&(conv_id, id)) {
+            self.prepare(conv_id, id, text, writer.head(conv_id)?)?;
             self.recover(writer)?;
         }
         Ok(())
@@ -95,8 +108,8 @@ impl Publications {
 }
 
 pub trait Writer {
-    fn head(&mut self) -> io::Result<Head>;
-    fn publish(&mut self, text: &str) -> io::Result<()>;
+    fn head(&mut self, conv_id: [u8; 32]) -> io::Result<Head>;
+    fn publish(&mut self, conv_id: [u8; 32], text: &str) -> io::Result<()>;
 }
 
 #[cfg(test)]
@@ -104,15 +117,17 @@ mod tests {
     use super::*;
 
     #[derive(Default)]
-    struct TestWriter(Vec<String>);
+    struct TestWriter(Vec<([u8; 32], String)>);
 
     impl Writer for TestWriter {
-        fn head(&mut self) -> io::Result<Head> {
-            Ok(vec![[self.0.len() as u8; 32]])
+        fn head(&mut self, conv_id: [u8; 32]) -> io::Result<Head> {
+            Ok(vec![
+                [self.0.iter().filter(|(id, _)| *id == conv_id).count() as u8; 32],
+            ])
         }
 
-        fn publish(&mut self, text: &str) -> io::Result<()> {
-            self.0.push(text.to_string());
+        fn publish(&mut self, conv_id: [u8; 32], text: &str) -> io::Result<()> {
+            self.0.push((conv_id, text.to_string()));
             Ok(())
         }
     }
@@ -120,12 +135,19 @@ mod tests {
     fn recover_cut(committed: bool) {
         let dir = tempfile::tempdir().unwrap();
         let mut writer = TestWriter::default();
+        let ab = [1; 32];
+        let ac = [2; 32];
         let mut journal = Publications::open(dir.path()).unwrap();
         journal
-            .prepare(411, "Architect\non line two".into(), writer.head().unwrap())
+            .prepare(
+                ab,
+                411,
+                "Architect\non line two".into(),
+                writer.head(ab).unwrap(),
+            )
             .unwrap();
         if committed {
-            writer.publish("Architect\non line two").unwrap();
+            writer.publish(ab, "Architect\non line two").unwrap();
         }
         drop(journal);
 
@@ -135,14 +157,17 @@ mod tests {
         drop(journal);
         let mut journal = Publications::open(dir.path()).unwrap();
         journal
-            .publish_once(&mut writer, 411, "Architect\non line two".into())
+            .publish_once(&mut writer, ab, 411, "Architect\non line two".into())
             .unwrap();
         journal
-            .publish_once(&mut writer, 309, "Architect\non line two".into())
+            .publish_once(&mut writer, ac, 411, "Architect\non line two".into())
             .unwrap();
         assert_eq!(
             writer.0,
-            ["Architect\non line two", "Architect\non line two"]
+            [
+                (ab, "Architect\non line two".into()),
+                (ac, "Architect\non line two".into())
+            ]
         );
         assert!(!journal.has_pending());
     }

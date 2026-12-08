@@ -9,7 +9,8 @@ pub mod trace;
 pub mod udp;
 
 pub use driver::{
-    DriverError, Node, NodeConfig, NodeEvent, NodeStatus, OpenOptions, OwnedEvent, RingConfig,
+    ConversationInfo, DriverError, Node, NodeConfig, NodeEvent, NodeStatus, OpenOptions,
+    OwnedEvent, RingConfig,
 };
 
 use airgraph_crypto::CryptoError;

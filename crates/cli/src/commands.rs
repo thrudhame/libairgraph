@@ -29,8 +29,9 @@ pub struct NodeArgs {
 pub enum Line<'a> {
     Status,
     Airplane(bool),
-    Publish(&'a str),
-    PublishOnce(u64, String),
+    List,
+    Publish([u8; 32], &'a str),
+    PublishOnce([u8; 32], u64, String),
     Show,
     Quit,
 }
@@ -44,11 +45,13 @@ pub fn parse_line(line: &str) -> Result<Option<Line<'_>>, &'static str> {
         "airplane on" => Line::Airplane(true),
         "airplane off" => Line::Airplane(false),
         "show" => Line::Show,
+        "list" => Line::List,
         "quit" => Line::Quit,
         _ if trimmed.starts_with("publish-once ") => {
-            let (id, text) = trimmed["publish-once ".len()..]
+            let (conv_id, rest) = addressed(&trimmed["publish-once ".len()..])?;
+            let (id, text) = rest
                 .split_once(' ')
-                .ok_or("expected publish-once ID JSON_TEXT")?;
+                .ok_or("expected publish-once CONV_ID ID JSON_TEXT")?;
             let id = id
                 .parse::<u64>()
                 .ok()
@@ -59,13 +62,36 @@ pub fn parse_line(line: &str) -> Result<Option<Line<'_>>, &'static str> {
             if text.is_empty() {
                 return Err("empty publication text");
             }
-            Line::PublishOnce(id, text)
+            Line::PublishOnce(conv_id, id, text)
         }
         _ => match line.trim_start().strip_prefix("publish ") {
-            Some(text) if !text.is_empty() => Line::Publish(text),
-            _ => return Err("expected status, airplane on|off, publish TEXT, show, or quit"),
+            Some(text) => {
+                let (conv_id, text) = addressed(text)?;
+                Line::Publish(conv_id, text)
+            }
+            _ => {
+                return Err(
+                    "expected status, airplane on|off, list, publish CONV_ID TEXT, show, or quit",
+                );
+            }
         },
     }))
+}
+
+fn addressed(text: &str) -> Result<([u8; 32], &str), &'static str> {
+    let (selector, payload) = text.split_once(' ').ok_or("expected CONV_ID and text")?;
+    if selector.len() != 64 || !selector.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected a 64-hex-character conversation ID");
+    }
+    if payload.is_empty() {
+        return Err("empty publication text");
+    }
+    let mut id = [0; 32];
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&selector[i * 2..i * 2 + 2], 16)
+            .map_err(|_| "invalid conversation ID")?;
+    }
+    Ok((id, payload))
 }
 
 fn path_arg(name: &'static str) -> Arg {
@@ -157,9 +183,11 @@ mod tests {
     fn line_commands_do_not_rewrite_payload() {
         use super::{Line, parse_line};
         assert_eq!(
-            parse_line("publish  a b \r\n"),
-            Ok(Some(Line::Publish(" a b ")))
+            parse_line(&format!("publish {}  a b \r\n", "ab".repeat(32))),
+            Ok(Some(Line::Publish([0xab; 32], " a b ")))
         );
+        assert_eq!(parse_line("list"), Ok(Some(Line::List)));
+        assert!(parse_line("publish no implicit routing").is_err());
         assert_eq!(parse_line("airplane on\n"), Ok(Some(Line::Airplane(true))));
         assert!(parse_line("airplane maybe").is_err());
     }

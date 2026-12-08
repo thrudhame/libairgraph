@@ -235,6 +235,8 @@ typedef struct AgEvent {
   uint64_t generation;
   uint64_t pull_id;
   uint8_t exact_digest[32];
+  uint8_t conv_id[32];
+  uint8_t author_cert[32];
 } AgEvent;
 
 typedef uint32_t AgResult;
@@ -269,6 +271,16 @@ typedef struct AgNodeStatus {
   uint8_t online;
   uint8_t airplane;
 } AgNodeStatus;
+
+/*
+ Fixed-width conversation metadata. `has_writer == 0` means read-only;
+ in that case `local_author` is zero. Author identifiers are cert digests.
+ */
+typedef struct AgConversation {
+  uint8_t conv_id[32];
+  uint8_t local_author[32];
+  uint8_t has_writer;
+} AgConversation;
 
 #define AG_OK 0
 
@@ -385,13 +397,28 @@ AgResult ag_import_bundle(struct AgNode *handle,
                           struct AgBytes author_fingerprint);
 
 /*
- Copy and submit content. Success is not placement; poll for ContentPlaced.
+ Write an ordered list into caller storage. Use null rows and zero capacity
+ to query its length. The handle does not retain the caller buffers.
+
+ # Safety
+ The handle must be live and exclusively used. `count` points to writable
+ storage. Non-null `rows` points to `capacity` writable rows, disjoint from
+ both the handle and `count`.
+ */
+AgResult ag_list_conversations(struct AgNode *handle,
+                               struct AgConversation *rows,
+                               uint64_t capacity,
+                               uint64_t *count);
+
+/*
+ Copy and submit content to the given conversation ID. Success is not
+ placement; poll for ContentPlaced.
 
  # Safety
  Pass a live exclusively used handle and an initialized non-aliasing input
  slice valid during the call. No referenced input storage is retained.
  */
-AgResult ag_publish(struct AgNode *handle, struct AgBytes payload);
+AgResult ag_publish(struct AgNode *handle, struct AgBytes conv_id, struct AgBytes payload);
 
 /*
  Persist airplane mode (0 or 1). On entry to airplane, close all UDP sockets.

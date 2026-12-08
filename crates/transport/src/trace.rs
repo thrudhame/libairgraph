@@ -42,6 +42,7 @@ pub enum Trace {
         own: Peer,
     },
     Exact {
+        conv_id: [u8; 32],
         entry: [u8; 32],
         blob: [u8; 32],
         digest: [u8; 32],
@@ -204,24 +205,29 @@ pub(crate) fn sent_trace(datagram: &Datagram) -> Option<Trace> {
 }
 
 pub(crate) fn state_trace(snapshot: &Snapshot) -> impl Iterator<Item = Trace> + '_ {
-    let conversation = snapshot.sole_conversation();
-    let state = Trace::State {
-        airplane: snapshot.airplane,
-        conversation: conversation.map(|conv| conv.knowledge.conv_id),
-        author: conversation
-            .and_then(|conv| conv.author.as_ref())
-            .map(|author| {
-                let cert = &author.identity.local.cert;
-                (cert.persona_pub, cert.device_pub)
-            }),
-    };
-    std::iter::once(state)
+    let conversations = snapshot
+        .conversations
+        .values()
+        .map(Some)
+        .chain(snapshot.conversations.is_empty().then_some(None));
+    conversations
+        .map(|conversation| Trace::State {
+            airplane: snapshot.airplane,
+            conversation: conversation.map(|conv| conv.knowledge.conv_id),
+            author: conversation
+                .and_then(|conv| conv.author.as_ref())
+                .map(|author| {
+                    let cert = &author.identity.local.cert;
+                    (cert.persona_pub, cert.device_pub)
+                }),
+        })
         .chain(snapshot.rings.iter().map(|ring| Trace::Ring {
             context: ring.context,
             epoch: ring.epoch,
             own: ring.peer,
         }))
         .chain(snapshot.outbox.iter().map(|entry| Trace::Exact {
+            conv_id: entry.conv_id,
             entry: entry.entry_id,
             blob: entry.boxed.id(),
             digest: hash_raw(entry.boxed.bytes()),

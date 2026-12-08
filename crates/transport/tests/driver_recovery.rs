@@ -305,7 +305,11 @@ async fn actual_author_reserve_commit_and_restart_preserve_exact_ciphertext() {
     writer_fixture(&path);
     let mut node = Node::open(options(&path, pointer, false)).unwrap();
     node.start().await.unwrap();
-    node.publish(b"owned encrypted content".to_vec())
+    let conversations = node.list_conversations().await.unwrap();
+    assert_eq!(conversations.len(), 1);
+    let conv_id = conversations[0].conv_id;
+    assert!(conversations[0].local_author.is_some());
+    node.publish(conv_id, b"owned encrypted content".to_vec())
         .await
         .unwrap();
     node.stop().await.unwrap();
@@ -333,7 +337,8 @@ async fn actual_author_reserve_commit_and_restart_preserve_exact_ciphertext() {
     assert_eq!(after.outbox[0].transaction, store_transaction);
     let mut node = restart_node(options(&path, pointer, false)).unwrap();
     node.start().await.unwrap();
-    node.publish(b"later encrypted content".to_vec())
+    assert_eq!(node.list_conversations().await.unwrap(), conversations);
+    node.publish(conv_id, b"later encrypted content".to_vec())
         .await
         .unwrap();
     node.stop().await.unwrap();

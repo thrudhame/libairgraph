@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub entry_id: String,
+    pub conv_id: String,
+    pub author_cert: String,
     pub epoch: u64,
     pub counter: u64,
     pub payload: Vec<u8>,
@@ -69,7 +71,13 @@ impl Inbox {
             }
         }
         items.sort_by(|a, b| {
-            (a.epoch, a.counter, &a.entry_id).cmp(&(b.epoch, b.counter, &b.entry_id))
+            (&a.conv_id, &a.author_cert, a.epoch, a.counter, &a.entry_id).cmp(&(
+                &b.conv_id,
+                &b.author_cert,
+                b.epoch,
+                b.counter,
+                &b.entry_id,
+            ))
         });
         Ok(items)
     }
@@ -92,7 +100,7 @@ fn valid_id(id: &str) -> bool {
 }
 
 pub fn save_inbox_once(inbox: &Inbox, item: &Item) -> io::Result<bool> {
-    if !valid_id(&item.entry_id) {
+    if !valid_id(&item.entry_id) || !valid_id(&item.conv_id) || !valid_id(&item.author_cert) {
         return Err(io::Error::other("invalid inbox entry id"));
     }
     let current = inbox.directory.join(format!("{}.json", item.entry_id));
@@ -208,6 +216,8 @@ mod tests {
     fn staging_is_not_authority_and_reopen_deduplicates_committed_bytes() {
         let state = tempfile::tempdir().unwrap();
         let item = Item {
+            conv_id: "b2".repeat(32),
+            author_cert: "c3".repeat(32),
             entry_id: "01".repeat(32),
             epoch: 1,
             counter: 2,

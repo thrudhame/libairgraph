@@ -23,6 +23,9 @@ static void assert_state(const char *path) {
     assert(ag_poll_event(node, 0, &event) == AG_NO_EVENT && !event);
     assert(strstr(ag_last_error(node), "no event available"));
     assert(ag_node_status(node, &status) == AG_OK && !status.online);
+    uint64_t conversations = 1;
+    assert(ag_list_conversations(node, NULL, 0, &conversations) == AG_OK);
+    assert(conversations == 0);
     assert(!ag_last_error(node));
     assert(ag_node_session_slots(node, &slots) == AG_OK && slots);
     assert(ag_node_start(node) == AG_OK);

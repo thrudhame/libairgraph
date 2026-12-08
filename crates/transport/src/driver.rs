@@ -31,7 +31,7 @@ use airgraph_store::{
     StoreError, StoreLimits, Transaction,
 };
 
-pub use airgraph_core::events::{NodeConfig, NodeEvent, RingConfig};
+pub use airgraph_core::events::{ConversationInfo, NodeConfig, NodeEvent, RingConfig};
 pub use airgraph_core::pull::ReaderLevers;
 
 type ReadyDatagram = (RingKey, Result<DatagramRead, MoverError>);
@@ -863,16 +863,35 @@ impl Node {
             author_fingerprint,
         })
     }
-    pub async fn publish(&mut self, payload: Vec<u8>) -> Result<CommandId, DriverError> {
-        self.command(Command::Publish { payload })
+    pub async fn publish(
+        &mut self,
+        conv_id: [u8; 32],
+        payload: Vec<u8>,
+    ) -> Result<CommandId, DriverError> {
+        self.command(Command::PublishTo { conv_id, payload })
+    }
+    pub async fn list_conversations(&mut self) -> Result<Vec<ConversationInfo>, DriverError> {
+        let id = self.command(Command::ListConversations)?;
+        let index = self.events.iter().position(|event| matches!(event, Output::Event(OwnedEvent { command: Some(command), event: NodeEvent::Conversations(_) }) if *command == id)).ok_or(DriverError::PersistenceProtocol)?;
+        match self.events.remove(index) {
+            Some(Output::Event(OwnedEvent {
+                event: NodeEvent::Conversations(rows),
+                ..
+            })) => Ok(rows),
+            _ => Err(DriverError::PersistenceProtocol),
+        }
     }
     /// The exact author commit image advances this head before placement. An
     /// abandoned intent and calendar/outbox maintenance leave it unchanged.
-    pub(crate) fn writer_commit_head(&self) -> Result<Vec<[u8; 32]>, DriverError> {
+    pub(crate) fn writer_commit_head(
+        &self,
+        conv_id: [u8; 32],
+    ) -> Result<Vec<[u8; 32]>, DriverError> {
         let state = self.durable.store.recover_current()?.state;
         let snapshot = Snapshot::decode(to_core(&state, ByteLimit(state.as_slice().len()))?)?;
         let author = snapshot
-            .sole_conversation()
+            .conversations
+            .get(&conv_id)
             .and_then(|conv| conv.author.as_ref())
             .ok_or(StepError::InvalidInput)?;
         Ok(author.parents().to_vec())
