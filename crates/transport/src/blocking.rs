@@ -3,7 +3,9 @@
 use crate::driver::{
     DriverError, Node, NodeConfig, NodeStatus, OpenOptions, Output, OwnedEvent, RingConfig,
 };
-use airgraph_core::contract::{AddressFamily, ByteLimit, ConnectionId, RingKey, StepError};
+use airgraph_core::contract::{
+    AddressFamily, ByteLimit, CommandRejection, ConnectionId, RingKey, StepError,
+};
 use airgraph_store::StoreLimits;
 use std::io;
 use std::net::SocketAddr;
@@ -35,6 +37,8 @@ pub struct BlockingOptions {
 #[derive(Debug)]
 pub enum BlockingError {
     InvalidInput,
+    CommandRejected(CommandRejection),
+    InvalidOptions(&'static str),
     WorkerIo(io::Error),
     WorkerStopped,
     Node(DriverError),
@@ -44,7 +48,34 @@ impl From<DriverError> for BlockingError {
     fn from(error: DriverError) -> Self {
         match error {
             DriverError::Core(StepError::InvalidInput) => Self::InvalidInput,
+            DriverError::Core(StepError::CommandRejected(rejection)) => {
+                Self::CommandRejected(rejection)
+            }
             error => Self::Node(error),
+        }
+    }
+}
+
+impl std::fmt::Display for BlockingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidInput => f.write_str("invalid core input"),
+            Self::CommandRejected(rejection) => write!(f, "{rejection}"),
+            Self::InvalidOptions(detail) => f.write_str(detail),
+            Self::WorkerIo(error) => write!(f, "node worker: {}", crate::IoDetail(error)),
+            Self::WorkerStopped => f.write_str("node worker stopped before replying"),
+            Self::Node(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for BlockingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::WorkerIo(error) => Some(error),
+            Self::CommandRejected(rejection) => Some(rejection),
+            Self::Node(error) => Some(error),
+            _ => None,
         }
     }
 }
@@ -54,7 +85,9 @@ const STATE_LIMIT: usize = 8 * MIB;
 
 fn node_options(options: BlockingOptions) -> Result<OpenOptions, BlockingError> {
     if options.minimum_depth > options.read_depth || options.read_depth >= 256 {
-        return Err(BlockingError::InvalidInput);
+        return Err(BlockingError::InvalidOptions(
+            "read depths require minimum_depth <= read_depth < 256",
+        ));
     }
     let mut rings = Vec::new();
     if let Some(BlockingRing { bind, seeds }) = options.ring {
@@ -64,7 +97,9 @@ fn node_options(options: BlockingOptions) -> Result<OpenOptions, BlockingError> 
                 .iter()
                 .any(|seed| seed.is_ipv4() != ipv4 || seed.port() == 0)
         {
-            return Err(BlockingError::InvalidInput);
+            return Err(BlockingError::InvalidOptions(
+                "bind and seeds must have nonzero ports and the same address family",
+            ));
         }
         rings.push(RingConfig {
             key: RingKey {
@@ -352,25 +387,27 @@ mod tests {
             .push("[::1]:1700".parse().unwrap());
         assert!(matches!(
             BlockingNode::open(invalid),
-            Err(BlockingError::InvalidInput)
+            Err(BlockingError::InvalidOptions(detail)) if detail.contains("same address family")
         ));
         assert!(!path.exists());
         let mut invalid = options(path.clone(), true);
         invalid.ring.as_mut().unwrap().bind.set_port(0);
         assert!(matches!(
             BlockingNode::open(invalid),
-            Err(BlockingError::InvalidInput)
+            Err(BlockingError::InvalidOptions(detail)) if detail.contains("nonzero ports")
         ));
         assert!(!path.exists());
         let mut node = BlockingNode::open(options(path.clone(), true)).unwrap();
         assert!(BlockingNode::open(options(path, false)).is_err());
         assert!(matches!(
             node.import_bundle(vec![0], [0; 32]),
-            Err(BlockingError::InvalidInput)
+            Err(BlockingError::CommandRejected(CommandRejection::Import(_)))
         ));
         assert!(matches!(
             node.publish(b"no writer".to_vec()),
-            Err(BlockingError::InvalidInput)
+            Err(BlockingError::CommandRejected(
+                CommandRejection::MissingKnowledge
+            ))
         ));
         assert!(node.acknowledge([1; 32]).is_ok());
         assert!(node.poll_event(Duration::ZERO).unwrap().is_none());

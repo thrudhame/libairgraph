@@ -6,6 +6,7 @@
 _Static_assert(sizeof(AgResult) == sizeof(uint32_t), "result width");
 _Static_assert(sizeof(AgAddress) == 20, "address layout");
 _Static_assert(sizeof(((AgEvent *)0)->position_counter) == 8, "position width");
+_Static_assert(AG_POLL_WARNING == 24, "warning event kind");
 
 static void assert_state(const char *path) {
     AgNodeOptions opts = {0};
@@ -17,7 +18,11 @@ static void assert_state(const char *path) {
     opts.minimum_depth = 4;
     opts.create = 1;
     assert(ag_node_open(&opts, &node) == AG_OK && node);
+    assert(!ag_last_error(NULL) && !ag_last_error(node));
+    assert(ag_poll_event(node, 0, &event) == AG_NO_EVENT && !event);
+    assert(strstr(ag_last_error(node), "no event available"));
     assert(ag_node_status(node, &status) == AG_OK && !status.online);
+    assert(!ag_last_error(node));
     assert(ag_node_start(node) == AG_OK);
     assert(ag_node_status(node, &status) == AG_OK && status.online);
     assert(ag_set_airplane(node, 1) == AG_OK);
@@ -37,7 +42,9 @@ static void assert_state(const char *path) {
 int main(int argc, char **argv) {
     assert(argc == 2);
     assert(ag_node_start(NULL) == AG_INVALID_INPUT);
+    assert(strstr(ag_last_error(NULL), "ag_node_start"));
     ag_event_free(NULL);
+    assert(strstr(ag_last_error(NULL), "ag_node_start"));
     assert_state(argv[1]);
     puts("ABI PASS");
     return 0;

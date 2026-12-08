@@ -3,6 +3,68 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 #[test]
+fn fatal_bind_reports_abi_operation_and_os_cause() {
+    let root = tempfile::tempdir().unwrap();
+    let seeds = root.path().join("seeds.txt");
+    std::fs::write(&seeds, "").unwrap();
+    let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let bind = occupied.local_addr().unwrap().to_string();
+    let output = Command::new(env!("CARGO_BIN_EXE_airgraph"))
+        .args(["node", "--state"])
+        .arg(root.path().join("node"))
+        .args(["--bind", &bind, "--seeds"])
+        .arg(seeds)
+        .args(["--profile", "relaxed"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    for detail in [
+        "C ABI result 4",
+        "ag_node_start",
+        "UDP bind",
+        "AddrInUse",
+        "OS code",
+    ] {
+        assert!(stderr.contains(detail), "missing {detail}: {stderr}");
+    }
+}
+
+#[test]
+fn publish_without_writer_reports_the_missing_prerequisite() {
+    let root = tempfile::tempdir().unwrap();
+    let seeds = root.path().join("seeds.txt");
+    std::fs::write(&seeds, "").unwrap();
+    let bind = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_airgraph"))
+        .args(["node", "--state"])
+        .arg(root.path().join("node"))
+        .args(["--bind", &bind.to_string(), "--seeds"])
+        .arg(seeds)
+        .args(["--profile", "relaxed"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"publish fixture\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("C ABI result 2: ag_publish:"), "{stderr}");
+    assert!(stderr.contains("no writer is configured"), "{stderr}");
+}
+
+#[test]
 fn reopens_same_exclusive_state_with_separate_app_inbox() {
     let root = tempfile::tempdir().unwrap();
     let seeds = root.path().join("seeds.txt");

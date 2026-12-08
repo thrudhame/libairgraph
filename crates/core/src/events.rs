@@ -3768,31 +3768,36 @@ impl Node {
                         self.persist(AfterDurable::Imported(conv))
                     }
                     Err(IdentityError::Stale) => Ok(Vec::new()),
-                    Err(_) => Err(StepError::InvalidInput),
+                    Err(error) => Err(StepError::CommandRejected(CommandRejection::Import(error))),
                 }
             }
             Command::Publish { payload } => {
+                let reject = StepError::CommandRejected;
                 let knowledge = self
                     .state
                     .knowledge
                     .as_ref()
-                    .ok_or(StepError::InvalidInput)?;
+                    .ok_or(reject(CommandRejection::MissingKnowledge))?;
                 let epoch = knowledge.clock.epoch(clock.wall);
                 let transaction = TransactionId(
                     self.state
                         .transaction
                         .0
                         .checked_add(1)
-                        .ok_or(StepError::InvalidInput)?,
+                        .ok_or(reject(CommandRejection::TransactionExhausted))?,
                 );
-                let author = self.state.author.as_mut().ok_or(StepError::InvalidInput)?;
+                let author = self
+                    .state
+                    .author
+                    .as_mut()
+                    .ok_or(reject(CommandRejection::MissingAuthor))?;
                 author
                     .identity
                     .validate(knowledge)
-                    .map_err(|_| StepError::InvalidInput)?;
+                    .map_err(|error| reject(CommandRejection::WriterIdentity(error)))?;
                 author
                     .reserve_position(payload, epoch, transaction)
-                    .map_err(|_| StepError::InvalidInput)?;
+                    .map_err(|error| reject(CommandRejection::ReservePosition(error)))?;
                 self.persist(AfterDurable::Intent)
             }
             Command::Acknowledge { entry_id } => {

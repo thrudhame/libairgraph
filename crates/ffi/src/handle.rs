@@ -1,15 +1,17 @@
 //! C pointer validation and translation into the synchronous transport facade.
 
 use crate::{
-    AG_INVALID_INPUT, AG_NO_EVENT, AG_NODE_ERROR, AG_OK, AG_STORE_ERROR, AG_WORKER_ERROR, AgBytes,
-    AgEvent, AgResult, boundary,
-    events::{own_event, own_trace},
+    AG_INVALID_INPUT, AG_NO_EVENT, AG_NODE_ERROR, AG_STORE_ERROR, AG_WORKER_ERROR, AgBytes,
+    AgEvent, AgResult, Diagnostic, Failure, boundary, diagnostic_ptr,
+    events::{own_event, own_trace, own_warning},
+    release, thread_diagnostic,
 };
 use airgraph_transport::blocking::{
     BlockingError, BlockingNode, BlockingOptions, BlockingRing, ReaderLevers,
 };
 use airgraph_transport::driver::Output;
 use airgraph_transport::{DriverError, NodeStatus};
+use std::ffi::c_char;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::{mem, ptr, slice, time::Duration};
@@ -18,6 +20,7 @@ use std::{mem, ptr, slice, time::Duration};
 pub struct AgNode {
     node: BlockingNode,
     ring_family: u8,
+    diagnostic: Diagnostic,
 }
 
 /// `family` is 4 or 6, or 0 for absence (all fields zero).
@@ -64,12 +67,12 @@ pub struct AgNodeStatus {
 }
 
 impl AgAddress {
-    fn socket(self) -> Result<Option<SocketAddr>, AgResult> {
+    fn socket(self) -> Result<Option<SocketAddr>, &'static str> {
         if self == Self::default() {
             return Ok(None);
         }
         if self.reserved != 0 || self.port == 0 {
-            return Err(AG_INVALID_INPUT);
+            return Err("address requires a nonzero port and zero reserved field");
         }
         let address = match self.family {
             4 if self.bytes[4..] == [0; 12] => IpAddr::V4(Ipv4Addr::new(
@@ -79,7 +82,7 @@ impl AgAddress {
                 self.bytes[3],
             )),
             6 => IpAddr::V6(Ipv6Addr::from(self.bytes)),
-            _ => return Err(AG_INVALID_INPUT),
+            _ => return Err("invalid address family or nonzero IPv4 padding"),
         };
         Ok(Some(SocketAddr::new(address, self.port)))
     }
@@ -102,49 +105,71 @@ impl AgAddress {
     }
 }
 
-fn flag(value: u8) -> Result<bool, AgResult> {
+fn flag(name: &str, value: u8) -> Result<bool, Failure> {
     match value {
         0 => Ok(false),
         1 => Ok(true),
-        _ => Err(AG_INVALID_INPUT),
+        _ => Err(Failure::invalid(format!("{name} must be 0 or 1"))),
     }
 }
 
 // Pointer provenance, allocation bounds, non-aliasing and initialization are
 // the caller's obligations. Only representation and null checks are possible.
-unsafe fn copy_array<T: Copy>(data: *const T, count: u32) -> Result<Vec<T>, AgResult> {
-    let count = usize::try_from(count).map_err(|_| AG_INVALID_INPUT)?;
+unsafe fn copy_array<T: Copy>(name: &str, data: *const T, count: u32) -> Result<Vec<T>, Failure> {
+    let invalid_length = || Failure::invalid(format!("{name} length is not representable"));
+    let count = usize::try_from(count).map_err(|_| invalid_length())?;
     if count == 0 {
         return Ok(Vec::new());
     }
-    if data.is_null() || !data.is_aligned() || count > isize::MAX as usize / mem::size_of::<T>() {
-        return Err(AG_INVALID_INPUT);
+    if data.is_null() || !data.is_aligned() {
+        return Err(Failure::invalid(format!(
+            "{name} data pointer is null or misaligned for a nonempty slice"
+        )));
+    }
+    if count > isize::MAX as usize / mem::size_of::<T>() {
+        return Err(invalid_length());
     }
     Ok(unsafe { slice::from_raw_parts(data, count) }.to_vec())
 }
 
-unsafe fn options(raw: AgNodeOptions) -> Result<BlockingOptions, AgResult> {
+unsafe fn options(raw: AgNodeOptions) -> Result<BlockingOptions, Failure> {
     if raw.reserved != 0 {
-        return Err(AG_INVALID_INPUT);
+        return Err(Failure::invalid("options reserved field must be zero"));
     }
-    let create = flag(raw.create)?;
+    let create = flag("create", raw.create)?;
     let levers = ReaderLevers {
-        ask_while_discovering: flag(raw.ask_while_discovering)?,
-        withhold: flag(raw.withhold)?,
+        ask_while_discovering: flag("ask_while_discovering", raw.ask_while_discovering)?,
+        withhold: flag("withhold", raw.withhold)?,
     };
-    let path = String::from_utf8(unsafe { copy_array(raw.state_path.data, raw.state_path.len) }?)
-        .map_err(|_| AG_INVALID_INPUT)?;
+    let path = String::from_utf8(unsafe {
+        copy_array("state_path", raw.state_path.data, raw.state_path.len)
+    }?)
+    .map_err(|_| Failure::invalid("state_path is not UTF-8"))?;
     if path.is_empty() || path.as_bytes().contains(&0) {
-        return Err(AG_INVALID_INPUT);
+        return Err(Failure::invalid(
+            "state_path must be nonempty and contain no NUL",
+        ));
     }
-    let seeds = unsafe { copy_array(raw.seeds, raw.seed_count) }?
+    let seeds = unsafe { copy_array("seeds", raw.seeds, raw.seed_count) }?
         .into_iter()
-        .map(|seed| seed.socket()?.ok_or(AG_INVALID_INPUT))
+        .map(|seed| {
+            seed.socket()
+                .map_err(|detail| Failure::invalid(format!("seed: {detail}")))?
+                .ok_or_else(|| Failure::invalid("seed address must be present"))
+        })
         .collect::<Result<Vec<_>, _>>()?;
-    let ring = match raw.bind.socket()? {
+    let ring = match raw
+        .bind
+        .socket()
+        .map_err(|detail| Failure::invalid(format!("bind: {detail}")))?
+    {
         Some(bind) => Some(BlockingRing { bind, seeds }),
         None if seeds.is_empty() => None,
-        None => return Err(AG_INVALID_INPUT),
+        None => {
+            return Err(Failure::invalid(
+                "a bind address is required when seeds are supplied",
+            ));
+        }
     };
     Ok(BlockingOptions {
         path: PathBuf::from(path),
@@ -156,37 +181,57 @@ unsafe fn options(raw: AgNodeOptions) -> Result<BlockingOptions, AgResult> {
     })
 }
 
-fn result_code(error: BlockingError) -> AgResult {
-    match error {
-        BlockingError::InvalidInput => AG_INVALID_INPUT,
-        BlockingError::Node(DriverError::Store(_)) => AG_STORE_ERROR,
-        BlockingError::Node(_) => AG_NODE_ERROR,
-        BlockingError::WorkerIo(_) | BlockingError::WorkerStopped => AG_WORKER_ERROR,
+impl From<BlockingError> for Failure {
+    fn from(error: BlockingError) -> Self {
+        let code = match &error {
+            BlockingError::InvalidInput
+            | BlockingError::InvalidOptions(_)
+            | BlockingError::CommandRejected(_) => AG_INVALID_INPUT,
+            BlockingError::Node(DriverError::Store(_)) => AG_STORE_ERROR,
+            BlockingError::Node(_) => AG_NODE_ERROR,
+            BlockingError::WorkerIo(_) | BlockingError::WorkerStopped => AG_WORKER_ERROR,
+        };
+        Self::new(code, error.to_string())
     }
 }
 
-fn output<T>(value: *mut T) -> Result<*mut T, AgResult> {
+fn output<T>(value: *mut T) -> Result<*mut T, Failure> {
     if value.is_null() || !value.is_aligned() {
-        return Err(AG_INVALID_INPUT);
+        return Err(Failure::invalid("out pointer is null or misaligned"));
     }
     Ok(value)
 }
 
-unsafe fn node_call<T>(
+type LiveNode<'a> = Option<(&'a mut BlockingNode, u8)>;
+
+unsafe fn node_boundary(
+    operation: &str,
     handle: *mut AgNode,
-    run: impl FnOnce(&mut BlockingNode) -> Result<T, BlockingError>,
-) -> Result<T, AgResult> {
-    let handle = output(handle)?;
-    run(&mut unsafe { &mut *handle }.node).map_err(result_code)
+    run: impl FnOnce(LiveNode<'_>) -> Result<(), Failure>,
+) -> AgResult {
+    if handle.is_null() || !handle.is_aligned() {
+        boundary(operation, None, || run(None))
+    } else {
+        // Split the handle's fields so the result slot remains live and
+        // distinct from the worker borrowed by the operation.
+        let handle = unsafe { &mut *handle };
+        let live = Some((&mut handle.node, handle.ring_family));
+        boundary(operation, Some(&mut handle.diagnostic), || run(live))
+    }
 }
 
-unsafe fn digest(bytes: AgBytes) -> Result<[u8; 32], AgResult> {
+fn require_node(live: LiveNode<'_>) -> Result<(&mut BlockingNode, u8), Failure> {
+    live.ok_or_else(|| Failure::invalid("node handle is null or misaligned"))
+}
+
+unsafe fn digest(name: &str, bytes: AgBytes) -> Result<[u8; 32], Failure> {
+    let invalid_length = || Failure::invalid(format!("{name} must be 32 bytes"));
     if bytes.len != 32 {
-        return Err(AG_INVALID_INPUT);
+        return Err(invalid_length());
     }
-    unsafe { copy_array(bytes.data, bytes.len) }?
+    unsafe { copy_array(name, bytes.data, bytes.len) }?
         .try_into()
-        .map_err(|_| AG_INVALID_INPUT)
+        .map_err(|_| invalid_length())
 }
 
 fn status_from(status: NodeStatus) -> AgNodeStatus {
@@ -218,22 +263,23 @@ pub unsafe extern "C" fn ag_node_open(
     options_in: *const AgNodeOptions,
     out: *mut *mut AgNode,
 ) -> AgResult {
-    boundary(|| {
+    boundary("ag_node_open", None, || {
         let out = output(out)?;
         unsafe { out.write(ptr::null_mut()) };
         if options_in.is_null() || !options_in.is_aligned() {
-            return Err(AG_INVALID_INPUT);
+            return Err(Failure::invalid("options pointer is null or misaligned"));
         }
         let raw = unsafe { options_in.read() };
         let options = unsafe { options(raw) }?;
-        let node = BlockingNode::open(options).map_err(result_code)?;
+        let node = BlockingNode::open(options)?;
         unsafe {
             out.write(Box::into_raw(Box::new(AgNode {
                 node,
                 ring_family: raw.bind.family,
+                diagnostic: None,
             })))
         };
-        Ok(AG_OK)
+        Ok(())
     })
 }
 
@@ -243,10 +289,12 @@ pub unsafe extern "C" fn ag_node_open(
 /// Pass a live handle and serialize all access to it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ag_node_start(handle: *mut AgNode) -> AgResult {
-    boundary(|| {
-        unsafe { node_call(handle, BlockingNode::start) }?;
-        Ok(AG_OK)
-    })
+    unsafe {
+        node_boundary("ag_node_start", handle, |live| {
+            require_node(live)?.0.start()?;
+            Ok(())
+        })
+    }
 }
 
 /// Write a local status snapshot. Failure leaves `out` unchanged.
@@ -255,12 +303,14 @@ pub unsafe extern "C" fn ag_node_start(handle: *mut AgNode) -> AgResult {
 /// Pass a live, exclusively used handle and a disjoint aligned writable `out`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ag_node_status(handle: *mut AgNode, out: *mut AgNodeStatus) -> AgResult {
-    boundary(|| {
-        let out = output(out)?;
-        let status = unsafe { node_call(handle, BlockingNode::status) }?;
-        unsafe { out.write(status_from(status)) };
-        Ok(AG_OK)
-    })
+    unsafe {
+        node_boundary("ag_node_status", handle, |live| {
+            let out = output(out)?;
+            let status = require_node(live)?.0.status()?;
+            out.write(status_from(status));
+            Ok(())
+        })
+    }
 }
 
 /// Stop and close sockets. The handle is still owned until `ag_node_free`.
@@ -269,10 +319,12 @@ pub unsafe extern "C" fn ag_node_status(handle: *mut AgNode, out: *mut AgNodeSta
 /// Pass a live handle and serialize all access to it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ag_node_stop(handle: *mut AgNode) -> AgResult {
-    boundary(|| {
-        unsafe { node_call(handle, BlockingNode::stop) }?;
-        Ok(AG_OK)
-    })
+    unsafe {
+        node_boundary("ag_node_stop", handle, |live| {
+            require_node(live)?.0.stop()?;
+            Ok(())
+        })
+    }
 }
 
 /// Release the handle and its store. Null is a no-op; not an implicit Stop.
@@ -282,12 +334,33 @@ pub unsafe extern "C" fn ag_node_stop(handle: *mut AgNode) -> AgResult {
 /// call concurrently with any other operation on the handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ag_node_free(handle: *mut AgNode) {
-    let _ = boundary(|| {
+    release("ag_node_free", || {
         if !handle.is_null() {
             unsafe { drop(Box::from_raw(handle)) };
         }
-        Ok(AG_OK)
     });
+}
+
+/// Read the addressed result diagnostic. NULL selects the calling thread's
+/// slot; an open call also addresses that slot. A live node addresses only its
+/// own slot. AG_OK clears the addressed slot; AG_NO_EVENT records an empty poll.
+/// Returns NULL when clear or if the handle is misaligned. Does not change slots.
+/// The borrowed, NUL-terminated UTF-8 string is valid until the next result
+/// call addressing that slot, node free, or (for the thread slot) thread exit.
+/// Copy before then; do not mutate or free it.
+///
+/// # Safety
+/// Pass NULL or a live handle; serialize access, including use of the borrowed
+/// string. Aligned invalid pointers (including freed handles) are not checked.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ag_last_error(handle: *const AgNode) -> *const c_char {
+    if handle.is_null() {
+        thread_diagnostic()
+    } else if !handle.is_aligned() {
+        ptr::null()
+    } else {
+        diagnostic_ptr(unsafe { &(*handle).diagnostic })
+    }
 }
 
 /// Copy and verify a signed bundle against the 32-byte author fingerprint.
@@ -301,12 +374,15 @@ pub unsafe extern "C" fn ag_import_bundle(
     bundle: AgBytes,
     author_fingerprint: AgBytes,
 ) -> AgResult {
-    boundary(|| {
-        let author = unsafe { digest(author_fingerprint) }?;
-        let bytes = unsafe { copy_array(bundle.data, bundle.len) }?;
-        unsafe { node_call(handle, move |node| node.import_bundle(bytes, author)) }?;
-        Ok(AG_OK)
-    })
+    unsafe {
+        node_boundary("ag_import_bundle", handle, |live| {
+            let (node, _) = require_node(live)?;
+            let author = digest("author fingerprint", author_fingerprint)?;
+            let bytes = copy_array("bundle", bundle.data, bundle.len)?;
+            node.import_bundle(bytes, author)?;
+            Ok(())
+        })
+    }
 }
 
 /// Copy and submit content. Success is not placement; poll for ContentPlaced.
@@ -316,11 +392,14 @@ pub unsafe extern "C" fn ag_import_bundle(
 /// slice valid during the call. No referenced input storage is retained.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ag_publish(handle: *mut AgNode, payload: AgBytes) -> AgResult {
-    boundary(|| {
-        let bytes = unsafe { copy_array(payload.data, payload.len) }?;
-        unsafe { node_call(handle, move |node| node.publish(bytes)) }?;
-        Ok(AG_OK)
-    })
+    unsafe {
+        node_boundary("ag_publish", handle, |live| {
+            let (node, _) = require_node(live)?;
+            let bytes = copy_array("payload", payload.data, payload.len)?;
+            node.publish(bytes)?;
+            Ok(())
+        })
+    }
 }
 
 /// Persist airplane mode (0 or 1). On entry to airplane, close all UDP sockets.
@@ -329,11 +408,13 @@ pub unsafe extern "C" fn ag_publish(handle: *mut AgNode, payload: AgBytes) -> Ag
 /// Pass a live handle and serialize all access to it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ag_set_airplane(handle: *mut AgNode, on: u8) -> AgResult {
-    boundary(|| {
-        let on = flag(on)?;
-        unsafe { node_call(handle, move |node| node.set_airplane(on)) }?;
-        Ok(AG_OK)
-    })
+    unsafe {
+        node_boundary("ag_set_airplane", handle, |live| {
+            let (node, _) = require_node(live)?;
+            node.set_airplane(flag("on", on)?)?;
+            Ok(())
+        })
+    }
 }
 
 /// Drive network/calendar processing and return one event, or `AG_NO_EVENT`.
@@ -347,24 +428,24 @@ pub unsafe extern "C" fn ag_poll_event(
     wait_ms: u32,
     out: *mut *const AgEvent,
 ) -> AgResult {
-    boundary(|| {
-        let out = output(out)?;
-        unsafe { out.write(ptr::null()) };
-        let handle = unsafe { &mut *output(handle)? };
-        let event = handle
-            .node
-            .poll_output(Duration::from_millis(u64::from(wait_ms)))
-            .map_err(result_code)?;
-        let Some(event) = event else {
-            return Ok(AG_NO_EVENT);
-        };
-        let view = match event {
-            Output::Event(event) => own_event(event, handle.ring_family)?,
-            Output::Observation(trace) => own_trace(trace)?,
-        };
-        unsafe { out.write(view) };
-        Ok(AG_OK)
-    })
+    unsafe {
+        node_boundary("ag_poll_event", handle, |live| {
+            let out = output(out)?;
+            out.write(ptr::null());
+            let (node, ring_family) = require_node(live)?;
+            let event = node.poll_output(Duration::from_millis(u64::from(wait_ms)))?;
+            let Some(event) = event else {
+                return Err(Failure::new(AG_NO_EVENT, "no event available"));
+            };
+            let view = match event {
+                Output::Event(event) => own_event(event, ring_family)?,
+                Output::Observation(trace) => own_trace(trace)?,
+                Output::PollWarning(warning) => own_warning(warning)?,
+            };
+            out.write(view);
+            Ok(())
+        })
+    }
 }
 
 /// Enable opt-in diagnostics on this handle. Status emits durable state facts.
@@ -373,10 +454,12 @@ pub unsafe extern "C" fn ag_poll_event(
 /// Pass a live handle and serialize all access to it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ag_enable_trace(handle: *mut AgNode) -> AgResult {
-    boundary(|| {
-        unsafe { node_call(handle, BlockingNode::enable_observations) }?;
-        Ok(AG_OK)
-    })
+    unsafe {
+        node_boundary("ag_enable_trace", handle, |live| {
+            require_node(live)?.0.enable_observations()?;
+            Ok(())
+        })
+    }
 }
 
 /// Acknowledge the 32-byte entry id after committing it to app-owned storage.
@@ -386,11 +469,13 @@ pub unsafe extern "C" fn ag_enable_trace(handle: *mut AgNode) -> AgResult {
 /// valid during the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ag_ack_entry(handle: *mut AgNode, entry_id: AgBytes) -> AgResult {
-    boundary(|| {
-        let id = unsafe { digest(entry_id) }?;
-        unsafe { node_call(handle, move |node| node.acknowledge(id)) }?;
-        Ok(AG_OK)
-    })
+    unsafe {
+        node_boundary("ag_ack_entry", handle, |live| {
+            let (node, _) = require_node(live)?;
+            node.acknowledge(digest("entry id", entry_id)?)?;
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -406,7 +491,7 @@ mod tests {
         let mut ipv4 = AgAddress::from_socket("192.0.2.1:1700".parse().unwrap());
         assert_eq!(&ipv4.bytes[..4], &[192, 0, 2, 1]);
         ipv4.bytes[15] = 1;
-        assert_eq!(ipv4.socket(), Err(AG_INVALID_INPUT));
+        assert!(ipv4.socket().is_err());
         assert_eq!(AgAddress::default().socket(), Ok(None));
     }
 }

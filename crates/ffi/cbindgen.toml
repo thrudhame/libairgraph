@@ -21,6 +21,8 @@ header = """
  * PIECE_ARRIVED: blob_id (reference), piece_kind, index, count.
  * CONTENT_FLAGGED: id (author cert digest).
  * CENSUS_PRESSURE: cohort, count (shelf keys), payload (weighted sum).
+ * POLL_WARNING: payload (length-delimited UTF-8 detail), no command id;
+ * returned independently of trace, with AG_OK. Release like other events.
  * TRACE: emitted only after ag_enable_trace. request is a 32-byte wire token;
  * related policy rows share generation, shelf/shelf_depth and/or pull_id.
  * TRACE_UDP_SENT: pointer (destination), count (1 reply, 0 request), request.

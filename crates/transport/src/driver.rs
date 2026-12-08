@@ -2,16 +2,18 @@
 //! executes actual store and mover operations and correlates their completions.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::error::Error;
 use std::future::poll_fn;
-use std::io;
 use std::path::PathBuf;
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
-    MoverError,
+    IoDetail, MoverError,
     trace::{Trace, sent_trace, state_trace},
-    udp::{MoverEvent, MoverOutput, QueueAdmission, UdpMover},
+    udp::{
+        DatagramRead, DatagramSent, MoverEvent, MoverOutput, QueueAdmission, SocketError, UdpMover,
+    },
 };
 use airgraph_core::contract::*;
 use airgraph_core::events::{
@@ -27,7 +29,7 @@ use airgraph_store::{
 pub use airgraph_core::events::{NodeConfig, NodeEvent, RingConfig};
 pub use airgraph_core::pull::ReaderLevers;
 
-type ReadyDatagram = (RingKey, Result<(Vec<u8>, std::net::SocketAddr), MoverError>);
+type ReadyDatagram = (RingKey, Result<DatagramRead, MoverError>);
 
 #[derive(Debug)]
 pub enum DriverError {
@@ -37,13 +39,37 @@ pub enum DriverError {
     Clock,
     PersistenceProtocol,
     CounterExhausted,
+    PollStopped,
 }
 impl std::fmt::Display for DriverError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "node driver: {self:?}")
+        match self {
+            Self::Core(error) => write!(f, "node driver: {error}"),
+            Self::Mover(error) => write!(f, "node driver: {error}"),
+            Self::Store(error) => {
+                write!(f, "{error}")?;
+                if let Some(io) = error
+                    .source()
+                    .and_then(|err| err.downcast_ref::<std::io::Error>())
+                {
+                    write!(f, ": {}", IoDetail(io))?;
+                }
+                Ok(())
+            }
+            _ => write!(f, "node driver: {self:?}"),
+        }
     }
 }
-impl std::error::Error for DriverError {}
+impl Error for DriverError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Core(error) => Some(error),
+            Self::Mover(error) => Some(error),
+            Self::Store(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 impl From<StepError> for DriverError {
     fn from(error: StepError) -> Self {
         Self::Core(error)
@@ -349,6 +375,13 @@ pub struct OwnedEvent {
 pub enum Output {
     Event(OwnedEvent),
     Observation(Trace),
+    PollWarning(SocketError),
+}
+
+enum PollState {
+    Running,
+    Draining(DriverError),
+    Failed,
 }
 
 #[derive(Debug, Clone)]
@@ -376,8 +409,9 @@ pub struct Node {
     fenced: bool,
     fence: u64,
     socket_cursor: usize,
+    poll_state: PollState,
     #[cfg(test)]
-    injected_datagram: Option<ReadyDatagram>,
+    injected_datagram: Option<(RingKey, std::io::Error)>,
 }
 
 impl Node {
@@ -419,6 +453,7 @@ impl Node {
             fenced: true,
             fence: 0,
             socket_cursor: 0,
+            poll_state: PollState::Running,
             #[cfg(test)]
             injected_datagram: None,
         };
@@ -799,15 +834,13 @@ impl Node {
                 && self.core.context_for(ring) == before
                 && let Some(mover) = self.movers.get(&ring)
             {
-                mover.dispatch(&datagrams).await?;
-                if self.observe {
-                    self.events.extend(
-                        datagrams
-                            .iter()
-                            .filter_map(sent_trace)
-                            .map(Output::Observation),
-                    );
-                }
+                let events = &mut self.events;
+                let observe = self.observe;
+                mover
+                    .dispatch_poll(&datagrams, |result| {
+                        record_datagram_sent(events, observe, result)
+                    })
+                    .await?;
             }
         }
         Ok(())
@@ -831,8 +864,12 @@ impl Node {
     }
     fn ready_datagram(&mut self) -> Option<ReadyDatagram> {
         #[cfg(test)]
-        if let Some(received) = self.injected_datagram.take() {
-            return Some(received);
+        if let Some((ring, error)) = self.injected_datagram.take() {
+            match DatagramRead::from_error(error) {
+                Ok(Some(received)) => return Some((ring, Ok(received))),
+                Err(error) => return Some((ring, Err(error))),
+                Ok(None) => {}
+            }
         }
         let count = self.movers.len();
         if count == 0 {
@@ -860,10 +897,10 @@ impl Node {
     async fn ingest_received(
         &mut self,
         ring: RingKey,
-        received: Result<(Vec<u8>, std::net::SocketAddr), MoverError>,
+        received: Result<DatagramRead, MoverError>,
     ) -> Result<(), DriverError> {
         match received {
-            Ok((bytes, observed)) => {
+            Ok(DatagramRead::Received(bytes, observed)) => {
                 let clock = self.clock.sample()?;
                 let mover = self
                     .movers
@@ -876,12 +913,15 @@ impl Node {
                     Err(error) => return Err(error.into()),
                 }
             }
-            Err(error) if udp_receive_advisory(&error) => {}
-            Err(error) if peer_rejection(&error) => {}
+            Ok(DatagramRead::Warning(warning)) => {
+                self.events.push_back(Output::PollWarning(warning))
+            }
+            Err(MoverError::Limit) => {} // Oversized incoming datagram.
             Err(error) => return Err(error.into()),
         }
         Ok(())
     }
+    /// Core events only. Use `poll_output` for poll warnings and observations.
     pub async fn poll_event(&mut self, wait: Duration) -> Result<Option<OwnedEvent>, DriverError> {
         let until = Instant::now().checked_add(wait).ok_or(DriverError::Clock)?;
         loop {
@@ -890,15 +930,65 @@ impl Node {
                 .await?
             {
                 Some(Output::Event(event)) => return Ok(Some(event)),
-                Some(Output::Observation(_)) => continue,
+                Some(Output::Observation(_) | Output::PollWarning(_)) => continue,
                 None => return Ok(None),
             }
         }
     }
 
     pub async fn poll_output(&mut self, wait: Duration) -> Result<Option<Output>, DriverError> {
+        self.poll_with(wait, Self::drive_poll).await
+    }
+
+    // Exactly one boundary owns the transition to fatal, irrespective of
+    // which step (calendar/store/send/receive) returned the error.
+    async fn poll_with(
+        &mut self,
+        wait: Duration,
+        drive: impl AsyncFnOnce(&mut Self, Duration) -> Result<Option<Output>, DriverError>,
+    ) -> Result<Option<Output>, DriverError> {
+        match self.poll_state {
+            PollState::Failed => return Err(DriverError::PollStopped),
+            PollState::Draining(_) => {
+                if let Some(output) = self.events.pop_front() {
+                    return Ok(Some(output));
+                }
+                let PollState::Draining(error) =
+                    std::mem::replace(&mut self.poll_state, PollState::Failed)
+                else {
+                    unreachable!()
+                };
+                return Err(error);
+            }
+            PollState::Running => {}
+        }
+        match drive(self, wait).await {
+            Ok(output) => Ok(output),
+            Err(error) => {
+                if let Some(last) = self
+                    .events
+                    .iter()
+                    .rposition(|event| matches!(event, Output::PollWarning(_)))
+                {
+                    self.events.truncate(last + 1);
+                    self.poll_state = PollState::Draining(error);
+                    Ok(self.events.pop_front())
+                } else {
+                    self.poll_state = PollState::Failed;
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    async fn drive_poll(&mut self, wait: Duration) -> Result<Option<Output>, DriverError> {
         let until = Instant::now().checked_add(wait).ok_or(DriverError::Clock)?;
-        if self.observe
+        // Drain already queued warnings before performing more fallible work.
+        if (self.observe
+            || self
+                .events
+                .iter()
+                .any(|event| matches!(event, Output::PollWarning(_))))
             && let Some(output) = self.events.pop_front()
         {
             return Ok(Some(output));
@@ -935,15 +1025,15 @@ impl Node {
             if let Some((ring, received)) = received {
                 self.socket_cursor = self.socket_cursor.wrapping_add(1);
                 self.ingest_received(ring, received).await?;
+                if let Some(event) = self.events.pop_front() {
+                    return Ok(Some(event));
+                }
             }
         }
     }
 }
 
-async fn receive_any(
-    movers: &HashMap<RingKey, UdpMover>,
-    start: usize,
-) -> (RingKey, Result<(Vec<u8>, std::net::SocketAddr), MoverError>) {
+async fn receive_any(movers: &HashMap<RingKey, UdpMover>, start: usize) -> ReadyDatagram {
     poll_fn(|cx| {
         let count = movers.len();
         if count == 0 {
@@ -959,17 +1049,20 @@ async fn receive_any(
     .await
 }
 
-fn udp_receive_advisory(error: &MoverError) -> bool {
-    // Winsock reports a previous UDP send's ICMP Port Unreachable this way.
-    // This shared socket cannot identify the request; leave retry and expiry
-    // to the mover.
-    matches!(error, MoverError::Io(source) if source.kind() == io::ErrorKind::ConnectionReset)
+fn record_datagram_sent(events: &mut VecDeque<Output>, observe: bool, result: DatagramSent<'_>) {
+    match result {
+        DatagramSent::Sent(datagram) if observe => {
+            events.extend(sent_trace(datagram).map(Output::Observation))
+        }
+        DatagramSent::Sent(_) => {}
+        DatagramSent::Warning(warning) => events.push_back(Output::PollWarning(warning)),
+    }
 }
 
 fn peer_rejection(error: &MoverError) -> bool {
     !matches!(
         error,
-        MoverError::Io(_) | MoverError::Offline | MoverError::Exhausted
+        MoverError::Socket(_) | MoverError::Offline | MoverError::Exhausted
     )
 }
 fn persistence_failure(error: &DriverError) -> PersistenceFailure {
@@ -1098,6 +1191,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn udp_receive_reset_is_advisory_but_other_io_aborts_poll() {
+        use crate::udp::SocketOperation;
         use std::io::{Error, ErrorKind};
 
         let directory = tempfile::tempdir().unwrap();
@@ -1118,21 +1212,156 @@ mod tests {
 
         // Inject raw receive results into the real poll/ingest chain rather
         // than relying on the OS or timing to deliver an ICMP advisory.
-        node.injected_datagram = Some((ring, Err(Error::from(ErrorKind::PermissionDenied).into())));
-        let fatal = node.poll_event(Duration::ZERO).await;
-        assert!(
-            matches!(fatal, Err(DriverError::Mover(MoverError::Io(error)))
-            if error.kind() == ErrorKind::PermissionDenied)
-        );
-
-        node.injected_datagram = Some((ring, Err(Error::from(ErrorKind::ConnectionReset).into())));
+        node.injected_datagram = Some((ring, Error::from(ErrorKind::ConnectionReset)));
         let ready = node
             .poll_event(Duration::ZERO)
             .await
             .expect("UDP receive reset must not abort poll")
             .expect("poll must still deliver the local join event");
         assert!(matches!(ready.event, NodeEvent::LocalReady { ring: key, .. } if key == ring));
-        assert!(node.poll_event(Duration::ZERO).await.unwrap().is_none());
+        assert!(
+            matches!(node.poll_output(Duration::ZERO).await.unwrap(), Some(Output::PollWarning(warning))
+            if warning.operation == SocketOperation::Receive && warning.error.kind() == ErrorKind::ConnectionReset)
+        );
+        assert!(node.poll_output(Duration::ZERO).await.unwrap().is_none());
+
+        node.injected_datagram = Some((ring, Error::from(ErrorKind::PermissionDenied)));
+        let fatal = node.poll_event(Duration::ZERO).await;
+        assert!(
+            matches!(fatal, Err(DriverError::Mover(MoverError::Socket(SocketError { operation: SocketOperation::Receive, error })))
+            if error.kind() == ErrorKind::PermissionDenied)
+        );
+        assert!(matches!(
+            node.poll_output(Duration::ZERO).await,
+            Err(DriverError::PollStopped)
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fatal_batch_drains_through_last_warning_without_further_poll_work() {
+        use crate::udp::{Datagram, SocketOperation, dispatch_datagrams};
+        use std::io::{Error, ErrorKind};
+
+        let root = tempfile::tempdir().unwrap();
+        let ring = context(0).ring;
+        let pointer = "127.0.0.1:16353".parse().unwrap();
+        let mut node = network_node(
+            root.path().join("node"),
+            RingConfig {
+                key: ring,
+                pointer,
+                seeds: vec![],
+            },
+        );
+        let mut attempts = Vec::new();
+        let first = node
+            .poll_with(Duration::ZERO, async |node, _| {
+                node.events.push_back(Output::Event(OwnedEvent {
+                    command: None,
+                    event: NodeEvent::Offline { airplane: false },
+                }));
+                let batch: Vec<_> = (0..4)
+                    .map(|index| Datagram {
+                        to: pointer,
+                        bytes: vec![index],
+                    })
+                    .collect();
+                dispatch_datagrams(
+                    &batch,
+                    true,
+                    async |datagram| {
+                        let index = datagram.bytes[0];
+                        attempts.push(index);
+                        match index {
+                            0 => Err(ErrorKind::NetworkUnreachable.into()),
+                            1 => Err(ErrorKind::ConnectionReset.into()),
+                            _ => Err(Error::new(
+                                ErrorKind::PermissionDenied,
+                                "original send failure",
+                            )),
+                        }
+                    },
+                    |result| record_datagram_sent(&mut node.events, false, result),
+                )
+                .await?;
+                unreachable!("fault must stop the send loop");
+            })
+            .await
+            .unwrap();
+        assert_eq!(attempts, [0, 1, 2]);
+        assert!(matches!(
+            first,
+            Some(Output::Event(OwnedEvent {
+                event: NodeEvent::Offline { .. },
+                ..
+            }))
+        ));
+        // The script would be consumed by ready_datagram if the driver ran again.
+        node.injected_datagram = Some((ring, ErrorKind::PermissionDenied.into()));
+        for kind in [ErrorKind::NetworkUnreachable, ErrorKind::ConnectionReset] {
+            assert!(
+                matches!(node.poll_output(Duration::ZERO).await, Ok(Some(Output::PollWarning(warning)))
+                if warning.operation == SocketOperation::Send && warning.error.kind() == kind)
+            );
+        }
+        assert!(matches!(node.poll_output(Duration::ZERO).await,
+            Err(DriverError::Mover(MoverError::Socket(error)))
+            if error.operation == SocketOperation::Send && error.error.to_string() == "original send failure"));
+        assert!(matches!(
+            node.poll_output(Duration::ZERO).await,
+            Err(DriverError::PollStopped)
+        ));
+        assert!(node.injected_datagram.is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn udp_receive_refusal_never_aborts_poll() {
+        use std::io;
+        let directory = tempfile::tempdir().unwrap();
+        let ring = context(0).ring;
+        let pointer = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut node = network_node(
+            directory.path().join("node"),
+            RingConfig {
+                key: ring,
+                pointer,
+                seeds: vec![],
+            },
+        );
+        node.start().await.unwrap();
+        node.injected_datagram = Some((ring, io::ErrorKind::ConnectionRefused.into()));
+        let warning = node.poll_output(Duration::ZERO).await.unwrap().unwrap();
+        assert!(matches!(warning, Output::PollWarning(warning)
+            if warning.error.kind() == io::ErrorKind::ConnectionRefused));
+
+        // A real Hello reaches the same bound socket, and the ensuing real
+        // Challenge comes back on it without enabling trace or restarting.
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let hello = crate::session::Initiator::begin(pointer, Duration::ZERO).unwrap();
+        peer.send_to(&hello.hello().encode().unwrap(), pointer)
+            .await
+            .unwrap();
+        let receive = async {
+            let mut bytes = [0; 2048];
+            let (len, from) = peer.recv_from(&mut bytes).await.unwrap();
+            assert_eq!(from, pointer);
+            assert_eq!(
+                airgraph_wire::mover_frame::decode_frame(&bytes[..len])
+                    .unwrap()
+                    .kind,
+                airgraph_wire::mover_frame::FrameKind::Challenge
+            );
+        };
+        let (poll, result) = tokio::join!(
+            node.poll_output(Duration::from_millis(50)),
+            tokio::time::timeout(Duration::from_secs(5), receive)
+        );
+        result.unwrap();
+        assert!(poll.unwrap().is_none());
+        assert_eq!(node.movers[&ring].local_addr(), Some(pointer));
     }
 
     #[test]

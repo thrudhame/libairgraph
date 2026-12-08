@@ -12,6 +12,8 @@
  * PIECE_ARRIVED: blob_id (reference), piece_kind, index, count.
  * CONTENT_FLAGGED: id (author cert digest).
  * CENSUS_PRESSURE: cohort, count (shelf keys), payload (weighted sum).
+ * POLL_WARNING: payload (length-delimited UTF-8 detail), no command id;
+ * returned independently of trace, with AG_OK. Release like other events.
  * TRACE: emitted only after ag_enable_trace. request is a 32-byte wire token;
  * related policy rows share generation, shelf/shelf_depth and/or pull_id.
  * TRACE_UDP_SENT: pointer (destination), count (1 reply, 0 request), request.
@@ -85,6 +87,8 @@
 #define AG_TRACE_RING 22
 
 #define AG_TRACE_EXACT 23
+
+#define AG_POLL_WARNING 24
 
 /*
  Owned opaque handle. One caller at a time, including poll, stop and free.
@@ -247,6 +251,21 @@ AgResult ag_node_stop(struct AgNode *handle);
  call concurrently with any other operation on the handle.
  */
 void ag_node_free(struct AgNode *handle);
+
+/*
+ Read the addressed result diagnostic. NULL selects the calling thread's
+ slot; an open call also addresses that slot. A live node addresses only its
+ own slot. AG_OK clears the addressed slot; AG_NO_EVENT records an empty poll.
+ Returns NULL when clear or if the handle is misaligned. Does not change slots.
+ The borrowed, NUL-terminated UTF-8 string is valid until the next result
+ call addressing that slot, node free, or (for the thread slot) thread exit.
+ Copy before then; do not mutate or free it.
+
+ # Safety
+ Pass NULL or a live handle; serialize access, including use of the borrowed
+ string. Aligned invalid pointers (including freed handles) are not checked.
+ */
+const char *ag_last_error(const struct AgNode *handle);
 
 /*
  Copy and verify a signed bundle against the 32-byte author fingerprint.

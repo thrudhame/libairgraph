@@ -4,7 +4,6 @@
 //! Tokio 1 UdpSocket::from_std/send_to/recv_from (including its UDP echo example).
 //! Source pass only: real socket tests are written, not run.
 
-use crate::MoverError;
 use crate::parts::{
     Admission, Assembly, MessageKey, Reassembler, SendWindow, part_round, retransmission_timeout,
 };
@@ -12,6 +11,7 @@ use crate::session::{
     AuthenticatedFrame, CookieJar, Initiator, OriginProbe, ReversePath, Session, accept_confirm,
     classify_delivery, validate_reverse_path,
 };
+use crate::{IoDetail, MoverError};
 use airgraph_core::contract::*;
 use airgraph_wire::codec::{Value, decode_strict, encode_canonical};
 use airgraph_wire::mover_frame::{Frame, FrameKind, MessageOpen, SelectiveAck, decode_frame};
@@ -22,8 +22,123 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::task::{Context, Poll};
 use std::time::Duration;
+use std::{fmt, io};
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocketOperation {
+    Create,
+    SetOnlyV6,
+    SetNonblocking,
+    Bind,
+    Register,
+    LocalAddr,
+    Receive,
+    Send,
+}
+
+#[derive(Debug)]
+pub struct SocketError {
+    pub operation: SocketOperation,
+    pub error: io::Error,
+}
+
+impl fmt::Display for SocketError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let operation = match self.operation {
+            SocketOperation::Create => "socket",
+            SocketOperation::SetOnlyV6 => "set_only_v6",
+            SocketOperation::SetNonblocking => "set_nonblocking",
+            SocketOperation::Bind => "bind",
+            SocketOperation::Register => "register",
+            SocketOperation::LocalAddr => "local_addr",
+            SocketOperation::Receive => "recv_from",
+            SocketOperation::Send => "send_to",
+        };
+        write!(f, "UDP {operation}: {}", IoDetail(&self.error))
+    }
+}
+
+impl std::error::Error for SocketError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+fn socket_failure(operation: SocketOperation, error: io::Error) -> MoverError {
+    MoverError::Socket(SocketError { operation, error })
+}
+
+#[cfg(any(windows, test))]
+fn winsock_datagram_advisory(operation: SocketOperation, code: i32) -> bool {
+    const WSAEMSGSIZE: i32 = 10040;
+    const WSAENETRESET: i32 = 10052;
+    match (operation, code) {
+        // recvfrom writes a prefix but returns an error; UDP discards the rest.
+        // sendto sends nothing. Neither consumable payload nor send receipt.
+        (SocketOperation::Receive | SocketOperation::Send, WSAEMSGSIZE) => true,
+        // recvfrom documents UDP TTL expiry, not sendto's keepalive failure.
+        (SocketOperation::Receive, WSAENETRESET) => true,
+        (
+            SocketOperation::Receive | SocketOperation::Send,
+            10004 | 10050 | 10051 | 10054 | 10061 | 10064 | 10065,
+        ) => true,
+        _ => false,
+    }
+}
+
+#[cfg(any(unix, test))]
+fn unix_message_size_advisory(operation: SocketOperation, code: i32, emsgsize: i32) -> bool {
+    // recvfrom on Unix returns the copied length; the extra byte detects an
+    // oversize packet. Only a send rejection is a message-size advisory here.
+    operation == SocketOperation::Send && code == emsgsize
+}
+
+fn datagram_fault(operation: SocketOperation, error: io::Error) -> Result<SocketError, MoverError> {
+    use io::ErrorKind::*;
+    let recoverable = matches!(
+        error.kind(),
+        ConnectionReset
+            | ConnectionRefused
+            | HostUnreachable
+            | NetworkUnreachable
+            | NetworkDown
+            | Interrupted
+    );
+    // EHOSTDOWN has no portable ErrorKind. Winsock also reports some of
+    // these network conditions as uncategorized errors in std.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let recoverable = recoverable
+        || error
+            .raw_os_error()
+            .is_some_and(|code| code == 112 || unix_message_size_advisory(operation, code, 90)); // EHOSTDOWN, EMSGSIZE
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    let recoverable = recoverable
+        || error
+            .raw_os_error()
+            .is_some_and(|code| code == 64 || unix_message_size_advisory(operation, code, 40)); // EHOSTDOWN, EMSGSIZE
+    #[cfg(windows)]
+    let recoverable = recoverable
+        || error
+            .raw_os_error()
+            .is_some_and(|code| winsock_datagram_advisory(operation, code));
+
+    // A shared socket cannot generally identify which request an ICMP or
+    // path error belongs to. Leave retries and expiry to the mover.
+    if matches!(operation, SocketOperation::Send | SocketOperation::Receive) && recoverable {
+        Ok(SocketError { operation, error })
+    } else {
+        Err(socket_failure(operation, error))
+    }
+}
 
 pub fn bind_family(address: SocketAddr) -> Result<UdpSocket, MoverError> {
     let domain = if address.is_ipv4() {
@@ -31,19 +146,275 @@ pub fn bind_family(address: SocketAddr) -> Result<UdpSocket, MoverError> {
     } else {
         Domain::IPV6
     };
-    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+        .map_err(|error| socket_failure(SocketOperation::Create, error))?;
     if address.is_ipv6() {
-        socket.set_only_v6(true)?;
+        socket
+            .set_only_v6(true)
+            .map_err(|error| socket_failure(SocketOperation::SetOnlyV6, error))?;
     }
-    socket.set_nonblocking(true)?;
-    socket.bind(&address.into())?;
-    Ok(UdpSocket::from_std(socket.into())?)
+    socket
+        .set_nonblocking(true)
+        .map_err(|error| socket_failure(SocketOperation::SetNonblocking, error))?;
+    socket
+        .bind(&address.into())
+        .map_err(|error| socket_failure(SocketOperation::Bind, error))?;
+    UdpSocket::from_std(socket.into())
+        .map_err(|error| socket_failure(SocketOperation::Register, error))
 }
 
 #[derive(Debug)]
 pub struct Datagram {
     pub to: SocketAddr,
     pub bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(crate) enum DatagramRead {
+    Received(Vec<u8>, SocketAddr),
+    Warning(SocketError),
+}
+
+impl DatagramRead {
+    pub(crate) fn from_error(error: io::Error) -> Result<Option<Self>, MoverError> {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        datagram_fault(SocketOperation::Receive, error).map(|warning| Some(Self::Warning(warning)))
+    }
+}
+
+pub(crate) enum DatagramSent<'a> {
+    Sent(&'a Datagram),
+    Warning(SocketError),
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn poll_socket_faults_classify_only_known_advisories() {
+        use io::ErrorKind::*;
+        for kind in [
+            ConnectionReset,
+            ConnectionRefused,
+            HostUnreachable,
+            NetworkUnreachable,
+            NetworkDown,
+            Interrupted,
+        ] {
+            for operation in [SocketOperation::Receive, SocketOperation::Send] {
+                let warning = datagram_fault(operation, kind.into()).unwrap();
+                assert_eq!(warning.operation, operation);
+                assert_eq!(warning.error.kind(), kind);
+            }
+        }
+        for kind in [
+            Other,
+            PermissionDenied,
+            InvalidInput,
+            AddrNotAvailable,
+            NotConnected,
+            WriteZero,
+        ] {
+            let Err(MoverError::Socket(error)) =
+                datagram_fault(SocketOperation::Receive, kind.into())
+            else {
+                panic!("must remain fatal: {kind:?}")
+            };
+            assert_eq!(error.error.kind(), kind);
+        }
+        assert!(
+            DatagramRead::from_error(WouldBlock.into())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn platform_advisories_are_operation_specific() {
+        use SocketOperation::{Bind, Receive, Send};
+        assert!(winsock_datagram_advisory(Receive, 10040));
+        assert!(winsock_datagram_advisory(Send, 10040));
+        assert!(winsock_datagram_advisory(Receive, 10052));
+        assert!(!winsock_datagram_advisory(Send, 10052));
+        assert!(!winsock_datagram_advisory(Bind, 10040));
+        assert!(!winsock_datagram_advisory(Receive, 10038));
+        assert!(unix_message_size_advisory(Send, 90, 90));
+        assert!(unix_message_size_advisory(Send, 40, 40));
+        assert!(!unix_message_size_advisory(Receive, 90, 90));
+        assert!(!unix_message_size_advisory(Bind, 40, 40));
+
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        {
+            let code = if cfg!(windows) {
+                10040
+            } else if cfg!(target_os = "linux") {
+                90
+            } else {
+                40
+            };
+            let original = io::Error::from_raw_os_error(code);
+            let kind = original.kind();
+            let warning = datagram_fault(Send, original).unwrap();
+            assert_eq!(warning.operation, Send);
+            assert_eq!(warning.error.raw_os_error(), Some(code));
+            assert_eq!(warning.error.kind(), kind);
+            assert!(datagram_fault(Bind, io::Error::from_raw_os_error(code)).is_err());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn oversized_receive_discards_prefix_and_keeps_same_socket() {
+        use std::future::poll_fn;
+        let mut mover = UdpMover::offline("127.0.0.1:0".parse().unwrap()).unwrap();
+        let pointer = mover.start().unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender
+            .send_to(&vec![42; MAX_DATAGRAM_BYTES + 2], pointer)
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(
+            Duration::from_secs(5),
+            poll_fn(|cx| mover.poll_datagram(cx)),
+        )
+        .await
+        .unwrap();
+        #[cfg(windows)]
+        assert!(
+            matches!(first, Ok(DatagramRead::Warning(error)) if error.error.raw_os_error() == Some(10040))
+        );
+        #[cfg(not(windows))]
+        assert!(matches!(first, Err(MoverError::Limit)));
+        sender.send_to(b"next", pointer).await.unwrap();
+        let next = tokio::time::timeout(
+            Duration::from_secs(5),
+            poll_fn(|cx| mover.poll_datagram(cx)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(next, Ok(DatagramRead::Received(bytes, from)) if bytes == b"next" && from == sender.local_addr().unwrap())
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn send_batch_records_real_prefix_and_suffix_before_fatal() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = receiver.local_addr().unwrap();
+        let datagrams = (0..5)
+            .map(|index| Datagram {
+                to,
+                bytes: vec![index],
+            })
+            .collect::<Vec<_>>();
+        let attempts = RefCell::new(Vec::new());
+        let mut reported = Vec::new();
+        let result = dispatch_datagrams(
+            &datagrams,
+            true,
+            async |datagram| {
+                let index = datagram.bytes[0];
+                attempts.borrow_mut().push(index);
+                match index {
+                    1 => Err(io::ErrorKind::NetworkUnreachable.into()),
+                    3 => Err(io::ErrorKind::PermissionDenied.into()),
+                    _ => sender.send_to(&datagram.bytes, datagram.to).await,
+                }
+            },
+            |result| match result {
+                DatagramSent::Sent(datagram) => reported.push(Ok(datagram.bytes[0])),
+                DatagramSent::Warning(warning) => reported.push(Err(warning.error.kind())),
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(MoverError::Socket(error)) if error.operation == SocketOperation::Send && error.error.kind() == io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(attempts.into_inner(), [0, 1, 2, 3]);
+        assert_eq!(
+            reported,
+            [Ok(0), Err(io::ErrorKind::NetworkUnreachable), Ok(2)]
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let mut bytes = [0; 1];
+                let (length, from) = receiver.recv_from(&mut bytes).await.unwrap();
+                assert_eq!(from, sender.local_addr().unwrap());
+                assert_eq!(length, 1);
+                seen.push(bytes[0]);
+            }
+            seen.sort_unstable();
+            assert_eq!(seen, [0, 2]);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn socket_diagnostic_keeps_nested_os_detail() {
+        let inner = io::Error::last_os_error();
+        let code = inner.raw_os_error().unwrap();
+        let kind = inner.kind();
+        let diagnostic = SocketError {
+            operation: SocketOperation::Send,
+            error: io::Error::other(inner),
+        }
+        .to_string();
+        assert!(diagnostic.contains("UDP send_to: Other"));
+        assert!(diagnostic.contains(&format!("{kind:?} (OS code {code})")));
+    }
+}
+
+fn validate_datagram(datagram: &Datagram, ipv4: bool) -> Result<(), MoverError> {
+    if datagram.to.is_ipv4() != ipv4 || datagram.bytes.len() > MAX_DATAGRAM_BYTES {
+        return Err(socket_failure(
+            SocketOperation::Send,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid destination family or datagram size",
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn check_sent(datagram: &Datagram, sent: usize) -> Result<(), MoverError> {
+    if sent != datagram.bytes.len() {
+        return Err(socket_failure(
+            SocketOperation::Send,
+            io::Error::new(io::ErrorKind::WriteZero, "partial UDP send"),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn dispatch_datagrams(
+    datagrams: &[Datagram],
+    ipv4: bool,
+    mut send: impl AsyncFnMut(&Datagram) -> io::Result<usize>,
+    mut record: impl FnMut(DatagramSent<'_>),
+) -> Result<(), MoverError> {
+    for datagram in datagrams {
+        validate_datagram(datagram, ipv4)?;
+        match send(datagram).await {
+            Ok(sent) => {
+                check_sent(datagram, sent)?;
+                record(DatagramSent::Sent(datagram));
+            }
+            // Tokio send_to waits through WouldBlock; actual socket errors
+            // describe this attempt only, not the remaining datagrams.
+            Err(error) => record(DatagramSent::Warning(datagram_fault(
+                SocketOperation::Send,
+                error,
+            )?)),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -215,7 +586,9 @@ impl UdpMover {
             return Err(MoverError::InvalidState);
         }
         let socket = bind_family(self.bind)?;
-        let address = socket.local_addr()?;
+        let address = socket
+            .local_addr()
+            .map_err(|error| socket_failure(SocketOperation::LocalAddr, error))?;
         self.bind = address;
         self.socket = Some(socket);
         Ok(address)
@@ -501,7 +874,10 @@ impl UdpMover {
         // A +1 byte buffer detects a too-large UDP datagram instead of accepting
         // a valid prefix of a truncated oversized packet.
         let mut bytes = vec![0; MAX_DATAGRAM_BYTES + 1];
-        let (length, observed) = socket.recv_from(&mut bytes).await?;
+        let (length, observed) = socket
+            .recv_from(&mut bytes)
+            .await
+            .map_err(|error| socket_failure(SocketOperation::Receive, error))?;
         if length > MAX_DATAGRAM_BYTES {
             return Err(MoverError::Limit);
         }
@@ -511,7 +887,7 @@ impl UdpMover {
     pub(crate) fn poll_datagram(
         &self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<(Vec<u8>, SocketAddr), MoverError>> {
+    ) -> Poll<Result<DatagramRead, MoverError>> {
         let Some(socket) = self.socket.as_ref() else {
             return Poll::Pending;
         };
@@ -519,18 +895,22 @@ impl UdpMover {
         let mut buffer = ReadBuf::new(&mut bytes);
         match socket.poll_recv_from(cx, &mut buffer) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error.into())),
+            Poll::Ready(Err(error)) => match DatagramRead::from_error(error) {
+                Ok(Some(received)) => Poll::Ready(Ok(received)),
+                Ok(None) => Poll::Pending,
+                Err(error) => Poll::Ready(Err(error)),
+            },
             Poll::Ready(Ok(observed)) => {
                 let filled = buffer.filled();
                 if filled.len() > MAX_DATAGRAM_BYTES {
                     Poll::Ready(Err(MoverError::Limit))
                 } else {
-                    Poll::Ready(Ok((filled.to_vec(), observed)))
+                    Poll::Ready(Ok(DatagramRead::Received(filled.to_vec(), observed)))
                 }
             }
         }
     }
-    pub(crate) fn try_datagram(&self) -> Result<Option<(Vec<u8>, SocketAddr)>, MoverError> {
+    pub(crate) fn try_datagram(&self) -> Result<Option<DatagramRead>, MoverError> {
         let Some(socket) = self.socket.as_ref() else {
             return Ok(None);
         };
@@ -541,29 +921,39 @@ impl UdpMover {
                     return Err(MoverError::Limit);
                 }
                 bytes.truncate(length);
-                Ok(Some((bytes, observed)))
+                Ok(Some(DatagramRead::Received(bytes, observed)))
             }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-            Err(error) => Err(error.into()),
+            Err(error) => DatagramRead::from_error(error),
         }
     }
+
+    // Strict raw I/O adapter used by mover callers without an owned event lane.
     pub async fn dispatch(&self, datagrams: &[Datagram]) -> Result<(), MoverError> {
         let socket = self.socket.as_ref().ok_or(MoverError::Offline)?;
         for datagram in datagrams {
-            if datagram.to.is_ipv4() != self.bind.is_ipv4()
-                || datagram.bytes.len() > MAX_DATAGRAM_BYTES
-            {
-                return Err(MoverError::WrongPeer);
-            }
-            let sent = socket.send_to(&datagram.bytes, datagram.to).await?;
-            if sent != datagram.bytes.len() {
-                return Err(MoverError::Io(std::io::Error::new(
-                    std::io::ErrorKind::WriteZero,
-                    "partial UDP send",
-                )));
-            }
+            validate_datagram(datagram, self.bind.is_ipv4())?;
+            let sent = socket
+                .send_to(&datagram.bytes, datagram.to)
+                .await
+                .map_err(|error| socket_failure(SocketOperation::Send, error))?;
+            check_sent(datagram, sent)?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn dispatch_poll(
+        &self,
+        datagrams: &[Datagram],
+        record: impl FnMut(DatagramSent<'_>),
+    ) -> Result<(), MoverError> {
+        let socket = self.socket.as_ref().ok_or(MoverError::Offline)?;
+        dispatch_datagrams(
+            datagrams,
+            self.bind.is_ipv4(),
+            async |datagram| socket.send_to(&datagram.bytes, datagram.to).await,
+            record,
+        )
+        .await
     }
     pub fn ingest(
         &mut self,

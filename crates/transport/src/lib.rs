@@ -13,11 +13,33 @@ pub use driver::{
 
 use airgraph_crypto::CryptoError;
 use airgraph_wire::WireError;
-use std::{fmt, io};
+use std::{error::Error, fmt, io};
+
+/// Format the original I/O cause, including nested I/O errors whose kind or
+/// OS code would be lost by formatting the outer error's Display alone.
+struct IoDetail<'a>(&'a io::Error);
+
+impl fmt::Display for IoDetail<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let error = self.0;
+        write!(f, "{:?}", error.kind())?;
+        if let Some(code) = error.raw_os_error() {
+            write!(f, " (OS code {code})")?;
+        }
+        if let Some(inner) = error
+            .get_ref()
+            .and_then(|err| err.downcast_ref::<io::Error>())
+        {
+            write!(f, ": {}", IoDetail(inner))
+        } else {
+            write!(f, ": {error}")
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum MoverError {
-    Io(io::Error),
+    Socket(udp::SocketError),
     Wire(WireError),
     Crypto(CryptoError),
     Unvalidated,
@@ -34,13 +56,22 @@ pub enum MoverError {
 
 impl fmt::Display for MoverError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "mover: {self:?}")
+        match self {
+            Self::Socket(error) => error.fmt(f),
+            Self::Wire(error) => write!(f, "mover: {error}"),
+            Self::Crypto(error) => write!(f, "mover: {error}"),
+            _ => write!(f, "mover: {self:?}"),
+        }
     }
 }
-impl std::error::Error for MoverError {}
-impl From<io::Error> for MoverError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
+impl Error for MoverError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Socket(error) => Some(error),
+            Self::Wire(error) => Some(error),
+            Self::Crypto(error) => Some(error),
+            _ => None,
+        }
     }
 }
 impl From<WireError> for MoverError {

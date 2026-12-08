@@ -1,7 +1,8 @@
 //! Owned C events; no consumer sees Rust storage layouts.
 
-use crate::{AG_INTERNAL_ERROR, AG_OK, AgAddress, AgBytes, AgResult, boundary};
+use crate::{AG_INTERNAL_ERROR, AgAddress, AgBytes, Failure, release};
 use airgraph_transport::trace::{AskKind, PolicyObservation, Trace};
+use airgraph_transport::udp::SocketError;
 use airgraph_transport::{NodeEvent, OwnedEvent};
 use std::ptr;
 
@@ -28,6 +29,7 @@ pub const AG_TRACE_DATA: u32 = 20;
 pub const AG_TRACE_STATE: u32 = 21;
 pub const AG_TRACE_RING: u32 = 22;
 pub const AG_TRACE_EXACT: u32 = 23;
+pub const AG_POLL_WARNING: u32 = 24;
 
 /// Read-only view, valid until `ag_event_free`; independent of node lifetime.
 /// Absent members are zero, except `command_id` is UINT64_MAX when absent.
@@ -160,7 +162,7 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> (AgEvent, Vec<u8>) {
     (view, data)
 }
 
-fn allocate_event(mut view: AgEvent, data: Vec<u8>) -> Result<*const AgEvent, AgResult> {
+fn allocate_event(mut view: AgEvent, data: Vec<u8>) -> Result<*const AgEvent, Failure> {
     let data = data.into_boxed_slice();
     view.payload = AgBytes {
         data: if data.is_empty() {
@@ -168,12 +170,14 @@ fn allocate_event(mut view: AgEvent, data: Vec<u8>) -> Result<*const AgEvent, Ag
         } else {
             data.as_ptr()
         },
-        len: u32::try_from(data.len()).map_err(|_| AG_INTERNAL_ERROR)?,
+        len: u32::try_from(data.len()).map_err(|_| {
+            Failure::new(AG_INTERNAL_ERROR, "event data exceeds the ABI length limit")
+        })?,
     };
     Ok(Box::into_raw(Box::new(EventAllocation { view, data })).cast())
 }
 
-pub(crate) fn own_event(event: OwnedEvent, ring_family: u8) -> Result<*const AgEvent, AgResult> {
+pub(crate) fn own_event(event: OwnedEvent, ring_family: u8) -> Result<*const AgEvent, Failure> {
     let (view, data) = encode_event(event, ring_family);
     allocate_event(view, data)
 }
@@ -266,7 +270,7 @@ fn encode_policy(fact: PolicyObservation, view: &mut AgEvent) -> Vec<u8> {
     Vec::new()
 }
 
-pub(crate) fn own_trace(trace: Trace) -> Result<*const AgEvent, AgResult> {
+pub(crate) fn own_trace(trace: Trace) -> Result<*const AgEvent, Failure> {
     let mut view = AgEvent {
         command_id: u64::MAX,
         ..AgEvent::default()
@@ -331,6 +335,17 @@ pub(crate) fn own_trace(trace: Trace) -> Result<*const AgEvent, AgResult> {
     allocate_event(view, data)
 }
 
+pub(crate) fn own_warning(warning: SocketError) -> Result<*const AgEvent, Failure> {
+    allocate_event(
+        AgEvent {
+            kind: AG_POLL_WARNING,
+            command_id: u64::MAX,
+            ..AgEvent::default()
+        },
+        warning.to_string().into_bytes(),
+    )
+}
+
 /// Release the event and payload together. Null is a no-op.
 ///
 /// # Safety
@@ -338,17 +353,39 @@ pub(crate) fn own_trace(trace: Trace) -> Result<*const AgEvent, AgResult> {
 /// retain or access this event or any payload view after releasing it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ag_event_free(event: *const AgEvent) {
-    let _ = boundary(|| {
+    release("ag_event_free", || {
         if !event.is_null() {
             unsafe { drop(Box::from_raw(event.cast_mut().cast::<EventAllocation>())) };
         }
-        Ok(AG_OK)
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use airgraph_transport::udp::SocketOperation;
+    use std::io;
+
+    #[test]
+    fn poll_warning_owns_utf8_until_event_free() {
+        let warning = own_warning(SocketError {
+            operation: SocketOperation::Receive,
+            error: io::Error::new(io::ErrorKind::ConnectionReset, "r\u{e9}seau"),
+        })
+        .unwrap();
+        unsafe {
+            let view = &*warning;
+            assert_eq!(view.kind, AG_POLL_WARNING);
+            assert_eq!(view.command_id, u64::MAX);
+            assert_eq!(view.ring_family, 0);
+            let bytes = std::slice::from_raw_parts(view.payload.data, view.payload.len as usize);
+            assert_eq!(
+                std::str::from_utf8(bytes).unwrap(),
+                "UDP recv_from: ConnectionReset: r\u{e9}seau"
+            );
+            ag_event_free(warning);
+        }
+    }
 
     #[test]
     fn event_payload_has_one_owner_and_empty_is_null() {
