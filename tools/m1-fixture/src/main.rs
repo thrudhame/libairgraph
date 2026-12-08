@@ -1,6 +1,6 @@
 //! Separate developer fixture, never an alternate product networking path.
 use airgraph_core::contract::WallTime;
-use airgraph_m1_fixture::{FixturePaths, write_post_genesis_fixture};
+use airgraph_m1_fixture::{FixturePaths, write_pair_fixtures, write_post_genesis_fixture};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -15,6 +15,13 @@ struct Arguments {
 
 #[derive(Subcommand)]
 enum FixtureCommand {
+    /// Provision new, private developer-only states for established 1:1s.
+    Pair {
+        #[arg(long)]
+        participant: PathBuf,
+        #[arg(long, required = true)]
+        peer: Vec<PathBuf>,
+    },
     Writer {
         #[arg(long)]
         state: PathBuf,
@@ -27,6 +34,10 @@ enum FixtureCommand {
 
 fn provision(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     match arguments.command {
+        FixtureCommand::Pair { participant, peer } => {
+            let now = WallTime(SystemTime::now().duration_since(UNIX_EPOCH)?);
+            write_pair_fixtures(&participant, &peer, now)
+        }
         FixtureCommand::Writer {
             state,
             bundle,
