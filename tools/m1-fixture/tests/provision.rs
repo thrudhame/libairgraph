@@ -26,17 +26,15 @@ fn real_fixture_has_writer_state_and_only_read_capability_in_bundle() {
         .unwrap(),
     })
     .unwrap();
-    let writer = state.author.as_ref().unwrap();
+    let conversation = state.sole_conversation().unwrap();
+    let writer = conversation.author.as_ref().unwrap();
     let fingerprint = author_fingerprint(&writer.identity.cert.persona_pub).unwrap();
     let bytes = std::fs::read(&paths.bundle).unwrap();
     let knowledge = verify_import_bundle(&bytes, fingerprint, None).unwrap();
-    assert_eq!(knowledge.conv_id, state.knowledge.as_ref().unwrap().conv_id);
+    assert_eq!(knowledge.conv_id, conversation.knowledge.conv_id);
     assert!(verify_import_bundle(&bytes, [0; 32], None).is_err());
-    let listener = Snapshot {
-        knowledge: Some(knowledge),
-        ..Snapshot::default()
-    };
-    assert!(listener.author.is_none());
+    let listener = Snapshot::with_conversation(knowledge, None);
+    assert!(listener.sole_conversation().unwrap().author.is_none());
     assert!(write_post_genesis_fixture(&paths, WallTime(Duration::from_secs(72001))).is_err());
     assert!(
         paths

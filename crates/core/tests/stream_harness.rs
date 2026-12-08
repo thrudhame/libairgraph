@@ -62,9 +62,9 @@ fn snapshot(secret_byte: u8) -> Snapshot {
     )
     .unwrap();
     let fingerprint = author_fingerprint(&cert.persona_pub).unwrap();
-    Snapshot {
-        knowledge: Some(verify_import_bundle(&bytes, fingerprint, None).unwrap()),
-        author: Some(Author::new(
+    Snapshot::with_conversation(
+        verify_import_bundle(&bytes, fingerprint, None).unwrap(),
+        Some(Author::new(
             WriterIdentity {
                 persona_seed: persona,
                 device_seed: device,
@@ -78,8 +78,46 @@ fn snapshot(secret_byte: u8) -> Snapshot {
             None,
             Vec::new(),
         )),
-        ..Snapshot::default()
-    }
+    )
+}
+
+fn knowledge(state: &Snapshot) -> &Knowledge {
+    &state.sole_conversation().unwrap().knowledge
+}
+
+fn author(state: &Snapshot) -> &Author {
+    state.sole_conversation().unwrap().author.as_ref().unwrap()
+}
+
+fn author_mut(state: &mut Snapshot) -> &mut Author {
+    state
+        .sole_conversation_mut()
+        .unwrap()
+        .author
+        .as_mut()
+        .unwrap()
+}
+
+#[test]
+fn snapshot_uses_verified_conversation_id_and_restores_local_authority() {
+    let mut state = snapshot(7);
+    let id = knowledge(&state).conv_id;
+    let bytes = state.encode(ByteLimit(8192)).unwrap();
+    let old_envelope = VersionedBytes {
+        version: SchemaVersion(1),
+        bytes: BoundedBytes::new(bytes.bytes.as_slice().to_vec(), ByteLimit(8192)).unwrap(),
+    };
+    assert!(Snapshot::decode(old_envelope).is_err());
+    let restored = Snapshot::decode(bytes).unwrap();
+    let conversation = &restored.conversations[&id];
+    assert_eq!(conversation.knowledge.conv_id, id);
+    let author = conversation.author.as_ref().unwrap();
+    assert_eq!(author.identity.cert, conversation.knowledge.writers[0].cert);
+    assert!(author.identity.validate(&conversation.knowledge).is_ok());
+
+    let conversation = state.conversations.remove(&id).unwrap();
+    state.conversations.insert([0; 32], conversation);
+    assert!(state.encode(ByteLimit(8192)).is_err());
 }
 
 fn limits() -> StoreLimits {
@@ -106,8 +144,7 @@ fn commit(payload: &[u8], timestamp: u64) -> (Snapshot, airgraph_core::author::C
         limits(),
     )
     .unwrap();
-    let author = snapshot.author.as_mut().unwrap();
-    author
+    author_mut(&mut snapshot)
         .reserve_position(payload.to_vec(), 10, TransactionId(1))
         .unwrap();
     snapshot.transaction = TransactionId(1);
@@ -115,23 +152,18 @@ fn commit(payload: &[u8], timestamp: u64) -> (Snapshot, airgraph_core::author::C
     let reservation = store
         .reserve_intent(DurableBytes::new(
             1,
-            snapshot
-                .author
-                .as_ref()
-                .unwrap()
-                .pending_digest()
-                .unwrap()
-                .to_vec(),
+            author(&snapshot).pending_digest().unwrap().to_vec(),
         ))
         .unwrap();
-    snapshot
+    let conversation = snapshot.sole_conversation_mut().unwrap();
+    conversation
         .author
         .as_mut()
         .unwrap()
         .commit_entry(
             TransactionId(1),
             TransactionId(2),
-            snapshot.knowledge.as_ref().unwrap(),
+            &conversation.knowledge,
             CommitContext {
                 read_depth: 4,
                 timestamp,
@@ -143,10 +175,7 @@ fn commit(payload: &[u8], timestamp: u64) -> (Snapshot, airgraph_core::author::C
         )
         .unwrap();
     snapshot.transaction = TransactionId(2);
-    let exact = snapshot
-        .author
-        .as_ref()
-        .unwrap()
+    let exact = author(&snapshot)
         .pending_committed()
         .unwrap()
         .boxed
@@ -167,10 +196,7 @@ fn commit(payload: &[u8], timestamp: u64) -> (Snapshot, airgraph_core::author::C
             .as_slice(),
         exact
     );
-    let entry = snapshot
-        .author
-        .as_mut()
-        .unwrap()
+    let entry = author_mut(&mut snapshot)
         .place_committed(TransactionId(2))
         .unwrap();
     snapshot.outbox.push(entry.clone());
@@ -189,17 +215,14 @@ fn commit(payload: &[u8], timestamp: u64) -> (Snapshot, airgraph_core::author::C
     })
     .unwrap();
     assert_eq!(recovered.outbox[0].boxed.bytes(), entry.boxed.bytes());
-    assert_eq!(
-        recovered.author.as_ref().unwrap().parents(),
-        &[entry.entry_id]
-    );
+    assert_eq!(author(&recovered).parents(), &[entry.entry_id]);
     (snapshot, entry)
 }
 
 #[test]
 fn genuine_writer_to_read_only_knowledge_to_verified_content() {
     let (snapshot, entry) = commit(b"offline message", 100);
-    let knowledge = snapshot.knowledge.as_ref().unwrap();
+    let knowledge = knowledge(&snapshot);
     let mut opened = verify_open_entry(knowledge, &entry.boxed, &[10], 0..16, 8).unwrap();
     assert_eq!(opened.entries.len(), 1);
     let verified = opened.entries.remove(0);
@@ -212,18 +235,16 @@ fn genuine_writer_to_read_only_knowledge_to_verified_content() {
             counter: 0
         }
     );
-    let listener = Snapshot {
-        knowledge: Some(
-            verify_import_bundle(
-                knowledge.encoded().unwrap(),
-                knowledge.author_fingerprint,
-                None,
-            )
-            .unwrap(),
-        ),
-        ..Snapshot::default()
-    };
-    assert!(listener.author.is_none());
+    let listener = Snapshot::with_conversation(
+        verify_import_bundle(
+            knowledge.encoded().unwrap(),
+            knowledge.author_fingerprint,
+            None,
+        )
+        .unwrap(),
+        None,
+    );
+    assert!(listener.sole_conversation().unwrap().author.is_none());
     let mut reader = Reader::default();
     assert_eq!(reader.record_verified(&verified), Installation::New);
     assert_eq!(reader.record_verified(&verified), Installation::Duplicate);
@@ -232,7 +253,7 @@ fn genuine_writer_to_read_only_knowledge_to_verified_content() {
 #[test]
 fn import_rejects_wrong_fingerprint_tampered_cert_and_immutable_epoch_length() {
     let state = snapshot(7);
-    let knowledge = state.knowledge.as_ref().unwrap();
+    let knowledge = knowledge(&state);
     assert_eq!(
         verify_import_bundle(knowledge.encoded().unwrap(), [0; 32], None).unwrap_err(),
         IdentityError::Fingerprint
@@ -254,7 +275,7 @@ fn import_rejects_wrong_fingerprint_tampered_cert_and_immutable_epoch_length() {
         .unwrap_err(),
         IdentityError::EpochLength
     );
-    let mut bad_cert = state.author.as_ref().unwrap().identity.cert;
+    let mut bad_cert = author(&state).identity.cert;
     bad_cert.sig[0] ^= 1;
     assert!(verify_device_cert(&bad_cert).is_err());
 }
@@ -265,7 +286,7 @@ fn wrong_seal_tampered_outer_and_piece_signature_never_emit_content() {
     let wrong = snapshot(8);
     assert_eq!(
         verify_open_entry(
-            wrong.knowledge.as_ref().unwrap(),
+            &wrong.sole_conversation().unwrap().knowledge,
             &entry.boxed,
             &[10],
             0..16,
@@ -278,7 +299,7 @@ fn wrong_seal_tampered_outer_and_piece_signature_never_emit_content() {
     let last = bad.len() - 1;
     bad[last] ^= 1;
     assert!(VerifiedBox::verify(bad, entry.boxed.placement()).is_err());
-    let knowledge = state.knowledge.as_ref().unwrap();
+    let knowledge = knowledge(&state);
     let key = airgraph_core::stream::stream_seal(&knowledge.secret, &[5; 16], 10).unwrap();
     let frame = BoxFrame::decode(entry.boxed.bytes()).unwrap();
     let plain = aead_open(&key, &[], &frame.wire_piece).unwrap();
@@ -304,7 +325,7 @@ fn wrong_seal_tampered_outer_and_piece_signature_never_emit_content() {
 fn conflicting_authentic_entries_burn_instead_of_picking_a_branch() {
     let (state, first) = commit(b"first", 999);
     let (_, second) = commit(b"second", 1);
-    let knowledge = state.knowledge.as_ref().unwrap();
+    let knowledge = knowledge(&state);
     let first = verify_open_entry(knowledge, &first.boxed, &[10], 0..16, 8).unwrap();
     let second = verify_open_entry(knowledge, &second.boxed, &[10], 0..16, 8).unwrap();
     assert_eq!(first.entries[0].position, second.entries[0].position);
@@ -327,10 +348,7 @@ fn interrupted_reserved_snapshot_and_store_reopen_never_reuse_position() {
     let mut state = snapshot(7);
     let mut store =
         FileStore::open_exclusive(&path, OpenMode::Create(state_bytes(&state)), limits()).unwrap();
-    let first = state
-        .author
-        .as_mut()
-        .unwrap()
+    let first = author_mut(&mut state)
         .reserve_position(b"abandoned".to_vec(), 10, TransactionId(1))
         .unwrap();
     state.transaction = TransactionId(1);
@@ -347,10 +365,7 @@ fn interrupted_reserved_snapshot_and_store_reopen_never_reuse_position() {
         .unwrap(),
     })
     .unwrap();
-    let second = restored
-        .author
-        .as_mut()
-        .unwrap()
+    let second = author_mut(&mut restored)
         .reserve_position(b"new".to_vec(), 10, TransactionId(2))
         .unwrap();
     assert!(second > first);
@@ -459,18 +474,16 @@ fn network_config(index: u8, seeds: Vec<std::net::SocketAddr>) -> NodeConfig {
     config
 }
 fn listener(writer: &Snapshot) -> Snapshot {
-    let knowledge = writer.knowledge.as_ref().unwrap();
-    Snapshot {
-        knowledge: Some(
-            verify_import_bundle(
-                knowledge.encoded().unwrap(),
-                knowledge.author_fingerprint,
-                None,
-            )
-            .unwrap(),
-        ),
-        ..Snapshot::default()
-    }
+    let knowledge = knowledge(writer);
+    Snapshot::with_conversation(
+        verify_import_bundle(
+            knowledge.encoded().unwrap(),
+            knowledge.author_fingerprint,
+            None,
+        )
+        .unwrap(),
+        None,
+    )
 }
 fn ready(kernel: &kernel::Kernel, node: usize) -> bool {
     kernel
@@ -1027,7 +1040,7 @@ fn node_publish_pull_decrypt_and_restart_follow_actual_store_receipts() {
         })
         .unwrap();
     let state = kernel.recovered(1);
-    assert!(state.author.is_none());
+    assert!(state.sole_conversation().unwrap().author.is_none());
     assert!(state.batch.marker_durable);
     assert!(state.batch.completed.contains(&entry_id));
     assert!(
@@ -1165,7 +1178,7 @@ fn late_listener_recovers_retained_content_after_a_network_edition_turn() {
     );
     let held = kernel.recovered(0);
     assert_eq!(held.outbox[0].boxed.bytes(), entry.boxed.bytes());
-    let knowledge = held.knowledge.as_ref().unwrap();
+    let knowledge = knowledge(&held);
     for epoch in knowledge.clock.held_epochs(kernel.clock.wall) {
         let live = stream_shelf(&knowledge.secret, &[5; 16], epoch, 12).unwrap();
         assert_ne!(
@@ -1291,8 +1304,8 @@ struct InnerCase {
     bad_signature: bool,
 }
 fn authenticated_batch(state: &Snapshot, cases: &[InnerCase]) -> VerifiedBox {
-    let author = state.author.as_ref().unwrap();
-    let knowledge = state.knowledge.as_ref().unwrap();
+    let author = author(state);
+    let knowledge = knowledge(state);
     let tip = &author.tip;
     let frag = FragHeader {
         blob_ref: [71; 32],
@@ -1422,7 +1435,7 @@ fn inner_case(counter: u64, timestamp: u64) -> InnerCase {
 fn per_entry_scanner_resumes_past_first_slice_and_orders_by_signed_position() {
     let state = snapshot(7);
     let boxed = authenticated_batch(&state, &[inner_case(18, 999), inner_case(19, 1)]);
-    let knowledge = state.knowledge.as_ref().unwrap();
+    let knowledge = knowledge(&state);
     let mut scanner = EntryScanner::new(knowledge, &boxed, &[10], 8).unwrap();
     assert!(scanner.advance(4).unwrap().is_none());
     let mut result = None;
@@ -1455,7 +1468,7 @@ fn per_entry_scanner_resumes_past_first_slice_and_orders_by_signed_position() {
 #[test]
 fn genuine_piece_and_outer_cannot_hide_inner_signature_or_position_tampering() {
     let state = snapshot(7);
-    let knowledge = state.knowledge.as_ref().unwrap();
+    let knowledge = knowledge(&state);
     let mut invalid = inner_case(0, 100);
     invalid.bad_signature = true;
     let boxed = authenticated_batch(&state, &[invalid]);
@@ -1481,7 +1494,7 @@ fn genuine_piece_and_outer_cannot_hide_inner_signature_or_position_tampering() {
 fn durable_reader_restore_preserves_piece_conflicts_and_burned_entry_branches() {
     let (state, first) = commit(b"first", 1);
     let (_, second) = commit(b"second", 2);
-    let knowledge = state.knowledge.as_ref().unwrap();
+    let knowledge = knowledge(&state);
     let first = verify_open_entry(knowledge, &first.boxed, &[10], 0..4, 8).unwrap();
     let second = verify_open_entry(knowledge, &second.boxed, &[10], 0..4, 8).unwrap();
     let mut reader = Reader::default();
@@ -1493,10 +1506,8 @@ fn durable_reader_restore_preserves_piece_conflicts_and_burned_entry_branches() 
         Installation::Fork
     );
     let root = tempfile::tempdir().unwrap();
-    let state = Snapshot {
-        reader,
-        ..Snapshot::default()
-    };
+    let mut state = listener(&state);
+    state.sole_conversation_mut().unwrap().reader = reader;
     let path = root.path().join("evidence");
     let store =
         FileStore::open_exclusive(&path, OpenMode::Create(state_bytes(&state)), limits()).unwrap();
@@ -1512,23 +1523,14 @@ fn durable_reader_restore_preserves_piece_conflicts_and_burned_entry_branches() 
         .unwrap(),
     })
     .unwrap();
-    assert!(
-        restored
-            .reader
-            .record_piece(first.cert, &first.piece)
-            .is_err()
-    );
-    assert!(
-        restored
-            .reader
-            .record_piece(second.cert, &second.piece)
-            .is_err()
-    );
+    let reader = &mut restored.sole_conversation_mut().unwrap().reader;
+    assert!(reader.record_piece(first.cert, &first.piece).is_err());
+    assert!(reader.record_piece(second.cert, &second.piece).is_err());
     assert_eq!(
-        restored.reader.record_verified(&first.entries[0]),
+        reader.record_verified(&first.entries[0]),
         Installation::Fork
     );
-    assert_eq!(restored.reader.entry_forks(), 1);
+    assert_eq!(reader.entry_forks(), 1);
 }
 
 #[test]
@@ -1847,27 +1849,21 @@ fn retained_seed_pointers_restore_without_old_book_authority() {
 #[test]
 fn clock_progress_prunes_old_bundle_roots_and_keeps_listener_and_writer_live() {
     let mut state = snapshot(7);
-    let original_bundle = state
-        .knowledge
-        .as_ref()
-        .unwrap()
-        .encoded()
-        .unwrap()
-        .to_vec();
-    let fingerprint = state.knowledge.as_ref().unwrap().author_fingerprint;
+    let original_bundle = knowledge(&state).encoded().unwrap().to_vec();
+    let fingerprint = knowledge(&state).author_fingerprint;
     let target = wall(93 * 7200 + 1);
-    let knowledge = state.knowledge.as_mut().unwrap();
+    let knowledge = &mut state.sole_conversation_mut().unwrap().knowledge;
     for _ in 0..8 {
         knowledge.advance_clock(target, 4).unwrap();
     }
     assert_eq!(knowledge.writers[0].tip.as_ref().unwrap().epoch, 29);
     assert!(knowledge.encoded().is_none());
     for _ in 0..24 {
-        state.author.as_mut().unwrap().advance_clock(93, 4).unwrap();
+        author_mut(&mut state).advance_clock(93, 4).unwrap();
     }
-    assert_eq!(state.author.as_ref().unwrap().tip.epoch, 93);
+    assert_eq!(author(&state).tip.epoch, 93);
     let state = Snapshot::decode(state.encode(ByteLimit(4 * 1024 * 1024)).unwrap()).unwrap();
-    let knowledge = state.knowledge.as_ref().unwrap();
+    let knowledge = &state.sole_conversation().unwrap().knowledge;
     assert!(knowledge.encoded().is_none());
     assert_eq!(knowledge.writers[0].tip.as_ref().unwrap().epoch, 29);
     assert!(
@@ -1923,7 +1919,7 @@ fn authenticated_piece_evidence_survives_even_when_the_inner_signature_fails() {
             .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
     );
     let saved = kernel.recovered(0);
-    let value = saved.reader.value();
+    let value = saved.sole_conversation().unwrap().reader.value();
     assert_eq!(value.array().unwrap()[1].array().unwrap().len(), 1);
 }
 
@@ -1968,9 +1964,9 @@ fn late_process_marker_receipt_cannot_release_expired_plaintext_or_old_keys() {
     assert!(
         kernel
             .recovered(0)
-            .knowledge
-            .as_ref()
+            .sole_conversation()
             .unwrap()
+            .knowledge
             .encoded()
             .is_none()
     );
