@@ -65,12 +65,47 @@ random initial phase and one owner. Deterministic tests cover both early and
 late listing replies: a merge with no eligible wake recipient is recovered
 by normal cadence, without delaying a write or manufacturing a wake.
 
-The final relaxed seed and writer were reopened from the same state for
-Windows. A fresh Mac reader on that ring joined, pulled both messages, and
-read both back after reopening. CT 814 remains up only for the Windows
-operator run. The Windows build passed PE/import checks; native Windows
-delivery is still pending. Use
-`~/Documents/airgraph/plans/libairgraph/windows-test.md`.
+## Retained messages across the LAN edition turn
+
+The first native Windows reader joined edition `7798`, but displayed neither
+message written in edition `7797`. The same signed fixture and retained ring
+state reproduced the failure on macOS. The writer had re-registered the
+original family shelf in the new edition. Both readers pulled only the
+current and previous two-hour family shelves, and the receive chain had also
+advanced past the old shelf. The verified DATA was unrelated to the two
+messages; the edition change exposed the family look-back bug, not a Windows
+I/O defect or an expired fixture.
+
+`05999d514c4d49624e097412af8fd59593813820` gives the published-channel reader
+one TTL-bounded recovery window for shelf discovery, receive-key advancement,
+and deferred content delivery. Older eligible shelves use the current
+directory edition. It does not repack committed boxes, renew their receipt
+TTL, extend the writer's signing state, or recover receiver keys already
+erased by an older build. The regression publishes before the turn, checks
+byte-identical retained content and registration in the new edition, then
+requires the late reader to display the original message.
+
+The post-turn rerun reopened copies of the original seed and writer state in
+CT 814. For each profile, every reader started with only the seed pointer,
+the original signed bundle and its fingerprint. The checker matched the
+remote join and INDEX and GET/DATA tokens against the seed and writer traces,
+then checked both original entry IDs, positions, plaintexts and exactly-once
+inbox readback after reopening. This is a retained-content replay, not a new
+publication or a repeat of the three-VM offline-publish experiment above.
+
+| # | Native reader | Relaxed | Paranoid |
+|---|---|---|---|
+| 1 | Linux x86-64, CT 814 (`airgraph-m1-ring`) | PASS | PASS |
+| 2 | macOS arm64, `antonych.home` | PASS | PASS |
+| 3 | Windows Server 2025 x86-64, VM 815 (`windows-test`) | PASS | PASS |
+
+The Ark VM `libairgraph-s5-integration` passed the workspace gate (206 Rust
+tests, checker tests, format, Clippy and cold start), plus the Windows PE and
+import check. The native macOS workspace tests also passed. Checksummed LAN
+receipts and gate logs are in
+`~/TemporaryFiles/airgraph/plans/libairgraph/evidence/s5/m1-lan/turnfix/`;
+the unchanged-build Mac reproduction is beside it in `turncontrol/handoff/`.
+CT 814 and VM 815 were shut down; VM 815 and its `clean` snapshot were kept.
 
 ## Repeat the three-VM Linux run
 
