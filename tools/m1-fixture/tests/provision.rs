@@ -1,3 +1,4 @@
+use airgraph_chat_contacts::{Contacts, FILE_NAME};
 use airgraph_core::contract::{BoundedBytes, ByteLimit, SchemaVersion, VersionedBytes, WallTime};
 use airgraph_core::identity::{author_fingerprint, verify_import_bundle};
 use airgraph_core::recovery::Snapshot;
@@ -96,4 +97,59 @@ fn pair_tool_reuses_one_local_identity_without_distributing_peer_authority() {
     assert_ne!(local_indexes[0], local_indexes[1]);
     assert_ne!(peer_certs[0], peer_certs[1]);
     assert!(write_pair_fixtures(&own, &peers, now).is_err());
+}
+
+#[test]
+fn pair_command_writes_reciprocal_nicknames_for_only_the_established_pairs() {
+    let root = tempfile::tempdir().unwrap();
+    let kits = ["Tester", "Friend B", "Friend C"].map(|name| root.path().join(name));
+    for kit in &kits {
+        std::fs::create_dir(kit).unwrap();
+    }
+    let [a, b, c] = kits.each_ref().map(|kit| kit.join("state"));
+    let issue = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_airgraph-m1-fixture"))
+            .arg("pair")
+            .arg("--participant")
+            .arg(&a)
+            .arg("--peer")
+            .arg(&b)
+            .arg("--peer")
+            .arg(&c)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(kits[1].join(FILE_NAME), "# keep me\n").unwrap();
+    assert!(!issue().status.success());
+    assert!(!a.exists());
+    assert_eq!(
+        std::fs::read_to_string(kits[1].join(FILE_NAME)).unwrap(),
+        "# keep me\n"
+    );
+    std::fs::remove_file(kits[1].join(FILE_NAME)).unwrap();
+    let output = issue();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let [primary, first, second] = kits
+        .each_ref()
+        .map(|kit| Contacts::load(&kit.join(FILE_NAME)).unwrap());
+    let id_b = read_state(&b)
+        .sole_conversation()
+        .unwrap()
+        .knowledge
+        .conv_id;
+    let id_c = read_state(&c)
+        .sole_conversation()
+        .unwrap()
+        .knowledge
+        .conv_id;
+    assert_eq!(primary.nickname(&id_b), Some("Friend B"));
+    assert_eq!(primary.nickname(&id_c), Some("Friend C"));
+    assert_eq!(first.nickname(&id_b), Some("Tester"));
+    assert_eq!(second.nickname(&id_c), Some("Tester"));
+    assert_eq!(first.nickname(&id_c), None);
+    assert_eq!(second.nickname(&id_b), None);
 }
