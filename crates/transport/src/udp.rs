@@ -15,6 +15,7 @@ use crate::session::{
 use crate::trace::RequestObservation;
 use crate::{IoDetail, MoverError};
 use airgraph_core::contract::*;
+use airgraph_crypto::digest::hash_raw;
 use airgraph_wire::codec::{Value, decode_strict, encode_canonical};
 use airgraph_wire::mover_frame::{Frame, FrameKind, MessageOpen, SelectiveAck, decode_frame};
 use airgraph_wire::schema::{Digest, Response, Verb, b, decode_verb, tuple};
@@ -606,15 +607,20 @@ struct Outbound {
     open: MessageOpen,
     target: SocketAddr,
     origin: EnqueueOrigin,
+    body_digest: Digest,
+    send: Option<SendState>,
+    reply: bool,
+    // A delivered request can still own a semantic reply or a carried receipt.
+    outcome: Option<NetworkOutcome>,
+    born: Duration,
+}
+
+#[derive(Debug)]
+struct SendState {
     window: SendWindow,
     admitted: bool,
     open_last: Option<Duration>,
     open_attempts: u8,
-    reply: bool,
-    // Keep ownership after all parts are ACKed. ACK is not final acceptance.
-    delivery_last: Option<Duration>,
-    outcome: Option<NetworkOutcome>,
-    born: Duration,
 }
 
 impl Outbound {
@@ -641,7 +647,10 @@ impl Outbound {
         candidate.collision(
             self.origin.describe(self.metadata, self.target, &self.open),
             Some(key),
-            self.window.same_body(candidate.body.as_slice()),
+            self.send.as_ref().map_or_else(
+                || self.body_digest == hash_raw(candidate.body.as_slice()),
+                |send| send.window.same_body(candidate.body.as_slice()),
+            ),
         )
     }
 }
@@ -681,6 +690,12 @@ struct AttemptOwner {
     last: Duration,
 }
 
+#[derive(Debug, Default)]
+struct ResponderSessions {
+    candidate: Option<[u8; 16]>,
+    proven: Option<[u8; 16]>,
+}
+
 #[derive(Debug)]
 pub struct UdpMover {
     socket: Option<UdpSocket>,
@@ -689,10 +704,12 @@ pub struct UdpMover {
     owner: Option<(GenerationContext, Digest)>,
     sessions: HashMap<[u8; 16], Session>,
     peers: HashMap<SocketAddr, [u8; 16]>,
+    responder: HashMap<SocketAddr, ResponderSessions>,
     handshakes: HashMap<SocketAddr, HandshakeAttempt>,
     queued: VecDeque<Queued>,
     queued_bytes: usize,
     outgoing_bytes: usize,
+    outgoing_active: usize,
     outgoing: HashMap<MessageKey, Outbound>,
     incoming: HashMap<MessageKey, Incoming>,
     pending_origins: HashMap<MessageKey, PendingOrigin>,
@@ -715,10 +732,12 @@ impl UdpMover {
             owner: None,
             sessions: HashMap::new(),
             peers: HashMap::new(),
+            responder: HashMap::new(),
             handshakes: HashMap::new(),
             queued: VecDeque::new(),
             queued_bytes: 0,
             outgoing_bytes: 0,
+            outgoing_active: 0,
             outgoing: HashMap::new(),
             incoming: HashMap::new(),
             pending_origins: HashMap::new(),
@@ -789,6 +808,7 @@ impl UdpMover {
         self.retire_requests();
         self.sessions.clear();
         self.peers.clear();
+        self.responder.clear();
         self.handshakes.clear();
         self.session_sent.clear();
         // Retire cookies too: a pre-sleep confirm cannot revive an old session.
@@ -818,6 +838,7 @@ impl UdpMover {
         self.queued.clear();
         self.queued_bytes = 0;
         self.outgoing_bytes = 0;
+        self.outgoing_active = 0;
         self.outgoing.clear();
         self.incoming.clear();
         self.pending_origins.clear();
@@ -848,6 +869,81 @@ impl UdpMover {
             .get(&peer)
             .copied()
             .filter(|id| self.sessions.get(id).is_some_and(|s| s.is_current(now)))
+    }
+    fn confirm_session_use(
+        &mut self,
+        peer: SocketAddr,
+        id: [u8; 16],
+        started_transfer: bool,
+        now: Duration,
+    ) {
+        let preferred = self.peers.get(&peer).copied();
+        let session = self.sessions.get_mut(&id).expect("authenticated session");
+        let mut switch = session.confirm_peer_using() && preferred == Some(id);
+        let successor_expiry = session.expires_at();
+        if let Some(responder) = self.responder.get_mut(&peer) {
+            if responder.candidate == Some(id) {
+                responder.proven = responder.candidate.take();
+                switch = true;
+            } else if started_transfer
+                && preferred == Some(id)
+                && responder.proven != Some(id)
+                && responder
+                    .proven
+                    .and_then(|proven| self.sessions.get(&proven))
+                    .is_some_and(|proven| successor_expiry >= proven.expires_at())
+            {
+                // A peer starting work on our newer chosen key is stronger
+                // proof of its selection than an ACK on that key.
+                responder.proven = Some(id);
+                switch = true;
+            }
+        }
+        if switch {
+            let responder = self.responder.get(&peer);
+            for older in self.sessions.values_mut() {
+                if older.peer() == peer
+                    && !Self::is_session_anchor(preferred, responder, older.id())
+                {
+                    older.supersede(now);
+                }
+            }
+        }
+    }
+    fn is_session_anchor(
+        preferred: Option<[u8; 16]>,
+        responder: Option<&ResponderSessions>,
+        id: [u8; 16],
+    ) -> bool {
+        // Crossed handshakes can leave the peers with different choices.
+        // Keep the peer-initiated path until a newer one is proven usable.
+        preferred == Some(id)
+            || responder.is_some_and(|r| r.proven == Some(id) || r.candidate == Some(id))
+    }
+    fn drain_deadline(&self, session: &Session, now: Duration) -> Option<Duration> {
+        let deadline = session.drain_deadline()?;
+        if deadline > now {
+            return Some(deadline);
+        }
+        let id = session.id();
+        if Self::is_session_anchor(
+            self.peers.get(&session.peer()).copied(),
+            self.responder.get(&session.peer()),
+            id,
+        ) || self.outgoing.keys().any(|key| key.session == id)
+            || self.pending_origins.keys().any(|key| key.session == id)
+            || self.incoming.iter().any(|(key, incoming)| {
+                (key.session == id || incoming.path.path().session() == id)
+                    && (self.assembly.pending(key)
+                        || self
+                            .queued
+                            .iter()
+                            .any(|work| work.metadata.reverse_path == Some(incoming.path.token())))
+            })
+        {
+            return None;
+        }
+        Some(deadline)
     }
     fn has_session_budget(&self, id: [u8; 16]) -> bool {
         self.session_sent.get(&id).copied().unwrap_or(0) < MAX_SESSION_MESSAGES
@@ -1068,10 +1164,10 @@ impl UdpMover {
                 self.queued_bytes + self.outgoing_bytes,
                 REASSEMBLY_BYTES,
             ))
-        } else if self.queued.len() + self.outgoing.len() >= MAX_SESSION_MESSAGES {
+        } else if self.queued.len() + self.outgoing_active >= MAX_SESSION_MESSAGES {
             Some((
                 "queue_count",
-                self.queued.len() + self.outgoing.len(),
+                self.queued.len() + self.outgoing_active,
                 MAX_SESSION_MESSAGES,
             ))
         } else if !self.try_ensure_handshake(target, now)? {
@@ -1329,7 +1425,7 @@ impl UdpMover {
                     let ready = existing.control(FrameKind::Ready, [0; 32], vec![], now)?;
                     output.packet(observed, ready)?;
                 } else {
-                    if self.sessions.len() >= MAX_SESSIONS {
+                    if self.sessions.len() + self.handshakes.len() >= MAX_SESSIONS {
                         if let Some(events) = &mut self.observations {
                             events.push(
                                 RequestObservation {
@@ -1341,12 +1437,17 @@ impl UdpMover {
                                         self.owner.map(|(ctx, _)| ctx),
                                     )
                                 }
-                                .occupancy(self.sessions.len(), MAX_SESSIONS),
+                                .occupancy(
+                                    self.sessions.len() + self.handshakes.len(),
+                                    MAX_SESSIONS,
+                                ),
                             );
                         }
                         return Err(MoverError::Limit);
                     }
                     let id = candidate.id();
+                    self.cookies.record_confirm(&candidate)?;
+                    self.responder.entry(observed).or_default().candidate = Some(id);
                     self.peers.insert(observed, id);
                     self.sessions.insert(id, candidate);
                     if let Some(events) = &mut self.observations {
@@ -1364,14 +1465,21 @@ impl UdpMover {
                 }
                 return Ok(output);
             }
-            FrameKind::Ready if self.handshakes.contains_key(&observed) => {
+            FrameKind::Ready
+                if self.handshakes.get(&observed).is_some_and(|attempt| {
+                    attempt
+                        .confirm
+                        .as_ref()
+                        .is_some_and(|confirm| confirm.session == frame.session)
+                }) =>
+            {
                 let mut handshake = self
                     .handshakes
                     .remove(&observed)
                     .ok_or(MoverError::UnknownRequest)?;
                 let initiator = handshake.initiator.take().ok_or(MoverError::InvalidState)?;
                 let session = initiator.finish_ready(observed, &frame, now)?;
-                if self.sessions.len() >= MAX_SESSIONS {
+                if self.sessions.len() + self.handshakes.len() >= MAX_SESSIONS {
                     if let Some(events) = &mut self.observations {
                         events.push(
                             RequestObservation {
@@ -1383,7 +1491,7 @@ impl UdpMover {
                                     self.owner.map(|(ctx, _)| ctx),
                                 )
                             }
-                            .occupancy(self.sessions.len(), MAX_SESSIONS),
+                            .occupancy(self.sessions.len() + self.handshakes.len(), MAX_SESSIONS),
                         );
                     }
                     return Err(MoverError::Limit);
@@ -1406,7 +1514,9 @@ impl UdpMover {
                         )
                     });
                 }
-                self.sessions.insert(session.id(), session);
+                let id = session.id();
+                self.sessions.insert(id, session);
+                self.confirm_session_use(observed, id, false, now);
                 output.append(self.tick(now)?);
                 return Ok(output);
             }
@@ -1417,6 +1527,12 @@ impl UdpMover {
             .get_mut(&frame.session)
             .ok_or(MoverError::Unvalidated)?;
         let authenticated = session.authenticate(observed, &frame, now)?;
+        self.confirm_session_use(
+            observed,
+            frame.session,
+            matches!(frame.kind, FrameKind::RequestOpen | FrameKind::ReplyOpen),
+            now,
+        );
         match frame.kind {
             FrameKind::RequestOpen | FrameKind::ReplyOpen => self.receive_open(&authenticated, now),
             FrameKind::MessageAdmitted => {
@@ -1431,12 +1547,14 @@ impl UdpMover {
                     .outgoing
                     .get_mut(&key)
                     .ok_or(MoverError::UnknownRequest)?;
-                if !outgoing.admitted
+                let Some(send) = &mut outgoing.send else {
+                    return Ok(output);
+                };
+                if !std::mem::replace(&mut send.admitted, true)
                     && let Some(events) = &mut self.observations
                 {
                     events.push(outgoing.observe(key, "remote_admitted", "message_admitted"));
                 }
-                outgoing.admitted = true;
                 self.tick(now)
             }
             FrameKind::RequestPart | FrameKind::ReplyPart => self.receive_part(&authenticated, now),
@@ -1455,7 +1573,10 @@ impl UdpMover {
                     .outgoing
                     .get_mut(&key)
                     .ok_or(MoverError::UnknownRequest)?;
-                let sample = outgoing
+                let Some(send) = &mut outgoing.send else {
+                    return Ok(output);
+                };
+                let sample = send
                     .window
                     .acknowledge_at(SelectiveAck::decode(&frame.payload[9..])?, now)?;
                 if let Some(sample) = sample {
@@ -1520,7 +1641,7 @@ impl UdpMover {
                 )
             }
             FrameKind::FinalDelivered | FrameKind::IntermediateAccepted | FrameKind::Refused => {
-                self.receive_delivery(&authenticated, now)
+                self.receive_delivery(&authenticated)
             }
             FrameKind::Ready => Ok(output),
             _ => Err(MoverError::InvalidState),
@@ -1964,7 +2085,6 @@ impl UdpMover {
     fn receive_delivery(
         &mut self,
         authenticated: &AuthenticatedFrame,
-        now: Duration,
     ) -> Result<MoverOutput, MoverError> {
         let frame = authenticated.frame();
         let value = decode_strict(&frame.payload)?;
@@ -1976,7 +2096,7 @@ impl UdpMover {
         };
         let origin: Digest = fields[1].fixed()?;
         let (context, _) = self.owner.ok_or(MoverError::Unvalidated)?;
-        let outgoing = self
+        let (key, outgoing) = self
             .outgoing
             .iter_mut()
             .find(|(key, outgoing)| {
@@ -1986,7 +2106,6 @@ impl UdpMover {
                     && outgoing.metadata.request.context == context
                     && outgoing.metadata.origin.id == origin
             })
-            .map(|(_, outgoing)| outgoing)
             .ok_or(MoverError::UnknownRequest)?;
         let checked_metadata = if outgoing.metadata.recipient.id == [0; 32]
             && outgoing.metadata.recipient.pointer == by.pointer
@@ -2007,11 +2126,16 @@ impl UdpMover {
             return Err(MoverError::InvalidState);
         }
         outgoing.outcome = Some(outcome);
-        outgoing.delivery_last = Some(now);
+        let metadata = outgoing.metadata;
+        // An authenticated delivery receipt (including an intermediate one)
+        // proves the body arrived, independently of selective ACK ordering.
+        // Keep only the bounded correlation until the semantic owner closes.
+        let key = *key;
+        self.release_outgoing_body(key);
         Ok(MoverOutput {
             datagrams: vec![],
             events: vec![MoverEvent::Completion(NetworkCompletion {
-                metadata: outgoing.metadata,
+                metadata,
                 outcome,
             })],
         })
@@ -2028,7 +2152,10 @@ impl UdpMover {
         let expired = self
             .sessions
             .iter()
-            .filter_map(|(id, s)| (!s.is_current(now)).then_some(*id))
+            .filter_map(|(id, s)| {
+                (!s.is_current(now) || self.drain_deadline(s, now).is_some_and(|at| now >= at))
+                    .then_some(*id)
+            })
             .collect::<Vec<_>>();
         for id in expired {
             let facts = self
@@ -2049,6 +2176,15 @@ impl UdpMover {
             self.sessions.remove(&id);
             self.session_sent.remove(&id);
             self.peers.retain(|_, value| *value != id);
+            self.responder.retain(|_, responder| {
+                if responder.candidate == Some(id) {
+                    responder.candidate = None;
+                }
+                if responder.proven == Some(id) {
+                    responder.proven = None;
+                }
+                responder.candidate.is_some() || responder.proven.is_some()
+            });
             self.assembly.retire_session(id);
             self.incoming
                 .retain(|key, incoming| key.session != id && incoming.path.path().session() != id);
@@ -2245,6 +2381,7 @@ impl UdpMover {
             let window = SendWindow::new(queued.body.as_slice(), rtt)?;
             self.queued_bytes -= queued.body.len();
             self.outgoing_bytes += queued.body.len();
+            self.outgoing_active += 1;
             *self.session_sent.entry(key.session).or_default() += 1;
             if let Some(events) = &mut self.observations {
                 events.push(
@@ -2260,12 +2397,14 @@ impl UdpMover {
                     open: queued.open,
                     target,
                     origin: queued.origin,
-                    window,
-                    admitted: false,
-                    open_last: None,
-                    open_attempts: 0,
+                    body_digest: hash_raw(queued.body.as_slice()),
+                    send: Some(SendState {
+                        window,
+                        admitted: false,
+                        open_last: None,
+                        open_attempts: 0,
+                    }),
                     reply: key.reply,
-                    delivery_last: None,
                     outcome: None,
                     born: now,
                 },
@@ -2287,19 +2426,22 @@ impl UdpMover {
                 retire(*key, "request_lifetime");
                 continue;
             }
+            let Some(send) = &mut outgoing.send else {
+                continue;
+            };
             let session = self
                 .sessions
                 .get_mut(&key.session)
                 .ok_or(MoverError::Unvalidated)?;
             let rto = retransmission_timeout(session.rtt());
-            if !outgoing.admitted {
-                if outgoing
+            if !send.admitted {
+                if send
                     .open_last
                     .is_some_and(|last| now >= last && now - last < rto)
                 {
                     continue;
                 }
-                if outgoing.open_attempts > MOVER_RETRIES {
+                if send.open_attempts > MOVER_RETRIES {
                     retire(*key, "open_retries");
                     continue;
                 }
@@ -2310,11 +2452,11 @@ impl UdpMover {
                 };
                 let frame = session.control(kind, key.token, outgoing.open.encode()?, now)?;
                 output.packet(session.peer(), frame)?;
-                outgoing.open_attempts += 1;
-                outgoing.open_last = Some(now);
+                send.open_attempts += 1;
+                send.open_last = Some(now);
                 continue;
             }
-            let parts = match outgoing.window.poll(now) {
+            let parts = match send.window.poll(now) {
                 Ok(parts) => parts,
                 Err(MoverError::Exhausted) => {
                     retire(*key, "part_retries");
@@ -2342,18 +2484,18 @@ impl UdpMover {
                 let frame = session.sign_frame(frame, now)?;
                 output.packet(session.peer(), frame)?;
             }
-            if outgoing.reply && outgoing.window.complete() {
+            if outgoing.reply && send.window.complete() {
                 retire(*key, "reply_parts_acked");
                 continue;
             }
-            if outgoing.window.complete() && outgoing.delivery_last.is_none() {
+            if send.window.complete() {
                 // Re-open asks for the receiver's cached acceptance receipt if
                 // final delivery was lost; never manufacture it from part ACKs.
-                if outgoing
+                if send
                     .open_last
                     .is_none_or(|last| now >= last && now - last >= rto)
                 {
-                    if outgoing.open_attempts > MOVER_RETRIES {
+                    if send.open_attempts > MOVER_RETRIES {
                         retire(*key, "delivery_retries");
                         continue;
                     }
@@ -2364,8 +2506,8 @@ impl UdpMover {
                     };
                     let frame = session.control(kind, key.token, outgoing.open.encode()?, now)?;
                     output.packet(session.peer(), frame)?;
-                    outgoing.open_attempts += 1;
-                    outgoing.open_last = Some(now);
+                    send.open_attempts += 1;
+                    send.open_last = Some(now);
                 }
             }
         }
@@ -2429,10 +2571,17 @@ impl UdpMover {
         }
         Ok(output)
     }
+    fn release_outgoing_body(&mut self, key: MessageKey) {
+        if let Some(outgoing) = self.outgoing.get_mut(&key)
+            && outgoing.send.take().is_some()
+        {
+            self.outgoing_bytes -= outgoing.open.body_bytes;
+            self.outgoing_active -= 1;
+        }
+    }
     fn remove_outgoing(&mut self, key: MessageKey) -> Option<Outbound> {
-        let outgoing = self.outgoing.remove(&key)?;
-        self.outgoing_bytes -= outgoing.open.body_bytes;
-        Some(outgoing)
+        self.release_outgoing_body(key);
+        self.outgoing.remove(&key)
     }
     pub fn next_deadline(&self, now: Duration) -> Option<Duration> {
         self.socket.as_ref()?;
@@ -2446,15 +2595,15 @@ impl UdpMover {
             let expiry = o
                 .born
                 .checked_add(Duration::from_secs(REQUEST_LIFETIME_SECS))?;
-            let progress = if o.delivery_last.is_some() {
-                None
-            } else if !o.admitted || o.window.complete() {
-                o.open_last
-                    .and_then(|last| last.checked_add(rto))
-                    .or(Some(now))
-            } else {
-                o.window.next_deadline()
-            };
+            let progress = o.send.as_ref().and_then(|send| {
+                if !send.admitted || send.window.complete() {
+                    send.open_last
+                        .and_then(|last| last.checked_add(rto))
+                        .or(Some(now))
+                } else {
+                    send.window.next_deadline()
+                }
+            });
             Some(progress.map_or(expiry, |at| at.min(expiry)))
         });
         let origins = self.pending_origins.values().filter_map(|o| {
@@ -2465,7 +2614,10 @@ impl UdpMover {
         handshake
             .chain(outgoing)
             .chain(origins)
-            .chain(self.sessions.values().map(Session::expires_at))
+            .chain(self.sessions.values().map(|session| {
+                self.drain_deadline(session, now)
+                    .map_or(session.expires_at(), |at| at.min(session.expires_at()))
+            }))
             .chain(self.assembly.next_deadline())
             .min()
     }
@@ -2523,6 +2675,10 @@ pub(crate) fn decode_transfer(bytes: &[u8]) -> Result<(bool, u64), MoverError> {
         ),
     ))
 }
+
+#[cfg(test)]
+#[path = "udp_load.rs"]
+mod load;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -2692,9 +2848,9 @@ pub(crate) mod tests {
             round: 7,
         };
         let original = mover.outgoing.get_mut(&key).unwrap();
-        original.window.poll(NOW).unwrap();
-        original
-            .window
+        let send = original.send.as_mut().unwrap();
+        send.window.poll(NOW).unwrap();
+        send.window
             .acknowledge(SelectiveAck { base: 0, bits: 1 })
             .unwrap();
         let header = original.open.clone();
@@ -2709,7 +2865,14 @@ pub(crate) mod tests {
             mover.queued.is_empty(),
             "same active key must not allocate in pending"
         );
-        assert!(mover.outgoing[&key].window.complete());
+        assert!(
+            mover.outgoing[&key]
+                .send
+                .as_ref()
+                .unwrap()
+                .window
+                .complete()
+        );
         assert_eq!(mover.outgoing[&key].open, header);
         assert_eq!(mover.outgoing_bytes, reserved);
         assert_eq!(mover.session_sent[&session], MAX_SESSION_MESSAGES);
@@ -2765,7 +2928,10 @@ pub(crate) mod tests {
         assert_eq!(mover.queued.len(), 1);
         assert_eq!(mover.queued_bytes, mover.queued[0].body.len());
         assert_eq!(mover.outgoing.len(), 2);
-        assert_eq!(mover.outgoing[&winner].open_attempts, 1);
+        assert_eq!(
+            mover.outgoing[&winner].send.as_ref().unwrap().open_attempts,
+            1
+        );
         assert_eq!(mover.session_sent[&session], 2);
     }
 
