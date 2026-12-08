@@ -93,6 +93,7 @@ pub struct CookieJar {
     epoch: Option<u64>,
     current: Secret<32>,
     previous: Option<(u64, Secret<32>)>,
+    accepted: std::collections::HashMap<[u8; 16], u64>,
 }
 
 impl CookieJar {
@@ -103,6 +104,7 @@ impl CookieJar {
             epoch: None,
             current: Secret::new(*bytes),
             previous: None,
+            accepted: Default::default(),
         })
     }
     fn rotate(&mut self, wall_secs: u64) -> Result<(), MoverError> {
@@ -119,6 +121,9 @@ impl CookieJar {
                     None
                 };
                 self.epoch = Some(epoch);
+                let previous = self.previous.as_ref().map(|(epoch, _)| *epoch);
+                self.accepted
+                    .retain(|_, accepted| *accepted == epoch || Some(*accepted) == previous);
             }
             Some(current) if epoch < current => return Err(MoverError::Expired),
             _ => {}
@@ -134,6 +139,20 @@ impl CookieJar {
             .filter(|(previous, _)| *previous == epoch)
             .map(|(_, key)| key)
             .ok_or(MoverError::Expired)
+    }
+    // Reserve the replay record before installing a responder session. It
+    // survives key retirement only while the original Confirm cookie is valid.
+    pub(crate) fn record_confirm(&mut self, session: &Session) -> Result<(), MoverError> {
+        let epoch = session.cookie_epoch.ok_or(MoverError::InvalidState)?;
+        if self.accepted.contains_key(&session.id) {
+            return Err(MoverError::Replay);
+        }
+        // Use the existing replay-state budget. Do not evict valid guards.
+        if self.accepted.len() >= MAX_SESSIONS * MAX_SESSION_MESSAGES {
+            return Err(MoverError::Limit);
+        }
+        self.accepted.insert(session.id, epoch);
+        Ok(())
     }
     fn responder_secret(
         &self,
@@ -280,6 +299,10 @@ pub struct Session {
     next_sequence: u64,
     replay: ReplayWindow,
     born: Duration,
+    activity: Duration,
+    cookie_epoch: Option<u64>,
+    confirmed: bool,
+    superseded: Option<Duration>,
     rtt: Duration,
 }
 
@@ -302,6 +325,20 @@ impl Session {
     pub(crate) fn expires_at(&self) -> Duration {
         self.born
             .saturating_add(Duration::from_secs(SESSION_LIFETIME_SECS))
+    }
+    pub(crate) fn confirm_peer_using(&mut self) -> bool {
+        !std::mem::replace(&mut self.confirmed, true)
+    }
+    pub(crate) fn supersede(&mut self, now: Duration) {
+        self.superseded.get_or_insert(now);
+    }
+    pub(crate) fn drain_deadline(&self) -> Option<Duration> {
+        // The predecessor can still receive a retry for earlier work. Start
+        // its receipt window at the observed switch or last authenticated use.
+        self.superseded.map(|at| {
+            at.max(self.activity)
+                .saturating_add(Duration::from_secs(REQUEST_LIFETIME_SECS))
+        })
     }
     pub fn is_current(&self, now: Duration) -> bool {
         now >= self.born && now - self.born < Duration::from_secs(SESSION_LIFETIME_SECS)
@@ -328,6 +365,7 @@ impl Session {
             mac,
         )?;
         self.replay.accept(frame.sequence)?;
+        self.activity = now;
         Ok(AuthenticatedFrame {
             frame: frame.clone(),
             path: self.path(now)?,
@@ -350,6 +388,7 @@ impl Session {
             self.send_key.as_bytes(),
             &frame.authenticated_bytes()?,
         ));
+        self.activity = now;
         Ok(frame)
     }
     pub fn control(
@@ -513,6 +552,10 @@ impl Initiator {
             next_sequence: 0,
             replay: ReplayWindow::default(),
             born: now,
+            activity: now,
+            cookie_epoch: None,
+            confirmed: false,
+            superseded: None,
             rtt: now.saturating_sub(self.born),
         };
         let confirm = session.control(FrameKind::Confirm, [0; 32], challenge.encode(), now)?;
@@ -569,6 +612,10 @@ pub fn accept_confirm(
         next_sequence: 0,
         replay: ReplayWindow::default(),
         born: now,
+        activity: now,
+        cookie_epoch: Some(challenge.epoch),
+        confirmed: false,
+        superseded: None,
         rtt: Duration::ZERO,
     };
     session.authenticate(observed, frame, now)?;
