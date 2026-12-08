@@ -287,6 +287,90 @@ fn explicit_publishes_reserve_and_commit_only_the_named_stream() {
     }
 }
 
+#[test]
+fn crash_between_two_stream_commits_preserves_each_reservation_and_exact_bytes() {
+    use kernel::{Kernel, Trace};
+    let now = wall(72000);
+    let a = fixture_identity(10);
+    let (mut state, _) = established_pair(12, 2, &a, &fixture_identity(20), now);
+    let (mut ac, _) = established_pair(32, 2, &a, &fixture_identity(30), now);
+    state.conversations.append(&mut ac.conversations);
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = Kernel::new(root.path(), vec![config()], vec![state], now);
+
+    let send_to_cut = |kernel: &mut Kernel, conv_id, payload: &[u8], cut| {
+        let before = kernel.trace.len();
+        kernel.command(
+            0,
+            Command::PublishTo {
+                conv_id,
+                payload: payload.to_vec(),
+            },
+        );
+        kernel.until(|kernel| {
+            kernel.trace[before..].iter().any(
+                |entry| matches!(entry, Trace::Durable { node: 0, operation } if *operation == cut),
+            )
+        });
+    };
+    let ab = [12; 32];
+    let ac = [32; 32];
+    // Cut after AB's exact image reached disk, before its acknowledgement.
+    send_to_cut(&mut kernel, ab, b"AB durable", "commit");
+    let first = kernel.recovered(0).outbox.pop().unwrap();
+    kernel.restart(0, config());
+    // AC reserves the same position independently. Cut before signing.
+    send_to_cut(&mut kernel, ac, b"AC abandoned", "reserve");
+    let state = kernel.recovered(0);
+    assert_eq!(state.outbox.len(), 1);
+    assert_eq!(state.outbox[0].boxed.bytes(), first.boxed.bytes());
+    assert_eq!(
+        state.conversations[&ac]
+            .author
+            .as_ref()
+            .unwrap()
+            .high_water(),
+        Some(first.position)
+    );
+    assert!(
+        state.conversations[&ac]
+            .author
+            .as_ref()
+            .unwrap()
+            .parents()
+            .is_empty()
+    );
+    kernel.restart(0, config());
+
+    send_to_cut(&mut kernel, ac, b"AC durable", "commit");
+    let second = kernel.recovered(0).outbox.pop().unwrap();
+    assert_eq!(second.conv_id, ac);
+    assert!(second.position > first.position);
+    kernel.restart(0, config());
+    let restored = kernel.recovered(0);
+    assert_eq!(restored.outbox.len(), 2);
+    for exact in [&first, &second] {
+        let saved = restored
+            .outbox
+            .iter()
+            .find(|entry| entry.conv_id == exact.conv_id)
+            .unwrap();
+        assert_eq!(saved.boxed.bytes(), exact.boxed.bytes());
+        let author = restored.conversations[&exact.conv_id]
+            .author
+            .as_ref()
+            .unwrap();
+        assert_eq!(author.parents(), &[saved.entry_id]);
+        assert_eq!(saved.stream_index, author.identity.stream_index);
+    }
+    assert!(
+        !kernel
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, NodeEvent::ContentPlaced { .. }))
+    );
+}
+
 fn limits() -> StoreLimits {
     StoreLimits {
         max_state_bytes: 4 * 1024 * 1024,

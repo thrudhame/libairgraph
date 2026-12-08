@@ -12,18 +12,55 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(3);
-pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(3);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(4);
+pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(4);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthorIntent {
+    pub conv_id: [u8; 32],
+    pub stream_index: [u8; 16],
+    pub position: Position,
+    pub digest: [u8; 32],
+}
+
+impl AuthorIntent {
+    fn value(self) -> Value {
+        Value::Array(vec![
+            b(&self.conv_id),
+            b(&self.stream_index),
+            self.position.value(),
+            b(&self.digest),
+        ])
+    }
+
+    fn parse(value: &Value) -> Result<Self, WireError> {
+        let fields = tuple(value, 4)?;
+        Ok(Self {
+            conv_id: fields[0].fixed()?,
+            stream_index: fields[1].fixed()?,
+            position: Position::from_value(&fields[2])?,
+            digest: fields[3].fixed()?,
+        })
+    }
+
+    fn matches_entry(self, entry: &CommittedEntry) -> bool {
+        entry.conv_id == self.conv_id
+            && entry.stream_index == self.stream_index
+            && entry.position == self.position
+    }
+}
 
 #[derive(Debug)]
 pub enum PersistOperation {
     /// Driver MUST replace_durable(state), then reserve_intent(intent). Both
     /// successes are required before acknowledging the original core token.
     ReserveIntent {
+        scope: AuthorIntent,
         state: VersionedBytes,
         intent: VersionedBytes,
     },
     CommitExact {
+        scope: AuthorIntent,
         intent: TransactionId,
         exact: VersionedBytes,
         state: VersionedBytes,
@@ -42,13 +79,9 @@ pub enum PersistOperation {
 }
 
 pub(crate) enum PersistAction {
-    ReserveIntent {
-        conv_id: [u8; 32],
-        position: Position,
-        digest: [u8; 32],
-    },
+    ReserveIntent(AuthorIntent),
     CommitExact {
-        conv_id: [u8; 32],
+        scope: AuthorIntent,
         intent: TransactionId,
         exact: Vec<u8>,
     },
@@ -68,18 +101,14 @@ pub(crate) fn encode_persist(
     limit: ByteLimit,
 ) -> Result<Persist, StepError> {
     let (opcode, arguments) = match action {
-        PersistAction::ReserveIntent {
-            conv_id,
-            position,
-            digest,
-        } => (0, vec![b(&conv_id), position.value(), b(&digest)]),
+        PersistAction::ReserveIntent(scope) => (0, vec![scope.value()]),
         PersistAction::CommitExact {
-            conv_id,
+            scope,
             intent,
             exact,
         } => (
             1,
-            vec![b(&conv_id), Value::Uint(intent.0), Value::Bytes(exact)],
+            vec![scope.value(), Value::Uint(intent.0), Value::Bytes(exact)],
         ),
         PersistAction::Replace => (2, vec![]),
         PersistAction::Erase { retain } => (
@@ -148,37 +177,37 @@ fn parse_persist_value(
         return Err(StepError::InvalidInput);
     }
     match (fields[0].uint().map_err(bad)?, fields.len()) {
-        (0, 6) => {
-            let conv_id = fields[3].fixed().map_err(bad)?;
-            let position = Position::from_value(&fields[4]).map_err(bad)?;
-            let digest: [u8; 32] = fields[5].fixed().map_err(bad)?;
+        (0, 4) => {
+            let scope = AuthorIntent::parse(&fields[3]).map_err(bad)?;
             if snapshot
                 .conversations
-                .get(&conv_id)
+                .get(&scope.conv_id)
                 .and_then(|conv| conv.author.as_ref())
+                .filter(|author| author.identity.stream_index == scope.stream_index)
                 .and_then(Author::high_water)
-                != Some(position)
+                != Some(scope.position)
             {
                 return Err(StepError::InvalidInput);
             }
-            let bytes = encode_canonical(&Value::Array(vec![position.value(), b(&digest)]));
+            let bytes = encode_canonical(&scope.value());
             let length = bytes.len();
             Ok(PersistOperation::ReserveIntent {
+                scope,
                 state,
                 intent: VersionedBytes {
-                    version: SchemaVersion(1),
+                    version: SchemaVersion(2),
                     bytes: BoundedBytes::new(bytes, ByteLimit(length))
                         .map_err(|_| StepError::InvalidInput)?,
                 },
             })
         }
         (1, 6) => {
-            let conv_id = fields[3].fixed().map_err(bad)?;
+            let scope = AuthorIntent::parse(&fields[3]).map_err(bad)?;
             let intent = TransactionId(fields[4].uint().map_err(bad)?);
             let bytes = fields[5].bytes().map_err(bad)?.to_vec();
             if intent >= transaction
                 || !snapshot.outbox.iter().any(|entry| {
-                    entry.conv_id == conv_id
+                    scope.matches_entry(entry)
                         && entry.transaction == transaction
                         && entry.boxed.bytes() == bytes
                 })
@@ -187,6 +216,7 @@ fn parse_persist_value(
             }
             let length = bytes.len();
             Ok(PersistOperation::CommitExact {
+                scope,
                 intent,
                 state,
                 exact: VersionedBytes {
@@ -567,6 +597,7 @@ fn committed_value(entry: &CommittedEntry) -> Value {
         Value::Uint(entry.expires.0.as_secs()),
         Value::Uint(entry.transaction.0),
         b(&entry.conv_id),
+        b(&entry.stream_index),
     ])
 }
 
@@ -641,22 +672,38 @@ fn parse_snapshot(value: &Value) -> Result<Snapshot, WireError> {
         held.push((shelf, boxed, WallTime(Duration::from_secs(item[2].uint()?))));
     }
     let mut outbox = Vec::new();
+    let mut committed_transactions = BTreeSet::new();
     for item in fields[6].array()? {
-        let item = tuple(item, 7)?;
+        let item = tuple(item, 8)?;
         let bytes = item[2].bytes()?.to_vec();
         let frame = airgraph_wire::schema::BoxFrame::decode(&bytes)?;
         let placement = Shelf::from_placement(frame.placement);
         let boxed = VerifiedBox::verify(bytes, placement)
             .map_err(|_| WireError::Schema("committed box"))?;
-        outbox.push(CommittedEntry {
+        let entry = CommittedEntry {
             conv_id: item[6].fixed()?,
+            stream_index: item[7].fixed()?,
             transaction: TransactionId(item[5].uint()?),
             position: Position::from_value(&item[0])?,
             entry_id: item[1].fixed()?,
             boxed,
             received: WallTime(Duration::from_secs(item[3].uint()?)),
             expires: WallTime(Duration::from_secs(item[4].uint()?)),
-        });
+        };
+        let owner = conversations
+            .get(&entry.conv_id)
+            .and_then(|conv| conv.author.as_ref());
+        if owner.is_none_or(|author| {
+            author.identity.stream_index != entry.stream_index
+                || author
+                    .high_water()
+                    .is_none_or(|position| position < entry.position)
+        }) || entry.transaction.0 > fields[1].uint()?
+            || !committed_transactions.insert(entry.transaction)
+        {
+            return Err(WireError::Schema("committed stream"));
+        }
+        outbox.push(entry);
     }
     let progress = tuple(&fields[8], 3)?;
     let Value::Bool(marker_durable) = progress[2] else {

@@ -191,7 +191,7 @@ enum EffectCompletion {
 
 struct Durability {
     store: FileStore,
-    reservations: BTreeMap<TransactionId, Reservation>,
+    reservations: BTreeMap<TransactionId, (Reservation, airgraph_core::recovery::AuthorIntent)>,
     committed: BTreeMap<TransactionId, Transaction>,
     last_store: Transaction,
     last_core: TransactionId,
@@ -277,13 +277,21 @@ impl Durability {
             return Err(DriverError::PersistenceProtocol);
         }
         let (receipt, airplane) = match operation {
-            PersistOperation::ReserveIntent { state, intent } => {
+            PersistOperation::ReserveIntent {
+                scope,
+                state,
+                intent,
+            } => {
                 let airplane = snapshot_copy(&state)?.airplane;
                 // Crash here may abandon a position, but can never reuse it:
                 // publish the protocol high-water state before reserving in store.
                 self.store.replace_durable(to_store(state))?;
                 let reservation = self.store.reserve_intent(to_store(intent))?;
-                if self.reservations.insert(core, reservation).is_some() {
+                if self
+                    .reservations
+                    .insert(core, (reservation, scope))
+                    .is_some()
+                {
                     return Err(DriverError::PersistenceProtocol);
                 }
                 (
@@ -295,15 +303,19 @@ impl Durability {
                 )
             }
             PersistOperation::CommitExact {
+                scope,
                 intent,
                 exact,
                 state,
             } => {
                 let airplane = snapshot_copy(&state)?.airplane;
-                let reservation = *self
+                let (reservation, reserved_scope) = *self
                     .reservations
                     .get(&intent)
                     .ok_or(DriverError::PersistenceProtocol)?;
+                if scope != reserved_scope {
+                    return Err(DriverError::PersistenceProtocol);
+                }
                 let receipt =
                     self.store
                         .commit_exact(reservation, to_store(exact), to_store(state))?;
@@ -1344,6 +1356,17 @@ mod tests {
         };
         snapshot.encode(ByteLimit(1024 * 1024)).unwrap()
     }
+    fn author_intent(conversation: u8) -> airgraph_core::recovery::AuthorIntent {
+        airgraph_core::recovery::AuthorIntent {
+            conv_id: [conversation; 32],
+            stream_index: [5; 16],
+            position: airgraph_core::stream::Position {
+                epoch: 10,
+                counter: 0,
+            },
+            digest: [6; 32],
+        }
+    }
     fn storage(path: &std::path::Path) -> Durability {
         let store = FileStore::open_exclusive(path, OpenMode::Create(to_store(state(0))), limits())
             .unwrap();
@@ -1972,6 +1995,7 @@ mod tests {
                 PersistOperation::ReserveIntent {
                     state: state(41),
                     intent: state(41),
+                    scope: author_intent(1),
                 },
                 0,
             )
@@ -1989,6 +2013,18 @@ mod tests {
         assert!(durable.finish_durable(&reserve));
         assert!(!durable.finish_durable(&reserve));
         let reserved = reserve.store;
+        let crossed = durable.execute_operation(
+            TransactionId(42),
+            PersistOperation::CommitExact {
+                intent: TransactionId(41),
+                exact: state(42),
+                state: state(42),
+                scope: author_intent(2),
+            },
+            0,
+        );
+        assert!(matches!(crossed, Err(DriverError::PersistenceProtocol)));
+        assert!(durable.store.recover_current().unwrap().outbox.is_empty());
         let exact = VersionedBytes {
             version: SchemaVersion(1),
             bytes: BoundedBytes::new(b"exact opaque bytes".to_vec(), ByteLimit(100)).unwrap(),
@@ -2000,6 +2036,7 @@ mod tests {
                     intent: TransactionId(41),
                     exact,
                     state: state(42),
+                    scope: author_intent(1),
                 },
                 0,
             )
@@ -2063,6 +2100,7 @@ mod tests {
             PersistOperation::ReserveIntent {
                 state: state(41),
                 intent: state(41),
+                scope: author_intent(1),
             },
             0,
         );
@@ -2134,6 +2172,7 @@ mod tests {
                 intent: TransactionId(0),
                 exact: state(1),
                 state: state(1),
+                scope: author_intent(1),
             },
             0,
         );

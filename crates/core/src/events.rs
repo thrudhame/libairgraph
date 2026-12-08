@@ -11,7 +11,7 @@ use crate::helper::{Helper, RequesterSession};
 use crate::identity::{IdentityError, verify_import_bundle};
 use crate::pull::{Ask, AskKind, AskPool, Pull, PullId, ReachProgress, ReaderLevers, Reservation};
 use crate::receiver::{EntryScanner, Installation, OpenedPiece};
-use crate::recovery::{PersistAction, SavedRing, Snapshot, encode_persist};
+use crate::recovery::{AuthorIntent, PersistAction, SavedRing, Snapshot, encode_persist};
 use crate::registration::Registrations;
 use crate::ring::{Lookup, Ring, RingPhase};
 use crate::seats::{NodeId, class_of, seat_members};
@@ -913,6 +913,29 @@ impl Node {
             },
         })
     }
+    fn pending_author_intent(
+        &self,
+        conv_id: [u8; 32],
+    ) -> Result<(TransactionId, AuthorIntent), StepError> {
+        let author = self
+            .state
+            .conversations
+            .get(&conv_id)
+            .and_then(|conv| conv.author.as_ref())
+            .ok_or(StepError::InvalidInput)?;
+        let (transaction, position, digest) =
+            author.pending_intent().ok_or(StepError::InvalidInput)?;
+        Ok((
+            transaction,
+            AuthorIntent {
+                conv_id,
+                stream_index: author.identity.stream_index,
+                position,
+                digest,
+            },
+        ))
+    }
+
     fn persist(&mut self, after: AfterDurable) -> Result<Effects, StepError> {
         if self.pending.is_some() {
             return Err(StepError::InvalidInput);
@@ -929,18 +952,11 @@ impl Node {
         let state = self.state.encode(self.config.state_limit)?;
         let action = match &after {
             AfterDurable::Intent(conv_id) => {
-                let (_, position, digest) = self
-                    .state
-                    .conversations
-                    .get(conv_id)
-                    .and_then(|conv| conv.author.as_ref())
-                    .and_then(|author| author.pending_intent())
-                    .ok_or(StepError::InvalidInput)?;
-                PersistAction::ReserveIntent {
-                    conv_id: *conv_id,
-                    position,
-                    digest,
+                let (intent, scope) = self.pending_author_intent(*conv_id)?;
+                if intent != transaction {
+                    return Err(StepError::InvalidInput);
                 }
+                PersistAction::ReserveIntent(scope)
             }
             AfterDurable::Commit(conv_id) => {
                 let author = self
@@ -949,9 +965,9 @@ impl Node {
                     .get(conv_id)
                     .and_then(|conv| conv.author.as_ref())
                     .ok_or(StepError::InvalidInput)?;
-                let (intent, _, _) = author.pending_intent().ok_or(StepError::InvalidInput)?;
+                let (intent, scope) = self.pending_author_intent(*conv_id)?;
                 PersistAction::CommitExact {
-                    conv_id: *conv_id,
+                    scope,
                     intent,
                     exact: author
                         .pending_committed()
