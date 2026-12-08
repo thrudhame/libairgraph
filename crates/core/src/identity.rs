@@ -94,16 +94,57 @@ pub struct Knowledge {
     pub secret: Secret<32>,
     pub clock: FamilyClock,
     pub writers: Vec<WriterRow>,
-    pub sharer: [u8; 32],
-    pub author_fingerprint: [u8; 32],
-    encoded: Option<Zeroizing<Vec<u8>>>,
+    origin: Origin,
+}
+
+#[derive(Debug)]
+enum Origin {
+    Bundle {
+        sharer: [u8; 32],
+        fingerprint: [u8; 32],
+        encoded: Option<Zeroizing<Vec<u8>>>,
+    },
+    Established,
 }
 
 impl Knowledge {
+    /// Accept the outcome of trusted LOCAL fixture establishment, never
+    /// network bytes or a portable bundle. No signing key is part of knowledge.
+    pub fn established(
+        conv_id: [u8; 32],
+        secret: Secret<32>,
+        clock: FamilyClock,
+        writers: [WriterRow; 2],
+    ) -> Result<Self, IdentityError> {
+        validate_established_rows(&writers)?;
+        Ok(Self {
+            conv_id,
+            generation: 0,
+            secret,
+            clock,
+            writers: Vec::from(writers),
+            origin: Origin::Established,
+        })
+    }
+
+    pub fn is_established(&self) -> bool {
+        matches!(self.origin, Origin::Established)
+    }
+
+    pub fn bundle_fingerprint(&self) -> Option<[u8; 32]> {
+        match &self.origin {
+            Origin::Bundle { fingerprint, .. } => Some(*fingerprint),
+            Origin::Established => None,
+        }
+    }
+
     /// A transferable signed bundle exists only until its original chain keys
     /// retire. Never reconstruct a signature or retain retired roots for export.
     pub fn encoded(&self) -> Option<&[u8]> {
-        self.encoded.as_ref().map(|bytes| bytes.as_slice())
+        match &self.origin {
+            Origin::Bundle { encoded, .. } => encoded.as_ref().map(|bytes| bytes.as_slice()),
+            Origin::Established => None,
+        }
     }
     pub fn row(&self, cert: &[u8; 32]) -> Option<&WriterRow> {
         self.writers
@@ -124,8 +165,8 @@ impl Knowledge {
             row.tip = Some(tip.advance(target, work.max(1))?);
             changed = true;
         }
-        if changed {
-            self.encoded = None;
+        if changed && let Origin::Bundle { encoded, .. } = &mut self.origin {
+            *encoded = None;
         }
         Ok(changed)
     }
@@ -136,8 +177,14 @@ impl Knowledge {
             b(self.secret.as_bytes()),
             Value::Uint(self.clock.hours()),
             Value::Array(self.writers.iter().map(WriterRow::value).collect()),
-            b(&self.sharer),
-            b(&self.author_fingerprint),
+            match &self.origin {
+                Origin::Bundle {
+                    sharer,
+                    fingerprint,
+                    ..
+                } => Value::Array(vec![b(sharer), b(fingerprint)]),
+                Origin::Established => Value::Null,
+            },
         ]
     }
     pub(crate) fn runtime_value(&self) -> Value {
@@ -149,7 +196,7 @@ impl Knowledge {
     /// The exclusive integrity-checked store owns its provenance. Untrusted
     /// imports still always pass verify_import_bundle and real signature checks.
     pub(crate) fn restore_runtime(value: &Value) -> Result<Self, IdentityError> {
-        let fields = tuple(value, 8)?;
+        let fields = tuple(value, 7)?;
         let clock = FamilyClock::new(
             fields[3].uint()?,
             airgraph_wire::v0::MIN_EPOCH_HOURS,
@@ -162,19 +209,33 @@ impl Knowledge {
             .map(WriterRow::parse)
             .collect::<Result<Vec<_>, _>>()?;
         validate_rows(&writers)?;
-        let sharer = fields[5].fixed()?;
-        let fingerprint = fields[6].fixed()?;
-        let signer = writers
-            .iter()
-            .find(|row| cert_digest(&row.cert).ok() == Some(sharer) && row.current_writer())
-            .ok_or(IdentityError::Authority)?;
-        if author_fingerprint(&signer.card.persona_pub)? != fingerprint {
-            return Err(IdentityError::Fingerprint);
-        }
-        let encoded = if fields[7] == Value::Null {
-            None
+        let origin = if fields[5] == Value::Null {
+            if fields[6] != Value::Null || fields[1].uint()? != 0 {
+                return Err(IdentityError::Authority);
+            }
+            validate_established_rows(&writers)?;
+            Origin::Established
         } else {
-            Some(Zeroizing::new(fields[7].bytes()?.to_vec()))
+            let provenance = tuple(&fields[5], 2)?;
+            let sharer = provenance[0].fixed()?;
+            let fingerprint = provenance[1].fixed()?;
+            let signer = writers
+                .iter()
+                .find(|row| cert_digest(&row.cert).ok() == Some(sharer) && row.current_writer())
+                .ok_or(IdentityError::Authority)?;
+            if author_fingerprint(&signer.card.persona_pub)? != fingerprint {
+                return Err(IdentityError::Fingerprint);
+            }
+            let encoded = if fields[6] == Value::Null {
+                None
+            } else {
+                Some(Zeroizing::new(fields[6].bytes()?.to_vec()))
+            };
+            Origin::Bundle {
+                sharer,
+                fingerprint,
+                encoded,
+            }
         };
         let knowledge = Self {
             conv_id: fields[0].fixed()?,
@@ -182,11 +243,11 @@ impl Knowledge {
             secret: Secret::new(fields[2].fixed()?),
             clock,
             writers,
-            sharer,
-            author_fingerprint: fingerprint,
-            encoded,
+            origin,
         };
-        if let Some(bytes) = knowledge.encoded() {
+        if let (Some(bytes), Some(fingerprint)) =
+            (knowledge.encoded(), knowledge.bundle_fingerprint())
+        {
             let original = verify_import_bundle(bytes, fingerprint, None)?;
             let mut original_fields = Value::Array(original.runtime_fields());
             let mut saved_fields = Value::Array(knowledge.runtime_fields());
@@ -203,10 +264,32 @@ impl Knowledge {
 
 fn validate_rows(writers: &[WriterRow]) -> Result<(), IdentityError> {
     let mut certs = std::collections::HashSet::new();
+    let mut indexes = std::collections::HashSet::new();
     for row in writers {
-        if !certs.insert(cert_digest(&row.cert)?) {
+        if !certs.insert(cert_digest(&row.cert)?) || !indexes.insert(row.stream_index) {
             return Err(IdentityError::ConflictingRow);
         }
+    }
+    Ok(())
+}
+
+fn validate_established_rows(writers: &[WriterRow]) -> Result<(), IdentityError> {
+    let [a, b] = writers else {
+        return Err(IdentityError::Authority);
+    };
+    validate_rows(writers)?;
+    if a.card.persona_pub == b.card.persona_pub || a.cert.device_pub == b.cert.device_pub {
+        return Err(IdentityError::ConflictingRow);
+    }
+    for row in writers {
+        if row.status != 0
+            || row.tip.is_none()
+            || row.generation == 0
+            || row.card.persona_pub != row.cert.persona_pub
+        {
+            return Err(IdentityError::Authority);
+        }
+        verify_device_cert(&row.cert)?;
     }
     Ok(())
 }
@@ -286,6 +369,9 @@ fn verify_bundle_value(
         if clock != held.clock {
             return Err(IdentityError::EpochLength);
         }
+        if held.is_established() {
+            return Err(IdentityError::Authority);
+        }
         if generation <= held.generation {
             return Err(IdentityError::Stale);
         }
@@ -325,9 +411,11 @@ fn verify_bundle_value(
         secret: Secret::new(fields[3].fixed()?),
         clock,
         writers,
-        sharer,
-        author_fingerprint: expected_fingerprint,
-        encoded: Some(Zeroizing::new(bytes.to_vec())),
+        origin: Origin::Bundle {
+            sharer,
+            fingerprint: expected_fingerprint,
+            encoded: Some(Zeroizing::new(bytes.to_vec())),
+        },
     })
 }
 

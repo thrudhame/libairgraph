@@ -28,7 +28,7 @@ fn real_fixture_has_writer_state_and_only_read_capability_in_bundle() {
     .unwrap();
     let conversation = state.sole_conversation().unwrap();
     let writer = conversation.author.as_ref().unwrap();
-    let fingerprint = author_fingerprint(&writer.identity.cert.persona_pub).unwrap();
+    let fingerprint = author_fingerprint(&writer.identity.local.cert.persona_pub).unwrap();
     let bytes = std::fs::read(&paths.bundle).unwrap();
     let knowledge = verify_import_bundle(&bytes, fingerprint, None).unwrap();
     assert_eq!(knowledge.conv_id, conversation.knowledge.conv_id);

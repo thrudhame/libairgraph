@@ -1,7 +1,7 @@
 #[path = "support/kernel.rs"]
 mod kernel;
 mod support;
-use airgraph_core::author::{Author, CommitContext, WriterIdentity};
+use airgraph_core::author::{Author, CommitContext, LocalIdentity, WriterIdentity};
 use airgraph_core::clock::FamilyClock;
 use airgraph_core::contract::*;
 use airgraph_core::events::{
@@ -23,6 +23,7 @@ use airgraph_crypto::sign::{public_key, sign};
 use airgraph_store::{DurableBytes, FileStore, OpenMode, StoreLimits};
 use airgraph_wire::codec::{Value, encode_canonical};
 use airgraph_wire::schema::{BoxFrame, Card, FragHeader, InnerEnvelope, Piece, b};
+use std::sync::Arc;
 use std::time::Duration;
 use support::*;
 
@@ -66,9 +67,11 @@ fn snapshot(secret_byte: u8) -> Snapshot {
         verify_import_bundle(&bytes, fingerprint, None).unwrap(),
         Some(Author::new(
             WriterIdentity {
-                persona_seed: persona,
-                device_seed: device,
-                cert,
+                local: Arc::new(LocalIdentity {
+                    persona_seed: persona,
+                    device_seed: device,
+                    cert,
+                }),
                 stream_index: [5; 16],
             },
             Tip {
@@ -112,12 +115,176 @@ fn snapshot_uses_verified_conversation_id_and_restores_local_authority() {
     let conversation = &restored.conversations[&id];
     assert_eq!(conversation.knowledge.conv_id, id);
     let author = conversation.author.as_ref().unwrap();
-    assert_eq!(author.identity.cert, conversation.knowledge.writers[0].cert);
+    assert_eq!(
+        author.identity.local.cert,
+        conversation.knowledge.writers[0].cert
+    );
     assert!(author.identity.validate(&conversation.knowledge).is_ok());
 
     let conversation = state.conversations.remove(&id).unwrap();
     state.conversations.insert([0; 32], conversation);
     assert!(state.encode(ByteLimit(8192)).is_err());
+}
+
+fn fixture_identity(byte: u8) -> Arc<LocalIdentity> {
+    let persona_seed = Secret::new([byte; 32]);
+    let device_seed = Secret::new([byte + 1; 32]);
+    let cert = mint_device_cert(&persona_seed, public_key(&device_seed)).unwrap();
+    Arc::new(LocalIdentity {
+        persona_seed,
+        device_seed,
+        cert,
+    })
+}
+
+fn fixture_row(identity: &LocalIdentity, index: u8, root: u8, epoch: u64) -> WriterRow {
+    WriterRow {
+        card: Card {
+            persona_pub: identity.cert.persona_pub,
+            h_next: [index; 32],
+            pq_fp: airgraph_crypto::kem::derive_pq_companion(&identity.persona_seed)
+                .unwrap()
+                .fingerprint()
+                .unwrap(),
+        },
+        generation: 1,
+        cert: identity.cert,
+        stream_index: [index; 16],
+        status: 0,
+        tip: Some(Tip {
+            epoch,
+            chain: Secret::new([root; 32]),
+        }),
+    }
+}
+
+fn established_pair(
+    id: u8,
+    hours: u64,
+    local: &Arc<LocalIdentity>,
+    remote: &Arc<LocalIdentity>,
+    now: WallTime,
+) -> (Snapshot, Snapshot) {
+    let clock = FamilyClock::new(hours, 2, 8192).unwrap();
+    let epoch = clock.epoch(now);
+    let make_side = |identity: &Arc<LocalIdentity>, index, root| {
+        let knowledge = Knowledge::established(
+            [id; 32],
+            Secret::new([id; 32]),
+            clock,
+            [
+                fixture_row(local, id + 1, id + 3, epoch),
+                fixture_row(remote, id + 2, id + 4, epoch),
+            ],
+        )
+        .unwrap();
+        let author = Author::new(
+            WriterIdentity {
+                local: Arc::clone(identity),
+                stream_index: [index; 16],
+            },
+            Tip {
+                epoch,
+                chain: Secret::new([root; 32]),
+            },
+            None,
+            Vec::new(),
+        );
+        Snapshot::with_conversation(knowledge, Some(author))
+    };
+    (
+        make_side(local, id + 1, id + 3),
+        make_side(remote, id + 2, id + 4),
+    )
+}
+
+#[test]
+fn established_roster_requires_distinct_indices_and_writer_membership() {
+    let now = wall(72000);
+    let a = fixture_identity(10);
+    let b = fixture_identity(20);
+    let outsider = fixture_identity(30);
+    let (state, _) = established_pair(12, 2, &a, &b, now);
+    let knowledge = knowledge(&state);
+    assert!(knowledge.encoded().is_none());
+    assert!(matches!(
+        Knowledge::established(
+            [12; 32],
+            Secret::new([12; 32]),
+            knowledge.clock,
+            [fixture_row(&a, 13, 15, 10), fixture_row(&b, 13, 16, 10)]
+        ),
+        Err(IdentityError::ConflictingRow)
+    ));
+    assert!(
+        WriterIdentity {
+            local: outsider,
+            stream_index: [13; 16]
+        }
+        .validate(knowledge)
+        .is_err()
+    );
+    let grant = sign_knowledge_bundle(
+        knowledge.conv_id,
+        1,
+        &knowledge.secret,
+        knowledge.clock,
+        &knowledge.writers,
+        &a.device_seed,
+        0,
+    )
+    .unwrap();
+    let fp = author_fingerprint(&a.cert.persona_pub).unwrap();
+    assert!(matches!(
+        verify_import_bundle(&grant, fp, Some(knowledge)),
+        Err(IdentityError::Authority)
+    ));
+}
+
+#[test]
+fn explicit_publishes_reserve_and_commit_only_the_named_stream() {
+    use kernel::Kernel;
+    let now = wall(72000);
+    let a = fixture_identity(10);
+    let (mut state, _) = established_pair(12, 2, &a, &fixture_identity(20), now);
+    let (mut ac, _) = established_pair(32, 4, &a, &fixture_identity(30), now);
+    state.conversations.append(&mut ac.conversations);
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = Kernel::new(root.path(), vec![config()], vec![state], now);
+    for (id, label) in [(12, b"to B"), (32, b"to C")] {
+        kernel.command(
+            0,
+            Command::PublishTo {
+                conv_id: [id; 32],
+                payload: label.to_vec(),
+            },
+        );
+        kernel.drain();
+    }
+    let state = kernel.recovered(0);
+    assert_eq!(state.outbox.len(), 2);
+    let a = &state.conversations[&[12; 32]];
+    let c = &state.conversations[&[32; 32]];
+    assert!(Arc::ptr_eq(
+        &a.author.as_ref().unwrap().identity.local,
+        &c.author.as_ref().unwrap().identity.local
+    ));
+    for (entry, (id, epoch, label)) in state
+        .outbox
+        .iter()
+        .zip([(12, 10, b"to B"), (32, 5, b"to C")])
+    {
+        assert_eq!(entry.conv_id, [id; 32]);
+        assert_eq!(entry.position, Position { epoch, counter: 0 });
+        let conversation = &state.conversations[&entry.conv_id];
+        let opened =
+            verify_open_entry(&conversation.knowledge, &entry.boxed, &[epoch], 0..1, 8).unwrap();
+        assert_eq!(opened.entries[0].payload.as_slice(), label);
+        assert_eq!(
+            conversation.author.as_ref().unwrap().parents(),
+            &[entry.entry_id]
+        );
+    }
 }
 
 fn limits() -> StoreLimits {
@@ -238,7 +405,7 @@ fn genuine_writer_to_read_only_knowledge_to_verified_content() {
     let listener = Snapshot::with_conversation(
         verify_import_bundle(
             knowledge.encoded().unwrap(),
-            knowledge.author_fingerprint,
+            knowledge.bundle_fingerprint().unwrap(),
             None,
         )
         .unwrap(),
@@ -261,7 +428,9 @@ fn import_rejects_wrong_fingerprint_tampered_cert_and_immutable_epoch_length() {
     let mut tampered = knowledge.encoded().unwrap().to_vec();
     let last = tampered.len() - 1;
     tampered[last] ^= 1;
-    assert!(verify_import_bundle(&tampered, knowledge.author_fingerprint, None).is_err());
+    assert!(
+        verify_import_bundle(&tampered, knowledge.bundle_fingerprint().unwrap(), None).is_err()
+    );
     let mut value = airgraph_wire::codec::decode_strict(knowledge.encoded().unwrap()).unwrap();
     if let Value::Array(fields) = &mut value {
         fields[4] = Value::Uint(4);
@@ -269,13 +438,13 @@ fn import_rejects_wrong_fingerprint_tampered_cert_and_immutable_epoch_length() {
     assert_eq!(
         verify_import_bundle(
             &encode_canonical(&value),
-            knowledge.author_fingerprint,
+            knowledge.bundle_fingerprint().unwrap(),
             Some(knowledge)
         )
         .unwrap_err(),
         IdentityError::EpochLength
     );
-    let mut bad_cert = author(&state).identity.cert;
+    let mut bad_cert = author(&state).identity.local.cert;
     bad_cert.sig[0] ^= 1;
     assert!(verify_device_cert(&bad_cert).is_err());
 }
@@ -478,7 +647,7 @@ fn listener(writer: &Snapshot) -> Snapshot {
     Snapshot::with_conversation(
         verify_import_bundle(
             knowledge.encoded().unwrap(),
-            knowledge.author_fingerprint,
+            knowledge.bundle_fingerprint().unwrap(),
             None,
         )
         .unwrap(),
@@ -1325,7 +1494,7 @@ fn authenticated_batch(state: &Snapshot, cases: &[InnerCase]) -> VerifiedBox {
             sender_sig: [0; 64],
         };
         inner.sender_sig = sign(
-            &author.identity.device_seed,
+            &author.identity.local.device_seed,
             &airgraph_core::stream::encode_inner_secret(&inner, false).unwrap(),
         );
         if case.bad_signature {
@@ -1393,7 +1562,7 @@ fn authenticated_batch(state: &Snapshot, cases: &[InnerCase]) -> VerifiedBox {
         piece_sig: [0; 64],
     };
     piece.piece_sig = sign(
-        &author.identity.device_seed,
+        &author.identity.local.device_seed,
         &piece.signed_preimage().unwrap(),
     );
     let seal = airgraph_core::stream::stream_seal(
@@ -1850,7 +2019,7 @@ fn retained_seed_pointers_restore_without_old_book_authority() {
 fn clock_progress_prunes_old_bundle_roots_and_keeps_listener_and_writer_live() {
     let mut state = snapshot(7);
     let original_bundle = knowledge(&state).encoded().unwrap().to_vec();
-    let fingerprint = knowledge(&state).author_fingerprint;
+    let fingerprint = knowledge(&state).bundle_fingerprint().unwrap();
     let target = wall(93 * 7200 + 1);
     let knowledge = &mut state.sole_conversation_mut().unwrap().knowledge;
     for _ in 0..8 {

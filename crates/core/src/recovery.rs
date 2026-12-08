@@ -1,5 +1,5 @@
 //! Versioned owned state, finite durable processing markers and exact recovery.
-use crate::author::{Author, CommittedEntry, WriterIdentity};
+use crate::author::{Author, CommittedEntry, LocalIdentity, WriterIdentity};
 use crate::contract::*;
 use crate::identity::Knowledge;
 use crate::receiver::Reader;
@@ -9,10 +9,11 @@ use airgraph_crypto::Secret;
 use airgraph_wire::codec::{Value, WireError, decode_strict, encode_canonical};
 use airgraph_wire::schema::{DeviceCert, b, tuple};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(2);
-pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(2);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(3);
+pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(3);
 
 #[derive(Debug)]
 pub enum PersistOperation {
@@ -42,10 +43,12 @@ pub enum PersistOperation {
 
 pub(crate) enum PersistAction {
     ReserveIntent {
+        conv_id: [u8; 32],
         position: Position,
         digest: [u8; 32],
     },
     CommitExact {
+        conv_id: [u8; 32],
         intent: TransactionId,
         exact: Vec<u8>,
     },
@@ -65,12 +68,19 @@ pub(crate) fn encode_persist(
     limit: ByteLimit,
 ) -> Result<Persist, StepError> {
     let (opcode, arguments) = match action {
-        PersistAction::ReserveIntent { position, digest } => {
-            (0, vec![position.value(), b(&digest)])
-        }
-        PersistAction::CommitExact { intent, exact } => {
-            (1, vec![Value::Uint(intent.0), Value::Bytes(exact)])
-        }
+        PersistAction::ReserveIntent {
+            conv_id,
+            position,
+            digest,
+        } => (0, vec![b(&conv_id), position.value(), b(&digest)]),
+        PersistAction::CommitExact {
+            conv_id,
+            intent,
+            exact,
+        } => (
+            1,
+            vec![b(&conv_id), Value::Uint(intent.0), Value::Bytes(exact)],
+        ),
         PersistAction::Replace => (2, vec![]),
         PersistAction::Erase { retain } => (
             3,
@@ -138,11 +148,13 @@ fn parse_persist_value(
         return Err(StepError::InvalidInput);
     }
     match (fields[0].uint().map_err(bad)?, fields.len()) {
-        (0, 5) => {
-            let position = Position::from_value(&fields[3]).map_err(bad)?;
-            let digest: [u8; 32] = fields[4].fixed().map_err(bad)?;
+        (0, 6) => {
+            let conv_id = fields[3].fixed().map_err(bad)?;
+            let position = Position::from_value(&fields[4]).map_err(bad)?;
+            let digest: [u8; 32] = fields[5].fixed().map_err(bad)?;
             if snapshot
-                .sole_conversation()
+                .conversations
+                .get(&conv_id)
                 .and_then(|conv| conv.author.as_ref())
                 .and_then(Author::high_water)
                 != Some(position)
@@ -160,14 +172,16 @@ fn parse_persist_value(
                 },
             })
         }
-        (1, 5) => {
-            let intent = TransactionId(fields[3].uint().map_err(bad)?);
-            let bytes = fields[4].bytes().map_err(bad)?.to_vec();
+        (1, 6) => {
+            let conv_id = fields[3].fixed().map_err(bad)?;
+            let intent = TransactionId(fields[4].uint().map_err(bad)?);
+            let bytes = fields[5].bytes().map_err(bad)?.to_vec();
             if intent >= transaction
-                || !snapshot
-                    .outbox
-                    .iter()
-                    .any(|entry| entry.boxed.bytes() == bytes)
+                || !snapshot.outbox.iter().any(|entry| {
+                    entry.conv_id == conv_id
+                        && entry.transaction == transaction
+                        && entry.boxed.bytes() == bytes
+                })
             {
                 return Err(StepError::InvalidInput);
             }
@@ -279,14 +293,18 @@ impl Conversation {
         ])
     }
 
-    fn restore(value: &Value) -> Result<Self, WireError> {
+    fn restore(value: &Value, local: Option<&Arc<LocalIdentity>>) -> Result<Self, WireError> {
         let fields = tuple(value, 3)?;
         let knowledge =
             Knowledge::restore_runtime(&fields[0]).map_err(|_| WireError::Schema("knowledge"))?;
         let author = if fields[1] == Value::Null {
             None
         } else {
-            Some(parse_author(&fields[1], &knowledge)?)
+            Some(parse_author(
+                &fields[1],
+                &knowledge,
+                local.ok_or(WireError::Schema("local identity"))?,
+            )?)
         };
         let reader =
             Reader::restore(&fields[2]).map_err(|_| WireError::Schema("reader progress"))?;
@@ -355,12 +373,17 @@ impl Snapshot {
     }
 
     pub fn encode(&self, limit: ByteLimit) -> Result<VersionedBytes, StepError> {
+        let local = self.writer_identity()?;
+        if self
+            .conversations
+            .iter()
+            .any(|(id, conv)| id != &conv.knowledge.conv_id)
+        {
+            return Err(StepError::InvalidInput);
+        }
         let mut outbox: Vec<_> = self.outbox.iter().map(committed_value).collect();
         let mut conversations = Vec::with_capacity(self.conversations.len());
-        for (id, conv) in &self.conversations {
-            if id != &conv.knowledge.conv_id {
-                return Err(StepError::InvalidInput);
-            }
+        for conv in self.conversations.values() {
             if let Some(committed) = conv.author.as_ref().and_then(Author::pending_committed) {
                 outbox.push(committed_value(committed));
             }
@@ -408,6 +431,7 @@ impl Snapshot {
                     .collect(),
             ),
             self.census.value(),
+            local.map(local_identity_value).unwrap_or(Value::Null),
         ]);
         let bytes = encode_canonical(&value);
         erase_value(&mut value);
@@ -415,6 +439,19 @@ impl Snapshot {
             version: STATE_SCHEMA,
             bytes: BoundedBytes::new(bytes, limit).map_err(|_| StepError::InvalidInput)?,
         })
+    }
+    fn writer_identity(&self) -> Result<Option<&LocalIdentity>, StepError> {
+        let mut writers = self
+            .conversations
+            .values()
+            .filter_map(|conv| conv.author.as_ref());
+        let Some(first) = writers.next().map(|author| &author.identity.local) else {
+            return Ok(None);
+        };
+        if writers.any(|author| !Arc::ptr_eq(first, &author.identity.local)) {
+            return Err(StepError::InvalidInput);
+        }
+        Ok(Some(first))
     }
     pub fn decode(state: VersionedBytes) -> Result<Self, StepError> {
         if state.version != STATE_SCHEMA {
@@ -464,9 +501,6 @@ fn author_value(author: &Author) -> Value {
         .map(|entry| vec![entry.entry_id])
         .unwrap_or_else(|| author.parents().to_vec());
     Value::Array(vec![
-        b(author.identity.persona_seed.as_bytes()),
-        b(author.identity.device_seed.as_bytes()),
-        author.identity.cert.value(),
         b(&author.identity.stream_index),
         author.tip.value(),
         author
@@ -476,26 +510,49 @@ fn author_value(author: &Author) -> Value {
         Value::Array(parents.iter().map(|id| b(id)).collect()),
     ])
 }
-fn parse_author(value: &Value, knowledge: &Knowledge) -> Result<Author, WireError> {
-    let a = tuple(value, 7)?;
-    let identity = WriterIdentity {
+fn local_identity_value(identity: &LocalIdentity) -> Value {
+    Value::Array(vec![
+        b(identity.persona_seed.as_bytes()),
+        b(identity.device_seed.as_bytes()),
+        identity.cert.value(),
+    ])
+}
+
+fn parse_local_identity(value: &Value) -> Result<Arc<LocalIdentity>, WireError> {
+    let a = tuple(value, 3)?;
+    let local = LocalIdentity {
         persona_seed: Secret::new(a[0].fixed()?),
         device_seed: Secret::new(a[1].fixed()?),
         cert: DeviceCert::from_value(&a[2])?,
-        stream_index: a[3].fixed()?,
+    };
+    local
+        .validate()
+        .map_err(|_| WireError::Schema("local identity"))?;
+    Ok(Arc::new(local))
+}
+
+fn parse_author(
+    value: &Value,
+    knowledge: &Knowledge,
+    local: &Arc<LocalIdentity>,
+) -> Result<Author, WireError> {
+    let a = tuple(value, 4)?;
+    let identity = WriterIdentity {
+        local: Arc::clone(local),
+        stream_index: a[0].fixed()?,
     };
     identity
         .validate(knowledge)
         .map_err(|_| WireError::Schema("writer authority"))?;
     Ok(Author::new(
         identity,
-        Tip::from_value(&a[4])?,
-        if a[5] == Value::Null {
+        Tip::from_value(&a[1])?,
+        if a[2] == Value::Null {
             None
         } else {
-            Some(Position::from_value(&a[5])?)
+            Some(Position::from_value(&a[2])?)
         },
-        a[6].array()?
+        a[3].array()?
             .iter()
             .map(Value::fixed)
             .collect::<Result<_, _>>()?,
@@ -509,20 +566,26 @@ fn committed_value(entry: &CommittedEntry) -> Value {
         Value::Uint(entry.received.0.as_secs()),
         Value::Uint(entry.expires.0.as_secs()),
         Value::Uint(entry.transaction.0),
+        b(&entry.conv_id),
     ])
 }
 
 fn parse_snapshot(value: &Value) -> Result<Snapshot, WireError> {
-    let fields = tuple(value, 11)?;
+    let fields = tuple(value, 12)?;
     if fields[0].uint()? != u64::from(STATE_SCHEMA.0) {
         return Err(WireError::Schema("state version"));
     }
     let Value::Bool(airplane) = fields[2] else {
         return Err(WireError::Schema("airplane"));
     };
+    let local = if fields[11] == Value::Null {
+        None
+    } else {
+        Some(parse_local_identity(&fields[11])?)
+    };
     let mut conversations = BTreeMap::new();
     for value in fields[3].array()? {
-        let conversation = Conversation::restore(value)?;
+        let conversation = Conversation::restore(value, local.as_ref())?;
         if conversations
             .insert(conversation.knowledge.conv_id, conversation)
             .is_some()
@@ -579,13 +642,14 @@ fn parse_snapshot(value: &Value) -> Result<Snapshot, WireError> {
     }
     let mut outbox = Vec::new();
     for item in fields[6].array()? {
-        let item = tuple(item, 6)?;
+        let item = tuple(item, 7)?;
         let bytes = item[2].bytes()?.to_vec();
         let frame = airgraph_wire::schema::BoxFrame::decode(&bytes)?;
         let placement = Shelf::from_placement(frame.placement);
         let boxed = VerifiedBox::verify(bytes, placement)
             .map_err(|_| WireError::Schema("committed box"))?;
         outbox.push(CommittedEntry {
+            conv_id: item[6].fixed()?,
             transaction: TransactionId(item[5].uint()?),
             position: Position::from_value(&item[0])?,
             entry_id: item[1].fixed()?,

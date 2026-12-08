@@ -31,7 +31,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use zeroize::Zeroize;
 
-pub const COMMAND_SCHEMA: SchemaVersion = SchemaVersion(1);
+pub const COMMAND_SCHEMA: SchemaVersion = SchemaVersion(3);
 pub const EVENT_SCHEMA: SchemaVersion = SchemaVersion(1);
 pub const LOCAL_ADAPTER_SCHEMA: SchemaVersion = SchemaVersion(2);
 
@@ -126,6 +126,10 @@ pub enum Command {
     Publish {
         payload: Vec<u8>,
     },
+    PublishTo {
+        conv_id: [u8; 32],
+        payload: Vec<u8>,
+    },
     Acknowledge {
         entry_id: [u8; 32],
     },
@@ -147,6 +151,9 @@ impl Command {
                 b(&author_fingerprint),
             ]),
             Self::Publish { payload } => Value::Array(vec![Value::Uint(5), Value::Bytes(payload)]),
+            Self::PublishTo { conv_id, payload } => {
+                Value::Array(vec![Value::Uint(5), b(&conv_id), Value::Bytes(payload)])
+            }
             Self::Acknowledge { entry_id } => Value::Array(vec![Value::Uint(6), b(&entry_id)]),
         };
         let bytes = encode_canonical(&value);
@@ -198,6 +205,10 @@ fn decode_command_value(value: &Value) -> Result<Command, StepError> {
         }),
         (5, 2) => Ok(Command::Publish {
             payload: fields[1].bytes().map_err(bad)?.to_vec(),
+        }),
+        (5, 3) => Ok(Command::PublishTo {
+            conv_id: fields[1].fixed().map_err(bad)?,
+            payload: fields[2].bytes().map_err(bad)?.to_vec(),
         }),
         (6, 2) => Ok(Command::Acknowledge {
             entry_id: fields[1].fixed().map_err(bad)?,
@@ -648,8 +659,8 @@ enum AfterDurable {
     Start,
     Offline,
     Imported([u8; 32]),
-    Intent,
-    Commit,
+    Intent([u8; 32]),
+    Commit([u8; 32]),
     CensusCommitted,
     Events(Vec<NodeEvent>),
     Effects(Effects),
@@ -900,23 +911,30 @@ impl Node {
         let transaction = self.state.transaction;
         let state = self.state.encode(self.config.state_limit)?;
         let action = match &after {
-            AfterDurable::Intent => {
+            AfterDurable::Intent(conv_id) => {
                 let (_, position, digest) = self
                     .state
-                    .sole_conversation()
+                    .conversations
+                    .get(conv_id)
                     .and_then(|conv| conv.author.as_ref())
                     .and_then(|author| author.pending_intent())
                     .ok_or(StepError::InvalidInput)?;
-                PersistAction::ReserveIntent { position, digest }
+                PersistAction::ReserveIntent {
+                    conv_id: *conv_id,
+                    position,
+                    digest,
+                }
             }
-            AfterDurable::Commit => {
+            AfterDurable::Commit(conv_id) => {
                 let author = self
                     .state
-                    .sole_conversation()
+                    .conversations
+                    .get(conv_id)
                     .and_then(|conv| conv.author.as_ref())
                     .ok_or(StepError::InvalidInput)?;
                 let (intent, _, _) = author.pending_intent().ok_or(StepError::InvalidInput)?;
                 PersistAction::CommitExact {
+                    conv_id: *conv_id,
                     intent,
                     exact: author
                         .pending_committed()
@@ -1391,7 +1409,12 @@ impl Node {
         let mut shelves = Vec::new();
         let mut historical = Vec::new();
         let mut write_shelves = Vec::new();
-        if let Some(knowledge) = self.state.sole_conversation().map(|conv| &conv.knowledge) {
+        for knowledge in self
+            .state
+            .conversations
+            .values()
+            .map(|conv| &conv.knowledge)
+        {
             let live = knowledge.clock.held_epochs(wall);
             for row in &knowledge.writers {
                 for &epoch in &live {
@@ -2343,17 +2366,17 @@ impl Node {
         }
         let now = self.current_wall();
         let mut effects = Vec::new();
-        let current_epoch = self
-            .state
-            .sole_conversation()
-            .map(|conv| conv.knowledge.clock.epoch(now));
         let entries: Vec<_> = self
             .state
             .outbox
             .iter()
             .filter(|entry| {
                 entry.expires > now
-                    && Some(entry.position.epoch) == current_epoch
+                    && self
+                        .state
+                        .conversations
+                        .get(&entry.conv_id)
+                        .is_some_and(|conv| entry.position.epoch == conv.knowledge.clock.epoch(now))
                     && self.pulls.values().any(|discovery| {
                         discovery.pull.writes_released()
                             && discovery.pull.shelf.covers(entry.boxed.placement())
@@ -3852,7 +3875,7 @@ impl Node {
                 self.state.outbox.len(),
                 self.state.census.records.len(),
             );
-        if let Some(conv) = self.state.sole_conversation_mut() {
+        for conv in self.state.conversations.values_mut() {
             let knowledge = &mut conv.knowledge;
             self.scrub_pending |= knowledge
                 .advance_clock(clock.wall, self.config.max_derive_ahead_epochs)
@@ -3982,11 +4005,15 @@ impl Node {
                 bytes,
                 author_fingerprint,
             } => {
-                match verify_import_bundle(
-                    &bytes,
-                    author_fingerprint,
-                    self.state.sole_conversation().map(|conv| &conv.knowledge),
-                ) {
+                let verified =
+                    verify_import_bundle(&bytes, author_fingerprint, None).and_then(|knowledge| {
+                        if let Some(held) = self.state.conversations.get(&knowledge.conv_id) {
+                            verify_import_bundle(&bytes, author_fingerprint, Some(&held.knowledge))
+                        } else {
+                            Ok(knowledge)
+                        }
+                    });
+                match verified {
                     Ok(knowledge) => {
                         let conv = knowledge.conv_id;
                         if let Some(held) = self.state.conversations.get_mut(&conv) {
@@ -4003,37 +4030,57 @@ impl Node {
                 }
             }
             Command::Publish { payload } => {
-                let reject = StepError::CommandRejected;
-                let transaction = TransactionId(
-                    self.state
-                        .transaction
-                        .0
-                        .checked_add(1)
-                        .ok_or(reject(CommandRejection::TransactionExhausted))?,
-                );
-                let conv = self
+                // Keep existing M1-facing adapters green until they get an
+                // explicit conversation argument. Never choose among several.
+                let conv_id = self
                     .state
-                    .sole_conversation_mut()
-                    .ok_or(reject(CommandRejection::MissingKnowledge))?;
-                let epoch = conv.knowledge.clock.epoch(clock.wall);
-                let author = conv
-                    .author
-                    .as_mut()
-                    .ok_or(reject(CommandRejection::MissingAuthor))?;
-                author
-                    .identity
-                    .validate(&conv.knowledge)
-                    .map_err(|error| reject(CommandRejection::WriterIdentity(error)))?;
-                author
-                    .reserve_position(payload, epoch, transaction)
-                    .map_err(|error| reject(CommandRejection::ReservePosition(error)))?;
-                self.persist(AfterDurable::Intent)
+                    .sole_conversation()
+                    .map(|conv| conv.knowledge.conv_id)
+                    .ok_or(StepError::CommandRejected(
+                        CommandRejection::MissingKnowledge,
+                    ))?;
+                self.publish_to(conv_id, payload, clock.wall)
+            }
+            Command::PublishTo { conv_id, payload } => {
+                self.publish_to(conv_id, payload, clock.wall)
             }
             Command::Acknowledge { entry_id } => {
                 self.state.acknowledged.insert(entry_id);
                 self.persist(AfterDurable::Events(Vec::new()))
             }
         }
+    }
+    fn publish_to(
+        &mut self,
+        conv_id: [u8; 32],
+        payload: Vec<u8>,
+        now: WallTime,
+    ) -> Result<Effects, StepError> {
+        let reject = StepError::CommandRejected;
+        let transaction = TransactionId(
+            self.state
+                .transaction
+                .0
+                .checked_add(1)
+                .ok_or(reject(CommandRejection::TransactionExhausted))?,
+        );
+        let conv = self
+            .state
+            .conversations
+            .get_mut(&conv_id)
+            .ok_or(reject(CommandRejection::MissingKnowledge))?;
+        let author = conv
+            .author
+            .as_mut()
+            .ok_or(reject(CommandRejection::MissingAuthor))?;
+        author
+            .identity
+            .validate(&conv.knowledge)
+            .map_err(|error| reject(CommandRejection::WriterIdentity(error)))?;
+        author
+            .reserve_position(payload, conv.knowledge.clock.epoch(now), transaction)
+            .map_err(|error| reject(CommandRejection::ReservePosition(error)))?;
+        self.persist(AfterDurable::Intent(conv_id))
     }
     fn local_adapter_input(
         &mut self,
@@ -4194,7 +4241,7 @@ impl Node {
                 }
                 self.persist(AfterDurable::Effects(effects))?
             }
-            AfterDurable::Intent => {
+            AfterDurable::Intent(conv_id) => {
                 let commit = TransactionId(
                     self.state
                         .transaction
@@ -4204,7 +4251,8 @@ impl Node {
                 );
                 let conv = self
                     .state
-                    .sole_conversation_mut()
+                    .conversations
+                    .get_mut(&conv_id)
                     .ok_or(StepError::InvalidInput)?;
                 conv.author
                     .as_mut()
@@ -4223,12 +4271,13 @@ impl Node {
                         entropy,
                     )
                     .map_err(|_| StepError::InvalidInput)?;
-                self.persist(AfterDurable::Commit)?
+                self.persist(AfterDurable::Commit(conv_id))?
             }
-            AfterDurable::Commit => {
+            AfterDurable::Commit(conv_id) => {
                 let entry = self
                     .state
-                    .sole_conversation_mut()
+                    .conversations
+                    .get_mut(&conv_id)
                     .and_then(|conv| conv.author.as_mut())
                     .and_then(|author| author.place_committed(transaction))
                     .ok_or(StepError::InvalidInput)?;

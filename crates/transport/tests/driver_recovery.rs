@@ -1,7 +1,7 @@
 //! Written, UNRUN driver tests. Actual CoreNode, crypto and exclusive file store;
 //! no production mock stepper/authentication/durability success path.
 
-use airgraph_core::author::{Author, WriterIdentity};
+use airgraph_core::author::{Author, LocalIdentity, WriterIdentity};
 use airgraph_core::clock::FamilyClock;
 use airgraph_core::contract::*;
 use airgraph_core::identity::{
@@ -276,9 +276,11 @@ fn writer_fixture(path: &Path) {
     .unwrap();
     let author = Author::new(
         WriterIdentity {
-            persona_seed: persona,
-            device_seed: device,
-            cert,
+            local: std::sync::Arc::new(LocalIdentity {
+                persona_seed: persona,
+                device_seed: device,
+                cert,
+            }),
             stream_index,
         },
         Tip {
@@ -368,7 +370,7 @@ async fn verified_bundle_import_rejects_wrong_fingerprint_without_network() {
         .encoded()
         .expect("fresh fixture retains its original signed bundle")
         .to_vec();
-    let fingerprint = knowledge.author_fingerprint;
+    let fingerprint = knowledge.bundle_fingerprint().unwrap();
     let pointer = pointer();
     let path = directory.path().join("listener");
     let mut node = Node::open(options(&path, pointer, true)).unwrap();
