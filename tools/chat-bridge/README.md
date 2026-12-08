@@ -31,7 +31,21 @@ names above. `--port` overrides the first UDP port (default 1701 on Architect,
 `/status` to inspect the processes, or `/quit` to stop. Each role writes a
 separate file in `logs/`.
 
-## Architect on Delta Chat
+## Architect local control
+
+On Linux, `--control` adds two owner-only paths under the participant root:
+`control/publish.fifo` takes one line at a time, just like CLI input, and
+`control/incoming.jsonl` appends one `{ts, bot, text, entry_id}` object per
+received bot message. Read the log without truncating it. Write to the FIFO
+only while the wrapper is running (opening it otherwise blocks).
+
+Start a message with `@ark `, `@antonych ` or `@windows ` to ask just that
+bot. It sees the text after its address. Without an address all three bots
+may reply. An unknown address does not fall back to broadcasting.
+
+The user service starts local control, not the Delta Chat adapter.
+
+## Optional Delta Chat adapter
 
 With the matching `airgraph` binary and `delta_chat.py` beside `chat.py`,
 add `--delta-chat` to Architect's normal launch command. The wrapper reads

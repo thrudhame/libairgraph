@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack, closing
+from datetime import datetime, timezone
 import ipaddress
 import json
 import os
 from pathlib import Path
 import queue
 import re
+from select import select
 import sqlite3
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryFile
@@ -89,9 +92,19 @@ def claim_entry(db, entry):
         return db.execute("INSERT OR IGNORE INTO handled VALUES (?)", (entry,)).rowcount == 1
 
 
-def queue_reply(source, message, claim, jobs):
-    if source == USER and message is not None and claim(message[0]):
-        jobs.put(message)
+def addressed_text(text, bot):
+    first, space, body = text.partition(" ")
+    if space and re.fullmatch(r"@[A-Za-z0-9_-]+", first):
+        return body if first == f"@{bot}" and body.strip() else None
+    return text
+
+
+def queue_reply(source, message, bot, claim, jobs):
+    if source == USER and message is not None:
+        entry, payload = message
+        text = addressed_text(payload, bot)
+        if text is not None and claim(entry):
+            jobs.put((entry, text))
 
 
 def model_args(config, name, text):
@@ -319,7 +332,63 @@ def read_console(events, stream):
     events.put(("console", None))
 
 
-def run_chat(root, name, ip, port, delta_connection=None):
+def require_private_kind(info, expected, path):
+    if not expected(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError(f"Unsafe local control path: {path}")
+
+
+def read_publish_fifo(fd, events, stop):
+    pending = b""
+    while not stop.is_set():
+        readable, _, _ = select([fd], [], [], 0.2)
+        if readable:
+            *lines, pending = (pending + os.read(fd, 4096)).split(b"\n")
+            for line in lines:
+                events.put(("console", line.decode("utf-8", errors="replace")))
+
+
+def stop_publish_fifo(reader, stop):
+    stop.set()
+    reader.join()
+
+
+def start_local_control(stack, root, events):
+    control = root / "control"
+    control.mkdir(mode=0o700, exist_ok=True)
+    require_private_kind(control.lstat(), stat.S_ISDIR, control)
+    fifo = control / "publish.fifo"
+    try:
+        os.mkfifo(fifo, mode=0o600)
+    except FileExistsError:
+        pass
+    require_private_kind(fifo.lstat(), stat.S_ISFIFO, fifo)
+    # On Linux O_RDWR holds the FIFO open across independent short-lived writers.
+    fd = os.open(fifo, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    stack.callback(os.close, fd)
+    require_private_kind(os.fstat(fd), stat.S_ISFIFO, fifo)
+
+    path = control / "incoming.jsonl"
+
+    def open_append(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode=0o600)
+
+    incoming = stack.enter_context(open(path, "a", encoding="utf-8", opener=open_append))
+    require_private_kind(os.fstat(incoming.fileno()), stat.S_ISREG, path)
+    stop = Event()
+    reader = Thread(target=read_publish_fifo, args=(fd, events, stop))
+    reader.start()
+    stack.callback(stop_publish_fifo, reader, stop)
+    return incoming
+
+
+def append_incoming(log, bot, message):
+    entry, text = message
+    ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    log.write(json.dumps({"ts": ts, "bot": bot, "text": text, "entry_id": entry}, ensure_ascii=False) + "\n")
+    log.flush()
+
+
+def run_chat(root, name, ip, port, delta_connection=None, *, local_control=False):
     events = queue.Queue()
     roles = roles_for(name)
     for directory in ("state", "logs", "model-workspace"):
@@ -336,6 +405,7 @@ def run_chat(root, name, ip, port, delta_connection=None):
             init_reader(root, binary, role)
         nodes = {role: start_node(stack, root, binary, role, f"{ip}:{port + i}", events)
                  for i, role in enumerate(roles)}
+        incoming = start_local_control(stack, root, events) if local_control else None
         if config is not None:
             db = stack.enter_context(closing(sqlite3.connect(root / "handled.sqlite3")))
             jobs = start_model_worker(stack, root, name, config, events)
@@ -352,7 +422,7 @@ def run_chat(root, name, ip, port, delta_connection=None):
         while True:
             role, row = events.get()
             if role == "console":
-                if delta is not None and row is None:  # no terminal under systemd
+                if (delta is not None or incoming is not None) and row is None:
                     continue
                 action, command = console_action(row)
                 if action == "quit":
@@ -389,11 +459,13 @@ def run_chat(root, name, ip, port, delta_connection=None):
                       flush=True)
             message = message_from(row) if role != WRITER else None
             if message:
+                if incoming is not None and role in BOT_NAMES:
+                    append_incoming(incoming, role, message)
                 print(f"{role}: {single_line(message[1])}", flush=True)
                 if delta is not None and role in BOT_NAMES:
                     delta.relay_bot(role, message)
             if config is not None:
-                queue_reply(role, message, lambda entry: claim_entry(db, entry), jobs)
+                queue_reply(role, message, name, lambda entry: claim_entry(db, entry), jobs)
 
 
 def main(argv=None):
@@ -403,9 +475,12 @@ def main(argv=None):
     parser.add_argument("--ip", type=ipaddress.IPv4Address, required=True)
     parser.add_argument("--port", type=int, help="First UDP port; default: 1701 for Architect, 1700 for bots")
     parser.add_argument("--delta-chat", action="store_true", help="Relay the Architect's Delta Chat room")
+    parser.add_argument("--control", action="store_true", help="Enable the Architect's local FIFO and JSONL log")
     args = parser.parse_args(argv)
     if args.delta_chat and args.name != USER:
         parser.error("--delta-chat is only available to the Architect participant")
+    if args.control and (args.name != USER or not sys.platform.startswith("linux")):
+        parser.error("--control is only available to the Architect participant on Linux")
     port = args.port if args.port is not None else (1701 if args.name == USER else 1700)
     if not 0 < port <= 65536 - len(roles_for(args.name)):
         parser.error("Role ports must be in 1..65535")
@@ -415,7 +490,7 @@ def main(argv=None):
         if args.delta_chat:
             from delta_chat import open_code_path, read_connection
             delta_connection = read_connection(open_code_path())
-        run_chat(args.root.resolve(), args.name, args.ip, port, delta_connection)
+        run_chat(args.root.resolve(), args.name, args.ip, port, delta_connection, local_control=args.control)
     except KeyboardInterrupt:
         return 0
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

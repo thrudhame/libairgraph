@@ -1,13 +1,14 @@
 from contextlib import closing
 import io
 import json
+import os
 from pathlib import Path
 import queue
 import sqlite3
 import subprocess
 import sys
 import tempfile
-from threading import Event, get_ident
+from threading import Event, Thread, get_ident
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -55,13 +56,96 @@ class ChatTests(unittest.TestCase):
         claim, jobs = Mock(side_effect=[True, False]), queue.Queue()
         message = chat.message_from(MESSAGE)
         for source in ("writer", "ark", "antonych", "windows"):
-            chat.queue_reply(source, message, claim, jobs)
+            chat.queue_reply(source, message, "windows", claim, jobs)
         claim.assert_not_called()
         for _ in range(2):
-            chat.queue_reply("architect", message, claim, jobs)
+            chat.queue_reply("architect", message, "windows", claim, jobs)
         self.assertEqual(claim.call_args_list, [call(ENTRY), call(ENTRY)])
         self.assertEqual(jobs.get_nowait(), message)
         self.assertTrue(jobs.empty())
+
+    def test_model_queue_selects_addressed_bot_and_strips_address(self):
+        for text, expected in (("@windows ping", {"windows": "ping"}),
+                               ("@antonych hello\nagain", {"antonych": "hello\nagain"}),
+                               ("@ark hi", {"ark": "hi"}),
+                               ("@unknown ping", {}), ("@windows ", {}),
+                               ("say @windows ping", dict.fromkeys(chat.BOT_NAMES, "say @windows ping")),
+                               ("ping", dict.fromkeys(chat.BOT_NAMES, "ping"))):
+            for name in chat.BOT_NAMES:
+                with self.subTest(text=text, name=name):
+                    claim, jobs = Mock(return_value=True), queue.Queue()
+                    chat.queue_reply(chat.USER, (ENTRY, text), name, claim, jobs)
+                    if name in expected:
+                        claim.assert_called_once_with(ENTRY)
+                        self.assertEqual(jobs.get_nowait(), (ENTRY, expected[name]))
+                    else:
+                        claim.assert_not_called()
+                    self.assertTrue(jobs.empty())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "local control uses Linux FIFO semantics")
+    def test_control_fifo_and_log_flow_through_architect_event_loop(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for role in chat.roles_for(chat.USER):
+                (root / "state" / role).mkdir(parents=True)
+            (root / "state" / chat.WRITER / "current.agstore").touch()
+            log = root / "control" / "incoming.jsonl"
+            log.parent.mkdir(mode=0o700)
+            log.write_text('{"prior":true}\n', encoding="utf-8")
+            log.chmod(0o600)
+            ready, received = Event(), queue.Queue()
+            errors = []
+            reply = 'pong\nsecond line "quoted"'
+
+            def start_node(stack, root, binary, role, bind, events):
+                return role, events
+
+            def send_command(node, command):
+                role, events = node
+                if command == "status":
+                    if role == chat.WRITER:
+                        received.put(log.read_text(encoding="utf-8"))
+                else:
+                    events.put(("windows", dict(MESSAGE, text=reply)))
+                    received.put((role, command))
+
+            def read_console(events, stream):
+                events.put(("console", None))
+                ready.set()
+
+            def run_wrapper():
+                try:
+                    chat.run_chat(root, chat.USER, "127.0.0.1", 1701, local_control=True)
+                except BaseException as error:
+                    errors.append(error)
+                    ready.set()
+
+            with patch.multiple(chat, start_node=start_node, send_command=send_command,
+                                read_console=read_console), patch("sys.stdout", io.StringIO()):
+                worker = Thread(target=run_wrapper)
+                worker.start()
+                self.assertTrue(ready.wait(10))  # deadlock guard, not a speed assertion
+                self.assertFalse(errors)
+                fifo = root / "control" / "publish.fifo"
+                fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                try:
+                    os.write(fd, b"@windows")
+                    os.write(fd, b" ping\n")
+                    self.assertEqual(received.get(timeout=10), (chat.WRITER, "publish @windows ping"))
+                    os.write(fd, b"/status\n")
+                    prior, row = map(json.loads, received.get(timeout=10).splitlines())
+                    self.assertEqual(prior, {"prior": True})
+                    self.assertEqual({k: v for k, v in row.items() if k != "ts"},
+                                     {"bot": "windows", "text": reply, "entry_id": ENTRY})
+                    self.assertIsInstance(row["ts"], str)
+                finally:
+                    os.write(fd, b"/quit\n")
+                    os.close(fd)
+                    worker.join(timeout=10)
+                self.assertFalse(worker.is_alive())
+            self.assertFalse(errors)
+            self.assertEqual(fifo.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(log.stat().st_mode & 0o777, 0o600)
 
     def test_model_args_are_fresh_free_and_not_shell(self):
         args = chat.model_args(CONFIG, "ark", "--auto; hi")

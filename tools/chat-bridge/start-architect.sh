@@ -6,4 +6,4 @@ if [ -z "$ip" ]; then
     echo 'No LAN IPv4 route to the Airgraph seed' >&2
     exit 1
 fi
-exec /usr/bin/python3 -B -u chat.py --ip "$ip" --port 1711 --delta-chat
+exec /usr/bin/python3 -B -u chat.py --ip "$ip" --port "${1:-1711}" --control
