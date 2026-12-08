@@ -4,6 +4,7 @@ use airgraph::*;
 use commands::{Command, Line, NodeArgs, parse_command, parse_line};
 use inbox::{Inbox, Item, save_inbox_once};
 use profiles::{Recipe, load_recipe};
+use publications::{Head, Publications, Writer};
 use serde_json::{Value, json};
 use std::ffi::CStr;
 use std::io::{self, BufRead, Write};
@@ -16,6 +17,7 @@ use std::{fs, ptr, thread};
 pub mod commands;
 pub mod inbox;
 pub mod profiles;
+mod publications;
 
 fn main() {
     let command = parse_command(std::env::args_os()).unwrap_or_else(|err| err.exit());
@@ -92,6 +94,19 @@ fn bytes(value: &[u8]) -> io::Result<AgBytes> {
         data: value.as_ptr(),
         len: value.len().try_into().map_err(io::Error::other)?,
     })
+}
+
+impl Writer for Node {
+    fn head(&mut self) -> io::Result<Head> {
+        unsafe { writer_commit_head(self.0) }
+            .map_err(|code| io::Error::other(format!("writer commit head: result {code}")))
+    }
+
+    fn publish(&mut self, text: &str) -> io::Result<()> {
+        self.checked("publish", unsafe {
+            ag_publish(self.0, bytes(text.as_bytes())?)
+        })
+    }
 }
 
 fn encode_address(pointer: SocketAddr) -> io::Result<AgAddress> {
@@ -437,10 +452,12 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
         &recipe,
     )?;
     let inbox = Inbox::open(&args.state)?;
+    let mut publications = Publications::open(inbox.directory())?;
     if args.trace {
         node.checked("enable trace", unsafe { ag_enable_trace(node.0) })?;
     }
     node.checked("start", unsafe { ag_node_start(node.0) })?;
+    publications.recover(&mut node)?;
     output.emit(json!({"event":"started", "profile":args.profile, "ask_while_discovering":recipe.ask_while_discovering,
         "withhold":recipe.withhold, "bind":args.bind.to_string(), "trace":args.trace}))?;
     eprintln!("airgraph> status | airplane on|off | publish TEXT | show | quit");
@@ -475,10 +492,12 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
                 output.emit(json!({"event":"airplane_set", "on":on}))?;
             }
             Ok(Some(Line::Publish(text))) => {
-                node.checked("publish", unsafe {
-                    ag_publish(node.0, bytes(text.as_bytes())?)
-                })?;
+                node.publish(text)?;
                 output.emit(json!({"event":"publish_submitted"}))?;
+            }
+            Ok(Some(Line::PublishOnce(id, text))) => {
+                publications.publish_once(&mut node, id, text)?;
+                output.emit(json!({"event":"publish_committed", "key":id}))?;
             }
             Ok(Some(Line::Show)) => {
                 let items: Vec<_> = inbox

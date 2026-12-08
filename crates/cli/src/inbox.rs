@@ -46,6 +46,10 @@ impl Inbox {
         Ok(Self { directory })
     }
 
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     pub fn show(&self) -> io::Result<Vec<Item>> {
         let mut items = Vec::new();
         for file in fs::read_dir(&self.directory)? {
@@ -108,7 +112,12 @@ pub fn save_inbox_once(inbox: &Inbox, item: &Item) -> io::Result<bool> {
         Err(err) => return Err(err),
     }
     let stage = inbox.directory.join(format!("{}.stage", item.entry_id));
-    match fs::remove_file(&stage) {
+    write_atomic(&stage, &current, item)?;
+    Ok(true)
+}
+
+pub(crate) fn write_atomic(stage: &Path, current: &Path, item: &impl Serialize) -> io::Result<()> {
+    match fs::remove_file(stage) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
@@ -120,14 +129,17 @@ pub fn save_inbox_once(inbox: &Inbox, item: &Item) -> io::Result<bool> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&stage)?;
+    let mut file = options.open(stage)?;
     serde_json::to_writer(&mut file, item)?;
     file.flush()?;
     sync_file(&file)?;
     drop(file);
-    publish_file(&stage, &current)?;
-    sync_directory(&inbox.directory)?;
-    Ok(true)
+    publish_file(stage, current)?;
+    sync_directory(
+        current
+            .parent()
+            .expect("current is inside the CLI directory"),
+    )
 }
 
 fn sync_file(file: &File) -> io::Result<()> {
@@ -151,7 +163,9 @@ fn publish_file(stage: &Path, current: &Path) -> io::Result<()> {
 #[cfg(windows)]
 fn publish_file(stage: &Path, current: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
     fn wide(path: &Path) -> io::Result<Vec<u16>> {
         let mut path: Vec<_> = path.as_os_str().encode_wide().collect();
         if path.contains(&0) {
@@ -163,19 +177,26 @@ fn publish_file(stage: &Path, current: &Path) -> io::Result<()> {
     let stage = wide(stage)?;
     let current = wide(current)?;
     // Same volume, both paths are NUL-terminated and live for the call.
-    if unsafe { MoveFileExW(stage.as_ptr(), current.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+    if unsafe {
+        MoveFileExW(
+            stage.as_ptr(),
+            current.as_ptr(),
+            MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING,
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
 #[cfg(unix)]
-fn sync_directory(directory: &Path) -> io::Result<()> {
+pub(crate) fn sync_directory(directory: &Path) -> io::Result<()> {
     File::open(directory)?.sync_all()
 }
 
 #[cfg(windows)]
-fn sync_directory(_: &Path) -> io::Result<()> {
+pub(crate) fn sync_directory(_: &Path) -> io::Result<()> {
     Ok(())
 } // MoveFileExW owns publication; no POSIX directory fsync.
 
