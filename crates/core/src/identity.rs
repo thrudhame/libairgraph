@@ -111,7 +111,10 @@ impl Knowledge {
             .find(|row| cert_digest(&row.cert).ok().as_ref() == Some(cert))
     }
     pub fn advance_clock(&mut self, now: WallTime, work: u64) -> Result<bool, IdentityError> {
-        let floor = self.clock.epoch(now).saturating_sub(1);
+        // M1 knowledge is a published-channel receive capability. Keep its
+        // single forward-only base for the recoverable archive, not just for
+        // the live shelf pair. Author::tip has its own erase-behind policy.
+        let floor = *self.clock.recovery_epochs(now).start();
         let mut changed = false;
         for row in &mut self.writers {
             let Some(tip) = row.tip.as_ref().filter(|tip| tip.epoch < floor) else {

@@ -908,6 +908,102 @@ fn node_publish_pull_decrypt_and_restart_follow_actual_store_receipts() {
 }
 
 #[test]
+fn late_listener_recovers_retained_content_after_a_network_edition_turn() {
+    use airgraph_core::events::PolicyObservation;
+    use airgraph_core::stream::stream_shelf;
+    use airgraph_core::tenant::Shelf;
+    use airgraph_wire::v0::NETWORK_EPOCH_HOURS;
+    use kernel::{Kernel, Trace};
+
+    let root = tempfile::tempdir().unwrap();
+    let writer = snapshot(7);
+    let reader = listener(&writer);
+    let mut writer_config = network_config(1, vec![]);
+    let mut reader_config = network_config(2, vec![peer(1).pointer]);
+    writer_config.read_depth = 12;
+    reader_config.read_depth = 12;
+    let network_boundary = NETWORK_EPOCH_HOURS * 3600;
+    let payload = b"retained across the turn";
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![writer_config, reader_config],
+        vec![writer, reader],
+        wall(network_boundary - 3600),
+    );
+    for node in &mut kernel.nodes {
+        node.core.enable_observations();
+    }
+    kernel.command(0, Command::Start);
+    kernel.until(|kernel| ready(kernel, 0));
+    let old_peer = kernel.nodes[0].core.peer_for(context().ring).unwrap();
+    kernel.command(
+        0,
+        Command::Publish {
+            payload: payload.to_vec(),
+        },
+    );
+    kernel.until(|kernel| {
+        kernel
+            .events
+            .iter()
+            .any(|(node, event)| *node == 0 && matches!(event, NodeEvent::ContentPlaced { .. }))
+    });
+    let entry = kernel.recovered(0).outbox.pop().unwrap();
+    let retained = Shelf::cut(12, entry.boxed.placement().key()).unwrap();
+
+    kernel.clock.wall = wall(network_boundary + 7200);
+    kernel.input(0, Input::ClockAdvanced);
+    kernel.until(|kernel| {
+        kernel.trace.iter().any(|item| {
+            matches!(item, Trace::Policy {
+                node: 0, observation: PolicyObservation::RegisterAccepted { shelf, epoch: 1, .. }
+            } if *shelf == retained)
+        })
+    });
+    assert_ne!(
+        kernel.nodes[0].core.peer_for(context().ring).unwrap(),
+        old_peer
+    );
+    let held = kernel.recovered(0);
+    assert_eq!(held.outbox[0].boxed.bytes(), entry.boxed.bytes());
+    let knowledge = held.knowledge.as_ref().unwrap();
+    for epoch in knowledge.clock.held_epochs(kernel.clock.wall) {
+        let live = stream_shelf(&knowledge.secret, &[5; 16], epoch, 12).unwrap();
+        assert_ne!(
+            retained, live,
+            "live prefix must not mask the missing look-back"
+        );
+    }
+
+    kernel.command(1, Command::Start);
+    kernel.until(|kernel| ready(kernel, 1));
+    kernel.drain();
+    assert!(kernel.trace.iter().any(|item| {
+        matches!(item, Trace::Policy {
+            node: 1, observation: PolicyObservation::DataVerified { peer, shelf, boxes, .. }
+        } if peer.pointer == old_peer.pointer && *shelf == retained && boxes.contains(&entry.boxed.id()))
+    }), "the new-edition reader must ask the re-registered old family shelf");
+    // The authenticated piece schedules deferred local open work at this wall
+    // instant. Drain that work and its durable marker, not the next cadence.
+    loop {
+        let deadline = kernel
+            .deadlines(1)
+            .find(|d| d.at == DeadlineAt::Calendar(kernel.clock.wall));
+        let Some(deadline) = deadline else { break };
+        kernel.fire(1, deadline);
+        kernel.drain();
+    }
+    assert!(
+        kernel.events.iter().any(|(node, event)| {
+            *node == 1
+                && matches!(event, NodeEvent::Message { entry_id, position, payload: actual }
+            if *entry_id == entry.entry_id && *position == entry.position && actual == payload)
+        }),
+        "the old shelf's verified DATA must open with the original grant"
+    );
+}
+
+#[test]
 fn actual_33_box_pull_delivers_every_payload_after_first_batch_of_32() {
     use kernel::{Kernel, Trace};
     let root = tempfile::tempdir().unwrap();
@@ -1452,17 +1548,17 @@ fn clock_progress_prunes_old_bundle_roots_and_keeps_listener_and_writer_live() {
         .unwrap()
         .to_vec();
     let fingerprint = state.knowledge.as_ref().unwrap().author_fingerprint;
-    let target = wall(30 * 7200 + 1);
+    let target = wall(93 * 7200 + 1);
     let knowledge = state.knowledge.as_mut().unwrap();
     for _ in 0..8 {
         knowledge.advance_clock(target, 4).unwrap();
     }
     assert_eq!(knowledge.writers[0].tip.as_ref().unwrap().epoch, 29);
     assert!(knowledge.encoded().is_none());
-    for _ in 0..8 {
-        state.author.as_mut().unwrap().advance_clock(30, 4).unwrap();
+    for _ in 0..24 {
+        state.author.as_mut().unwrap().advance_clock(93, 4).unwrap();
     }
-    assert_eq!(state.author.as_ref().unwrap().tip.epoch, 30);
+    assert_eq!(state.author.as_ref().unwrap().tip.epoch, 93);
     let state = Snapshot::decode(state.encode(ByteLimit(4 * 1024 * 1024)).unwrap()).unwrap();
     let knowledge = state.knowledge.as_ref().unwrap();
     assert!(knowledge.encoded().is_none());
@@ -1484,7 +1580,7 @@ fn clock_progress_prunes_old_bundle_roots_and_keeps_listener_and_writer_live() {
         &[InnerCase {
             key_counter: 0,
             position: Position {
-                epoch: 30,
+                epoch: 93,
                 counter: 0,
             },
             timestamp: 1,
@@ -1492,7 +1588,7 @@ fn clock_progress_prunes_old_bundle_roots_and_keeps_listener_and_writer_live() {
             bad_signature: false,
         }],
     );
-    let opened = verify_open_entry(knowledge, &boxed, &[30, 29], 0..4, 4).unwrap();
+    let opened = verify_open_entry(knowledge, &boxed, &[93, 92], 0..4, 64).unwrap();
     assert_eq!(
         opened.entries[0].payload.as_slice(),
         b"past first derive window"
@@ -1556,7 +1652,19 @@ fn late_process_marker_receipt_cannot_release_expired_plaintext_or_old_keys() {
             .iter()
             .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
     );
-    let saved = kernel.recovered(0);
-    assert!(saved.held.is_empty());
-    assert!(saved.knowledge.as_ref().unwrap().encoded().is_none());
+    assert!(kernel.recovered(0).held.is_empty());
+    // This box's receipt expired, but a placement near the end of its
+    // family epoch could still be held elsewhere until the shelf ages out.
+    kernel.clock.wall = wall(72000 + 2 * airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600 + 7200);
+    kernel.input(0, Input::ClockAdvanced);
+    kernel.drain();
+    assert!(
+        kernel
+            .recovered(0)
+            .knowledge
+            .as_ref()
+            .unwrap()
+            .encoded()
+            .is_none()
+    );
 }
