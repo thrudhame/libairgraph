@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::poll_fn;
+use std::io;
 use std::path::PathBuf;
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -375,6 +376,8 @@ pub struct Node {
     fenced: bool,
     fence: u64,
     socket_cursor: usize,
+    #[cfg(test)]
+    injected_datagram: Option<ReadyDatagram>,
 }
 
 impl Node {
@@ -416,6 +419,8 @@ impl Node {
             fenced: true,
             fence: 0,
             socket_cursor: 0,
+            #[cfg(test)]
+            injected_datagram: None,
         };
         let effects = node
             .core
@@ -825,6 +830,10 @@ impl Node {
         Ok(())
     }
     fn ready_datagram(&mut self) -> Option<ReadyDatagram> {
+        #[cfg(test)]
+        if let Some(received) = self.injected_datagram.take() {
+            return Some(received);
+        }
         let count = self.movers.len();
         if count == 0 {
             return None;
@@ -867,6 +876,7 @@ impl Node {
                     Err(error) => return Err(error.into()),
                 }
             }
+            Err(error) if udp_receive_advisory(&error) => {}
             Err(error) if peer_rejection(&error) => {}
             Err(error) => return Err(error.into()),
         }
@@ -949,6 +959,13 @@ async fn receive_any(
     .await
 }
 
+fn udp_receive_advisory(error: &MoverError) -> bool {
+    // Winsock reports a previous UDP send's ICMP Port Unreachable this way.
+    // This shared socket cannot identify the request; leave retry and expiry
+    // to the mover.
+    matches!(error, MoverError::Io(source) if source.kind() == io::ErrorKind::ConnectionReset)
+}
+
 fn peer_rejection(error: &MoverError) -> bool {
     !matches!(
         error,
@@ -1013,22 +1030,12 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn outgoing_capacity_does_not_abort_poll() {
-        let directory = tempfile::tempdir().unwrap();
-        let ring = context(0).ring;
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let pointer = socket.local_addr().unwrap();
-        drop(socket);
-        let mut node = Node::open(OpenOptions {
-            path: directory.path().join("node"),
+    fn network_node(path: PathBuf, ring: RingConfig) -> Node {
+        Node::open(OpenOptions {
+            path,
             create: true,
             core: NodeConfig {
-                rings: vec![RingConfig {
-                    key: ring,
-                    pointer,
-                    seeds: vec!["127.0.0.2:19000".parse().unwrap()],
-                }],
+                rings: vec![ring],
                 levers: ReaderLevers {
                     ask_while_discovering: true,
                     withhold: false,
@@ -1044,8 +1051,10 @@ mod tests {
             },
             store_limits: limits(),
         })
-        .unwrap();
-        node.start().await.unwrap();
+        .unwrap()
+    }
+
+    fn make_join_due(node: &mut Node, ring: RingKey) {
         let current = node.core.context_for(ring).unwrap();
         let token = *node
             .deadlines
@@ -1058,12 +1067,70 @@ mod tests {
             token,
             at: DeadlineAt::Monotonic(MonotonicTime(Duration::ZERO)),
         });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn outgoing_capacity_does_not_abort_poll() {
+        let directory = tempfile::tempdir().unwrap();
+        let ring = context(0).ring;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pointer = socket.local_addr().unwrap();
+        drop(socket);
+        let mut node = network_node(
+            directory.path().join("node"),
+            RingConfig {
+                key: ring,
+                pointer,
+                seeds: vec!["127.0.0.2:19000".parse().unwrap()],
+            },
+        );
+        node.start().await.unwrap();
+        make_join_due(&mut node, ring);
         node.movers
             .get_mut(&ring)
             .unwrap()
             .fill_queue_byte_budget_for_test();
 
         let ready = node.poll_event(Duration::ZERO).await.unwrap().unwrap();
+        assert!(matches!(ready.event, NodeEvent::LocalReady { ring: key, .. } if key == ring));
+        assert!(node.poll_event(Duration::ZERO).await.unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn udp_receive_reset_is_advisory_but_other_io_aborts_poll() {
+        use std::io::{Error, ErrorKind};
+
+        let directory = tempfile::tempdir().unwrap();
+        let ring = context(0).ring;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pointer = socket.local_addr().unwrap();
+        drop(socket);
+        let mut node = network_node(
+            directory.path().join("node"),
+            RingConfig {
+                key: ring,
+                pointer,
+                seeds: vec![],
+            },
+        );
+        node.start().await.unwrap();
+        make_join_due(&mut node, ring);
+
+        // Inject raw receive results into the real poll/ingest chain rather
+        // than relying on the OS or timing to deliver an ICMP advisory.
+        node.injected_datagram = Some((ring, Err(Error::from(ErrorKind::PermissionDenied).into())));
+        let fatal = node.poll_event(Duration::ZERO).await;
+        assert!(
+            matches!(fatal, Err(DriverError::Mover(MoverError::Io(error)))
+            if error.kind() == ErrorKind::PermissionDenied)
+        );
+
+        node.injected_datagram = Some((ring, Err(Error::from(ErrorKind::ConnectionReset).into())));
+        let ready = node
+            .poll_event(Duration::ZERO)
+            .await
+            .expect("UDP receive reset must not abort poll")
+            .expect("poll must still deliver the local join event");
         assert!(matches!(ready.event, NodeEvent::LocalReady { ring: key, .. } if key == ring));
         assert!(node.poll_event(Duration::ZERO).await.unwrap().is_none());
     }

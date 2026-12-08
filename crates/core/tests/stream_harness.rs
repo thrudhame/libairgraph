@@ -480,6 +480,195 @@ fn ready(kernel: &kernel::Kernel, node: usize) -> bool {
 }
 
 #[test]
+fn late_durable_author_entry_uses_open_covering_pull() {
+    late_durable_write(false);
+}
+
+#[test]
+fn late_durable_census_uses_open_covering_pull() {
+    late_durable_write(true);
+}
+
+fn late_durable_write(census: bool) {
+    use airgraph_core::events::PolicyObservation::*;
+    use airgraph_core::pull::AskKind;
+    use airgraph_core::tenant::Shelf;
+    use airgraph_wire::recognition::{
+        Recognition, fingerprint_from_digest, set_fingerprint_preimage,
+    };
+    use airgraph_wire::schema::{Response, Verb};
+    use kernel::{Kernel, Trace};
+
+    const WRITER: usize = 0;
+    const INDEXER: usize = 1;
+    const HOLDER: usize = 2;
+    let root = tempfile::tempdir().unwrap();
+    // A single read shelf covers both the stream and the census subtree.
+    let shelf = Shelf::cut(0, [0; 32]).unwrap();
+    let mut writer = network_config(1, vec![peer(129).pointer]);
+    writer.levers.ask_while_discovering = false;
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![
+            writer,
+            network_config(129, vec![]),
+            network_config(193, vec![]),
+        ],
+        vec![snapshot(7), Snapshot::default(), Snapshot::default()],
+        wall(72000),
+    );
+    kernel.nodes[WRITER].core.enable_observations();
+    let mut cadence = None;
+    for node in [INDEXER, HOLDER, WRITER] {
+        kernel.command(node, Command::Start);
+        kernel.drain();
+        if node == WRITER {
+            cadence = kernel
+                .deadlines(node)
+                .find(|d| d.token.scope == DeadlineScope::Node);
+        }
+        let join = kernel
+            .deadlines(node)
+            .find(|d| matches!(d.token.scope, DeadlineScope::Ring(_)))
+            .unwrap();
+        kernel.fire(node, join);
+        kernel.drain();
+        assert!(ready(&kernel, node));
+    }
+    let cadence = cadence.unwrap();
+    let heartbeat = kernel
+        .deadlines(WRITER)
+        .find(|d| d.token.scope == DeadlineScope::Node && d.token != cadence.token)
+        .unwrap();
+    kernel.request(
+        HOLDER,
+        WRITER,
+        Verb::Register {
+            shelf: shelf.placement(),
+            epoch: 0,
+            write_depth: 2,
+        },
+    );
+    kernel.drain();
+    assert_eq!(kernel.replies.pop(), Some((WRITER, Response::Accepted)));
+
+    let cut = kernel.trace.len();
+    kernel.fire(WRITER, cadence);
+    let listing = kernel.take_reply(WRITER, |_, response| {
+        matches!(response, Response::Listing { .. })
+    });
+    let listing_token = listing.metadata.request;
+    kernel.drain();
+    let pull = kernel.trace[cut..]
+        .iter()
+        .find_map(|record| match record {
+            Trace::Policy {
+                node: WRITER,
+                observation: AskIssued { pull, ask, token },
+            } if *token == listing_token
+                && ask.shelf == shelf
+                && matches!(ask.kind, AskKind::Index { .. }) =>
+            {
+                Some(*pull)
+            }
+            _ => None,
+        })
+        .expect("withheld INDEX must own the covering pull");
+    let data_token = kernel.trace[cut..]
+        .iter()
+        .find_map(|record| match record {
+            Trace::Policy {
+                node: WRITER,
+                observation:
+                    AskIssued {
+                        pull: owner,
+                        ask,
+                        token,
+                    },
+            } if *owner == pull && matches!(ask.kind, AskKind::Get { .. }) => Some(*token),
+            _ => None,
+        })
+        .expect("covering pull must ask its holder while INDEX is outstanding");
+    assert!(kernel.trace[cut..].iter().any(|record| matches!(record,
+        Trace::Policy { node: WRITER, observation: DataVerified { token, shelf: accepted, boxes, .. } }
+            if *token == data_token && *accepted == shelf && boxes.is_empty()
+    )));
+    let finished = |trace: &[Trace]| {
+        trace.iter().any(|record| matches!(record,
+        Trace::Policy { node: WRITER, observation: PullFinished { pull: owner, .. } } if *owner == pull
+    ))
+    };
+    assert!(!finished(&kernel.trace[cut..]));
+
+    if census {
+        kernel.fire(WRITER, heartbeat);
+    } else {
+        kernel.command(
+            WRITER,
+            Command::Publish {
+                payload: b"after empty DATA".to_vec(),
+            },
+        );
+    }
+    kernel.drain();
+    assert!(!finished(&kernel.trace[cut..]));
+    let durable = kernel.recovered(WRITER);
+    let boxed = if census {
+        let [record] = durable.census.records.as_slice() else {
+            panic!("one committed heartbeat")
+        };
+        assert!(durable.census.memory.posted(record.cohort));
+        assert_eq!(record.read_shelf(), Some(shelf));
+        &record.boxed
+    } else {
+        let [entry] = durable.outbox.as_slice() else {
+            panic!("one exactly committed entry")
+        };
+        &entry.boxed
+    };
+    assert!(shelf.covers(boxed.placement()));
+    let empty = fingerprint_from_digest(hash_canonical(&set_fingerprint_preimage([])).unwrap());
+    let get = |kernel: &mut Kernel| {
+        kernel.request(
+            HOLDER,
+            WRITER,
+            Verb::Get {
+                shelf: shelf.placement(),
+                recognition: Recognition::Fingerprint(empty),
+            },
+        );
+        kernel.drain();
+        let Some((WRITER, Response::Data(Verb::Data { boxes, .. }))) = kernel.replies.pop() else {
+            panic!("expected DATA from the writer shelf");
+        };
+        boxes
+    };
+    let placements = |trace: &[Trace]| {
+        trace.iter().filter(|record| matches!(record,
+        Trace::Placed { node: WRITER, entry_id } if durable.outbox.iter().any(|entry| entry.entry_id == *entry_id)
+    )).count()
+    };
+    if !census {
+        // The kernel checks the placement event against the real exact commit.
+        assert_eq!(
+            placements(&kernel.trace[cut..]),
+            1,
+            "author placement cannot wait for INDEX"
+        );
+    }
+    let visible = get(&mut kernel);
+    assert_eq!(visible.len(), 1, "durable box must be visible before INDEX");
+    assert!(visible[0] == boxed.bytes());
+    kernel.input(WRITER, Input::Network(listing));
+    kernel.drain();
+    assert!(finished(&kernel.trace[cut..]));
+    assert_eq!(placements(&kernel.trace[cut..]), usize::from(!census));
+    let visible = get(&mut kernel);
+    assert_eq!(visible.len(), 1);
+    assert!(visible[0] == boxed.bytes());
+}
+
+#[test]
 fn cadence_recovers_when_reader_listing_arrives_after_writer_merge() {
     listing_order(false);
 }
