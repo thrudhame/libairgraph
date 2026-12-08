@@ -35,6 +35,14 @@ queue. Callers service poll for network and calendar progress. Dropping the
 facade joins the owner and releases its resources; callers use explicit
 `stop` for orderly shutdown. This adds no wire, store or core contract.
 
+The driver reports recoverable UDP send and receive faults on `poll_output`
+as owned poll warnings, independent of opt-in trace. They do not complete
+requests or replace fatal IO errors. A send warning applies only to that
+datagram; normal retries and expiry remain with the mover. The C boundary
+owns result diagnostics per handle (or per calling thread for open or invalid
+handles). These are borrowed strings, distinct from owned poll events; the
+CLI copies diagnostics for failed calls and emits `poll_warning` JSON rows.
+
 S0 modules are intentionally empty, except the contract and version CLI.
 No unsupported codec, operation or validation returns fabricated success.
 

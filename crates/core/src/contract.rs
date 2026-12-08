@@ -358,10 +358,41 @@ pub enum Effect {
 /// acknowledgements. A later step on matching Durable releases dependent work.
 pub type Effects = Vec<Effect>;
 
+/// Payload-free command failures carried through the existing step error path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandRejection {
+    Import(crate::identity::IdentityError),
+    MissingKnowledge,
+    MissingAuthor,
+    WriterIdentity(crate::author::AuthorError),
+    ReservePosition(crate::author::AuthorError),
+    TransactionExhausted,
+}
+
+impl fmt::Display for CommandRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Import(error) => write!(f, "knowledge bundle rejected: {error:?}"),
+            Self::MissingKnowledge => {
+                f.write_str("publication requires conversation knowledge; no writer is configured")
+            }
+            Self::MissingAuthor => f.write_str("publication requires a local writer author"),
+            Self::WriterIdentity(error) => write!(f, "writer identity rejected: {error:?}"),
+            Self::ReservePosition(error) => {
+                write!(f, "cannot reserve publication position: {error:?}")
+            }
+            Self::TransactionExhausted => f.write_str("publication transaction counter exhausted"),
+        }
+    }
+}
+
+impl std::error::Error for CommandRejection {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepError {
     Entropy(EntropyError),
     InvalidInput,
+    CommandRejected(CommandRejection),
 }
 
 impl fmt::Display for StepError {
@@ -369,6 +400,7 @@ impl fmt::Display for StepError {
         match self {
             Self::Entropy(error) => write!(formatter, "core step failed: {error}"),
             Self::InvalidInput => formatter.write_str("invalid core input"),
+            Self::CommandRejected(rejection) => rejection.fmt(formatter),
         }
     }
 }
@@ -378,6 +410,7 @@ impl std::error::Error for StepError {
         match self {
             Self::Entropy(error) => Some(error),
             Self::InvalidInput => None,
+            Self::CommandRejected(rejection) => Some(rejection),
         }
     }
 }

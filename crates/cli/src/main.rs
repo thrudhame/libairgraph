@@ -5,6 +5,7 @@ use commands::{Command, Line, NodeArgs, parse_command, parse_line};
 use inbox::{Inbox, Item, save_inbox_once};
 use profiles::{Recipe, load_recipe};
 use serde_json::{Value, json};
+use std::ffi::CStr;
 use std::io::{self, BufRead, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
@@ -66,12 +67,22 @@ impl<W: Write> Rows<W> {
     }
 }
 
-fn checked(operation: &str, code: AgResult) -> io::Result<()> {
+fn checked(handle: *const AgNode, operation: &str, code: AgResult) -> io::Result<()> {
     if code == AG_OK {
         Ok(())
     } else {
+        // The ABI owns this string only until the next result call or free.
+        let diagnostic = unsafe { ag_last_error(handle) };
+        let detail = if diagnostic.is_null() {
+            String::new()
+        } else {
+            format!(
+                ": {}",
+                unsafe { CStr::from_ptr(diagnostic) }.to_string_lossy()
+            )
+        };
         Err(io::Error::other(format!(
-            "{operation}: C ABI result {code}"
+            "{operation}: C ABI result {code}{detail}"
         )))
     }
 }
@@ -173,13 +184,15 @@ impl Node {
         };
         let mut node = ptr::null_mut();
         // Options, slices and result storage are live and distinct for the call.
-        checked("open", unsafe { ag_node_open(&options, &mut node) })?;
+        checked(ptr::null(), "open", unsafe {
+            ag_node_open(&options, &mut node)
+        })?;
         Ok(Self(node))
     }
 
     fn status(&mut self) -> io::Result<AgNodeStatus> {
         let mut status = AgNodeStatus::default();
-        checked("status", unsafe { ag_node_status(self.0, &mut status) })?;
+        self.checked("status", unsafe { ag_node_status(self.0, &mut status) })?;
         Ok(status)
     }
 
@@ -189,8 +202,12 @@ impl Node {
         if code == AG_NO_EVENT {
             return Ok(None);
         }
-        checked("poll", code)?;
+        self.checked("poll", code)?;
         Ok(Some(Event(event)))
+    }
+
+    fn checked(&self, operation: &str, code: AgResult) -> io::Result<()> {
+        checked(self.0, operation, code)
     }
 }
 
@@ -232,7 +249,7 @@ fn import(
     let bundle = fs::read(bundle)?;
     let recipe = load_recipe("relaxed").map_err(io::Error::other)?;
     let mut node = Node::open(state, AgAddress::default(), &[], &recipe)?;
-    checked("import", unsafe {
+    node.checked("import", unsafe {
         ag_import_bundle(node.0, bytes(&bundle)?, bytes(&fingerprint)?)
     })?;
     while let Some(event) = node.poll(0)? {
@@ -266,7 +283,7 @@ fn digest_list(payload: &[u8]) -> io::Result<Vec<String>> {
     Ok(payload.chunks_exact(32).map(hex).collect())
 }
 
-fn trace_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
+fn event_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
     let id = || hex(&v.id);
     let token = || hex(&v.request);
     let pointer = || text_address(v.pointer);
@@ -277,6 +294,9 @@ fn trace_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
             json!({"event":"content_placed", "entry_id":id(), "blob_id":hex(&v.blob_id), "epoch":v.position_epoch, "position":v.position_counter})
         }
         AG_OFFLINE => json!({"event":"offline", "airplane":v.airplane != 0}),
+        AG_POLL_WARNING => {
+            json!({"event":"poll_warning", "detail":std::str::from_utf8(data).map_err(io::Error::other)?})
+        }
         AG_TRACE_UDP_SENT => {
             json!({"event":"udp_sent", "token":token(), "pointer":pointer(), "reply":v.count != 0})
         }
@@ -347,12 +367,12 @@ fn drain_events(
             payload: event.data().to_vec(),
         };
         deliver_once(inbox, &item, || {
-            checked("acknowledge", unsafe {
+            node.checked("acknowledge", unsafe {
                 ag_ack_entry(node.0, bytes(&view.id)?)
             })
         })?
     } else {
-        trace_row(view, event.data())?
+        event_row(view, event.data())?
     };
     if let Some(row) = row {
         output.emit(row)?;
@@ -378,9 +398,9 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
     )?;
     let inbox = Inbox::open(&args.state)?;
     if args.trace {
-        checked("enable trace", unsafe { ag_enable_trace(node.0) })?;
+        node.checked("enable trace", unsafe { ag_enable_trace(node.0) })?;
     }
-    checked("start", unsafe { ag_node_start(node.0) })?;
+    node.checked("start", unsafe { ag_node_start(node.0) })?;
     output.emit(json!({"event":"started", "profile":args.profile, "ask_while_discovering":recipe.ask_while_discovering,
         "withhold":recipe.withhold, "bind":args.bind.to_string(), "trace":args.trace}))?;
     eprintln!("airgraph> status | airplane on|off | publish TEXT | show | quit");
@@ -411,11 +431,11 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
                     "ring_id":(status.own_pointer.family != 0).then(|| hex(&status.own_id)), "pointer":text_address(status.own_pointer)}))?;
             }
             Ok(Some(Line::Airplane(on))) => {
-                checked("airplane", unsafe { ag_set_airplane(node.0, u8::from(on)) })?;
+                node.checked("airplane", unsafe { ag_set_airplane(node.0, u8::from(on)) })?;
                 output.emit(json!({"event":"airplane_set", "on":on}))?;
             }
             Ok(Some(Line::Publish(text))) => {
-                checked("publish", unsafe {
+                node.checked("publish", unsafe {
                     ag_publish(node.0, bytes(text.as_bytes())?)
                 })?;
                 output.emit(json!({"event":"publish_submitted"}))?;
@@ -435,7 +455,7 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
             }
         }
     }
-    checked("stop", unsafe { ag_node_stop(node.0) })?;
+    node.checked("stop", unsafe { ag_node_stop(node.0) })?;
     while drain_events(&mut node, &inbox, output, 0)? {}
     output.emit(json!({"event":"stopped"}))
 }
@@ -488,10 +508,61 @@ mod tests {
             kind: AG_TRACE_DATA,
             ..AgEvent::default()
         };
-        let row = trace_row(&view, &[8; 32]).unwrap().unwrap();
+        let row = event_row(&view, &[8; 32]).unwrap().unwrap();
         assert_eq!(row["event"], "data_verified");
         assert!(row.get("text").is_none());
         assert_eq!(fingerprint(&hex(&[42; 32])).unwrap(), [42; 32]);
         assert!(fingerprint("xx").is_err());
+    }
+
+    #[test]
+    fn poll_warning_is_an_ordinary_ordered_json_row() {
+        let view = AgEvent {
+            kind: AG_POLL_WARNING,
+            ..AgEvent::default()
+        };
+        let mut output = Rows::new(Vec::new());
+        output
+            .emit(json!({"event":"started", "trace":false}))
+            .unwrap();
+        output
+            .emit(
+                event_row(&view, b"UDP recv_from: ConnectionReset")
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+        output.emit(json!({"event":"stopped"})).unwrap();
+        let rows = String::from_utf8(output.writer).unwrap();
+        let rows: Vec<Value> = rows
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows[1]["event"], "poll_warning");
+        assert_eq!(rows[1]["detail"], "UDP recv_from: ConnectionReset");
+        assert_eq!(rows[1]["seq"], 2);
+        assert_eq!(rows[0]["process"], rows[1]["process"]);
+        assert_eq!(rows[2]["event"], "stopped");
+    }
+
+    #[test]
+    fn checked_copies_handle_diagnostic_and_empty_poll_is_not_fatal() {
+        let root = tempfile::tempdir().unwrap();
+        let recipe = load_recipe("relaxed").unwrap();
+        let mut node = Node::open(
+            &root.path().join("node"),
+            AgAddress::default(),
+            &[],
+            &recipe,
+        )
+        .unwrap();
+        let failure = node
+            .checked("status", unsafe { ag_node_status(node.0, ptr::null_mut()) })
+            .unwrap_err();
+        assert!(node.poll(0).unwrap().is_none());
+        drop(node);
+        let failure = failure.to_string();
+        assert!(failure.contains("status: C ABI result 2: ag_node_status:"));
+        assert!(failure.contains("out pointer"));
     }
 }
