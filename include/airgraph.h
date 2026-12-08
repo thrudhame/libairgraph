@@ -14,6 +14,9 @@
  * CENSUS_PRESSURE: cohort, count (shelf keys), payload (weighted sum).
  * POLL_WARNING: payload (length-delimited UTF-8 detail), no command id;
  * returned independently of trace, with AG_OK. Release like other events.
+ * TRANSFER_ADMISSION: request (wire token), index (round), count (0 duplicate,
+ * 1 conflict), payload (length-delimited UTF-8 provenance of both enqueues,
+ * never message bytes). Returned independently of trace, with AG_OK.
  * TRACE: emitted only after ag_enable_trace. request is a 32-byte wire token;
  * related policy rows share generation, shelf/shelf_depth and/or pull_id.
  * TRACE_UDP_SENT: pointer (destination), count (1 reply, 0 request), request.
@@ -89,6 +92,8 @@
 #define AG_TRACE_EXACT 23
 
 #define AG_POLL_WARNING 24
+
+#define AG_TRANSFER_ADMISSION 25
 
 /*
  Owned opaque handle. One caller at a time, including poll, stop and free.

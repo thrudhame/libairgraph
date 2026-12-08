@@ -297,6 +297,15 @@ fn event_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
         AG_POLL_WARNING => {
             json!({"event":"poll_warning", "detail":std::str::from_utf8(data).map_err(io::Error::other)?})
         }
+        AG_TRANSFER_ADMISSION => {
+            let outcome = if v.count == 0 {
+                "duplicate"
+            } else {
+                "conflict"
+            };
+            json!({"event":"transfer_admission", "outcome":outcome, "token":token(), "round":v.index,
+                "detail":std::str::from_utf8(data).map_err(io::Error::other)?})
+        }
         AG_TRACE_UDP_SENT => {
             json!({"event":"udp_sent", "token":token(), "pointer":pointer(), "reply":v.count != 0})
         }
@@ -543,6 +552,46 @@ mod tests {
         assert_eq!(rows[1]["seq"], 2);
         assert_eq!(rows[0]["process"], rows[1]["process"]);
         assert_eq!(rows[2]["event"], "stopped");
+    }
+
+    #[test]
+    fn transfer_admission_reports_both_enqueuers_in_consumer_order_without_trace() {
+        let mut output = Rows::new(Vec::new());
+        output
+            .emit(json!({"event":"started", "trace":false}))
+            .unwrap();
+        let detail = "original {input=Network step=8 effect_index=0}; competing {input=Durable step=9 effect_index=1}";
+        for count in [0, 1] {
+            let view = AgEvent {
+                kind: AG_TRANSFER_ADMISSION,
+                request: [0x29; 32],
+                index: 17,
+                count,
+                ..AgEvent::default()
+            };
+            output
+                .emit(event_row(&view, detail.as_bytes()).unwrap().unwrap())
+                .unwrap();
+        }
+        output.emit(json!({"event":"stopped"})).unwrap();
+        let rows: Vec<Value> = std::str::from_utf8(&output.writer)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 4);
+        for (offset, outcome) in ["duplicate", "conflict"].into_iter().enumerate() {
+            let row = &rows[offset + 1];
+            assert_eq!(row["event"], "transfer_admission");
+            assert_eq!(row["outcome"], outcome);
+            assert_eq!(row["token"], "29".repeat(32));
+            assert_eq!(row["round"], 17);
+            assert_eq!(row["detail"], detail);
+            assert_eq!(row["seq"], offset + 2);
+            assert_eq!(row["process"], rows[0]["process"]);
+            assert!(row.get("text").is_none() && row.get("payload_hex").is_none());
+        }
+        assert_eq!(rows[3]["event"], "stopped");
     }
 
     #[test]

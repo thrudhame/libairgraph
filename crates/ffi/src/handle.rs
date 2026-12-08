@@ -3,7 +3,7 @@
 use crate::{
     AG_INVALID_INPUT, AG_NO_EVENT, AG_NODE_ERROR, AG_STORE_ERROR, AG_WORKER_ERROR, AgBytes,
     AgEvent, AgResult, Diagnostic, Failure, boundary, diagnostic_ptr,
-    events::{own_event, own_trace, own_warning},
+    events::{own_event, own_trace, own_transfer_admission, own_warning},
     release, thread_diagnostic,
 };
 use airgraph_transport::blocking::{
@@ -441,6 +441,7 @@ pub unsafe extern "C" fn ag_poll_event(
                 Output::Event(event) => own_event(event, ring_family)?,
                 Output::Observation(trace) => own_trace(trace)?,
                 Output::PollWarning(warning) => own_warning(warning)?,
+                Output::TransferAdmission(admission) => own_transfer_admission(*admission)?,
             };
             out.write(view);
             Ok(())
