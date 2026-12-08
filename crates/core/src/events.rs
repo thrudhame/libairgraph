@@ -721,7 +721,7 @@ impl Node {
         clock.wall.0.as_secs() / (v0::NETWORK_EPOCH_HOURS * 3600)
     }
     fn ttl() -> Duration {
-        Duration::from_secs(2 * v0::NETWORK_EPOCH_HOURS * 3600)
+        crate::clock::TENANT_TTL
     }
     fn emit(mut event: NodeEvent, command: Option<CommandId>) -> Effect {
         let kind = if matches!(event, NodeEvent::Message { .. }) {
@@ -1246,10 +1246,12 @@ impl Node {
         }
         let wall = self.current_wall();
         let mut shelves = Vec::new();
+        let mut historical = Vec::new();
         let mut write_shelves = Vec::new();
         if let Some(knowledge) = self.state.knowledge.as_ref() {
+            let live = knowledge.clock.held_epochs(wall);
             for row in &knowledge.writers {
-                for epoch in knowledge.clock.held_epochs(wall) {
+                for &epoch in &live {
                     let shelf = stream_shelf(
                         &knowledge.secret,
                         &row.stream_index,
@@ -1274,6 +1276,25 @@ impl Node {
                             .map(|shelf| (shelf, write.depth())),
                     );
                 }
+                if let Some(tip) = &row.tip {
+                    for epoch in knowledge.clock.recovery_epochs(wall).rev() {
+                        if epoch < tip.epoch {
+                            break;
+                        }
+                        if !live.contains(&epoch) {
+                            let shelf = stream_shelf(
+                                &knowledge.secret,
+                                &row.stream_index,
+                                epoch,
+                                self.config.read_depth,
+                            )
+                            .map_err(|_| StepError::InvalidInput)?;
+                            if !historical.contains(&shelf) {
+                                historical.push(shelf);
+                            }
+                        }
+                    }
+                }
             }
         }
         for record in &self.state.census.records {
@@ -1297,7 +1318,10 @@ impl Node {
                 .copied()
                 .collect::<Vec<_>>(),
         );
-        for read in self.tenants.keys() {
+        for (read, tenant) in &self.tenants {
+            if tenant.is_empty() {
+                continue;
+            }
             if let Some(write) = Shelf::new(read.depth() + 1, read.key()) {
                 write_shelves.extend(
                     write
@@ -1316,7 +1340,15 @@ impl Node {
                 work.ring.book().nearest(&[0; 32], usize::MAX),
             )
         };
-        for shelf in shelves {
+        // Only the ordinary pair and retained boxes have tenancy before a
+        // merge. Older shelves are read in the current directory edition and
+        // can retry on ordinary cadence if their holders are still rejoining.
+        historical.retain(|shelf| !shelves.contains(shelf));
+        for (shelf, tenant) in shelves
+            .into_iter()
+            .map(|shelf| (shelf, true))
+            .chain(historical.into_iter().map(|shelf| (shelf, false)))
+        {
             if self.pulls.values().any(|discovery| {
                 discovery.pull.context == context
                     && discovery.pull.shelf == shelf
@@ -1324,10 +1356,12 @@ impl Node {
             }) {
                 continue;
             }
-            self.tenants
-                .entry(shelf)
-                .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
-                .begin_pull();
+            if tenant {
+                self.tenants
+                    .entry(shelf)
+                    .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
+                    .begin_pull();
+            }
             let id = PullId(self.next_pull);
             self.next_pull = self
                 .next_pull
@@ -2990,13 +3024,19 @@ impl Node {
                         new.push(boxed.clone());
                     }
                 }
-                let merged = self
-                    .tenants
-                    .entry(ask.shelf)
-                    .or_insert_with(|| {
-                        Tenant::new(ask.shelf, Self::ttl(), self.config.tenant_capacity)
-                    })
-                    .merge_verified(verified, now);
+                let merged = if verified.is_empty() {
+                    crate::tenant::MergeResult {
+                        new_boxes: 0,
+                        rejected: 0,
+                    }
+                } else {
+                    self.tenants
+                        .entry(ask.shelf)
+                        .or_insert_with(|| {
+                            Tenant::new(ask.shelf, Self::ttl(), self.config.tenant_capacity)
+                        })
+                        .merge_verified(verified, now)
+                };
                 let all_admitted = all_valid && merged.rejected == 0;
                 let new: Vec<_> = new
                     .into_iter()
@@ -3359,12 +3399,16 @@ impl Node {
         let Some(knowledge) = self.state.knowledge.as_ref() else {
             return Ok(Vec::new());
         };
-        let epochs = knowledge.clock.held_epochs(self.current_wall());
+        let recovery = knowledge.clock.recovery_epochs(self.current_wall());
+        // Clock advancement remains sliced; an authenticated piece can
+        // derive across the bounded archive from the one retained base.
+        let archive_span = recovery.end() - recovery.start();
+        let epochs: Vec<_> = recovery.rev().collect();
         if let Ok(scanner) = EntryScanner::new(
             knowledge,
             boxed,
             &epochs,
-            self.config.max_derive_ahead_epochs,
+            self.config.max_derive_ahead_epochs.max(archive_span),
         ) {
             let (cert, piece) = scanner.authenticated_piece();
             let conflict = self.state.reader.record_piece(cert, piece).is_err();
@@ -3597,14 +3641,15 @@ impl Node {
                     .map_err(|_| StepError::InvalidInput)?;
             }
         }
-        let held_epochs = self
+        let recovery = self
             .state
             .knowledge
             .as_ref()
-            .map(|knowledge| knowledge.clock.held_epochs(clock.wall))
-            .unwrap_or_default();
+            .map(|k| k.clock.recovery_epochs(clock.wall));
         self.pending_open.retain(|_, (scanner, received)| {
-            held_epochs.contains(&scanner.epoch())
+            recovery
+                .as_ref()
+                .is_some_and(|epochs| epochs.contains(&scanner.epoch()))
                 && clock.wall.0 < received.0.saturating_add(Self::ttl())
         });
         self.message_validity.retain(|_, until| *until > clock.wall);
@@ -4029,7 +4074,7 @@ impl Node {
                             && self.state.knowledge.as_ref().is_some_and(|knowledge| {
                                 knowledge
                                     .clock
-                                    .held_epochs(self.current_wall())
+                                    .recovery_epochs(self.current_wall())
                                     .contains(&position.epoch)
                             })
                     } else {

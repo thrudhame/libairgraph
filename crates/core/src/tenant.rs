@@ -147,6 +147,9 @@ impl Tenant {
     pub fn ids(&self) -> Vec<NodeId> {
         self.boxes.keys().copied().collect()
     }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.boxes.is_empty()
+    }
     pub fn boxes(&self) -> Vec<&VerifiedBox> {
         self.boxes.values().map(|held| &held.box_bytes).collect()
     }
