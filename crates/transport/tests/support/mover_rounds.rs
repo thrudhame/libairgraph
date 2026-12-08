@@ -360,6 +360,79 @@ async fn same_get_token_bloom_round_does_not_hit_old_part_dedup() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn index_handshake_failures_identify_direct_target_then_carrier() {
+    let (mut reader, rp) = mover(1);
+    let (_carrier_mover, carrier) = mover(2);
+    let (_target_mover, target) = mover(3);
+    let mut tick = 0;
+    let mut exhaust = |mover: &mut UdpMover, hop: Peer| {
+        let mut completions = Vec::new();
+        let mut sent_hello = false;
+        for _ in 0..=7 {
+            tick += 200;
+            let output = mover.tick(Duration::from_millis(tick)).unwrap();
+            // Drop the owned loopback hop's hellos before the request promotes.
+            for datagram in output.datagrams {
+                assert_eq!(datagram.to, hop.pointer);
+                assert_eq!(
+                    decode_frame(&datagram.bytes).unwrap().kind,
+                    FrameKind::Hello
+                );
+                sent_hello = true;
+            }
+            for event in output.events {
+                if let MoverEvent::Completion(completion) = event {
+                    completions.push(completion);
+                }
+            }
+        }
+        assert!(sent_hello);
+        completions
+    };
+    let original = metadata(rp, target, 21);
+    let index = Verb::Index {
+        shelf: Placement::new([0; 32], 4).unwrap(),
+        epoch: 0,
+    };
+    reader
+        .queue(envelope(original, index.encode().unwrap()), Duration::ZERO)
+        .unwrap();
+    let direct = NetworkCompletion {
+        metadata: original,
+        outcome: NetworkOutcome::DirectUnreachable,
+    };
+    assert_eq!(exhaust(&mut reader, target), [direct]);
+
+    let forward = Verb::Forward {
+        to: target.pointer,
+        hops_left: 6,
+        message: Box::new(index),
+    };
+    reader
+        .queue(
+            envelope(
+                NetworkMetadata {
+                    recipient: carrier,
+                    ..original
+                },
+                forward.encode().unwrap(),
+            ),
+            Duration::from_millis(1600),
+        )
+        .unwrap();
+    assert_eq!(
+        exhaust(&mut reader, carrier),
+        [NetworkCompletion {
+            metadata: NetworkMetadata {
+                path: NetworkPath::Carried { carrier },
+                ..original
+            },
+            ..direct
+        }]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn carried_origin_is_observed_validated_and_final_delivery_comes_from_target() {
     let (r, rp) = mover(1);
     let (m, mp) = mover(2);

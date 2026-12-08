@@ -978,10 +978,10 @@ impl UdpMover {
             || self.queued.len() + self.outgoing.len() >= MAX_SESSION_MESSAGES
             || !self.try_ensure_handshake(target, now)?
         {
-            // The effect's metadata still names the recipient core chose (the
-            // carrier itself for a fallback), not our rewritten wire route.
+            // Report the same route as a queued transfer would, even when it
+            // cannot be admitted. Core correlates the attempted hop by path.
             return Ok(QueueAdmission::AtCapacity(
-                abandoned_send(envelope.metadata, reply).map(Box::new),
+                abandoned_send(metadata, reply).map(Box::new),
             ));
         }
         if track_owner {
@@ -2542,6 +2542,36 @@ pub(crate) mod tests {
         assert!(matches!(
             mover.queue(ping(metadata), now),
             Err(MoverError::Limit)
+        ));
+        let carrier = Peer {
+            id: [4; 32],
+            pointer: "127.0.0.3:19000".parse().unwrap(),
+        };
+        let forward = NetworkEnvelope {
+            metadata: NetworkMetadata {
+                recipient: carrier,
+                ..metadata
+            },
+            body: BoundedBytes::new(
+                Verb::Forward {
+                    to: metadata.recipient.pointer,
+                    hops_left: 6,
+                    message: Box::new(Verb::Ping),
+                }
+                .encode()
+                .unwrap(),
+                ByteLimit(128),
+            )
+            .unwrap(),
+        };
+        let carried = NetworkMetadata {
+            path: NetworkPath::Carried { carrier },
+            ..metadata
+        };
+        assert!(matches!(
+            mover.queue_effect(forward, now, Producer::MoverApi).unwrap(),
+            QueueAdmission::AtCapacity(Some(completion)) if completion.metadata == carried
+                && completion.outcome == NetworkOutcome::GaveUp
         ));
         assert_eq!(mover.rounds[&metadata.request], (1, previous));
         assert_eq!(mover.attempt_owners[&metadata.request].last, previous);
