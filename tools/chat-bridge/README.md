@@ -88,6 +88,15 @@ model tool calls. For example, a native deployment's launcher config is:
 Set `timeout_seconds` to a positive integer if the model needs longer to
 load or reply. The default is 180 seconds. Antonych uses 600 seconds.
 
+Keep the verified deployment facts in `bot-setup.json` beside `model.json`:
+`machine` is the platform and machine label, `revision` is the deployed
+Airgraph binary's Git SHA, `server` is the model endpoint without credentials,
+and `seed_label` is the operator's label for the configured seed. Missing
+facts are reported as unknown. The wrapper asks the writer for fresh status
+before sending a prompt, including on retry; its trace supplies only recent
+contacts and completed pulls, not current membership or session totals.
+The bot's `/status` prints the same facts without sending a model request.
+
 The bridge starts a fresh standalone OpenCode session per attempt. A single
 FIFO worker on each peer handles queued Architect messages in order. The
 bridge stores a claim before queueing so a replayed entry cannot trigger a

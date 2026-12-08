@@ -156,10 +156,56 @@ class ChatTests(unittest.TestCase):
             chat.model_args(dict(CONFIG, model="opencode/paid"), "ark", "hi")
 
     def test_model_args_request_brief_friendly_replies_without_reasoning(self):
-        prompt = chat.model_args(CONFIG, "antonych", "hi")[-1]
+        prompt = chat.model_args(CONFIG, "antonych", "hi", "Machine: Apple Silicon Mac.")[-1]
         self.assertIn("You are antonych, a friendly test participant", prompt)
         self.assertIn("Reply in one or two sentences, no reasoning shown.", prompt)
+        self.assertIn("Answer from these facts only; if something is not in them, say you don't know.", prompt)
+        self.assertIn("Machine: Apple Silicon Mac.", prompt)
         self.assertTrue(prompt.endswith("\n\nArchitect: hi"))
+
+    def test_node_observations_scope_contacts_pulls_and_capacity_to_one_ring(self):
+        view = chat.NodeObservations()
+        view.observe({"event": "local_ready", "ring_id": "one", "edition": 7})
+        view.observe({"event": "remote_joined", "pointer": "10.0.0.1:1700"})
+        view.observe({"event": "pull_finished", "pull": 3, "depth": 4})
+        view.observe({"event": "request_path", "reason": "session_slots", "occupied": 128, "bound": 128})
+        self.assertEqual(view.snapshot({"ring_id": "one"}), {
+            "edition": 7, "peers": ("10.0.0.1:1700",), "pulls": ((3, 4),),
+            "capacity": {"session_slots": "128/128"},
+        })
+        self.assertEqual(view.snapshot({"ring_id": "two"}), {})
+        view.observe({"event": "durable_ring", "ring_id": "two", "edition": 8})
+        self.assertEqual(view.snapshot({"ring_id": "two"}), {"edition": 8, "peers": (), "pulls": (), "capacity": {}})
+
+    def test_prompt_facts_only_include_selected_config_and_sample(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "seeds.txt").write_text("10.0.0.1:1700\n")
+            (root / "bot-setup.json").write_text(json.dumps({
+                "machine": "Mac", "revision": "abc123", "server": "http://models.home/v1", "seed_label": "CT 814",
+                "headers": "credential fixture must not appear",
+            }))
+            setup = chat.bot_setup(root, CONFIG, "10.0.0.2:1700", "10.0.0.2:1701")
+            status = {"sampled_at": "test time", "online": True, "airplane": False, "ring_id": "one", "foreground": 2,
+                      "observations": {"edition": 7, "peers": ("10.0.0.1:1700",), "pulls": ((3, 4),),
+                                       "capacity": {"queue_count": "64/64"}}}
+            facts = chat.prompt_facts(setup, status)
+            for expected in ("CT 814 at 10.0.0.1:1700", "abc123", "edition=7", "open foreground asks=2",
+                             "not current membership", "completed pulls: 3 (depth 4)", "queued transfers 64/64"):
+                self.assertIn(expected, facts)
+            self.assertNotIn("credential", facts)
+            self.assertNotIn("podman", facts)
+            missing = chat.prompt_facts(setup, None)
+            self.assertIn("Current network state is unknown", missing)
+            self.assertNotIn("64/64", missing)
+
+    def test_writer_status_timeout_does_not_reuse_an_old_sample(self):
+        events = queue.Queue()
+        self.assertIsNone(chat.request_writer_status(events, timeout=0))
+        role, receipt = events.get_nowait()
+        self.assertEqual(role, "model_status")
+        receipt.put_nowait({"ring_id": "old"})
+        self.assertIsNone(chat.request_writer_status(events, timeout=0))
 
     def test_model_timeout_seconds_requires_a_positive_integer_if_present(self):
         self.assertEqual(chat.model_timeout_seconds(CONFIG), 180)
@@ -268,9 +314,12 @@ class ChatTests(unittest.TestCase):
             (root / "model.json").write_text(json.dumps(CONFIG))
             owner = get_ident()
             started, status, published = Event(), Event(), Event()
-            commands, requests = [], []
+            commands, requests, fact_samples = [], [], []
+            channel = None
 
             def start_node(stack, root, binary, role, bind, events):
+                nonlocal channel
+                channel = events
                 return role
 
             def read_console(events, stream):
@@ -285,8 +334,9 @@ class ChatTests(unittest.TestCase):
                 published.wait(2)
                 events.put(("console", "/quit"))
 
-            def ask_model(config, name, text, workspace, log, *args):
+            def ask_model(config, name, text, workspace, log, *args, facts):
                 requests.append((get_ident(), text))
+                fact_samples.append(facts)
                 if text == MESSAGE["text"]:
                     with closing(sqlite3.connect(root / "handled.sqlite3")) as db:
                         self.assertEqual(db.execute("SELECT entry FROM handled WHERE entry = ?", (ENTRY,)).fetchone(),
@@ -302,6 +352,8 @@ class ChatTests(unittest.TestCase):
 
             def send_command(child, command):
                 commands.append((get_ident(), child, command))
+                if child == "writer" and command == "status":
+                    channel.put((child, {"event": "status", "sampled_at": "now", "foreground": len(commands)}))
                 if child == "architect" and command == "status":
                     status.set()
                 if command == "publish reply to last":
@@ -312,9 +364,13 @@ class ChatTests(unittest.TestCase):
                   patch("chat.send_command", send_command), patch("chat.sys.stdout", io.StringIO()),
                   patch("chat.sys.stderr", io.StringIO()) as errors):
                 chat.run_chat(root, "ark", "10.1.2.3", 1700)
-            self.assertEqual(commands, [(owner, "writer", "status"), (owner, "architect", "status"),
-                                        (owner, "writer", "publish reply to hello from architect"),
-                                        (owner, "writer", "publish reply to last")])
+            self.assertEqual([row for row in commands if row[2] != "status"],
+                             [(owner, "writer", "publish reply to hello from architect"),
+                              (owner, "writer", "publish reply to last")])
+            self.assertEqual(commands.count((owner, "writer", "status")), 5)
+            self.assertEqual(commands.count((owner, "architect", "status")), 1)
+            self.assertEqual(len(set(fact_samples)), 4)
+            self.assertTrue(all("Writer status at now" in facts for facts in fact_samples))
             self.assertEqual([text for _, text in requests], [MESSAGE["text"], "malformed", "terminal", "last"])
             self.assertEqual(len({thread for thread, _ in requests}), 1)
             self.assertNotEqual(requests[0][0], owner)
@@ -335,7 +391,17 @@ class ChatTests(unittest.TestCase):
             (root / "model.json").write_text(json.dumps(dict(CONFIG, argv=[sys.executable, "-c", fake])))
             spawned = Event()
             processes = []
+            channel = None
             popen = subprocess.Popen
+
+            def start_node(stack, root, binary, role, bind, events):
+                nonlocal channel
+                channel = events
+                return role
+
+            def send_command(role, command):
+                self.assertEqual((role, command), (chat.WRITER, "status"))
+                channel.put((role, {"event": "status", "sampled_at": "now"}))
 
             def start_child(*args, **kwargs):
                 child = popen(*args, **kwargs)
@@ -348,8 +414,8 @@ class ChatTests(unittest.TestCase):
                 spawned.wait(5)
                 events.put(("console", "/quit"))
 
-            with (patch("chat.start_node"), patch("chat.init_reader"), patch("chat.read_console", read_console),
-                  patch("chat.subprocess.Popen", start_child), patch("chat.send_command") as send,
+            with (patch("chat.start_node", start_node), patch("chat.init_reader"), patch("chat.read_console", read_console),
+                  patch("chat.subprocess.Popen", start_child), patch("chat.send_command", send_command),
                   patch("chat.sys.stdout", io.StringIO()), patch("chat.sys.stderr", io.StringIO())):
                 chat.run_chat(root, "ark", "10.1.2.3", 1700)
             for child in processes:
@@ -359,7 +425,6 @@ class ChatTests(unittest.TestCase):
                     self.fail("the model subprocess had not been reaped")
             self.assertEqual(len(processes), 1)
             self.assertNotEqual(processes[0].returncode, 0)
-            send.assert_not_called()
             self.assertIn("cancelled", (root / "logs" / "opencode.log").read_text())
 
     def test_node_and_console_threads_demultiplex(self):

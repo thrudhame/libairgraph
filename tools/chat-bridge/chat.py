@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 import ipaddress
@@ -24,6 +25,7 @@ from time import monotonic
 BOT_NAMES = ("ark", "antonych", "windows")
 WRITER = "writer"
 USER = "architect"
+PROFILE = "relaxed"
 DISPLAY_EVENTS = {"started", "remote_joined", "content_placed", "status", "message",
                   "publish_committed", "show"}
 LOCAL_MODELS = {
@@ -107,7 +109,7 @@ def queue_reply(source, message, bot, claim, jobs):
             jobs.put((entry, text))
 
 
-def model_args(config, name, text):
+def model_args(config, name, text, facts="No verified setup or network facts are available."):
     model = config["model"]
     if not isinstance(model, str) or not (model in LOCAL_MODELS or re.fullmatch(
             r"opencode/(?:[\w.-]+-free|big-pickle)", model)):
@@ -116,7 +118,9 @@ def model_args(config, name, text):
     if not isinstance(argv, list) or not argv or not all(isinstance(x, str) for x in argv):
         raise ValueError("Missing OpenCode invocation in model.json")
     prompt = (f"You are {name}, a friendly test participant on the airgraph network. "
-              f"Reply in one or two sentences, no reasoning shown.\n\nArchitect: {text}")
+              "Reply in one or two sentences, no reasoning shown.\n"
+              "Answer from these facts only; if something is not in them, say you don't know.\n\n"
+              f"Verified setup and node observations:\n{facts}\n\nArchitect: {text}")
     return [*argv, "--standalone", "run", "--model", model, "--format", "json", prompt]
 
 
@@ -179,12 +183,12 @@ def stop_model(child):
             child.wait()
 
 
-def ask_model(config, name, text, workspace, log, stop=None):
+def ask_model(config, name, text, workspace, log, stop=None, *, facts="No verified setup or network facts are available."):
     stop = Event() if stop is None else stop
     if stop.is_set():
         raise ModelCancelled()
     timeout_seconds = model_timeout_seconds(config)
-    argv = model_args(config, name, text)
+    argv = model_args(config, name, text, facts)
     # A file drains stdout without blocking shutdown on a pipe held by a child.
     with TemporaryFile(dir=workspace, mode="w+", encoding="utf-8", errors="replace") as output:
         with subprocess.Popen(argv, cwd=workspace, stdin=subprocess.DEVNULL, stdout=output, stderr=log) as child:
@@ -244,12 +248,23 @@ def stop_model_worker(worker, stop, jobs):
     worker.join()
 
 
-def start_model_worker(stack, root, name, config, events):
+def request_writer_status(events, timeout=5):
+    receipt = queue.Queue(maxsize=1)
+    events.put(("model_status", receipt))
+    try:
+        return receipt.get(timeout=timeout)
+    except queue.Empty:
+        # Never substitute a prior status sample for an unanswered request.
+        return None
+
+
+def start_model_worker(stack, root, name, config, events, setup):
     jobs, stop = queue.Queue(), Event()
     log = stack.enter_context((root / "logs" / "opencode.log").open("a", encoding="utf-8"))
 
     def answer(text):
-        return publish_command(ask_model(config, name, text, root / "model-workspace", log, stop))
+        facts = prompt_facts(setup, request_writer_status(events))
+        return publish_command(ask_model(config, name, text, root / "model-workspace", log, stop, facts=facts))
 
     def report(message):
         line = f"[{name}] {single_line(message)}"
@@ -268,7 +283,88 @@ def roles_for(name):
 
 def node_args(root, binary, role, bind):
     return [str(binary), "node", "--state", str(root / "state" / role), "--bind", bind,
-            "--seeds", str(root / "seeds.txt"), "--profile", "relaxed", "--trace"]
+            "--seeds", str(root / "seeds.txt"), "--profile", PROFILE, "--trace"]
+
+
+def bot_setup(root, config, writer_bind, reader_bind):
+    path = root / "bot-setup.json"
+    try:
+        supplied = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        supplied = {}
+    if not isinstance(supplied, dict):
+        raise ValueError("bot-setup.json must contain an object")
+    # Select only the intended facts. Never send argv, config headers, or tokens.
+    setup = {k: single_line(supplied[k]) for k in ("machine", "revision", "server", "seed_label")
+             if isinstance(supplied.get(k), str) and single_line(supplied[k])}
+    try:
+        seeds = [line.strip() for line in (root / "seeds.txt").read_text(encoding="utf-8-sig").splitlines()
+                 if line.strip()]
+    except FileNotFoundError:
+        seeds = []
+    return dict(setup, writer_bind=writer_bind, reader_bind=reader_bind, model=config.get("model"), seeds=seeds)
+
+
+class NodeObservations:
+    def __init__(self):
+        self.ring = None
+        self.edition = None
+        self.peers = deque(maxlen=5)
+        self.pulls = deque(maxlen=2)
+        self.capacity = {}
+
+    def observe(self, row):
+        event = row.get("event")
+        if event in ("local_ready", "durable_ring"):
+            observed = row["ring_id"], row["edition"]
+            if (self.ring, self.edition) != observed:
+                self.ring, self.edition = observed
+                self.peers.clear()
+                self.pulls.clear()
+                self.capacity.clear()
+        elif event == "remote_joined" and self.ring and row.get("pointer"):
+            pointer = row["pointer"]
+            if pointer in self.peers:
+                self.peers.remove(pointer)
+            self.peers.append(pointer)
+        elif event == "pull_finished" and self.ring:
+            self.pulls.append((row["pull"], row["depth"]))
+        elif event == "request_path" and self.ring and row.get("reason") in ("session_slots", "queue_count"):
+            if type(row.get("occupied")) is int and type(row.get("bound")) is int:
+                self.capacity[row["reason"]] = f"{row['occupied']}/{row['bound']}"
+
+    def snapshot(self, status):
+        if not status.get("ring_id") or status["ring_id"] != self.ring:
+            return {}
+        return {"edition": self.edition, "peers": tuple(self.peers), "pulls": tuple(self.pulls),
+                "capacity": dict(self.capacity)}
+
+
+def prompt_facts(setup, status):
+    def known(value):
+        return "unknown" if value is None or value == "" else str(value)
+
+    seeds = ", ".join(setup["seeds"]) or "unknown"
+    label = f"{setup['seed_label']} at " if setup.get("seed_label") and setup["seeds"] else ""
+    lines = [f"Machine: {known(setup.get('machine'))}; libairgraph binary SHA: {known(setup.get('revision'))}; profile: {PROFILE}.",
+             f"Writer bind: {setup['writer_bind']}; Architect reader bind: {setup['reader_bind']}; seed: {label}{seeds}.",
+             f"Model: {known(setup.get('model'))}; model server: {known(setup.get('server'))}."]
+    if status is None:
+        lines.append("Writer status: unavailable for this reply. Current network state is unknown.")
+        return "\n".join(lines)
+    trace = status.get("observations", {})
+    lines.append(f"Writer status at {status['sampled_at']}: online={known(status.get('online'))}, "
+                 f"airplane={known(status.get('airplane'))}; ring={known(status.get('ring_id'))}; "
+                 f"edition={known(trace.get('edition'))}; open foreground asks={known(status.get('foreground'))}.")
+    peers = ", ".join(trace.get("peers", ())) or "none observed"
+    pulls = ", ".join(f"{pull} (depth {depth})" for pull, depth in trace.get("pulls", ())) or "none observed"
+    lines.append(f"Recent writer trace (not current membership): joined contacts: {peers}; completed pulls: {pulls}.")
+    limits = trace.get("capacity", {})
+    observed = ", ".join(f"{label} {limits[key]}" for key, label in
+                         (("session_slots", "session slots"), ("queue_count", "queued transfers")) if key in limits)
+    lines.append("Current open session/transfer totals are not exposed by status." +
+                 (f" Last recorded capacity refusals (not current totals): {observed}." if observed else ""))
+    return "\n".join(lines)
 
 
 def init_reader(root, binary, role):
@@ -285,10 +381,16 @@ def init_reader(root, binary, role):
 
 
 def read_node(role, stream, log, events):
+    observations = NodeObservations() if role == WRITER else None
     for line in stream:
         log.write(line)
         log.flush()
         row = parse_event(line)
+        if observations is not None:
+            observations.observe(row)
+            if row.get("event") == "status":
+                row["observations"] = observations.snapshot(row)
+                row["sampled_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
         if row.get("event") in DISPLAY_EVENTS:
             events.put((role, row))
     events.put((role, None))
@@ -396,10 +498,12 @@ def run_chat(root, name, ip, port, delta_connection=None, *, local_control=False
     if not (root / "state" / WRITER / "current.agstore").is_file():
         raise ValueError("Writer state is missing; extract the full test kit")
     binary = root / ("airgraph.exe" if os.name == "nt" else "airgraph")
-    config = None
+    config, setup = None, None
     if name != USER:
         config = json.loads((root / "model.json").read_text(encoding="utf-8-sig"))
         model_timeout_seconds(config)
+        setup = bot_setup(root, config, f"{ip}:{port}", f"{ip}:{port + 1}")
+    writer_status_requests = deque()
     with ExitStack() as stack:
         for role in roles[1:]:
             init_reader(root, binary, role)
@@ -408,7 +512,7 @@ def run_chat(root, name, ip, port, delta_connection=None, *, local_control=False
         incoming = start_local_control(stack, root, events) if local_control else None
         if config is not None:
             db = stack.enter_context(closing(sqlite3.connect(root / "handled.sqlite3")))
-            jobs = start_model_worker(stack, root, name, config, events)
+            jobs = start_model_worker(stack, root, name, config, events, setup)
         delta = None
         if delta_connection is not None:
             from delta_chat import start_relay
@@ -428,6 +532,8 @@ def run_chat(root, name, ip, port, delta_connection=None, *, local_control=False
                 if action == "quit":
                     return
                 if action == "status":
+                    if setup is not None:
+                        writer_status_requests.append(None)
                     for child in nodes.values():
                         send_command(child, "status")
                 if action == "publish":
@@ -435,6 +541,10 @@ def run_chat(root, name, ip, port, delta_connection=None, *, local_control=False
                 continue
             if role == "delta_publish":
                 send_command(nodes[WRITER], keyed_publish_command(*row))
+                continue
+            if role == "model_status":
+                writer_status_requests.append(row)
+                send_command(nodes[WRITER], "status")
                 continue
             if role == "delta_ready":
                 print(f"[delta-chat] ready (room {row})", flush=True)
@@ -448,6 +558,13 @@ def run_chat(root, name, ip, port, delta_connection=None, *, local_control=False
                 continue
             if row is None:
                 raise RuntimeError(f"{role} stopped; see logs/{role}.log")
+            if setup is not None and role == WRITER and row["event"] == "status" and writer_status_requests:
+                receipt = writer_status_requests.popleft()
+                if receipt is not None:
+                    receipt.put_nowait(row)
+                    continue
+                for fact in prompt_facts(setup, row).splitlines():
+                    print(f"[bot facts] {fact}", flush=True)
             if delta is not None:
                 if role == WRITER and row["event"] == "publish_committed":
                     delta.committed(row["key"])
