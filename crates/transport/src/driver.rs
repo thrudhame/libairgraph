@@ -945,6 +945,13 @@ impl Node {
             bound,
         })
     }
+    pub fn outbound_transfers(&self) -> usize {
+        self.movers
+            .values()
+            .map(|mover| mover.outbound_transfers())
+            .sum()
+    }
+
     /// Snapshot the current tables without issuing a core command, touching
     /// the event queue, or driving sockets or deadlines.
     pub fn session_slots(&self) -> Vec<(RingKey, SessionSlotsSnapshot)> {
