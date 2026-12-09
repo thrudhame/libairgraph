@@ -836,6 +836,10 @@ impl UdpMover {
         self.owner.map(|(context, _)| context)
     }
     /// Inspect occupancy without ticking the mover or touching its queues.
+    pub(crate) fn outbound_transfers(&self) -> usize {
+        self.queued.len() + self.outgoing_active
+    }
+
     pub fn session_slots(&self, now: Duration) -> SessionSlotsSnapshot {
         let mut slots = Vec::with_capacity(self.session_slots_occupied());
         slots.extend(self.handshakes.iter().map(|(&pointer, attempt)| {
@@ -1303,10 +1307,10 @@ impl UdpMover {
                 self.queued_bytes + self.outgoing_bytes,
                 REASSEMBLY_BYTES,
             ))
-        } else if self.queued.len() + self.outgoing_active >= MAX_SESSION_MESSAGES {
+        } else if self.outbound_transfers() >= MAX_SESSION_MESSAGES {
             Some((
                 "queue_count",
-                self.queued.len() + self.outgoing_active,
+                self.outbound_transfers(),
                 MAX_SESSION_MESSAGES,
             ))
         } else if !self.try_ensure_handshake(target, now)? {

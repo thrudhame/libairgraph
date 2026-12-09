@@ -3,7 +3,7 @@
 use airgraph_chat_contacts::{Contacts, FILE_NAME, Id, validate_nickname};
 use airgraph_core::author::{Author, LocalIdentity, WriterIdentity};
 use airgraph_core::clock::FamilyClock;
-use airgraph_core::contract::{ByteLimit, WallTime};
+use airgraph_core::contract::{BoundedBytes, ByteLimit, SchemaVersion, VersionedBytes, WallTime};
 use airgraph_core::identity::{
     Knowledge, WriterRow, author_fingerprint, mint_device_cert, sign_knowledge_bundle,
     verify_import_bundle,
@@ -27,6 +27,9 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 pub type FixtureResult<T> = Result<T, Box<dyn Error>>;
+
+mod soak;
+pub use soak::extend_soak_fixtures;
 
 #[derive(Debug)]
 pub struct FixturePaths {

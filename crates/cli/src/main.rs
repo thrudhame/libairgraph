@@ -581,10 +581,13 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
             Ok(Some(Line::Status)) => {
                 let status = node.status()?;
                 let session_slots = node.session_slots()?;
+                let transfers = unsafe { outbound_transfers(node.0) }.map_err(|code| {
+                    io::Error::other(format!("outbound transfers: result {code}"))
+                })?;
                 output.emit(json!({"event":"status", "online":status.online != 0, "airplane":status.airplane != 0,
                     "held_boxes":status.held_boxes, "foreground":status.open_foreground, "bound":text_address(status.bound),
                     "ring_id":(status.own_pointer.family != 0).then(|| hex(&status.own_id)), "pointer":text_address(status.own_pointer),
-                    "session_slots":session_slots}))?;
+                    "session_slots":session_slots, "outbound_transfers":transfers}))?;
             }
             Ok(Some(Line::Airplane(on))) => {
                 node.checked("airplane", unsafe { ag_set_airplane(node.0, u8::from(on)) })?;

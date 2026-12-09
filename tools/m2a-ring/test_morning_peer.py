@@ -1,7 +1,11 @@
 import json
+import sqlite3
 import unittest
 
-from morning_peer import parse_probe, probe_reply, publication, remote_message, timestamped_rows
+from morning_peer import (bot_routes, casual_prompt, model_route, opening_message, parse_probe,
+                          prepare_jobs, probe_reply, publication, remote_message, save_openings,
+                          timestamped_rows)
+from soak_resources import cpu_seconds, sample_row, windows_metrics
 
 
 class PeerTests(unittest.TestCase):
@@ -33,6 +37,37 @@ class PeerTests(unittest.TestCase):
         self.assertEqual((trace["event"], trace["seq"]), ("data_verified", 4))
         self.assertIs(type(trace["observed_ms"]), int)
         self.assertEqual(lines[1], 'error\n')
+
+    def test_routes_preserve_you_and_keep_probe_out_of_chatter(self):
+        rows = [{'conv_id': name, 'local_author': 'same'} for name in ('you','probe-only','mac','windows')]
+        contacts = {r['conv_id']: r['conv_id'] for r in rows}
+        routes = bot_routes(rows, contacts, 'ark')
+        self.assertEqual(model_route(routes['you'][0], 'Hello'), 'interactive')
+        self.assertEqual(model_route(routes['probe-only'][0], 'Hello'), 'ignore')
+        self.assertEqual(model_route(routes['probe-only'][0], 'probe 1 123'), 'probe')
+        self.assertEqual(model_route(routes['mac'][0], 'Hello'), 'soak')
+        self.assertIn('mac: Hello', casual_prompt('ark', 'mac', 'Hello'))
+        with self.assertRaises(ValueError):
+            bot_routes(rows[:-1], contacts, 'ark')
+
+    def test_exactly_one_durable_opening_and_existing_job_kept(self):
+        with sqlite3.connect(':memory:') as db:
+            prepare_jobs(db)
+            db.execute("INSERT INTO jobs(entry,text,sent) VALUES ('previous','hello',1)")
+            routes = {'a': ('ark','x'), 'b': ('windows','x'), 'c': ('you','x'), 'd': ('probe-only','x')}
+            self.assertIsNone(opening_message('mac','ark'))
+            save_openings(db, 'mac', routes)
+            save_openings(db, 'mac', routes)
+            self.assertEqual(db.execute('SELECT entry,conversation,sent FROM jobs ORDER BY id').fetchall(),
+                             [('previous',None,1), ('opening:b','b',0)])
+
+    def test_resource_row_combines_process_and_live_status(self):
+        self.assertEqual(cpu_seconds('1-01:02:03.5'), 90123.5)
+        self.assertEqual(windows_metrics('1024,6,3,687.5'), (1024, '', 6, 3, 0.6875))
+        row = sample_row(11, (100, 4, '', 3, 1.25),
+                         {'session_slots':[{'occupied': 4}, {'occupied': 3}],
+                          'outbound_transfers': 8, 'foreground': 2}, 4, 567)
+        self.assertEqual(row, (567, 11, 100, 4, '', 3, 1.25, 7, 8, 2, 4))
 
 
 if __name__ == "__main__":

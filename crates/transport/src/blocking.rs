@@ -225,6 +225,11 @@ impl BlockingNode {
         self.call(|rt, node| rt.block_on(node.status()))
     }
 
+    /// Count queued and active outbound transfers, without polling.
+    pub fn outbound_transfers(&mut self) -> Result<usize, BlockingError> {
+        self.call(|_, node| Ok(node.outbound_transfers()))
+    }
+
     /// Read the owner's current mover slots without polling.
     pub fn session_slots(&mut self) -> Result<Vec<(RingKey, SessionSlotsSnapshot)>, BlockingError> {
         self.call(|_, node| Ok(node.session_slots()))

@@ -480,6 +480,26 @@ pub unsafe extern "C" fn ag_publish(
     }
 }
 
+/// Rust-only CLI status diagnostic; not part of the public C ABI.
+///
+/// # Safety
+/// Pass a live node handle and serialize access to it.
+pub unsafe fn outbound_transfers(handle: *mut AgNode) -> Result<usize, AgResult> {
+    let mut count = 0;
+    let code = unsafe {
+        node_boundary("outbound_transfers", handle, |live| {
+            let (node, _) = require_node(live)?;
+            count = node.outbound_transfers()?;
+            Ok(())
+        })
+    };
+    if code == crate::AG_OK {
+        Ok(count)
+    } else {
+        Err(code)
+    }
+}
+
 /// Rust-only CLI recovery witness; not part of the public C ABI.
 ///
 /// # Safety
