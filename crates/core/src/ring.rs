@@ -237,13 +237,13 @@ impl Ring {
     pub fn finish_probe(
         &mut self,
         context: GenerationContext,
-        id: crate::book::ProbeId,
+        probe: crate::book::Probe,
         alive: bool,
     ) -> crate::book::Observation {
         if !self.accepts(context) {
             return crate::book::Observation::Rejected;
         }
-        self.book.finish_probe(id, alive)
+        self.book.finish_probe(probe, alive)
     }
     /// Retire immediately, even if fresh entropy fails; old authority never revives.
     pub fn start_rejoin_fence(

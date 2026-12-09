@@ -639,7 +639,7 @@ enum Pending {
     CopyFind(CopyKey, Shelf),
     Register,
     Reader,
-    Probe(crate::book::ProbeId),
+    Probe(Box<crate::book::Probe>),
     Carry,
     Forward {
         upstream: Box<NetworkMetadata>,
@@ -722,6 +722,13 @@ struct OpenKey {
     conversation: [u8; 32],
 }
 
+type RecognitionKey = (RequestToken, Peer, Shelf);
+
+struct LiveRecognition {
+    expires: MonotonicTime,
+    ask: RecognitionAsk,
+}
+
 pub struct Node {
     config: NodeConfig,
     state: Snapshot,
@@ -734,7 +741,7 @@ pub struct Node {
     holder_resolutions: HashMap<(GenerationContext, NodeId), HolderResolution>,
     registrations: Registrations,
     histories: BTreeMap<Shelf, SnapshotHistory>,
-    recognition: HashMap<RequestToken, RecognitionAsk>,
+    recognition: HashMap<RecognitionKey, LiveRecognition>,
     cascades: BTreeMap<(u64, u8, Shelf), Cascade>,
     known_holders: BTreeMap<(u64, u8, Shelf), Vec<[u8; 32]>>,
     pending: Option<(TransactionId, AfterDurable)>,
@@ -744,7 +751,6 @@ pub struct Node {
     next_deadline: u64,
     next_pull: u64,
     next_request: u64,
-    used_requests: HashSet<RequestToken>,
     last_clock: ClockSample,
     registration_lookups: HashMap<(RingKey, Shelf), Lookup>,
     listings: BTreeMap<(u64, u8, Shelf), Vec<ListingEntry>>,
@@ -801,7 +807,6 @@ impl Node {
             next_deadline: 0,
             next_pull: 0,
             next_request: 0,
-            used_requests: HashSet::new(),
             last_clock: ClockSample {
                 wall: WallTime(Duration::ZERO),
                 monotonic: MonotonicTime(Duration::ZERO),
@@ -1082,17 +1087,13 @@ impl Node {
             .next_request
             .checked_add(1)
             .ok_or(StepError::InvalidInput)?;
-        for (destination, serial) in id[24..].iter_mut().zip(serial) {
-            *destination ^= serial;
-        }
-        let token = RequestToken {
+        // The random prefix preserves unpredictability; the non-wrapping
+        // serial makes uniqueness independent of the returned entropy.
+        id[24..].copy_from_slice(&serial);
+        Ok(RequestToken {
             context,
             id: RequestId(id),
-        };
-        if !self.used_requests.insert(token) {
-            return Err(StepError::InvalidInput);
-        }
-        Ok(token)
+        })
     }
     fn send_request(
         &mut self,
@@ -2679,34 +2680,41 @@ impl Node {
         let ids: Vec<_> = boxes.iter().map(VerifiedBox::id).collect();
         let mut salt = [0; 16];
         entropy.fill(&mut salt).map_err(StepError::Entropy)?;
-        let history = self.histories.entry(shelf).or_default();
-        let selection = self
+        let history = &self.histories[&shelf];
+        let key = (metadata.request, metadata.origin, shelf);
+        let now = self.last_clock.monotonic;
+        let mut live = self
             .recognition
-            .entry(metadata.request)
-            .or_insert_with(|| RecognitionAsk::new(metadata.request.id.0))
-            .select(
-                metadata.request.id.0,
-                &recognition,
-                RecognitionShelf {
-                    fingerprint: snapshot,
-                    randomized_ids: &ids,
-                    history,
-                },
-                salt,
-                |salt, id| hash_canonical(&bloom_preimage(salt, id)).expect("canonical array"),
-            );
-        let selection = match selection {
-            Ok(selection) => selection,
-            Err(_) => {
-                self.recognition.remove(&metadata.request);
-                return Ok(vec![
-                    self.reply(metadata, Response::Refused { closer: Vec::new() })?,
-                ]);
-            }
-        };
+            .remove(&key)
+            .filter(|live| now < live.expires)
+            .unwrap_or_else(|| LiveRecognition {
+                expires: MonotonicTime(
+                    now.0
+                        .saturating_add(Duration::from_secs(v0::REQUEST_LIFETIME_SECS)),
+                ),
+                ask: RecognitionAsk::new(metadata.request.id.0),
+            });
+        let selection = live.ask.select(
+            metadata.request.id.0,
+            &recognition,
+            RecognitionShelf {
+                fingerprint: snapshot,
+                randomized_ids: &ids,
+                history,
+            },
+            salt,
+            |salt, id| hash_canonical(&bloom_preimage(salt, id)).expect("canonical array"),
+        );
         let response = match selection {
-            RecognitionSelection::Challenge { salt, .. } => Response::RecognitionChallenge { salt },
-            RecognitionSelection::Boxes(ids) => Response::Data(Verb::Data {
+            // DATA ends this ask. Only a challenge needs a continuation;
+            // it never outlives an ordinary request or the mover's tracking budget.
+            Ok(RecognitionSelection::Challenge { salt, .. })
+                if self.recognition.len() < v0::MAX_SESSIONS * v0::MAX_SESSION_MESSAGES =>
+            {
+                self.recognition.insert(key, live);
+                Response::RecognitionChallenge { salt }
+            }
+            Ok(RecognitionSelection::Boxes(ids)) => Response::Data(Verb::Data {
                 shelf: shelf.placement(),
                 snapshot,
                 boxes: ids
@@ -2719,6 +2727,7 @@ impl Node {
                     })
                     .collect(),
             }),
+            _ => Response::Refused { closer: Vec::new() },
         };
         Ok(vec![self.reply(metadata, response)?])
     }
@@ -2759,15 +2768,15 @@ impl Node {
             if metadata.origin != metadata.recipient {
                 return Err(StepError::InvalidInput);
             }
-        } else if self.used_requests.contains(&metadata.request)
-            && Response::decode(envelope.body.as_slice()).is_ok()
-        {
-            // A locally issued but retired request no longer owns a response.
-            // An open background reader ask still takes the branch above.
-            return Ok(Vec::new());
         }
-        let verb = airgraph_wire::schema::decode_verb(envelope.body.as_slice())
-            .map_err(|_| StepError::InvalidInput)?;
+        let body = envelope.body.as_slice();
+        let verb = match airgraph_wire::schema::decode_verb(body) {
+            Ok(verb) => verb,
+            // A response with no live owner cannot affect policy. Working v0
+            // requests and responses have disjoint shapes.
+            Err(_) if Response::decode(body).is_ok() => return Ok(Vec::new()),
+            Err(_) => return Err(StepError::InvalidInput),
+        };
         let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
         if metadata.recipient.id != [0; 32] && metadata.recipient.id != own.id {
             return Ok(Vec::new());
@@ -2842,12 +2851,12 @@ impl Node {
                     first_hand: true,
                 },
             );
-        if let Observation::Probe { id, incumbent } = observed {
+        if let Observation::Probe(probe) = observed {
             effects.push(self.send_request(
                 key,
-                incumbent,
+                probe.incumbent(),
                 Verb::Ping,
-                Pending::Probe(id),
+                Pending::Probe(probe),
                 None,
                 entropy,
             )?);
@@ -3183,12 +3192,12 @@ impl Node {
             (Pending::Register, Response::Refused { .. }) => {
                 self.registrations.observe_confirmation(token, false);
             }
-            (Pending::Probe(id), Response::Pong) => {
-                self.rings
-                    .get_mut(&key)
-                    .expect("ring")
-                    .ring
-                    .finish_probe(token.context, id, true);
+            (Pending::Probe(probe), Response::Pong) => {
+                self.rings.get_mut(&key).expect("ring").ring.finish_probe(
+                    token.context,
+                    *probe,
+                    true,
+                );
             }
             (Pending::Reader, Response::Listing { entries, holder }) => {
                 let Some(ask) = self.asks.ask(token) else {
@@ -3571,10 +3580,10 @@ impl Node {
                 self.registrations
                     .observe_confirmation(metadata.request, false);
             }
-            Pending::Probe(id) => {
+            Pending::Probe(probe) => {
                 self.rings.get_mut(&key).expect("ring").ring.finish_probe(
                     metadata.request.context,
-                    id,
+                    *probe,
                     false,
                 );
             }
@@ -3948,13 +3957,14 @@ impl Node {
                 (*held_connection, *held_family) != (connection, family)
             });
         self.recognition
-            .retain(|token, _| token.context.ring != key);
-        self.used_requests.retain(|token| token.context.ring != key);
+            .retain(|(token, _, _), _| token.context.ring != key);
         self.deadlines.retain(
             |token, _| !matches!(token.scope,DeadlineScope::Ring(context) if context.ring==key),
         );
     }
     fn calendar(&mut self, clock: ClockSample, entropy: &mut dyn Entropy) -> Result<(), StepError> {
+        self.recognition
+            .retain(|_, live| clock.monotonic < live.expires);
         let before = (
             self.state.held.len(),
             self.state.outbox.len(),
@@ -4725,6 +4735,156 @@ impl CoreStep for Node {
 #[cfg(test)]
 mod observation_tests {
     use super::*;
+
+    #[test]
+    fn completed_gets_release_recognition_state() {
+        let (mut node, mut entropy, _, shelf) = pull_input();
+        let ring = node.config.rings[0].key;
+        let context = node.context_for(ring).unwrap();
+        let holder = node.peer_for(ring).unwrap();
+        for i in 1..=48_u8 {
+            let metadata = NetworkMetadata {
+                request: RequestToken {
+                    context,
+                    id: RequestId([i; 32]),
+                },
+                origin: holder_peer(90),
+                recipient: holder,
+                path: NetworkPath::Direct,
+                origin_validation: OriginValidation::ReturnRoutable,
+                reverse_path: Some(ReversePathToken([i; 32])),
+            };
+            let fingerprint = [200; 16];
+            let challenge = node
+                .serve_get(
+                    metadata,
+                    shelf,
+                    Recognition::Fingerprint(fingerprint),
+                    &mut entropy,
+                )
+                .unwrap();
+            let Response::RecognitionChallenge { salt } =
+                Response::decode(only_send(&challenge).body.as_slice()).unwrap()
+            else {
+                panic!("unknown fingerprint must challenge");
+            };
+            let reply = node
+                .serve_get(
+                    metadata,
+                    shelf,
+                    Recognition::Bloom {
+                        fingerprint,
+                        bloom: Box::new(Bloom::empty(salt)),
+                    },
+                    &mut entropy,
+                )
+                .unwrap();
+            assert!(matches!(
+                Response::decode(only_send(&reply).body.as_slice()).unwrap(),
+                Response::Data(_)
+            ));
+            assert!(node.recognition.is_empty(), "DATA ended the ask");
+        }
+    }
+
+    #[test]
+    fn abandoned_recognition_expires_with_its_exchange() {
+        let (mut node, mut entropy, _, shelf) = pull_input();
+        let ring = node.config.rings[0].key;
+        let context = node.context_for(ring).unwrap();
+        let metadata = NetworkMetadata {
+            request: RequestToken {
+                context,
+                id: RequestId([42; 32]),
+            },
+            origin: holder_peer(90),
+            recipient: node.peer_for(ring).unwrap(),
+            path: NetworkPath::Direct,
+            origin_validation: OriginValidation::ReturnRoutable,
+            reverse_path: Some(ReversePathToken([42; 32])),
+        };
+        let fingerprint = [200; 16];
+        let first = node
+            .serve_get(
+                metadata,
+                shelf,
+                Recognition::Fingerprint(fingerprint),
+                &mut entropy,
+            )
+            .unwrap();
+        let Response::RecognitionChallenge { salt } =
+            Response::decode(only_send(&first).body.as_slice()).unwrap()
+        else {
+            panic!("expected a challenge");
+        };
+        assert_eq!(node.recognition.len(), 1);
+        let repeated = node
+            .serve_get(
+                metadata,
+                shelf,
+                Recognition::Fingerprint(fingerprint),
+                &mut entropy,
+            )
+            .unwrap();
+        assert_eq!(first.len(), repeated.len());
+        assert_eq!(
+            only_send(&first).body.as_slice(),
+            only_send(&repeated).body.as_slice()
+        );
+        assert_eq!(node.recognition.len(), 1);
+
+        let clock = ClockSample {
+            monotonic: MonotonicTime(
+                node.last_clock.monotonic.0 + Duration::from_secs(v0::REQUEST_LIFETIME_SECS),
+            ),
+            ..node.last_clock
+        };
+        node.step(Input::ClockAdvanced, clock, &mut entropy)
+            .unwrap();
+        assert!(
+            node.recognition.is_empty(),
+            "abandoned challenge had no remaining owner"
+        );
+        let reply = node
+            .serve_get(
+                metadata,
+                shelf,
+                Recognition::Bloom {
+                    fingerprint,
+                    bloom: Box::new(Bloom::empty(salt)),
+                },
+                &mut entropy,
+            )
+            .unwrap();
+        assert_eq!(
+            Response::decode(only_send(&reply).body.as_slice()).unwrap(),
+            Response::Refused { closer: vec![] }
+        );
+    }
+
+    #[test]
+    fn local_token_serial_guarantees_uniqueness_without_remembering_issued_ids() {
+        struct SamePrefix(u8);
+        impl Entropy for SamePrefix {
+            fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+                bytes.fill(42);
+                bytes[24..].copy_from_slice(&u64::from(self.0).to_be_bytes());
+                self.0 += 1;
+                Ok(())
+            }
+        }
+        let (mut node, _, _, _) = pull_input();
+        let context = node.context_for(node.config.rings[0].key).unwrap();
+        let mut entropy = SamePrefix(0);
+        let mut issued = HashSet::new();
+        for _ in 0..64 {
+            assert!(issued.insert(node.token(context, &mut entropy).unwrap()));
+        }
+        assert!(
+            node.attempts.is_empty(),
+            "issuing IDs does not start attempts"
+        );
+    }
 
     #[test]
     fn status_only_emits_even_during_a_pending_durable_transition() {

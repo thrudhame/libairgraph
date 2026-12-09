@@ -1,7 +1,6 @@
 //! Old-wins XOR buckets, with explicit incumbent probing and stale-probe fencing.
 use crate::contract::{AddressFamily, Peer};
 use crate::seats::{NodeId, class_of, xor_distance};
-use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Contact {
@@ -10,22 +9,26 @@ pub struct Contact {
     pub first_hand: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ProbeId(pub u64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Observation {
     Filed,
     Refreshed,
     Rejected,
-    Probe { id: ProbeId, incumbent: Peer },
+    Probe(Box<Probe>),
 }
 
-#[derive(Debug)]
-struct PendingProbe {
+/// Proposed replacement. Only the live ping attempt needs to retain it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
     bucket: usize,
     incumbent: Peer,
     newcomer: Contact,
+}
+
+impl Probe {
+    pub fn incumbent(&self) -> Peer {
+        self.incumbent
+    }
 }
 
 #[derive(Debug)]
@@ -34,8 +37,6 @@ pub struct Book {
     family: AddressFamily,
     capacity: usize,
     buckets: Vec<Vec<Contact>>,
-    pending: HashMap<ProbeId, PendingProbe>,
-    next_probe: u64,
 }
 
 pub fn bucket_index(own: &NodeId, other: &NodeId) -> Option<usize> {
@@ -53,8 +54,6 @@ impl Book {
             family,
             capacity,
             buckets: vec![Vec::new(); 256],
-            pending: HashMap::new(),
-            next_probe: 0,
         }
     }
 
@@ -103,26 +102,14 @@ impl Book {
         } else {
             bucket[0].peer
         };
-        let id = ProbeId(self.next_probe);
-        self.next_probe = self
-            .next_probe
-            .checked_add(1)
-            .expect("probe domain exhausted");
-        self.pending.insert(
-            id,
-            PendingProbe {
-                bucket: index,
-                incumbent,
-                newcomer: contact,
-            },
-        );
-        Observation::Probe { id, incumbent }
+        Observation::Probe(Box::new(Probe {
+            bucket: index,
+            incumbent,
+            newcomer: contact,
+        }))
     }
 
-    pub fn finish_probe(&mut self, id: ProbeId, alive: bool) -> Observation {
-        let Some(probe) = self.pending.remove(&id) else {
-            return Observation::Rejected;
-        };
+    pub fn finish_probe(&mut self, probe: Probe, alive: bool) -> Observation {
         if alive {
             return Observation::Rejected;
         }
@@ -163,16 +150,21 @@ mod tests {
         let mut book = Book::new([0; 32], AddressFamily::Ipv4, 2);
         assert_eq!(bucket_index(&[0; 32], &[0; 32]), None);
         assert_eq!(book.observe_contact(contact(128, 1700)), Observation::Filed);
-        let Observation::Probe { id, .. } = book.observe_contact(contact(128, 1701)) else {
+        let Observation::Probe(probe) = book.observe_contact(contact(128, 1701)) else {
             panic!("must probe");
         };
-        assert_eq!(book.finish_probe(id, true), Observation::Rejected);
+        assert_eq!(probe.incumbent(), contact(128, 1700).peer);
+        assert_eq!(book.finish_probe(*probe, true), Observation::Rejected);
         assert_eq!(book.nearest(&[0; 32], 32)[0].pointer.port(), 1700);
         book.observe_contact(contact(129, 1700));
-        let Observation::Probe { id, .. } = book.observe_contact(contact(130, 1700)) else {
+        let Observation::Probe(probe) = book.observe_contact(contact(130, 1700)) else {
             panic!("must probe oldest");
         };
-        assert_eq!(book.finish_probe(id, false), Observation::Filed);
+        let Observation::Probe(stale) = book.observe_contact(contact(131, 1700)) else {
+            panic!("must probe oldest");
+        };
+        assert_eq!(book.finish_probe(*probe, false), Observation::Filed);
+        assert_eq!(book.finish_probe(*stale, false), Observation::Rejected);
         assert_eq!(book.contacts().len(), 2);
     }
 }
