@@ -1,5 +1,6 @@
 use airgraph_chat_contacts::{Contacts, FILE_NAME, Id, hex};
 use airgraph_transport::blocking::{BlockingNode, BlockingOptions, BlockingRing, ReaderLevers};
+use airgraph_transport::driver::Output;
 use airgraph_transport::{ConversationInfo, NodeEvent};
 use clap::Parser;
 use std::collections::BTreeMap;
@@ -15,8 +16,11 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod probe;
+
 const POLL: Duration = Duration::from_millis(25);
-const HELP: &str = "/list | /open <nickname or ID prefix> | /name <ID prefix> <nickname> | /quit";
+const HELP: &str =
+    "/list | /open <nickname or ID prefix> | /name <ID prefix> <nickname> | /probe [n] | /quit";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
@@ -31,6 +35,9 @@ struct Args {
     /// Local UDP port.
     #[arg(long, default_value_t = 1701)]
     port: u16,
+    /// Emit timestamped diagnostic observations to stderr (no message text).
+    #[arg(long)]
+    trace: bool,
 }
 
 #[derive(PartialEq, Debug)]
@@ -38,6 +45,7 @@ enum Input<'a> {
     List,
     Open(&'a str),
     Name(&'a str, &'a str),
+    Probe(u32),
     Quit,
     Ignore,
     Publish(&'a str),
@@ -61,6 +69,11 @@ fn input(line: &str) -> std::result::Result<Input<'_>, &'static str> {
             }
             _ => Err("Usage: /name <ID prefix> <nickname>"),
         },
+        ("/probe", "") => Ok(Input::Probe(probe::DEFAULT_COUNT)),
+        ("/probe", args) => args
+            .parse::<std::num::NonZeroU32>()
+            .map(|count| Input::Probe(count.get()))
+            .map_err(|_| "Usage: /probe [positive count]"),
         (word, _) if word.starts_with('/') => Err(HELP),
         _ => Ok(Input::Publish(line)),
     }
@@ -133,6 +146,7 @@ struct Conversation {
     hex: String,
     local_author: Option<Id>,
     last_message: Option<Instant>,
+    probe: Option<probe::Batch>,
 }
 
 impl Conversation {
@@ -142,6 +156,7 @@ impl Conversation {
             hex: hex(&info.conv_id),
             local_author: info.local_author,
             last_message: None,
+            probe: None,
         }
     }
 
@@ -154,6 +169,99 @@ impl Conversation {
             .nickname(&self.id)
             .unwrap_or_else(|| self.short_id())
     }
+
+    fn start_probe(&mut self, count: u32) -> Result<()> {
+        if self.local_author.is_none() {
+            return Err("This conversation has no local writer.".into());
+        }
+        if self.probe.is_some() {
+            return Err("A probe is already running in this conversation.".into());
+        }
+        self.probe = Some(probe::Batch::new(count));
+        Ok(())
+    }
+
+    fn advance_probe(
+        &mut self,
+        label: &str,
+        out: &mut impl Write,
+        publish: impl FnOnce(Id, Vec<u8>) -> Result<()>,
+    ) -> io::Result<()> {
+        let Some(batch) = &mut self.probe else {
+            return Ok(());
+        };
+        if let Some(timed_out) = batch.timeout(Instant::now()) {
+            writeln!(
+                out,
+                "[{label}] Probe {} timed out after 10 minutes.",
+                timed_out.seq
+            )?;
+        }
+        if batch.completed() {
+            write_probe_summary(out, label, batch)?;
+            self.probe = None;
+        } else if let Some(probe) = batch.start_next(Instant::now(), probe::unix_ms()) {
+            if let Err(error) = publish(self.id, probe.text().into_bytes()) {
+                writeln!(out, "[{label}] Probe {} publish failed: {error}", probe.seq)?;
+                self.probe = None;
+            } else {
+                writeln!(
+                    out,
+                    "[{label}] Probe {} sent (send_ms={}).",
+                    probe.seq, probe.sent_ms
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn write_probe_summary(out: &mut impl Write, label: &str, batch: &probe::Batch) -> io::Result<()> {
+    let samples = batch.samples();
+    writeln!(
+        out,
+        "[{label}] Probe summary: {}/{} replies.",
+        samples.len(),
+        batch.count()
+    )?;
+    for (metric, read) in [
+        (
+            "there (uncorrected)",
+            (|s: &probe::Sample| s.there_ms) as fn(&probe::Sample) -> i128,
+        ),
+        ("back (uncorrected)", |s: &probe::Sample| s.back_ms),
+        ("round trip", |s: &probe::Sample| s.rtt_ms),
+    ] {
+        if let Some(stats) = probe::stats(samples.iter().map(read)) {
+            writeln!(
+                out,
+                "[{label}] {metric} ms: min={} median={} p90={} max={}",
+                stats.min, stats.median, stats.p90, stats.max
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn write_probe_sample(
+    out: &mut impl Write,
+    label: &str,
+    entry_id: &Id,
+    sample: &probe::Sample,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "[{label}] Probe {}: there={}ms back={}ms rtt={}ms (one-way uncorrected; send_ms={} bot_recv_ms={} bot_send_ms={} recv_ms={} reply_entry={})",
+        sample.probe.seq,
+        sample.there_ms,
+        sample.back_ms,
+        sample.rtt_ms,
+        sample.probe.sent_ms,
+        sample.bot_recv_ms,
+        sample.bot_send_ms,
+        sample.recv_ms,
+        hex(entry_id)
+    )
 }
 
 struct Chat {
@@ -257,11 +365,18 @@ impl Chat {
                 payload,
                 ..
             } => {
+                let recv_ms = probe::unix_ms();
                 if let Some(row) = self.conversations.get_mut(&conv_id)
                     && row.local_author != Some(author_cert)
                 {
                     row.last_message = Some(now);
-                    if let Some(text) = printable(&payload) {
+                    let label = self.contacts.nickname(&row.id).unwrap_or(&row.hex[..8]);
+                    if let Some(reply) = probe::parse_reply(&payload)
+                        && let Some(batch) = &mut row.probe
+                        && let Some(sample) = batch.accept(reply, now, recv_ms)
+                    {
+                        write_probe_sample(out, label, &entry_id, sample)?;
+                    } else if let Some(text) = printable(&payload) {
                         writeln!(out, "[{}] {text}", row.label(&self.contacts))?;
                         out.flush()?;
                     }
@@ -271,6 +386,62 @@ impl Chat {
             _ => {}
         }
         Ok(None)
+    }
+
+    fn start_probe(&mut self, count: u32) -> Result<()> {
+        let id = self.active.ok_or("Open a conversation first; use /list.")?;
+        self.conversations
+            .get_mut(&id)
+            .expect("selected conversation")
+            .start_probe(count)
+    }
+
+    fn advance_probes(&mut self, node: &mut BlockingNode, out: &mut impl Write) -> io::Result<()> {
+        for row in self
+            .conversations
+            .values_mut()
+            .filter(|row| row.probe.is_some())
+        {
+            let label = row.label(&self.contacts).to_owned();
+            row.advance_probe(&label, out, |id, bytes| {
+                Ok(node.publish(id, bytes).map(|_| ())?)
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn poll_chat_event(node: &mut BlockingNode, trace: bool) -> Result<Option<NodeEvent>> {
+    if !trace {
+        return Ok(node.poll_event(POLL)?.map(|row| row.event));
+    }
+    let Some(row) = node.poll_output(POLL)? else {
+        return Ok(None);
+    };
+    match row {
+        Output::Event(row) => {
+            if let NodeEvent::ContentPlaced {
+                conv_id,
+                entry_id,
+                blob_id,
+                ..
+            } = &row.event
+            {
+                eprintln!(
+                    "{} ContentPlaced conv={} entry={} blob={}",
+                    probe::unix_ms(),
+                    hex(conv_id),
+                    hex(entry_id),
+                    hex(blob_id)
+                );
+            }
+            Ok(Some(row.event))
+        }
+        Output::Observation(row) => {
+            eprintln!("{} {row:?}", probe::unix_ms());
+            Ok(None)
+        }
+        Output::PollWarning(_) | Output::TransferAdmission(_) => Ok(None),
     }
 }
 
@@ -293,6 +464,7 @@ fn run_chat(
     chat: &mut Chat,
     keys: Receiver<io::Result<String>>,
     stop: &AtomicBool,
+    trace: bool,
     mut out: impl Write,
 ) -> Result<()> {
     writeln!(
@@ -314,6 +486,11 @@ fn run_chat(
                     Ok(()) => writeln!(out, "Named {nickname}.")?,
                     Err(error) => writeln!(out, "Could not name conversation: {error}")?,
                 },
+                Ok(Input::Probe(count)) => {
+                    if let Err(error) = chat.start_probe(count) {
+                        writeln!(out, "{error}")?;
+                    }
+                }
                 Ok(Input::Publish(text)) => match chat.active {
                     Some(id) => {
                         if let Err(error) = node.publish(id, text.as_bytes().to_vec()) {
@@ -328,9 +505,10 @@ fn run_chat(
             Err(TryRecvError::Disconnected) => return Ok(()),
             Err(TryRecvError::Empty) => {}
         }
+        chat.advance_probes(node, &mut out)?;
         out.flush()?;
-        if let Some(row) = node.poll_event(POLL)? {
-            if let Some(entry) = chat.event(row.event, Instant::now(), &mut out)? {
+        if let Some(event) = poll_chat_event(node, trace)? {
+            if let Some(entry) = chat.event(event, Instant::now(), &mut out)? {
                 node.acknowledge(entry)?;
             }
             out.flush()?;
@@ -350,12 +528,24 @@ fn run(args: Args) -> Result<()> {
     let seeds = seed_addrs(&fs::read_to_string(data.join("seeds.txt"))?)?;
     let bind = node_address(args.ip, args.port, &seeds)?;
     let mut node = open_node(&data, bind, seeds)?;
+    if args.trace {
+        node.enable_observations()?;
+    }
     let mut chat = Chat::new(node.list_conversations()?, data.join(FILE_NAME))?;
     let stop = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stop);
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
     node.start()?;
-    let result = (|| run_chat(&mut node, &mut chat, console()?, &stop, io::stdout().lock()))();
+    let result = (|| {
+        run_chat(
+            &mut node,
+            &mut chat,
+            console()?,
+            &stop,
+            args.trace,
+            io::stdout().lock(),
+        )
+    })();
     let stopped = node.stop().map(|_| ()).map_err(Into::into);
     result.and(stopped)
 }
@@ -385,6 +575,10 @@ mod tests {
             Ok(Input::Name("abc", "Friend A"))
         );
         assert_eq!(input("/quit"), Ok(Input::Quit));
+        assert_eq!(input("/probe"), Ok(Input::Probe(10)));
+        assert_eq!(input("/probe 42"), Ok(Input::Probe(42)));
+        assert!(input("/probe 0").is_err());
+        assert!(input("/probe 4 2").is_err());
         assert!(input("/name abc").is_err());
         assert!(input("/who").is_err());
     }
