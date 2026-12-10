@@ -9,11 +9,12 @@ use crate::directory::{
 };
 use crate::helper::{Helper, RequesterSession};
 use crate::identity::{IdentityError, verify_import_bundle};
-use crate::piece_history::PieceId;
+use crate::piece_history::{PieceId, PieceSighting};
 use crate::pull::{Ask, AskKind, AskPool, Pull, PullId, ReachProgress, ReaderLevers, Reservation};
 use crate::receive_batch::{BodyWork, ReconnectInventory};
 use crate::receiver::{
-    EntryAdmission, EntryScanner, Installation, OpenedPiece, ReceiptMember, reopen_receipts,
+    EntryAdmission, EntryPosition, EntryScanner, Installation, OpenedPiece, ReceiptMember,
+    reopen_receipts,
 };
 use crate::recovery::{
     AuthorIntent, ExaminedScope, ExaminedScopes, PersistAction, ProcessProof, PublicationResult,
@@ -854,6 +855,7 @@ enum Task {
     Refresh(RingKey),
     Registrations(RingKey),
     OpenEntries,
+    VerifyOwnHistory,
     RetryReceipt,
     Census(u64),
 }
@@ -930,6 +932,84 @@ struct LiveRecognition {
     ask: RecognitionAsk,
 }
 
+type ConversationId = [u8; 32];
+
+#[derive(Default)]
+struct InitialOwnPulls {
+    context: Option<GenerationContext>,
+    pending: HashSet<PullId>,
+}
+
+struct RestoredWriter {
+    cert: [u8; 32],
+    stream: [u8; 16],
+    generation: u64,
+    rings: HashMap<RingKey, InitialOwnPulls>,
+    candidates: BTreeMap<[u8; 32], OwnCandidate>,
+    pending_bodies: VecDeque<[u8; 32]>,
+    scanner: Option<(EntryScanner, [u8; 32])>,
+    observations: crate::receiver::OwnHistory,
+    pieces: BTreeMap<PieceId, Vec<PieceSighting>>,
+    oldest: Option<WallTime>,
+}
+
+struct OwnCandidate {
+    boxed: VerifiedBox,
+    received: WallTime,
+}
+
+impl RestoredWriter {
+    fn pulls_terminal(&self) -> bool {
+        self.rings
+            .values()
+            .all(|ring| ring.context.is_some() && ring.pending.is_empty())
+    }
+
+    fn observe_body(&mut self, boxed: &VerifiedBox, received: WallTime) {
+        let hash = boxed.body_hash();
+        if let std::collections::btree_map::Entry::Vacant(candidate) = self.candidates.entry(hash) {
+            candidate.insert(OwnCandidate {
+                boxed: boxed.clone(),
+                received,
+            });
+            self.pending_bodies.push_back(hash);
+            self.oldest = Some(self.oldest.map_or(received, |old| old.min(received)));
+        }
+    }
+
+    fn expire_candidates(&mut self, now: WallTime) {
+        if self
+            .oldest
+            .is_none_or(|first| !crate::clock::receipt_expired(first, Node::ttl(), now))
+        {
+            return;
+        }
+        self.candidates.retain(|_, candidate| {
+            !crate::clock::receipt_expired(candidate.received, Node::ttl(), now)
+        });
+        self.pending_bodies
+            .retain(|hash| self.candidates.contains_key(hash));
+        self.pieces.retain(|_, sightings| {
+            sightings.retain(|sighting| self.candidates.contains_key(&sighting.body));
+            !sightings.is_empty()
+        });
+        // An authenticated entry witness can still prove a fork; its expired
+        // body cannot supply a writer head or retain live receive keys.
+        if self
+            .scanner
+            .as_ref()
+            .is_some_and(|(_, hash)| !self.candidates.contains_key(hash))
+        {
+            self.scanner = None;
+        }
+        self.oldest = self
+            .candidates
+            .values()
+            .map(|candidate| candidate.received)
+            .min();
+    }
+}
+
 pub struct Node {
     config: NodeConfig,
     state: Snapshot,
@@ -946,7 +1026,9 @@ pub struct Node {
     known_holders: BTreeMap<(u64, u8, Shelf), Vec<[u8; 32]>>,
     pending: Option<(TransactionId, AfterDurable)>,
     queued: VecDeque<Input>,
-    restored_writers: BTreeSet<[u8; 32]>,
+    restored_writers: BTreeMap<ConversationId, RestoredWriter>,
+    own_pull_consumers: HashMap<PullId, BTreeSet<ConversationId>>,
+    own_history_turn: Option<ConversationId>,
     waiting_publications: VecDeque<(Publication, Zeroizing<Vec<u8>>)>,
     online: bool,
     poisoned: bool,
@@ -1013,7 +1095,9 @@ impl Node {
             known_holders: BTreeMap::new(),
             pending: None,
             queued: VecDeque::new(),
-            restored_writers: BTreeSet::new(),
+            restored_writers: BTreeMap::new(),
+            own_pull_consumers: HashMap::new(),
+            own_history_turn: None,
             waiting_publications: VecDeque::new(),
             online: false,
             poisoned: false,
@@ -1328,8 +1412,35 @@ impl Node {
         self.restored_writers = state
             .conversations
             .iter()
-            .filter_map(|(&id, conv)| conv.author.is_some().then_some(id))
+            .filter_map(|(&id, conv)| {
+                let author = conv.author.as_ref()?;
+                let cert = crate::identity::cert_digest(&author.identity.local.cert)
+                    .expect("verified restored author certificate");
+                let stream = author.identity.stream_index;
+                Some((
+                    id,
+                    RestoredWriter {
+                        cert,
+                        stream,
+                        generation: conv.knowledge.generation,
+                        rings: self
+                            .config
+                            .rings
+                            .iter()
+                            .map(|ring| (ring.key, InitialOwnPulls::default()))
+                            .collect(),
+                        candidates: BTreeMap::new(),
+                        pending_bodies: VecDeque::new(),
+                        scanner: None,
+                        observations: crate::receiver::OwnHistory::default(),
+                        pieces: BTreeMap::new(),
+                        oldest: None,
+                    },
+                ))
+            })
             .collect();
+        self.own_pull_consumers.clear();
+        self.own_history_turn = None;
         self.state = state;
         self.restore_tenants();
     }
@@ -1344,6 +1455,14 @@ impl Node {
         } else {
             boxed
         };
+        if boxed.is_archived() {
+            let hash = boxed.body_hash();
+            for writer in self.restored_writers.values_mut() {
+                if let Some(candidate) = writer.candidates.get_mut(&hash) {
+                    candidate.boxed = boxed.clone();
+                }
+            }
+        }
         self.state.held.push((shelf, boxed, received));
     }
 
@@ -1667,6 +1786,7 @@ impl Node {
         self.online = !self.state.airplane;
         if initial_phase.is_some() {
             self.reconnect_inventory = Some(ReconnectInventory::new(self.rings.keys().copied()));
+            self.stage_own_retained(read);
         }
         if initial_phase.is_some() || !self.online && self.state.batch.remaining.is_some() {
             self.stage_retained_entries(initial_phase.is_some(), None, read)?;
@@ -1831,14 +1951,20 @@ impl Node {
         let mut shelves = Vec::new();
         let mut historical = Vec::new();
         let mut write_shelves = Vec::new();
-        for knowledge in self
-            .state
-            .conversations
-            .values()
-            .map(|conv| &conv.knowledge)
-        {
+        let mut own_shelves = BTreeMap::<Shelf, BTreeSet<ConversationId>>::new();
+        for (&conv_id, conv) in &self.state.conversations {
+            let knowledge = &conv.knowledge;
             let live = knowledge.clock.held_epochs(wall);
             for row in &knowledge.writers {
+                let own = self.restored_writers.get(&conv_id).is_some_and(|writer| {
+                    writer
+                        .rings
+                        .get(&key)
+                        .is_some_and(|pass| pass.context.is_none())
+                        && row.current_writer()
+                        && row.stream_index == writer.stream
+                        && crate::identity::cert_digest(&row.cert).ok() == Some(writer.cert)
+                });
                 for &epoch in &live {
                     let shelf = stream_shelf(
                         &knowledge.secret,
@@ -1849,6 +1975,9 @@ impl Node {
                     .map_err(|_| StepError::InvalidInput)?;
                     if !shelves.contains(&shelf) {
                         shelves.push(shelf);
+                    }
+                    if own {
+                        own_shelves.entry(shelf).or_default().insert(conv_id);
                     }
                     let write = stream_shelf(
                         &knowledge.secret,
@@ -1879,6 +2008,9 @@ impl Node {
                             .map_err(|_| StepError::InvalidInput)?;
                             if !historical.contains(&shelf) {
                                 historical.push(shelf);
+                            }
+                            if own {
+                                own_shelves.entry(shelf).or_default().insert(conv_id);
                             }
                         }
                     }
@@ -1937,11 +2069,13 @@ impl Node {
             .map(|shelf| (shelf, true))
             .chain(historical.into_iter().map(|shelf| (shelf, false)))
         {
-            if self.pulls.values().any(|discovery| {
+            let owners = own_shelves.remove(&shelf).unwrap_or_default();
+            if let Some((&id, _)) = self.pulls.iter().find(|(_, discovery)| {
                 discovery.pull.context == context
                     && discovery.pull.shelf == shelf
                     && discovery.pull.phase() != crate::pull::PullPhase::Complete
             }) {
+                self.track_own_pull(key, id, owners);
                 continue;
             }
             if tenant {
@@ -1981,6 +2115,12 @@ impl Node {
                     pull,
                 },
             );
+            self.track_own_pull(key, id, owners);
+        }
+        for writer in self.restored_writers.values_mut() {
+            if let Some(pass) = writer.rings.get_mut(&key) {
+                pass.context.get_or_insert(context);
+            }
         }
         for (destination, write_depth) in write_shelves {
             self.registration_depths
@@ -2118,6 +2258,7 @@ impl Node {
             }
             if terminal {
                 let context = self.pulls[&id].pull.context;
+                self.finish_own_pull(id, context);
                 self.observe(|| PolicyObservation::PullFinished {
                     pull: id,
                     context,
@@ -3106,7 +3247,7 @@ impl Node {
                             .iter()
                             .find(|boxed| boxed.id() == *id)
                             .and_then(|boxed| boxed.materialize(read))
-                            .map(|boxed| boxed.bytes)
+                            .map(VerifiedBox::into_bytes)
                     })
                     .collect(),
             }),
@@ -3752,6 +3893,19 @@ impl Node {
                     }
                 }
                 let now = self.current_wall();
+                // Tag every exact verified answer, including read-only DATA,
+                // recognition continuations and already-held protocol IDs.
+                for &consumer in &consumers {
+                    if let Some(owners) = self.own_pull_consumers.get(&consumer) {
+                        for owner in owners {
+                            if let Some(writer) = self.restored_writers.get_mut(owner) {
+                                for boxed in &verified {
+                                    writer.observe_body(boxed, now);
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut new = Vec::new();
                 let mut read_only = Vec::new();
                 let mut slots = self.archive_tenant_slots();
@@ -4340,7 +4494,7 @@ impl Node {
                 Installation::Fork => {
                     self.state
                         .process_coverage
-                        .dispute_position(conv_id, &entry);
+                        .dispute_position(conv_id, entry.stream_position());
                     let archive = conv.knowledge.clock.recovery_epochs(wall);
                     let epochs = conv.knowledge.receive_epochs(wall, private_live);
                     let maximum_derive = self
@@ -4348,7 +4502,7 @@ impl Node {
                         .max_derive_ahead_epochs
                         .max(archive.end() - archive.start());
                     conv.reader.recover_fork_branches(
-                        &entry,
+                        entry.stream_position(),
                         &conv.knowledge,
                         &epochs,
                         maximum_derive,
@@ -4391,7 +4545,10 @@ impl Node {
                         conv_id,
                         entry.position,
                     );
-                    pin_source |= conv.reader.fork_bodies(&entry).contains(&hash);
+                    pin_source |= conv
+                        .reader
+                        .fork_bodies(entry.stream_position())
+                        .contains(&hash);
                     events.push(NodeEvent::ContentFlagged {
                         conv_id,
                         author_cert: entry.author_cert,
@@ -4889,6 +5046,12 @@ impl Node {
             if let Some((boxed, _)) = self.state.batch.processing.get_mut(&work.boxed.id()) {
                 *boxed = boxed.archive_descriptor();
                 work.boxed = boxed.clone();
+                let hash = boxed.body_hash();
+                for writer in self.restored_writers.values_mut() {
+                    if let Some(candidate) = writer.candidates.get_mut(&hash) {
+                        candidate.boxed = boxed.clone();
+                    }
+                }
             }
         }
     }
@@ -5088,6 +5251,14 @@ impl Node {
         self.observe_retired_asks(None);
         self.attempts.clear();
         self.pulls.clear();
+        self.own_pull_consumers.clear();
+        for writer in self.restored_writers.values_mut() {
+            for pass in writer.rings.values_mut() {
+                if !pass.pending.is_empty() {
+                    *pass = InitialOwnPulls::default();
+                }
+            }
+        }
         self.holder_resolutions.clear();
         self.registrations.retire();
         self.registration_lookups.clear();
@@ -5120,6 +5291,17 @@ impl Node {
     fn retire_pull_context(&mut self, context: GenerationContext) {
         self.asks.retire(context);
         self.attempts.retain(|token, _| token.context != context);
+        for writer in self.restored_writers.values_mut() {
+            if let Some(pass) = writer.rings.get_mut(&context.ring)
+                && pass.context == Some(context)
+                && !pass.pending.is_empty()
+            {
+                for pull in &pass.pending {
+                    self.own_pull_consumers.remove(pull);
+                }
+                *pass = InitialOwnPulls::default();
+            }
+        }
         self.pulls
             .retain(|_, discovery| discovery.pull.context != context);
         if let Some(inventory) = &mut self.reconnect_inventory {
@@ -5179,6 +5361,18 @@ impl Node {
     }
 
     fn calendar(&mut self, clock: ClockSample, entropy: &mut dyn Entropy) -> Result<(), StepError> {
+        let private_live = self.private_receive_is_live();
+        for (id, writer) in &mut self.restored_writers {
+            writer.expire_candidates(clock.wall);
+            if writer.scanner.as_ref().is_some_and(|(scanner, _)| {
+                !self.state.conversations[id]
+                    .knowledge
+                    .receive_epochs(clock.wall, private_live)
+                    .contains(&scanner.epoch())
+            }) {
+                writer.scanner = None;
+            }
+        }
         self.recognition
             .retain(|_, live| clock.monotonic < live.expires);
         let before = (
@@ -5389,49 +5583,393 @@ impl Node {
         Ok(vec![Self::emit(NodeEvent::Conversations(rows), Some(id))])
     }
 
-    // The ordinary reconnect inventory can contain retained and shared-shelf
-    // entries for any local writer. C16 processes its selected bodies only
-    // after contributors close; never replace that barrier with mover progress.
-    fn finish_restore_writes(&mut self) -> Result<Effects, StepError> {
-        if !self.online
-            || self.restored_writers.is_empty()
-            || self.reconnect_inventory.is_some()
-            || !self.closed_reconnects.is_empty()
-            || self.recovery_batch
+    fn track_own_pull(&mut self, ring: RingKey, pull: PullId, owners: BTreeSet<ConversationId>) {
+        if !owners.is_empty() {
+            for owner in &owners {
+                self.restored_writers
+                    .get_mut(owner)
+                    .expect("mapped writer")
+                    .rings
+                    .get_mut(&ring)
+                    .expect("configured ring")
+                    .pending
+                    .insert(pull);
+            }
+            self.own_pull_consumers
+                .entry(pull)
+                .or_default()
+                .extend(owners);
+        }
+    }
+
+    fn finish_own_pull(&mut self, id: PullId, context: GenerationContext) {
+        for owner in self.own_pull_consumers.remove(&id).into_iter().flatten() {
+            if let Some(pass) = self
+                .restored_writers
+                .get_mut(&owner)
+                .and_then(|writer| writer.rings.get_mut(&context.ring))
+                && pass.context == Some(context)
+            {
+                pass.pending.remove(&id);
+            }
+        }
+    }
+
+    fn stage_own_retained(&mut self, read: &mut ReadBoxBody<'_>) {
+        if self.restored_writers.is_empty() || self.rings.is_empty() {
+            return;
+        }
+        let retained = self
+            .state
+            .held
+            .iter()
+            .map(|(_, boxed, received)| (boxed, *received))
+            .chain(
+                self.state
+                    .batch
+                    .processing
+                    .values()
+                    .map(|(boxed, received)| (boxed, *received)),
+            );
+        for (boxed, received) in retained {
+            for writer in self.restored_writers.values_mut() {
+                writer.observe_body(boxed, received);
+            }
+        }
+        for entry in &self.state.outbox {
+            if let Some(writer) = self.restored_writers.get_mut(&entry.conv_id)
+                // A retiring journal can lose its archive reference before the
+                // pull ends. Share its exact bytes until C19 is done with it.
+                && let Some(boxed) = entry.boxed.materialize(read)
+            {
+                writer.observe_body(&boxed, entry.received);
+            }
+        }
+    }
+
+    fn ready_own_writer(&self) -> Option<ConversationId> {
+        if !self.online || self.rings.is_empty() {
+            return None;
+        }
+        let mut ready = self
+            .waiting_publications
+            .iter()
+            .filter_map(|(publication, _)| {
+                let writer = self.restored_writers.get(&publication.conv_id)?;
+                writer.pulls_terminal().then_some(publication.conv_id)
+            });
+        // A scanner can take many existing work slices. Round-robin by
+        // writer, not by command, so another ready stream can finish first.
+        if let Some(previous) = self.own_history_turn {
+            ready.min_by_key(|&writer| (writer <= previous, writer))
+        } else {
+            ready.next()
+        }
+    }
+
+    fn schedule_own_history(&mut self) -> Result<Effects, StepError> {
+        if self.ready_own_writer().is_none()
+            || self
+                .deadlines
+                .values()
+                .any(|task| matches!(task, Task::VerifyOwnHistory))
         {
             return Ok(Vec::new());
         }
-        let mut changed = false;
-        for conv_id in std::mem::take(&mut self.restored_writers) {
-            let conv = self
-                .state
-                .conversations
-                .get_mut(&conv_id)
-                .expect("restored conversation");
-            let author = conv.author.as_mut().expect("restored writer");
-            let cert = crate::identity::cert_digest(&author.identity.local.cert)
+        Ok(vec![self.arm(
+            DeadlineScope::Node,
+            self.current_wall(),
+            Task::VerifyOwnHistory,
+        )?])
+    }
+
+    fn own_body_covered(
+        &self,
+        conv: &crate::recovery::Conversation,
+        writer: &RestoredWriter,
+        hash: [u8; 32],
+        epochs: &std::ops::RangeInclusive<u64>,
+    ) -> bool {
+        let coverage = &self.state.process_coverage;
+        if let Some(proof) = coverage.matching(&hash, &conv.knowledge) {
+            // An exact authenticated foreign piece has no own inner entries.
+            // Own coverage also needs the durable original receipt facts.
+            return proof.cert != writer.cert
+                || proof.stream != writer.stream
+                || epochs.contains(&proof.epoch)
+                    && proof.counters.iter().all(|&counter| {
+                        conv.reader
+                            .original_receipt(
+                                hash,
+                                writer.cert,
+                                writer.stream,
+                                Position {
+                                    epoch: proof.epoch,
+                                    counter,
+                                },
+                            )
+                            .is_some()
+                    });
+        }
+        coverage.covers(&hash, &conv.knowledge, epochs)
+    }
+
+    fn verify_own_history(&mut self, read: &mut ReadBoxBody<'_>) -> Result<Effects, StepError> {
+        let Some(id) = self.ready_own_writer() else {
+            return Ok(Vec::new());
+        };
+        self.own_history_turn = Some(id);
+        let mut writer = self
+            .restored_writers
+            .remove(&id)
+            .expect("ready restored writer");
+        if self.validate_publication(id).is_err() {
+            // The deferred command takes its normal correlated authority error.
+            return Ok(Vec::new());
+        }
+        let now = self.current_wall();
+        let conv = &self.state.conversations[&id];
+        let epochs = conv
+            .knowledge
+            .receive_epochs(now, self.private_receive_is_live());
+        let archive = conv.knowledge.clock.recovery_epochs(now);
+        let max_derive = self
+            .config
+            .max_derive_ahead_epochs
+            .max(archive.end() - archive.start());
+        if writer
+            .scanner
+            .as_ref()
+            .is_some_and(|(scan, _)| !epochs.contains(&scan.epoch()))
+        {
+            writer.scanner = None;
+        }
+        let eligible: Vec<_> = epochs.clone().rev().collect();
+        let mut probes = self.config.max_counter_trials;
+        while probes != 0
+            && writer.scanner.is_none()
+            && let Some(hash) = writer.pending_bodies.pop_front()
+        {
+            probes -= 1;
+            if self.own_body_covered(conv, &writer, hash, &epochs) {
+                continue;
+            }
+            let candidate = &writer.candidates[&hash];
+            let Some(boxed) = candidate.boxed.materialize(read) else {
+                continue;
+            };
+            if let Ok(Some(scanner)) = EntryScanner::probe_row(
+                &conv.knowledge,
+                writer.cert,
+                writer.stream,
+                &boxed,
+                &eligible,
+                max_derive,
+            ) {
+                let (_, piece) = scanner.authenticated_piece();
+                let sighting = PieceSighting::new(
+                    scanner.authenticated_signer(),
+                    scanner.epoch(),
+                    piece,
+                    hash,
+                )
                 .map_err(|_| StepError::InvalidInput)?;
-            if !self.state.certificate_burns.is_burned(&cert)
-                && conv
-                    .knowledge
-                    .row(&cert)
-                    .is_some_and(|row| row.stream_index == author.identity.stream_index)
-                && let Some((position, entry_id)) = conv
-                    .reader
-                    .undisputed_head(cert, author.identity.stream_index)
-            {
-                changed |= author.reconcile_verified_head(position, entry_id);
+                writer.pieces.entry(sighting.id).or_default().push(sighting);
+                writer.scanner = Some((scanner, hash));
             }
         }
-        if changed {
-            self.persist(AfterDurable::Events(Vec::new()))
+        let mut effects = Vec::new();
+        if let Some((mut scanner, hash)) = writer.scanner.take() {
+            match scanner.advance(self.config.max_counter_trials) {
+                Ok(Some(opened)) => {
+                    let piece = PieceId::of(opened.signer, &opened.piece);
+                    for entry in &opened.entries {
+                        writer.observations.observe(entry, hash, piece);
+                    }
+                    effects = self.establish_own_forks(
+                        id,
+                        &writer,
+                        opened.entries.iter().map(|entry| entry.stream_position()),
+                        &epochs,
+                        max_derive,
+                        read,
+                    );
+                }
+                Ok(None) => writer.scanner = Some((scanner, hash)),
+                Err(_) => {}
+            }
+            if !effects.is_empty() {
+                return self.reconcile_own_history(id, writer, &epochs, effects);
+            }
+            self.restored_writers.insert(id, writer);
+            return Ok(effects);
+        }
+        if !writer.pending_bodies.is_empty() {
+            self.restored_writers.insert(id, writer);
+            return Ok(Vec::new());
+        }
+        let effects = self.establish_own_forks(
+            id,
+            &writer,
+            writer.observations.positions(),
+            &epochs,
+            max_derive,
+            read,
+        );
+        self.reconcile_own_history(id, writer, &epochs, effects)
+    }
+
+    fn establish_own_forks(
+        &mut self,
+        id: ConversationId,
+        writer: &RestoredWriter,
+        positions: impl IntoIterator<Item = EntryPosition>,
+        epochs: &std::ops::RangeInclusive<u64>,
+        max_derive: u64,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Effects {
+        let conv = self.state.conversations.get_mut(&id).expect("ready writer");
+        let mut effects = Vec::new();
+        for branch @ (cert, _, position) in positions {
+            if !conv
+                .reader
+                .merge_own_fork(branch, &writer.observations, |hash| {
+                    writer.candidates.contains_key(&hash)
+                })
+            {
+                continue;
+            }
+            conv.reader.recover_fork_branches(
+                branch,
+                &conv.knowledge,
+                epochs,
+                max_derive,
+                &mut |previous| {
+                    read(previous).or_else(|| {
+                        writer.candidates.get(&previous).and_then(|candidate| {
+                            (!candidate.boxed.is_archived())
+                                .then(|| candidate.boxed.bytes().to_vec())
+                        })
+                    })
+                },
+            );
+            self.state.process_coverage.dispute_position(id, branch);
+            self.state.certificate_burns.record_fork(cert, id, position);
+            if self.new_archive_boxes.is_some() {
+                for hash in conv.reader.fork_bodies(branch) {
+                    if let Some(candidate) = writer
+                        .candidates
+                        .get(&hash)
+                        .filter(|candidate| !candidate.boxed.is_archived())
+                    {
+                        self.state.fork_uploads.push(candidate.boxed.clone());
+                    }
+                }
+            }
+            effects.push(Self::emit(
+                NodeEvent::ContentFlagged {
+                    conv_id: id,
+                    author_cert: cert,
+                },
+                None,
+            ));
+        }
+        effects
+    }
+
+    fn reconcile_own_history(
+        &mut self,
+        id: ConversationId,
+        writer: RestoredWriter,
+        epochs: &std::ops::RangeInclusive<u64>,
+        mut effects: Effects,
+    ) -> Result<Effects, StepError> {
+        let held: BTreeSet<_> = self
+            .state
+            .held
+            .iter()
+            .map(|(_, boxed, _)| boxed.body_hash())
+            .collect();
+        let (changed_pieces, new_conflicts) = self.state.piece_history.observe_own(
+            id,
+            &writer.pieces,
+            |sighting| {
+                epochs.contains(&sighting.epoch) && writer.candidates.contains_key(&sighting.body)
+            },
+            |hash| held.contains(&hash) || writer.candidates.contains_key(&hash),
+        );
+        for piece in new_conflicts {
+            let (blob_ref, index) = piece.fragment();
+            effects.push(Self::emit(
+                NodeEvent::PayloadConflict { blob_ref, index },
+                None,
+            ));
+            effects.push(Self::emit(
+                NodeEvent::ContentFlagged {
+                    conv_id: id,
+                    author_cert: writer.cert,
+                },
+                None,
+            ));
+        }
+        for piece in &changed_pieces {
+            self.state.process_coverage.dispute_piece(*piece);
+            if self.new_archive_boxes.is_some() {
+                for sighting in &writer.pieces[piece] {
+                    if let Some(candidate) = writer
+                        .candidates
+                        .get(&sighting.body)
+                        .filter(|candidate| !candidate.boxed.is_archived())
+                    {
+                        self.state.fork_uploads.push(candidate.boxed.clone());
+                    }
+                }
+            }
+        }
+        let conv = self.state.conversations.get_mut(&id).expect("ready writer");
+        let conflicted_bodies: BTreeSet<_> = self
+            .state
+            .piece_history
+            .evidence_bodies()
+            .map(|(hash, _)| hash)
+            .collect();
+        let installed = conv
+            .reader
+            .undisputed_head(writer.cert, writer.stream, |body| {
+                body.is_none_or(|hash| !conflicted_bodies.contains(&hash))
+            });
+        let observed = writer.observations.head(|hash, position, piece| {
+            writer.candidates.contains_key(&hash)
+                && epochs.contains(&position.epoch)
+                && !self.state.piece_history.conflicted(piece)
+        });
+        let head = [observed, installed]
+            .into_iter()
+            .flatten()
+            .max_by_key(|(position, _)| *position);
+        let reconciled = !self.state.certificate_burns.is_burned(&writer.cert)
+            && head.is_some_and(|(position, entry_id)| {
+                conv.author
+                    .as_mut()
+                    .expect("ready author")
+                    .reconcile_verified_head(position, entry_id)
+            });
+        // Removal makes the writer eligible only after the normal receipt
+        // fence (step_owned never drains deferred commands while pending).
+        if reconciled || !changed_pieces.is_empty() || !effects.is_empty() {
+            self.persist(AfterDurable::Effects(effects))
         } else {
-            Ok(Vec::new())
+            Ok(effects)
         }
     }
 
     fn publication_waits(&self, conv_id: &[u8; 32]) -> bool {
-        self.online && !self.rings.is_empty() && self.restored_writers.contains(conv_id)
+        self.online
+            && !self.rings.is_empty()
+            && self
+                .restored_writers
+                .get(conv_id)
+                .is_some_and(|writer| !self.state.certificate_burns.is_burned(&writer.cert))
     }
 
     fn submit_publication(
@@ -5675,6 +6213,25 @@ impl Node {
             }
             AfterDurable::Imported(conv_id) => {
                 let generation = self.state.conversations[&conv_id].knowledge.generation;
+                if let Some(writer) = self.restored_writers.get_mut(&conv_id)
+                    && writer.generation != generation
+                {
+                    writer.generation = generation;
+                    for pass in writer.rings.values_mut() {
+                        for id in &pass.pending {
+                            if let Some(owners) = self.own_pull_consumers.get_mut(id) {
+                                owners.remove(&conv_id);
+                            }
+                        }
+                        *pass = InitialOwnPulls::default();
+                    }
+                    self.own_pull_consumers
+                        .retain(|_, owners| !owners.is_empty());
+                    writer.pending_bodies = writer.candidates.keys().copied().collect();
+                    writer.scanner = None;
+                    writer.observations = crate::receiver::OwnHistory::default();
+                    writer.pieces.clear();
+                }
                 self.pending_open.retain(|key, work| {
                     key.conversation != conv_id || work.generation == generation
                 });
@@ -6061,6 +6618,7 @@ impl Node {
         }
         match task {
             Task::Join(key) => self.begin_join(key, entropy),
+            Task::VerifyOwnHistory => self.verify_own_history(read),
             Task::OpenEntries | Task::RetryReceipt => {
                 unreachable!("local processing was dispatched before the online gate")
             }
@@ -6211,21 +6769,36 @@ impl Node {
         }
         effects = self.loopback_effects(effects);
         while self.pending.is_none() && !self.poisoned {
-            effects.extend(self.finish_restore_writes()?);
-            if self.pending.is_some() {
-                break;
+            // Empty or already examined history needs no calendar turn. It
+            // still reconciles installed receipts through the same fence.
+            let immediate = self.ready_own_writer().is_some_and(|id| {
+                let writer = &self.restored_writers[&id];
+                writer.scanner.is_none() && writer.pending_bodies.is_empty()
+            });
+            if immediate {
+                effects.extend(self.verify_own_history(read)?);
+                if self.pending.is_some() {
+                    break;
+                }
+            } else {
+                effects.extend(self.schedule_own_history()?);
             }
-            if let Some((publication, _)) = self.waiting_publications.front()
-                && !self.publication_waits(&publication.conv_id)
+            if let Some(index) = self
+                .waiting_publications
+                .iter()
+                .position(|(publication, _)| !self.publication_waits(&publication.conv_id))
             {
                 let (publication, payload) = self
                     .waiting_publications
-                    .pop_front()
+                    .remove(index)
                     .expect("ready publication");
                 effects.extend(self.submit_publication(publication, payload)?);
                 continue;
             }
             let Some(queued) = self.queued.pop_front() else {
+                if immediate {
+                    continue;
+                }
                 break;
             };
             effects.extend(self.step_owned(queued, clock, entropy, read, true)?);

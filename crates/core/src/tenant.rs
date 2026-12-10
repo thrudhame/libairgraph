@@ -5,6 +5,7 @@ use crate::seats::{NodeId, padded_prefix};
 use airgraph_wire::codec::{Value, WireError};
 use airgraph_wire::schema::{b, tuple};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -75,8 +76,9 @@ fn shelf_codec_rejects_a_nonzero_padding_bit() {
 pub struct VerifiedBox {
     pub(crate) id: NodeId,
     pub(crate) placement: Shelf,
-    pub(crate) bytes: Vec<u8>,
-    archive: Option<([u8; 32], usize)>,
+    bytes: Arc<Vec<u8>>,
+    hash: [u8; 32],
+    archive: Option<usize>,
 }
 
 pub type ReadBoxBody<'a> = dyn FnMut([u8; 32]) -> Option<Vec<u8>> + 'a;
@@ -96,7 +98,8 @@ impl VerifiedBox {
         Self {
             id,
             placement,
-            bytes,
+            hash: airgraph_crypto::digest::body_hash(&bytes),
+            bytes: Arc::new(bytes),
             archive: None,
         }
     }
@@ -110,11 +113,12 @@ impl VerifiedBox {
         assert!(self.archive.is_none(), "archived box requires a body read");
         &self.bytes
     }
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        assert!(!self.is_archived(), "archived box requires a body read");
+        Arc::unwrap_or_clone(self.bytes)
+    }
     pub fn body_hash(&self) -> [u8; 32] {
-        self.archive.map_or_else(
-            || airgraph_crypto::digest::body_hash(&self.bytes),
-            |(hash, _)| hash,
-        )
+        self.hash
     }
     pub fn into_archive(self) -> Self {
         if self.archive.is_some() {
@@ -134,25 +138,30 @@ impl VerifiedBox {
         Self {
             id,
             placement,
-            archive: Some((hash, len)),
-            bytes: Vec::new(),
+            hash,
+            archive: Some(len),
+            bytes: Arc::default(),
         }
     }
     pub fn is_archived(&self) -> bool {
         self.archive.is_some()
     }
     pub(crate) fn byte_len(&self) -> usize {
-        self.archive.map_or(self.bytes.len(), |(_, len)| len)
+        self.archive.unwrap_or(self.bytes.len())
     }
     pub(crate) fn materialize(&self, read: &mut ReadBoxBody<'_>) -> Option<Self> {
         match self.archive {
             None => Some(self.clone()),
-            Some((hash, len)) => {
-                let bytes = read(hash)?;
-                if bytes.len() != len || airgraph_crypto::digest::body_hash(&bytes) != hash {
+            Some(len) => {
+                let bytes = read(self.hash)?;
+                if bytes.len() != len || airgraph_crypto::digest::body_hash(&bytes) != self.hash {
                     return None;
                 }
-                Some(Self::inline(self.id, self.placement, bytes))
+                Some(Self {
+                    bytes: Arc::new(bytes),
+                    archive: None,
+                    ..self.clone()
+                })
             }
         }
     }
@@ -162,10 +171,10 @@ impl VerifiedBox {
     pub(crate) fn transfer_value(&self) -> Value {
         match self.archive {
             None => b(&self.bytes),
-            Some((digest, len)) => Value::Array(vec![
+            Some(len) => Value::Array(vec![
                 b(&self.id),
                 self.placement.value(),
-                b(&digest),
+                b(&self.hash),
                 Value::Uint(len as u64),
             ]),
         }

@@ -430,8 +430,15 @@ fn state_bytes(snapshot: &Snapshot) -> DurableBytes {
 /// Genuine disk reservation before production author signing, and genuine exact
 /// commit before returning anything that can be exposed by a harness consumer.
 fn commit(payload: &[u8], timestamp: u64) -> (Snapshot, airgraph_core::author::CommittedEntry) {
+    commit_snapshot(snapshot(7), payload, timestamp)
+}
+
+fn commit_snapshot(
+    mut snapshot: Snapshot,
+    payload: &[u8],
+    timestamp: u64,
+) -> (Snapshot, airgraph_core::author::CommittedEntry) {
     let root = tempfile::tempdir().unwrap();
-    let mut snapshot = snapshot(7);
     let mut store = FileStore::open_exclusive(
         root.path().join("node"),
         OpenMode::Create(state_bytes(&snapshot)),
@@ -939,6 +946,357 @@ fn c19_keyed_retry_after_reconciled_head_and_abandoned_reservation() {
     c19_restored_writer_with_history(true);
 }
 
+#[test]
+fn c19_own_stream_does_not_wait_for_unrelated_pull() {
+    c19_own_stream_barriers(true, false);
+}
+
+#[test]
+fn c19_own_stream_does_not_wait_for_unrelated_process_marker() {
+    c19_own_stream_barriers(false, false);
+}
+
+#[test]
+fn c19_own_stream_ignores_higher_foreign_writer_row_on_shared_shelf() {
+    c19_own_stream_barriers(false, true);
+}
+
+fn c19_own_stream_barriers(distinct: bool, shared_row: bool) {
+    use airgraph_core::events::PolicyObservation;
+    use airgraph_core::stream::stream_shelf;
+    use airgraph_core::tenant::Shelf;
+    use airgraph_wire::schema::{Response, Verb};
+    use kernel::{Kernel, Trace};
+
+    let now = wall(72000);
+    let (mut restored, shared_foreign) = if shared_row {
+        let (a, b) = established_pair(6, 2, &fixture_identity(10), &fixture_identity(20), now);
+        (a, Some(b))
+    } else {
+        (snapshot(7), None)
+    };
+    let signed = if shared_row {
+        established_pair(6, 2, &fixture_identity(10), &fixture_identity(20), now).0
+    } else {
+        snapshot(7)
+    };
+    let (_, previous) = commit_snapshot(signed, b"own rollback history", now.0.as_secs());
+    let depth = if distinct { 4 } else { 0 };
+    let shelf_for = |boxed: &VerifiedBox| Shelf::cut(depth, boxed.placement().key()).unwrap();
+    let own_shelf = shelf_for(&previous.boxed);
+    let mut other = shared_foreign.unwrap_or_else(|| {
+        (8..=u8::MAX)
+            .map(|seed| snapshot_for(seed, [8; 32]))
+            .find(|state| {
+                let other_shelf =
+                    stream_shelf(&knowledge(state).secret, &[5; 16], 10, depth).unwrap();
+                !distinct
+                    || !(9..=10).any(|epoch| {
+                        stream_shelf(&knowledge(&restored).secret, &[5; 16], epoch, depth).unwrap()
+                            == other_shelf
+                    })
+            })
+            .unwrap()
+    });
+    let foreign = authenticated_batch(&other, &[inner_case(96, 2)]);
+    let foreign_shelf = shelf_for(&foreign);
+    if distinct {
+        author_mut(&mut other).identity.local = Arc::clone(&author(&restored).identity.local);
+        restored.conversations.extend(other.conversations);
+    } else {
+        if !shared_row {
+            restored
+                .conversations
+                .extend(listener(&other).conversations);
+        }
+        // Reopen a genuine unfinished batch. Hold its already armed PROCESS
+        // deadline, not wall time or any of the author's ordinary pull inputs.
+        restored.held.push((foreign_shelf, foreign.clone(), now));
+        restored.batch.number = 1;
+        restored.batch.remaining = Some([foreign.id()].into());
+    }
+    let holder = Snapshot {
+        held: vec![
+            (own_shelf, previous.boxed.clone(), now),
+            (foreign_shelf, foreign.clone(), now),
+        ],
+        ..Snapshot::default()
+    };
+    let mut writer = network_config(2, vec![peer(129).pointer]);
+    writer.read_depth = depth;
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![
+            network_config(193, vec![peer(129).pointer]),
+            writer,
+            network_config(129, vec![]),
+        ],
+        vec![holder, restored, Snapshot::default()],
+        now,
+    );
+    for node in [2, 0] {
+        kernel.command(node, Command::Start);
+        kernel.until(|kernel| ready(kernel, node));
+    }
+    for (shelf, boxed) in [(own_shelf, &previous.boxed), (foreign_shelf, &foreign)] {
+        kernel.request(
+            0,
+            2,
+            Verb::Register {
+                shelf: shelf.placement(),
+                epoch: 0,
+                write_depth: boxed.placement().depth(),
+            },
+        );
+        kernel.drain();
+        assert!(matches!(
+            kernel.replies.pop(),
+            Some((2, _, Response::Accepted))
+        ));
+    }
+    kernel.nodes[1].core.enable_observations();
+    if distinct {
+        kernel.hold_lookup(1, foreign_shelf.key());
+    }
+    kernel.command(1, Command::Start);
+    kernel.drain();
+    let held_process = (!distinct).then(|| kernel.hold_due_calendar(1));
+    kernel.until(|kernel| ready(kernel, 1));
+    let has = |response: &Response, target: &VerifiedBox| matches!(response, Response::Data(Verb::Data { boxes, .. }) if boxes.iter().any(|bytes| bytes == target.bytes()));
+    let held_own = kernel.take_reply(1, |_, response| has(&response, &previous.boxed));
+    let author_state = |kernel: &Kernel| {
+        kernel.recovered(1).conversations[&previous.conv_id]
+            .author
+            .as_ref()
+            .map(|author| (author.high_water(), author.parents().to_vec()))
+            .unwrap()
+    };
+    let finished = |kernel: &Kernel, target| {
+        kernel.trace.iter().any(|trace| matches!(trace,
+        Trace::Policy { node: 1, observation: PolicyObservation::PullFinished { shelf, .. }} if *shelf == target))
+    };
+    let cut = kernel.trace.len();
+    if distinct {
+        kernel.input(1, keyed([8; 32], 5, b"unrelated blocked writer", 70));
+    }
+    kernel.input(1, keyed(previous.conv_id, 77, b"exact first write", 71));
+    kernel.input(1, keyed(previous.conv_id, 78, b"second queued write", 72));
+    kernel.drain();
+    assert_eq!(author_state(&kernel).0, None);
+    assert!(!finished(&kernel, own_shelf));
+    if shared_row {
+        kernel.nodes[1].core.set_store_room(0, 1);
+    }
+    kernel.input(1, Input::Network(held_own));
+    if shared_row {
+        kernel.drain(); // read-only DATA is tagged before the C19 task runs
+        assert!(
+            !kernel
+                .recovered(1)
+                .held
+                .iter()
+                .any(|(_, boxed, _)| boxed.id() == previous.boxed.id())
+        );
+        kernel.nodes[1].core.set_store_room(u64::MAX, 1);
+    }
+    kernel.drain_current_until(|kernel| {
+        author_state(kernel).0.is_some() || kernel.first_process_marker(1, cut).is_some()
+    });
+    assert!(finished(&kernel, own_shelf));
+    assert_eq!(
+        author_state(&kernel),
+        (Some(previous.position), vec![previous.entry_id]),
+        "own author head must be durable before reserve while unrelated work is pending"
+    );
+    assert!(
+        kernel.first_process_marker(1, cut).is_none(),
+        "unrelated PROCESS marker preceded own reconciliation"
+    );
+    assert_eq!(
+        kernel.recovered(1).conversations[&previous.conv_id].publication_result(77),
+        None
+    );
+    let receipt = kernel.recovered(1).transaction;
+    assert!(kernel.receipt_queued(1, receipt));
+    kernel.input_next(1, Input::Durable(TransactionId(receipt.0 + 1)));
+    assert!(kernel.step_queued());
+    assert_eq!(author_state(&kernel).0, Some(previous.position));
+
+    kernel.drain_current_until(|kernel| {
+        kernel.publication_outcomes.len() >= 2 || kernel.first_process_marker(1, cut).is_some()
+    });
+    let [
+        (
+            1,
+            CommandId(71),
+            NodeEvent::PublishCommitted {
+                position, entry_id, ..
+            },
+        ),
+        (
+            1,
+            CommandId(72),
+            NodeEvent::PublishCommitted {
+                position: second, ..
+            },
+        ),
+    ] = kernel.publication_outcomes.as_slice()
+    else {
+        panic!("own exact commit still waits for unrelated work")
+    };
+    assert_eq!(position.counter, previous.position.counter + 1);
+    assert_eq!(second.counter, position.counter + 1, "same writer FIFO");
+    let reserve = kernel.trace[cut..]
+        .iter()
+        .position(|record| {
+            matches!(
+                record,
+                Trace::Durable {
+                    node: 1,
+                    operation: "reserve"
+                }
+            )
+        })
+        .unwrap();
+    assert!(kernel.trace[cut..cut + reserve].iter().any(|record| matches!(record, Trace::Receipt { node: 1, transaction } if *transaction == receipt)));
+    assert_eq!(
+        kernel.recovered(1).conversations[&previous.conv_id]
+            .publication_result(77)
+            .unwrap()
+            .entry_id,
+        *entry_id
+    );
+    assert!(kernel.first_process_marker(1, cut).is_none());
+    if distinct {
+        assert!(!finished(&kernel, foreign_shelf));
+        kernel.release_lookup();
+    }
+    if let Some(deadline) = held_process {
+        assert!(
+            !kernel
+                .events
+                .iter()
+                .any(|(node, event)| *node == 1 && matches!(event, NodeEvent::Message { .. }))
+        );
+        kernel.release_deadline(1, deadline);
+    }
+    kernel.until_process_marker(1, cut);
+    kernel.drain_current();
+    if distinct {
+        kernel.until(|kernel| kernel.publication_outcomes.len() >= 3);
+        assert!(matches!(
+            kernel.publication_outcomes.last(),
+            Some((1, CommandId(70), NodeEvent::PublishCommitted { .. }))
+        ));
+    }
+    kernel.drain_current();
+    for expected in [
+        b"own rollback history".as_slice(),
+        b"authenticated".as_slice(),
+    ] {
+        assert_eq!(
+            kernel
+                .events
+                .iter()
+                .filter(|(node, event)| *node == 1
+                    && matches!(event,
+            NodeEvent::Message { payload, .. } if payload == expected))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn c19_own_stream_burns_a_proved_fork_before_reserve_without_consuming_process() {
+    use airgraph_core::tenant::Shelf;
+    use airgraph_wire::schema::{Response, Verb};
+    use kernel::{Kernel, Trace};
+
+    let now = wall(72000);
+    let (_, prior) = commit(b"first authenticated branch", now.0.as_secs());
+    let mut restored = snapshot(7);
+    let different = authenticated_batch(&restored, &[inner_case(0, 1)]);
+    let shelf = Shelf::cut(0, [0; 32]).unwrap();
+    restored.held.push((shelf, prior.boxed.clone(), now));
+    restored.batch.number = 1;
+    restored.batch.remaining = Some([prior.boxed.id()].into());
+    let holder = Snapshot {
+        held: vec![(shelf, different.clone(), now)],
+        ..Snapshot::default()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![
+            network_config(193, vec![peer(129).pointer]),
+            network_config(2, vec![peer(129).pointer]),
+            network_config(129, vec![]),
+        ],
+        vec![holder, restored, Snapshot::default()],
+        now,
+    );
+    for node in [2, 0] {
+        kernel.command(node, Command::Start);
+        kernel.until(|kernel| ready(kernel, node));
+    }
+    kernel.request(
+        0,
+        2,
+        Verb::Register {
+            shelf: shelf.placement(),
+            epoch: 0,
+            write_depth: different.placement().depth(),
+        },
+    );
+    kernel.drain();
+    assert!(matches!(
+        kernel.replies.pop(),
+        Some((2, _, Response::Accepted))
+    ));
+    kernel.command(1, Command::Start);
+    kernel.drain();
+    let process = kernel.hold_due_calendar(1);
+    kernel.until(|kernel| ready(kernel, 1));
+    let reply = kernel.take_reply(1, |_, response| {
+        matches!(response, Response::Data(Verb::Data { boxes, .. }) if boxes.iter().any(|bytes| bytes == different.bytes()))
+    });
+    kernel.input(1, keyed(prior.conv_id, 99, b"must not be signed", 91));
+    kernel.drain();
+    assert!(kernel.publication_outcomes.is_empty());
+    kernel.input(1, Input::Network(reply));
+    kernel.drain_current_until(|kernel| !kernel.publication_outcomes.is_empty());
+    assert!(matches!(
+        kernel.publication_outcomes.as_slice(),
+        [(1, CommandId(91), NodeEvent::PublishRejected { .. })]
+    ));
+    let durable = kernel.recovered(1);
+    let conversation = durable.sole_conversation().unwrap();
+    let cert = cert_digest(&author(&durable).identity.local.cert).unwrap();
+    assert!(durable.certificate_burns.is_burned(&cert));
+    assert_eq!(conversation.reader.entry_forks(), 1);
+    assert_eq!(conversation.publication_result(99), None);
+    assert_eq!(author(&durable).high_water(), None);
+    assert!(durable.batch.completed.is_empty());
+    assert!(!kernel.trace.iter().any(|trace| matches!(
+        trace,
+        Trace::Durable {
+            node: 1,
+            operation: "reserve"
+        }
+    )));
+    kernel.release_deadline(1, process);
+    kernel.until_process_marker(1, 0);
+    kernel.drain_current();
+    assert!(
+        !kernel
+            .events
+            .iter()
+            .any(|(node, event)| *node == 1 && matches!(event, NodeEvent::Message { .. }))
+    );
+}
+
 fn keyed(conv_id: [u8; 32], key: u64, payload: &[u8], command: u64) -> Input {
     Command::PublishKeyed {
         conv_id,
@@ -1025,13 +1383,17 @@ fn c19_restored_writer_with_history(cut_before_exact_commit: bool) {
         None,
         "held ordinary DATA must block the first durable reservation"
     );
-    kernel.watch_entry_checkpoint(1, previous.entry_id);
     kernel.input(1, Input::Network(reply));
     let wrote = |items: &[Trace], expected| {
         items.iter().any(|record| {
         matches!(record, Trace::Durable { node: 1, operation } if *operation == expected)
     })
     };
+    kernel.until(|kernel| author(&kernel.recovered(1)).parents() == [previous.entry_id]);
+    let checkpoint = kernel.trace.len();
+    let reconciliation_input = kernel.recovered(1).transaction;
+    assert!(kernel.receipt_queued(1, reconciliation_input));
+    assert!(!wrote(&kernel.trace[begin..], "reserve"));
     kernel.until(|kernel| {
         wrote(&kernel.trace[begin..], "reserve") || !kernel.publication_outcomes.is_empty()
     });
@@ -1039,8 +1401,6 @@ fn c19_restored_writer_with_history(cut_before_exact_commit: bool) {
         wrote(&kernel.trace[begin..], "reserve"),
         "a reconciled head is not proof of this key's exact commit"
     );
-    let (checkpoint, reconciliation_input) =
-        entry_checkpoint(&kernel.trace[begin..], 1, previous.entry_id).unwrap();
     let reserve = kernel.trace[begin..]
         .iter()
         .position(|record| {
@@ -1053,8 +1413,8 @@ fn c19_restored_writer_with_history(cut_before_exact_commit: bool) {
             )
         })
         .unwrap();
-    assert!(checkpoint < reserve);
-    assert!(kernel.trace[begin + checkpoint..begin + reserve].iter().any(|item| {
+    assert!(checkpoint < begin + reserve);
+    assert!(kernel.trace[checkpoint..begin + reserve].iter().any(|item| {
         matches!(item, Trace::Receipt { node: 1, transaction } if *transaction == reconciliation_input)
     }));
     let reserved = kernel.recovered(1);
@@ -1157,6 +1517,40 @@ fn c19_first_write_proceeds_after_ordinary_give_up() {
         panic!("missing correlated commit after normal give-up")
     };
     assert_eq!(*position, previous.position);
+}
+
+#[test]
+fn c19_online_first_write_with_no_configured_pull_commits_locally() {
+    let root = tempfile::tempdir().unwrap();
+    let config = NodeConfig {
+        rings: Vec::new(),
+        ..config()
+    };
+    let mut kernel = kernel::Kernel::new(root.path(), vec![config], vec![snapshot(7)], wall(72000));
+    kernel.command(0, Command::Start);
+    kernel.drain();
+    kernel.input(0, keyed([6; 32], 9, b"no configured pull", 51));
+    kernel.drain();
+    let [
+        (
+            0,
+            CommandId(51),
+            NodeEvent::PublishCommitted {
+                position, entry_id, ..
+            },
+        ),
+    ] = kernel.publication_outcomes.as_slice()
+    else {
+        panic!("missing exact local commit without a possible pull")
+    };
+    let state = kernel.recovered(0);
+    let result = state
+        .sole_conversation()
+        .unwrap()
+        .publication_result(9)
+        .unwrap();
+    assert_eq!((result.position, result.entry_id), (*position, *entry_id));
+    assert_eq!(position.counter, 0);
 }
 
 #[test]

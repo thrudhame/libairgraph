@@ -351,6 +351,22 @@ sealed in the offline write when possible or waits in FIFO order behind
 earlier sealed work, independently of network pull scheduling. The app receives
 still-live content after its own durable progress receipt; the batch marker
 follows processing.
+
+The first online reservation after restore has a separate own-stream gate.
+Core associates the restored conversation, certificate and stream with the
+ordinary initial pull IDs for its eligible shelves on each ring. A shared
+shelf can serve several writers. Only ordinary completion or give-up closes a
+mapped pull, not mover progress, placement release or a reconnect marker. An
+unfinished retired pass is remapped to the replacement ring generation.
+Core uses exact retained bodies and verified DATA from those pulls, scoped to
+the writer's live receive row before any inner counter scan. These read-only
+observations do not install app entries or change PROCESS selection or delivery.
+Proved disagreements use the normal piece and entry evidence rules. The
+author reconciles only an undisputed own head; a changed head must receive its
+matching durable receipt before reserve. Offline and no-pull publication retain
+their local path. Deferred writes keep per-stream FIFO without blocking a
+different eligible writer.
+
 Restart and import exclude completed PROCESS at the exact body hash and
 authenticated conversation generation, before staging or reading its body.
 Only a completed exact object may carry conclusive seal misses for other
