@@ -19,7 +19,7 @@ use airgraph_store::{
 use airgraph_transport::driver::{
     Node, NodeConfig, NodeEvent, OpenOptions, Output, ReaderLevers, RingConfig,
 };
-use airgraph_wire::schema::{decode_placement, tuple};
+use airgraph_wire::schema::decode_placement;
 use std::fs::{self, File, OpenOptions as FsOpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::net::{SocketAddr, UdpSocket};
@@ -634,22 +634,10 @@ fn audit_evidence(path: &Path, expected_conversations: usize) -> usize {
     assert!(state.fork_body_references().is_empty());
     let mut evidence = 0;
     for conv in state.conversations.values() {
-        let value = conv.reader.value();
-        let fields = tuple(&value, 3).unwrap();
-        let entries = fields[0].array().unwrap();
-        assert!(
-            !entries.is_empty(),
-            "fixture did not exercise reader evidence"
-        );
-        evidence += entries.len();
-        for row in entries {
-            let row = tuple(row, 3).unwrap();
-            let branches = row[2].array().unwrap();
-            assert_eq!(branches.len(), 1, "fixture must not fork");
-            let single = tuple(&branches[0], 2).unwrap();
-            let _: Digest = single[0].fixed().unwrap();
-            let _: Digest = single[1].fixed().unwrap();
-        }
+        evidence += conv
+            .reader
+            .audit_reference_only_evidence()
+            .expect("fixture reader evidence must be nonempty, unforked and reference-only");
     }
     evidence
 }
