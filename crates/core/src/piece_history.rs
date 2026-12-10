@@ -13,6 +13,15 @@ impl PieceId {
     pub(crate) fn of(signer: Digest, piece: &Piece) -> Self {
         Self(signer, piece.frag.blob_ref, piece.frag.index)
     }
+
+    pub(crate) fn value(self) -> Value {
+        Value::Array(vec![b(&self.0), b(&self.1), Value::Uint(self.2)])
+    }
+
+    pub(crate) fn restore(value: &Value) -> Result<Self, WireError> {
+        let row = tuple(value, 3)?;
+        Ok(Self(row[0].fixed()?, row[1].fixed()?, row[2].uint()?))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

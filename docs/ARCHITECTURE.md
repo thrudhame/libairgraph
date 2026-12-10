@@ -351,6 +351,14 @@ sealed in the offline write when possible or waits in FIFO order behind
 earlier sealed work, independently of network pull scheduling. The app receives
 still-live content after its own durable progress receipt; the batch marker
 follows processing.
+Restart and import exclude completed PROCESS at the exact body hash and
+authenticated conversation generation, before staging or reading its body.
+Only a completed exact object may carry conclusive seal misses for other
+verified scopes. They cover the examined writer rows and epochs, never a new
+bundle, expanded receive scope, or a failed or unfinished scan. Re-offering an unacknowledged
+original receipt is separate local work: it opens only the original exact
+ciphertext at its authenticated position using live material, never updates
+reader progress, and is not part of the reconnect batch.
 Recovery erase-behind follows that marker, while ordinary expiry still runs
 on its own clock. Once online with no reconnect selection, PROCESS, or marker
 wipe outstanding, a private reader keeps only current and previous family

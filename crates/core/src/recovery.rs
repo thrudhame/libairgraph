@@ -58,7 +58,7 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(13);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(14);
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -627,6 +627,272 @@ fn burn_roundtrip_keeps_earliest_cut_only_in_the_forked_stream() {
     assert!(!burns.flags_new_content(&[9; 32], &stream, pos(9)));
 }
 
+/// Completed, authenticated PROCESS, never a body reference or receipt ACK.
+#[derive(Debug, Default)]
+pub struct ProcessCoverage(BTreeMap<[u8; 32], BTreeMap<[u8; 32], ProcessProof>>);
+
+type ReceiveRow = ([u8; 32], [u8; 16]);
+pub(crate) type ExaminedScopes = BTreeMap<[u8; 32], ExaminedScope>;
+
+/// A conclusive seal miss within one verified bundle, for the actual
+/// eligible writer rows and epochs examined. Contains no key material.
+#[derive(Clone, Debug)]
+pub(crate) struct ExaminedScope {
+    generation: u64,
+    first: u64,
+    last: u64,
+    rows: BTreeSet<ReceiveRow>,
+}
+
+impl ExaminedScope {
+    fn rows(knowledge: &Knowledge) -> impl Iterator<Item = ReceiveRow> + '_ {
+        knowledge
+            .writers
+            .iter()
+            .filter(|row| row.current_writer())
+            .map(|row| (row.cert.device_pub, row.stream_index))
+    }
+
+    pub(crate) fn examined(knowledge: &Knowledge, epochs: &std::ops::RangeInclusive<u64>) -> Self {
+        Self {
+            generation: knowledge.generation,
+            first: *epochs.start(),
+            last: *epochs.end(),
+            rows: Self::rows(knowledge).collect(),
+        }
+    }
+
+    fn covers(&self, knowledge: &Knowledge, epochs: &std::ops::RangeInclusive<u64>) -> bool {
+        self.generation == knowledge.generation
+            && self.first <= *epochs.start()
+            && self.last >= *epochs.end()
+            && Self::rows(knowledge).all(|row| self.rows.contains(&row))
+    }
+
+    fn value(&self, conv: &[u8; 32]) -> Value {
+        Value::Array(vec![
+            b(conv),
+            Value::Uint(self.generation),
+            Value::Uint(self.first),
+            Value::Uint(self.last),
+            Value::Array(
+                self.rows
+                    .iter()
+                    .map(|(device, stream)| Value::Array(vec![b(device), b(stream)]))
+                    .collect(),
+            ),
+        ])
+    }
+
+    fn restore(value: &Value) -> Result<([u8; 32], Self), WireError> {
+        let row = tuple(value, 5)?;
+        let first = row[2].uint()?;
+        let last = row[3].uint()?;
+        if first > last {
+            return Err(WireError::Schema("invalid examined receive epochs"));
+        }
+        let rows = row[4]
+            .array()?
+            .iter()
+            .map(|value| {
+                let pair = tuple(value, 2)?;
+                Ok((pair[0].fixed()?, pair[1].fixed()?))
+            })
+            .collect::<Result<BTreeSet<_>, WireError>>()?;
+        if rows.len() != row[4].array()?.len() {
+            return Err(WireError::Schema("duplicate examined receive row"));
+        }
+        Ok((
+            row[0].fixed()?,
+            Self {
+                generation: row[1].uint()?,
+                first,
+                last,
+                rows,
+            },
+        ))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ProcessProof {
+    pub generation: u64,
+    pub received: WallTime,
+    pub epoch: u64,
+    pub piece: crate::piece_history::PieceId,
+    pub cert: [u8; 32],
+    pub stream: [u8; 16],
+    pub counters: BTreeSet<u64>,
+    pub examined: ExaminedScopes,
+}
+
+impl ProcessCoverage {
+    pub(crate) fn matching(&self, body: &[u8; 32], knowledge: &Knowledge) -> Option<&ProcessProof> {
+        self.0
+            .get(body)?
+            .get(&knowledge.conv_id)
+            .filter(|proof| proof.generation == knowledge.generation)
+    }
+
+    pub(crate) fn record(&mut self, body: [u8; 32], conv: [u8; 32], proof: ProcessProof) {
+        self.0.entry(body).or_default().insert(conv, proof);
+    }
+
+    pub(crate) fn covers(
+        &self,
+        body: &[u8; 32],
+        knowledge: &Knowledge,
+        epochs: &std::ops::RangeInclusive<u64>,
+    ) -> bool {
+        self.matching(body, knowledge).is_some()
+            || self.0.get(body).is_some_and(|proofs| {
+                proofs.values().any(|proof| {
+                    proof
+                        .examined
+                        .get(&knowledge.conv_id)
+                        .is_some_and(|examined| examined.covers(knowledge, epochs))
+                })
+            })
+    }
+
+    /// Extend observations for a previously completed body. Never create a
+    /// durable record from unsuccessful or unmatched PROCESS alone.
+    pub(crate) fn extend_examined(&mut self, body: &[u8; 32], examined: &ExaminedScopes) {
+        if let Some(proofs) = self.0.get_mut(body) {
+            for proof in proofs.values_mut() {
+                proof.examined.extend(examined.clone());
+            }
+        }
+    }
+
+    fn expire(
+        &mut self,
+        conversations: &BTreeMap<[u8; 32], Conversation>,
+        now: WallTime,
+        ttl: Duration,
+    ) -> bool {
+        let mut changed = self.retain(|conv, proof| {
+            !crate::clock::receipt_expired(proof.received, ttl, now)
+                && conversations.get(conv).is_some_and(|state| {
+                    proof.generation == state.knowledge.generation
+                        && proof.epoch >= *state.knowledge.clock.recovery_epochs(now).start()
+                })
+        });
+        for proof in self.0.values_mut().flat_map(BTreeMap::values_mut) {
+            let before = proof.examined.len();
+            proof.examined.retain(|conv, scope| {
+                conversations.get(conv).is_some_and(|state| {
+                    scope.generation == state.knowledge.generation
+                        && scope.last >= *state.knowledge.clock.recovery_epochs(now).start()
+                })
+            });
+            changed |= before != proof.examined.len();
+        }
+        changed
+    }
+
+    fn retain(&mut self, mut live: impl FnMut(&[u8; 32], &ProcessProof) -> bool) -> bool {
+        let mut changed = false;
+        self.0.retain(|_, contexts| {
+            let before = contexts.len();
+            contexts.retain(|conv, proof| live(conv, proof));
+            changed |= contexts.len() != before;
+            !contexts.is_empty()
+        });
+        changed
+    }
+
+    pub(crate) fn dispute_piece(&mut self, piece: crate::piece_history::PieceId) {
+        self.retain(|_, proof| proof.piece != piece);
+    }
+
+    pub(crate) fn dispute_position(
+        &mut self,
+        conv: [u8; 32],
+        entry: &crate::receiver::VerifiedEntry,
+    ) {
+        self.retain(|id, proof| {
+            *id != conv
+                || proof.cert != entry.author_cert
+                || proof.stream != entry.stream_index
+                || proof.epoch != entry.position.epoch
+                || !proof.counters.contains(&entry.position.counter)
+        });
+    }
+
+    fn value(&self) -> Value {
+        Value::Array(
+            self.0
+                .iter()
+                .flat_map(|(hash, contexts)| {
+                    contexts.iter().map(move |(conv, proof)| {
+                        Value::Array(vec![
+                            b(hash),
+                            b(conv),
+                            Value::Uint(proof.generation),
+                            Value::Uint(proof.received.0.as_secs()),
+                            Value::Uint(proof.epoch),
+                            proof.piece.value(),
+                            b(&proof.cert),
+                            b(&proof.stream),
+                            Value::Array(proof.counters.iter().copied().map(Value::Uint).collect()),
+                            Value::Array(
+                                proof
+                                    .examined
+                                    .iter()
+                                    .map(|(conv, scope)| scope.value(conv))
+                                    .collect(),
+                            ),
+                        ])
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn restore(value: &Value) -> Result<Self, WireError> {
+        let mut coverage = Self::default();
+        for row in value.array()? {
+            let row = tuple(row, 10)?;
+            let counters = row[8].array()?;
+            let unique = counters
+                .iter()
+                .map(Value::uint)
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            if unique.is_empty() || unique.len() != counters.len() {
+                return Err(WireError::Schema("invalid PROCESS members"));
+            }
+            let mut examined = ExaminedScopes::new();
+            for value in row[9].array()? {
+                let (conv, scope) = ExaminedScope::restore(value)?;
+                if examined.insert(conv, scope).is_some() {
+                    return Err(WireError::Schema("duplicate examined conversation"));
+                }
+            }
+            let proof = ProcessProof {
+                generation: row[2].uint()?,
+                received: WallTime(Duration::from_secs(row[3].uint()?)),
+                epoch: row[4].uint()?,
+                piece: crate::piece_history::PieceId::restore(&row[5])?,
+                cert: row[6].fixed()?,
+                stream: row[7].fixed()?,
+                counters: unique,
+                examined,
+            };
+            if coverage
+                .0
+                .entry(row[0].fixed()?)
+                .or_default()
+                .insert(row[1].fixed()?, proof)
+                .is_some()
+            {
+                return Err(WireError::Schema("duplicate PROCESS coverage"));
+            }
+        }
+        Ok(coverage)
+    }
+}
+
 #[derive(Debug)]
 pub struct Snapshot {
     pub transaction: TransactionId,
@@ -644,6 +910,7 @@ pub struct Snapshot {
     pub certificate_burns: CertificateBurns,
     pub membership_heals_armed: BTreeSet<[u8; 32]>,
     pub piece_history: PieceHistory,
+    pub process_coverage: ProcessCoverage,
 }
 
 impl Default for Snapshot {
@@ -664,6 +931,7 @@ impl Default for Snapshot {
             certificate_burns: CertificateBurns::default(),
             membership_heals_armed: BTreeSet::new(),
             piece_history: PieceHistory::default(),
+            process_coverage: ProcessCoverage::default(),
         }
     }
 }
@@ -808,6 +1076,7 @@ impl Snapshot {
             self.certificate_burns.value(),
             Value::Array(self.membership_heals_armed.iter().map(|id| b(id)).collect()),
             self.piece_history.value(),
+            self.process_coverage.value(),
         ]);
         let bytes = encode_canonical(&value);
         erase_value(&mut value);
@@ -880,6 +1149,7 @@ impl Snapshot {
         }
         self.batch.erase_expired(now, ttl)
             | evidence_changed
+            | self.process_coverage.expire(&self.conversations, now, ttl)
             | self.piece_history.expire(|conv, epoch| {
                 self.conversations.get(&conv).is_some_and(|state| {
                     epoch >= *state.knowledge.clock.recovery_epochs(now).start()
@@ -1054,7 +1324,7 @@ fn parse_snapshot(
     value: &Value,
     mut resolve: Option<&mut dyn FnMut([u8; 32]) -> Option<Vec<u8>>>,
 ) -> Result<Snapshot, WireError> {
-    let fields = tuple(value, 17)?;
+    let fields = tuple(value, 18)?;
     if fields[0].uint()? != u64::from(STATE_SCHEMA.0) {
         return Err(WireError::Schema("state version"));
     }
@@ -1231,6 +1501,7 @@ fn parse_snapshot(
             .map(Value::fixed)
             .collect::<Result<_, _>>()?,
         piece_history: PieceHistory::restore(&fields[16])?,
+        process_coverage: ProcessCoverage::restore(&fields[17])?,
     })
 }
 
