@@ -3071,6 +3071,176 @@ fn c16_private_wipe_marks_empty_inventory_only_when_a_root_needs_advancing() {
 }
 
 #[test]
+fn c18_family_turn_scrubs_live_roots_and_a_partially_opened_piece() {
+    c18_family_turn(false);
+}
+
+#[test]
+fn c18_family_turn_retires_plaintext_awaiting_its_progress_receipt() {
+    c18_family_turn(true);
+}
+
+fn c18_family_turn(delay_receipt: bool) {
+    use kernel::{Kernel, Trace};
+    const RECOVERY: u64 = 9;
+    const RETIRING: u64 = 10;
+    const PREVIOUS: u64 = 11;
+    const CURRENT: u64 = 12;
+    let start = wall(PREVIOUS * 7200);
+    let turn = wall(CURRENT * 7200);
+    let (mut writer, mut reader) = established_pair(
+        12,
+        2,
+        &fixture_identity(10),
+        &fixture_identity(20),
+        wall(RECOVERY * 7200),
+    );
+    let box_at = |state: &Snapshot, epoch, counters: &[u64]| {
+        let cases: Vec<_> = counters
+            .iter()
+            .map(|&counter| InnerCase {
+                key_counter: counter,
+                position: Position { epoch, counter },
+                timestamp: 1,
+                payload: b"private overlap fixture",
+                bad_signature: false,
+            })
+            .collect();
+        authenticated_batch_variant(state, &cases, 80, [epoch as u8; 32])
+    };
+    let [recovery, retiring, previous, current] =
+        [RECOVERY, RETIRING, PREVIOUS, CURRENT].map(|epoch| {
+            author_mut(&mut writer).advance_clock(epoch, 8).unwrap();
+            let counters: &[u64] = if epoch == RETIRING { &[0, 1] } else { &[0] };
+            box_at(&writer, epoch, counters)
+        });
+    for (boxed, epoch) in [(&recovery, RECOVERY), (&retiring, RETIRING)] {
+        reader
+            .held
+            .push((boxed.placement(), boxed.clone(), wall(epoch * 7200)));
+    }
+    // A new Erase at the turn must be for receive state, not the author tip.
+    author_mut(&mut reader).advance_clock(CURRENT, 8).unwrap();
+    let private = knowledge(&reader).conv_id;
+    let archived = snapshot(7);
+    let listener = knowledge(&archived);
+    let listener_box = box_at(&archived, RETIRING, &[0]);
+    let conf = || NodeConfig {
+        max_counter_trials: 1,
+        ..network_config(1, vec![])
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut kernel = Kernel::new(dir.path(), vec![conf()], vec![reader], start);
+    kernel.command(0, Command::Start);
+    let marker = kernel.until_process_marker(0, 0);
+    let marked = kernel.recovered(0);
+    let recovering = &marked.conversations[&private].knowledge;
+    let saved = verify_open_entry(recovering, &recovery, &[RECOVERY], 0..1, 8).unwrap();
+    assert!(kernel.trace[..marker].iter().any(|item| matches!(item,
+        Trace::Message { node: 0, entry_id } if *entry_id == saved.entries[0].entry_id
+    )));
+    assert!(kernel.receipt_queued(0, marked.transaction));
+    kernel.drain();
+    assert_eq!(
+        knowledge(&kernel.recovered(0)).writers[0]
+            .tip
+            .as_ref()
+            .unwrap()
+            .epoch,
+        RETIRING
+    );
+    let network_deadlines: Vec<_> = kernel.deadlines(0).map(|d| d.token).collect();
+
+    // Import stages retained entries for an ordinary batch. Re-offers are
+    // deliberately still unacknowledged, so a stale scanner could deliver.
+    kernel.command(
+        0,
+        Command::ImportBundle {
+            bytes: listener.encoded().unwrap().to_vec(),
+            author_fingerprint: listener.bundle_fingerprint().unwrap(),
+        },
+    );
+    kernel.drain();
+    let fire = |kernel: &mut Kernel| {
+        let deadline = {
+            let mut due = kernel.deadlines(0).filter(|d| {
+                d.token.scope == DeadlineScope::Node
+                    && !network_deadlines.contains(&d.token)
+                    && matches!(d.at, DeadlineAt::Calendar(at) if at <= kernel.clock.wall)
+            });
+            let deadline = due.next().expect("due processing deadline");
+            assert!(due.next().is_none());
+            deadline
+        };
+        kernel.fire(0, deadline);
+    };
+    for _ in 0..4 {
+        // seal, stage both bodies, then open the first inner entry
+        fire(&mut kernel);
+        kernel.drain();
+    }
+    let scanning = kernel.recovered(0);
+    assert_eq!(scanning.batch.remaining, Some([retiring.id()].into()));
+    let before = kernel.events.len();
+    if delay_receipt {
+        fire(&mut kernel);
+        kernel.drain();
+        fire(&mut kernel);
+        kernel.until(|k| k.recovered(0).transaction > scanning.transaction);
+        let progress = kernel.recovered(0);
+        assert_eq!(progress.batch.remaining, Some(Default::default()));
+        assert!(kernel.receipt_queued(0, progress.transaction));
+    }
+    let generation = kernel.nodes[0].core.context_for(context().ring).unwrap();
+    assert_eq!(kernel.clock.wall.0.as_secs() / 7200, PREVIOUS);
+    let cut = kernel.trace.len();
+    kernel.clock.wall = turn;
+    kernel.input_next(0, Input::ClockAdvanced);
+    kernel.drain();
+    // Finish just the ordinary batch; do not fire cadence or any network work.
+    let mut processing_turns = 0;
+    while kernel.recovered(0).batch.remaining.is_some() {
+        fire(&mut kernel);
+        kernel.drain();
+        processing_turns += 1;
+    }
+    assert!(!kernel.events[before..].iter().any(|(_, event)| matches!(event,
+        NodeEvent::Message { conv_id, position, .. } if *conv_id == private && position.epoch == RETIRING
+    )), "retiring private plaintext reached the app");
+    assert_eq!(
+        processing_turns, 1,
+        "only the marker should remain after the turn"
+    );
+    assert!(
+        kernel.trace[cut..].iter().any(|item| matches!(
+            item,
+            Trace::Durable {
+                node: 0,
+                operation: "erase"
+            }
+        )),
+        "a family turn must durably scrub receive keys"
+    );
+    assert_eq!(
+        kernel.nodes[0].core.context_for(context().ring),
+        Some(generation)
+    );
+    kernel.restart(0, conf());
+    let wiped = kernel.recovered(0);
+    let private = &wiped.conversations[&private].knowledge;
+    for row in &private.writers {
+        assert_eq!(row.tip.as_ref().unwrap().epoch, PREVIOUS);
+    }
+    assert!(verify_open_entry(private, &retiring, &[RETIRING], 0..2, 8).is_err());
+    assert!(verify_open_entry(private, &previous, &[PREVIOUS], 0..1, 8).is_ok());
+    assert!(verify_open_entry(private, &current, &[CURRENT], 0..1, 8).is_ok());
+    assert!(wiped.held.iter().any(|(_, boxed, _)| boxed == &retiring));
+    let saved_listener = &wiped.conversations[&listener.conv_id].knowledge;
+    assert_eq!(saved_listener.encoded(), listener.encoded());
+    assert!(verify_open_entry(saved_listener, &listener_box, &[RETIRING], 0..1, 8).is_ok());
+}
+
+#[test]
 fn late_entry_receipt_cannot_release_expired_plaintext_or_keep_old_keys() {
     use airgraph_core::clock::TENANT_TTL;
     use airgraph_wire::v0::{NETWORK_EPOCH_HOURS, REJOIN_JITTER_SECS};

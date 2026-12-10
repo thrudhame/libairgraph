@@ -4027,6 +4027,7 @@ impl Node {
         replay: bool,
     ) -> Result<Vec<NodeEvent>, StepError> {
         let wall = self.current_wall();
+        let private_live = self.private_receive_is_live();
         let blob = boxed.id();
         let mut events = Vec::new();
         // A transport shelf is a prefix shared by any number of local
@@ -4041,10 +4042,11 @@ impl Node {
             }
             let knowledge = &conv.knowledge;
             let recovery = knowledge.clock.recovery_epochs(wall);
-            // As before, a verified piece can derive across the bounded
-            // archive even while calendar advancement is sliced.
+            // Keep the existing bounded derivation allowance even while the
+            // receive base is catching up in calendar slices. Eligible epochs
+            // need not include that base.
             let archive_span = recovery.end() - recovery.start();
-            let epochs: Vec<_> = recovery.rev().collect();
+            let epochs: Vec<_> = knowledge.receive_epochs(wall, private_live).rev().collect();
             let Ok(scanner) = EntryScanner::new(
                 knowledge,
                 boxed,
@@ -4435,7 +4437,7 @@ impl Node {
         }
     }
 
-    fn expire_batch_work(&mut self, now: WallTime) {
+    fn expire_batch_work(&mut self, now: WallTime, private_live: bool) {
         if self
             .batch_bodies
             .front()
@@ -4454,8 +4456,7 @@ impl Node {
              }| {
                 let live = conversations.get(&scanner.conv_id()).is_some_and(|conv| {
                     conv.knowledge
-                        .clock
-                        .recovery_epochs(now)
+                        .receive_epochs(now, private_live)
                         .contains(&scanner.epoch())
                 }) && !crate::clock::receipt_expired(*received, Self::ttl(), now);
                 if !live && self.state.batch.processing.contains_key(&key.blob) {
@@ -4524,8 +4525,7 @@ impl Node {
                 // All available work was processed or expired. Restored
                 // missing bodies cannot prolong the old batch.
                 self.state.batch.marker_durable = true;
-                self.state.batch.wipe_cutoff =
-                    std::mem::take(&mut self.recovery_batch).then(|| self.current_wall());
+                self.state.batch.wipe_cutoff = self.recovery_batch.then(|| self.current_wall());
                 return self.persist(AfterDurable::BatchMarker);
             }
             return self.schedule_open_entries();
@@ -4677,6 +4677,17 @@ impl Node {
             |token, _| !matches!(token.scope,DeadlineScope::Ring(context) if context.ring==key),
         );
     }
+    fn private_receive_is_live(&self) -> bool {
+        // Online transport alone does not own erase-behind. C16 owns it
+        // through discovery, closed selections waiting to seal, PROCESS,
+        // and the last scrub of the matching durable marker's fixed cutoff.
+        self.online
+            && self.reconnect_inventory.is_none()
+            && self.closed_reconnects.is_empty()
+            && !self.recovery_batch
+            && self.marker_wipe.is_none()
+    }
+
     fn calendar(&mut self, clock: ClockSample, entropy: &mut dyn Entropy) -> Result<(), StepError> {
         self.recognition
             .retain(|_, live| clock.monotonic < live.expires);
@@ -4695,10 +4706,15 @@ impl Node {
                 self.state.outbox.len(),
                 self.state.census.records.len(),
             );
+        let private_live = self.private_receive_is_live();
         for conv in self.state.conversations.values_mut() {
             let knowledge = &mut conv.knowledge;
             self.scrub_pending |= knowledge
-                .advance_clock(clock.wall, self.config.max_derive_ahead_epochs)
+                .advance_receive_clock(
+                    clock.wall,
+                    self.config.max_derive_ahead_epochs,
+                    private_live,
+                )
                 .map_err(|_| StepError::InvalidInput)?;
             if let Some(author) = conv.author.as_mut() {
                 self.scrub_pending |= author
@@ -4709,8 +4725,11 @@ impl Node {
                     .map_err(|_| StepError::InvalidInput)?;
             }
         }
-        self.expire_batch_work(clock.wall);
+        self.expire_batch_work(clock.wall, private_live);
         self.message_validity.retain(|_, until| *until > clock.wall);
+        if private_live {
+            self.retire_pending_plaintext(clock.wall);
+        }
         let epoch = Self::network_epoch(clock);
         for sample in &mut self.state.census.samples {
             let cohort = sample.cohort();
@@ -5145,6 +5164,7 @@ impl Node {
                 .collect(),
             AfterDurable::Effects(effects) | AfterDurable::BatchSealed(effects) => effects,
             AfterDurable::BatchMarker => {
+                self.recovery_batch = false;
                 self.marker_wipe = self.state.batch.wipe_cutoff;
                 Vec::new()
             }
@@ -5182,6 +5202,53 @@ impl Node {
         );
         self.persist(AfterDurable::Scrub(effects))
     }
+
+    fn retire_pending_plaintext(&mut self, now: WallTime) {
+        let Some((_, after)) = &mut self.pending else {
+            return;
+        };
+        let effects = match after {
+            AfterDurable::Effects(effects)
+            | AfterDurable::BatchSealed(effects)
+            | AfterDurable::Scrub(effects) => effects,
+            _ => return,
+        };
+        // Drop the zeroizing plaintext envelopes at the family turn, even
+        // if no receipt has arrived to release this transaction's effects.
+        effects.retain(|effect| match effect {
+            Effect::Emit(event) if event.kind == EventKind::Data => {
+                Self::message_is_current(event, &self.state, &self.message_validity, now, true)
+            }
+            _ => true,
+        });
+    }
+
+    fn message_is_current(
+        event: &EventEnvelope,
+        state: &Snapshot,
+        validity: &HashMap<[u8; 32], WallTime>,
+        now: WallTime,
+        private_live: bool,
+    ) -> bool {
+        let Ok(NodeEvent::Message {
+            conv_id,
+            entry_id,
+            position,
+            mut payload,
+            ..
+        }) = decode_event(event)
+        else {
+            return false;
+        };
+        payload.zeroize();
+        validity.get(&entry_id).is_some_and(|until| *until > now)
+            && state.conversations.get(&conv_id).is_some_and(|conv| {
+                conv.knowledge
+                    .receive_epochs(now, private_live)
+                    .contains(&position.epoch)
+            })
+    }
+
     fn filter_current_effects(&self, effects: Effects) -> Effects {
         effects
             .into_iter()
@@ -5207,29 +5274,13 @@ impl Node {
                     .rings
                     .get(&context.ring)
                     .is_some_and(|work| work.ring.accepts(*context)),
-                Effect::Emit(event) if event.kind == EventKind::Data => {
-                    if let Ok(NodeEvent::Message {
-                        conv_id,
-                        entry_id,
-                        position,
-                        mut payload,
-                        ..
-                    }) = decode_event(event)
-                    {
-                        payload.zeroize();
-                        self.message_validity
-                            .get(&entry_id)
-                            .is_some_and(|until| *until > self.current_wall())
-                            && self.state.conversations.get(&conv_id).is_some_and(|conv| {
-                                conv.knowledge
-                                    .clock
-                                    .recovery_epochs(self.current_wall())
-                                    .contains(&position.epoch)
-                            })
-                    } else {
-                        false
-                    }
-                }
+                Effect::Emit(event) if event.kind == EventKind::Data => Self::message_is_current(
+                    event,
+                    &self.state,
+                    &self.message_validity,
+                    self.current_wall(),
+                    self.private_receive_is_live(),
+                ),
                 _ => true,
             })
             .collect()
@@ -5729,6 +5780,99 @@ mod observation_tests {
             c16_assert_exact_batch(&offline, &boxed);
             assert_eq!(started.batch.remaining, offline.batch.remaining);
         }
+    }
+
+    #[test]
+    fn private_live_receive_waits_for_each_reconnect_owner() {
+        let (mut node, _, _, _) = pull_input();
+        assert!(!node.private_receive_is_live());
+        node.online = true;
+        assert!(node.private_receive_is_live());
+        node.reconnect_inventory = Some(ReconnectInventory::new(node.rings.keys().copied()));
+        assert!(!node.private_receive_is_live());
+        let selection = node.take_reconnect_selection().unwrap();
+        node.closed_reconnects.push_back(selection);
+        assert!(!node.private_receive_is_live());
+        node.closed_reconnects.clear();
+        node.recovery_batch = true;
+        assert!(!node.private_receive_is_live());
+        node.recovery_batch = false;
+        node.marker_wipe = Some(node.current_wall());
+        assert!(!node.private_receive_is_live());
+        assert!(!node.advance_marker_wipe().unwrap());
+        assert!(node.private_receive_is_live());
+    }
+
+    #[test]
+    fn private_calendar_retires_pending_plaintext_before_receipt() {
+        use crate::identity::{Knowledge, WriterRow, mint_device_cert};
+        use airgraph_crypto::{Secret, sign::public_key};
+        use airgraph_wire::schema::Card;
+
+        let (mut node, mut entropy, _, _) = pull_input();
+        let rows = [10, 20].map(|n| {
+            let cert =
+                mint_device_cert(&Secret::new([n; 32]), public_key(&Secret::new([n + 1; 32])))
+                    .unwrap();
+            WriterRow {
+                card: Card {
+                    persona_pub: cert.persona_pub,
+                    h_next: [n; 32],
+                    pq_fp: [n; 32],
+                },
+                generation: 1,
+                cert,
+                stream_index: [n; 16],
+                status: 0,
+                tip: Some(crate::stream::Tip {
+                    epoch: 0,
+                    chain: Secret::new([n; 32]),
+                }),
+            }
+        });
+        let family = crate::clock::FamilyClock::new(2, 2, 8192).unwrap();
+        let conv_id = [3; 32];
+        let entry_id = [4; 32];
+        let knowledge =
+            Knowledge::established(conv_id, Secret::new([3; 32]), family, rows).unwrap();
+        node.state = Snapshot::with_conversation(knowledge, None);
+        node.online = true;
+        node.message_validity
+            .insert(entry_id, family.boundary(3).unwrap());
+        let emit = Node::emit(
+            NodeEvent::Message {
+                conv_id,
+                author_cert: [5; 32],
+                entry_id,
+                position: Position {
+                    epoch: 0,
+                    counter: 0,
+                },
+                payload: b"pending private data".to_vec(),
+            },
+            None,
+        );
+        node.persist(AfterDurable::Effects(vec![emit])).unwrap();
+        let awaiting = |node: &Node| match &node.pending {
+            Some((_, AfterDurable::Effects(effects))) => effects.len(),
+            _ => panic!("durable receipt must still be pending"),
+        };
+        let mut sample = node.last_clock;
+        sample.wall = family.boundary(1).unwrap();
+        node.step(Input::ClockAdvanced, sample, &mut entropy)
+            .unwrap();
+        assert_eq!(awaiting(&node), 1);
+        sample.wall = family.boundary(2).unwrap();
+        node.step(Input::ClockAdvanced, sample, &mut entropy)
+            .unwrap();
+        assert_eq!(awaiting(&node), 0);
+        assert!(node.scrub_pending);
+        assert_eq!(
+            node.state.conversations[&conv_id]
+                .knowledge
+                .receive_epochs(sample.wall, true),
+            1..=2
+        );
     }
 
     #[test]
