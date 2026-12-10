@@ -3178,11 +3178,6 @@ impl Node {
             let Ok(boxed) = VerifiedBox::verify(bytes, shelf) else {
                 continue;
             };
-            if self.archive_tenant_slots() == 0
-                && !self.rings[&key].directory.has_reference(shelf, boxed.id())
-            {
-                continue;
-            }
             let holding = self.holding(&boxed);
             let result = self
                 .rings
@@ -7411,6 +7406,78 @@ mod observation_tests {
                 AskDecision::RouteFailed
             ]
         ));
+    }
+
+    #[test]
+    fn orphan_deposit_refuses_with_closer_at_the_store_line() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        let key = node.config.rings[0].key;
+        let context = node.context_for(key).unwrap();
+        let own = node.peer_for(key).unwrap();
+        let closer = holder_peer(0);
+        let shelf = Shelf::cut(0, [0; 32]).unwrap();
+        let boxed = make_heartbeat(0, 1, &mut entropy).unwrap();
+        let ring = node.rings.get_mut(&key).unwrap();
+        ring.directory = Directory::new(0, own, 1, 32, boxed.byte_len());
+        ring.ring.observe_contact(
+            context,
+            Contact {
+                peer: closer,
+                namer: None,
+                first_hand: true,
+            },
+        );
+        node.set_store_room(0, 1);
+
+        assert_eq!(
+            node.admit_deposit_batch(key, closer.id, shelf, 0, vec![boxed.bytes().to_vec()])
+                .unwrap(),
+            (
+                Some(Response::Refused {
+                    closer: vec![closer.id]
+                }),
+                false
+            )
+        );
+        assert_eq!(node.rings[&key].directory.used(), 0);
+    }
+
+    #[test]
+    fn orphan_deposit_uses_its_own_budget_at_the_store_line() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        let key = node.config.rings[0].key;
+        let own = node.peer_for(key).unwrap();
+        let first = make_heartbeat(0, 1, &mut entropy).unwrap();
+        let second = make_heartbeat(0, 1, &mut entropy).unwrap();
+        assert_ne!(first.id(), second.id());
+        let shelf = first.placement();
+        let ancestor = Shelf::cut(0, shelf.key()).unwrap();
+        node.rings.get_mut(&key).unwrap().directory =
+            Directory::new(0, own, 1, 32, first.byte_len());
+        node.new_archive_boxes = Some(Vec::new());
+        node.set_store_room(0, 1);
+
+        let mut admit = |shelf, boxed: &VerifiedBox| {
+            node.admit_deposit_batch(key, [3; 32], shelf, 0, vec![boxed.bytes().to_vec()])
+                .unwrap()
+        };
+        assert_eq!(admit(shelf, &first), (Some(Response::Accepted), true));
+        assert_eq!(admit(ancestor, &second), (None, false));
+        assert_eq!(admit(ancestor, &first), (Some(Response::Accepted), true));
+        assert_eq!(admit(ancestor, &first), (Some(Response::Accepted), false));
+
+        let directory = &node.rings[&key].directory;
+        assert_eq!(directory.used(), first.byte_len());
+        for destination in [shelf, ancestor] {
+            let held = directory.held_deposits(destination);
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].id(), first.id());
+        }
+        assert_eq!(node.state.deposit_uploads.len(), 2);
+        for (upload, destination) in node.state.deposit_uploads.iter().zip([shelf, ancestor]) {
+            assert_eq!(upload.shelf, destination);
+            assert_eq!(upload.boxed.body_hash(), first.body_hash());
+        }
     }
 
     #[test]
