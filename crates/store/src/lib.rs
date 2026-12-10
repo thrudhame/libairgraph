@@ -11,6 +11,7 @@ mod fact_files;
 pub mod file_store;
 pub mod journal;
 pub mod platform;
+mod receipt_files;
 
 use std::{fmt, io};
 use zeroize::Zeroizing;
@@ -21,6 +22,7 @@ pub use box_files::{
 };
 pub use fact_files::{FactChange, FactRoot, FactUpdate};
 pub use file_store::{FileStore, OpenMode};
+pub use receipt_files::ReceiptCheckpoint;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Transaction(pub u64);
@@ -119,7 +121,7 @@ pub struct StoreUsage {
     pub body_bytes: u64,
     pub body_count: u64,
     /// All reference metadata, including retained removals, watermarks and
-    /// published fact groups (reachable or not yet pruned).
+    /// published fact groups, receipt records, and receipt head (reachable or not yet pruned).
     pub reference_bytes: u64,
     /// Live references only. Historical metadata is not a body owner.
     pub reference_count: u64,
@@ -206,6 +208,10 @@ pub enum Operation {
     BoxCompact,
     FactGroup,
     FactPrune,
+    ReceiptRecord,
+    ReceiptHead,
+    ReceiptHeadReplace,
+    ReceiptPrune,
     Write,
     FileSync,
     Replace,

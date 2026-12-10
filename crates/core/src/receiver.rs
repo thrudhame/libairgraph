@@ -666,14 +666,12 @@ impl Reader {
     pub(crate) fn position_fact(
         &self,
         key: EntryPosition,
-        consumed: &BTreeSet<[u8; 32]>,
+        mut consumed: impl FnMut(&[u8; 32]) -> bool,
     ) -> Option<Value> {
         let branches = self.entries.get(&key)?;
         let flags = branches
             .values()
-            .map(|branch| {
-                Value::Bool(branch.receipt_until.is_some() && consumed.contains(&branch.entry_id))
-            })
+            .map(|branch| Value::Bool(branch.receipt_until.is_some() && consumed(&branch.entry_id)))
             .collect();
         Some(Value::Array(vec![
             Self::position_value(key, branches),

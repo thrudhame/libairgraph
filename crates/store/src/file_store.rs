@@ -11,12 +11,13 @@ use zeroize::Zeroizing;
 use crate::{
     Boundary, BoxFile, BoxHeader, BoxKey, BoxReference, BoxSequence, BoxWarning, Committed,
     CommittedRef, CutPoint, DurableBytes, DurableReceipt, ErrorKind, FactRoot, FactUpdate,
-    FaultInjector, Operation, Position, Recovery, RecoveryMetadata, Reservation, StoreError,
-    StoreLimits, StoreUsage, Transaction, box_body_hash,
+    FaultInjector, Operation, Position, ReceiptCheckpoint, Recovery, RecoveryMetadata, Reservation,
+    StoreError, StoreLimits, StoreUsage, Transaction, box_body_hash,
     box_files::{BOXES_DIR, BoxFiles},
     fact_files::{FactFiles, PreparedFacts},
     journal::{self, Image, ImageLengths, Pending},
     platform,
+    receipt_files::{Patch, ReceiptFiles},
 };
 
 const CURRENT: &str = "current.agstore";
@@ -28,6 +29,8 @@ const LOCK: &str = "store.lock";
 pub enum OpenMode {
     Existing,
     Create(DurableBytes),
+    /// Fresh private format with a required receipt authority. No migration.
+    CreateWithReceipts(DurableBytes),
 }
 
 pub struct FileStore {
@@ -37,6 +40,8 @@ pub struct FileStore {
     lengths: ImageLengths,
     boxes: Option<BoxFiles>,
     facts: FactFiles,
+    receipts: Option<ReceiptFiles>,
+    image_synced: bool,
     box_warnings: Vec<BoxWarning>,
     faults: Box<dyn FaultInjector>,
     _lock: platform::StoreLock,
@@ -101,10 +106,12 @@ impl FileStore {
             Ok(())
         }
         let root = path.to_path_buf();
+        let with_receipts = matches!(&mode, OpenMode::CreateWithReceipts(_));
         let initial = match mode {
-            OpenMode::Create(state) => {
+            OpenMode::Create(state) | OpenMode::CreateWithReceipts(state) => {
                 check_schema(&state, schema)?;
-                let image = Image::initial(state);
+                let mut image = Image::initial(state);
+                image.receipt_core = with_receipts.then_some(0);
                 journal::validate(&image)?;
                 platform::create_directory(&root).map_err(|e| path_error("create directory", e))?;
                 Some(image)
@@ -122,12 +129,25 @@ impl FileStore {
             lock.sync()?;
         }
         let creating = initial.is_some();
-        let (image, lengths) = match initial {
+        let (mut image, lengths) = match initial {
             Some(image) => (image, ImageLengths::default()),
             None => read_image(&root)?,
         };
         check_schema(&image.current.state, schema)?;
-        let facts = FactFiles::open(&root, image.fact_root)?;
+        let mut facts = FactFiles::open(&root, image.fact_root)?;
+        let receipts = if let Some(core) = image.receipt_core {
+            let base = ReceiptCheckpoint {
+                image: lengths.checksum,
+                store: image.current.transaction_high_water,
+            };
+            let (files, transaction, core) =
+                ReceiptFiles::open(&root, creating, base, core, &mut facts)?;
+            image.current.transaction_high_water = transaction;
+            image.receipt_core = Some(core);
+            Some(files)
+        } else {
+            None
+        };
         let mut store = Self {
             root,
             directory,
@@ -136,6 +156,8 @@ impl FileStore {
             lengths,
             boxes: None,
             facts,
+            receipts,
+            image_synced: false,
             box_warnings: Vec::new(),
             faults,
         };
@@ -160,6 +182,9 @@ impl FileStore {
             // installed images or references before unlinking stale scratch.
             store.remove_staging()?;
             store.facts.remove_staging()?;
+            if let Some(receipts) = &store.receipts {
+                receipts.remove_staging()?;
+            }
         }
         store.boxes = Some(boxes);
         store.box_warnings = warnings;
@@ -221,6 +246,7 @@ impl FileStore {
         let (body_bytes, body_count, reference_count, reference_bytes) = self.boxes()?.counts()?;
         let reference_bytes = reference_bytes
             .checked_add(self.facts.bytes)
+            .and_then(|n| n.checked_add(self.receipts.as_ref().map_or(0, |r| r.bytes)))
             .ok_or_else(usage_overflow)?;
         let total_bytes = self
             .lengths
@@ -239,15 +265,22 @@ impl FileStore {
         })
     }
 
-    /// The exact authority of `reference_facts` in this handle's current image.
+    /// Installed FactRoot before any receipts anchored to this image.
     pub fn reference_fact_root(&self) -> Result<Option<FactRoot>, StoreError> {
         Ok(self.active()?.fact_root)
     }
 
-    /// Borrow the verified projection in byte-key order, not on-disk suffixes.
+    /// Borrow the verified effective projection, including selected receipts.
+    /// Rows are in byte-key order, not on-disk suffix order.
     pub fn reference_facts(&self) -> Result<impl Iterator<Item = (&[u8], &[u8])>, StoreError> {
         self.active()?;
         Ok(self.facts.rows())
+    }
+
+    /// Borrow one verified effective row without scanning the projection.
+    pub fn reference_fact(&self, key: &[u8]) -> Result<Option<&[u8]>, StoreError> {
+        self.active()?;
+        Ok(self.facts.row(key))
     }
 
     /// Reclaim only groups unreachable from the installed root. Call after
@@ -260,12 +293,93 @@ impl FileStore {
         let sync = platform::sync_publication(&self.directory, &self.root.join(CURRENT))
             .map_err(|e| StoreError::io("sync fact prune authority", e));
         self.retire_on_error(sync)?;
-        self.prune_synced_reference_facts()
+        self.image_synced = true;
+        self.prune_synced_reference_facts()?;
+        self.prune_synced_receipts()
     }
 
     fn prune_synced_reference_facts(&mut self) -> Result<(), StoreError> {
         let result = self.facts.prune(self.faults.as_mut());
         self.retire_on_error(result)
+    }
+
+    fn prune_synced_receipts(&mut self) -> Result<(), StoreError> {
+        if let Some(receipts) = &mut self.receipts {
+            let result = receipts.prune(self.faults.as_mut());
+            self.retire_on_error(result)?;
+        }
+        Ok(())
+    }
+
+    /// The core transaction floor from the compact receipt chain and its
+    /// previous folds. The caller takes the max with its decoded inline state.
+    pub fn receipt_core_high_water(&self) -> Result<Option<u64>, StoreError> {
+        Ok(self.active()?.receipt_core)
+    }
+
+    /// Token for the exact installed image and its effective transaction.
+    pub fn receipt_checkpoint(&self) -> Result<Option<ReceiptCheckpoint>, StoreError> {
+        let image = self.active()?;
+        Ok(image.receipt_core.map(|_| ReceiptCheckpoint {
+            image: self.lengths.checksum,
+            store: image.current.transaction_high_water,
+        }))
+    }
+
+    /// Publish one opaque byte change in an existing exact original-offer row.
+    /// The owner proves eligibility and that no other durable state changed.
+    /// `None` means no write: stale checkpoint, absent/no-op/noncompact row,
+    /// nonadvancing core transaction, or an in-flight authoring reservation.
+    /// The owner chooses ordinary persistence for a mixed transition.
+    pub fn try_consume_receipt(
+        &mut self,
+        base: ReceiptCheckpoint,
+        core: u64,
+        key: &[u8],
+        replacement: &[u8],
+    ) -> Result<Option<DurableReceipt>, StoreError> {
+        let image = self.active()?;
+        if self.receipt_checkpoint()? != Some(base)
+            || image.pending.is_some()
+            || image.receipt_core.is_none_or(|old| core <= old)
+        {
+            return Ok(None);
+        }
+        let Some(patch) = self
+            .facts
+            .row(key)
+            .and_then(|row| Patch::between(key, row, replacement))
+        else {
+            return Ok(None);
+        };
+        let transaction = Transaction(increment(base.store.0)?);
+        if !self.image_synced {
+            // A previous process may have exited after the image rename but
+            // before syncing it. Don't supersede the old image's head yet.
+            let sync = platform::sync_publication(&self.directory, &self.root.join(CURRENT))
+                .map_err(|e| StoreError::io("sync receipt image authority", e));
+            self.retire_on_error(sync)?;
+            self.image_synced = true;
+        }
+        let result = self.receipts.as_mut().expect("enabled receipts").publish(
+            base.image,
+            transaction,
+            core,
+            patch,
+            self.faults.as_mut(),
+        );
+        let patch = self.retire_on_error(result)?;
+        self.reach(Operation::Ack, Boundary::Before)?;
+        self.reach(Operation::Ack, Boundary::After)?;
+        let result = self.facts.apply_receipt(&patch);
+        self.retire_on_error(result)?;
+        let image = self.image.as_mut().expect("active receipt image");
+        image.current.transaction_high_water = transaction;
+        image.receipt_core = Some(core);
+        Ok(Some(DurableReceipt {
+            transaction,
+            position: None,
+        }))
     }
 
     pub fn read_box(&self, key: BoxKey) -> Result<Vec<u8>, StoreError> {
@@ -671,13 +785,17 @@ impl FileStore {
 
     fn persist(
         &mut self,
-        image: Image,
+        mut image: Image,
         position: Option<Position>,
         special: Option<Operation>,
     ) -> Result<DurableReceipt, StoreError> {
         // Pure encoding errors leave the active image and reservation intact.
+        let prepared = self.prepare_facts(&mut image, FactUpdate::Unchanged)?;
         let (frame, lengths) = journal::encode(&image)?;
-        self.install(image, &frame, lengths, position, special)
+        self.publish_facts(prepared.as_ref())?;
+        let receipt = self.install(image, &frame, lengths, position, special)?;
+        self.finish_facts(prepared)?;
+        Ok(receipt)
     }
 
     fn persist_with_facts(
@@ -722,7 +840,7 @@ impl FileStore {
                 self.prune_synced_reference_facts()?;
             }
         }
-        Ok(())
+        self.prune_synced_receipts()
     }
 
     fn install(
@@ -743,6 +861,10 @@ impl FileStore {
         }
         self.image = Some(image);
         self.lengths = lengths;
+        self.image_synced = true;
+        if let Some(receipts) = &mut self.receipts {
+            receipts.installed_new_image();
+        }
         Ok(receipt)
     }
 

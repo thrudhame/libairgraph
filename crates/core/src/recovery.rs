@@ -984,6 +984,7 @@ impl Default for Snapshot {
 pub struct ReferenceFactDelta {
     rows: BTreeMap<Vec<u8>, (ReferenceFactKind, Option<Value>)>,
     fork_bodies: BTreeSet<[u8; 32]>,
+    receipt_before: Option<zeroize::Zeroizing<Vec<u8>>>,
     pub compact: bool,
 }
 
@@ -999,6 +1000,18 @@ enum ReferenceFactKind {
 impl ReferenceFactDelta {
     pub fn fork_bodies(&self) -> &BTreeSet<[u8; 32]> {
         &self.fork_bodies
+    }
+
+    /// Only an eligible app ACK that dirtied one Reader flag, with no other
+    /// fact, compaction, or evidence dependency in this persistence request.
+    pub fn original_receipt_change(&self) -> Option<(&[u8], &[u8])> {
+        if self.compact || !self.fork_bodies.is_empty() || self.rows.len() != 1 {
+            return None;
+        }
+        let (key, (ReferenceFactKind::Reader, Some(_))) = self.rows.first_key_value()? else {
+            return None;
+        };
+        Some((key, self.receipt_before.as_ref()?.as_slice()))
     }
 
     pub fn encode(&self) -> impl Iterator<Item = EncodedFactChange<'_>> {
@@ -1076,13 +1089,32 @@ impl ReferenceFactDelta {
         reader: &Reader,
         pos: crate::receiver::EntryPosition,
         acknowledged: &BTreeSet<[u8; 32]>,
+        receipt: Option<[u8; 32]>,
     ) {
+        if let Some(receipt) = receipt {
+            let mut changes = 0;
+            let before = reader.position_fact(pos, |id| {
+                let consumed = acknowledged.contains(id);
+                if consumed && *id == receipt {
+                    changes += 1;
+                    false
+                } else {
+                    consumed
+                }
+            });
+            if let Some(mut before) = before {
+                if changes == 1 {
+                    self.receipt_before = Some(zeroize::Zeroizing::new(encode_canonical(&before)));
+                }
+                erase_value(&mut before);
+            }
+        }
         self.fork_bodies.extend(reader.fork_bodies(pos));
         self.rows.insert(
             encode_canonical(&reader_fact_key(conv, pos)),
             (
                 ReferenceFactKind::Reader,
-                reader.position_fact(pos, acknowledged),
+                reader.position_fact(pos, |id| acknowledged.contains(id)),
             ),
         );
     }
@@ -1111,12 +1143,12 @@ impl ReferenceFactDelta {
 }
 
 impl Snapshot {
-    pub(crate) fn take_reference_delta(&mut self) -> ReferenceFactDelta {
+    pub(crate) fn take_reference_delta(&mut self, receipt: Option<[u8; 32]>) -> ReferenceFactDelta {
         let mut delta = ReferenceFactDelta::default();
         delta.compact = std::mem::take(&mut self.compact_reference_facts);
         for (&id, conv) in &mut self.conversations {
             for pos in conv.reader.take_dirty() {
-                delta.reader(id, &conv.reader, pos, &self.acknowledged);
+                delta.reader(id, &conv.reader, pos, &self.acknowledged, receipt);
             }
         }
         for key in std::mem::take(&mut self.process_coverage.1) {
@@ -1134,7 +1166,7 @@ impl Snapshot {
         let mut delta = ReferenceFactDelta::default();
         for (&id, conv) in &self.conversations {
             for pos in conv.reader.fact_positions() {
-                delta.reader(id, &conv.reader, pos, &self.acknowledged);
+                delta.reader(id, &conv.reader, pos, &self.acknowledged, None);
             }
         }
         for (&body, proofs) in &self.process_coverage.0 {
@@ -1191,13 +1223,26 @@ impl Snapshot {
     }
 
     pub fn encode(&self, limit: ByteLimit) -> Result<VersionedBytes, StepError> {
-        self.encode_state(limit, false, false, &self.held)
+        self.encode_state(limit, false, false, &self.held, self.transaction)
     }
 
     /// The adapter uses this form for disk: the archive owns exact pending
     /// bytes. The core checkpoint records only descriptors used to resolve them.
     pub fn encode_reference_state(&self, limit: ByteLimit) -> Result<VersionedBytes, StepError> {
-        self.encode_state(limit, true, true, &[])
+        self.encode_state(limit, true, true, &[], self.transaction)
+    }
+
+    /// Compare the entire typed inline checkpoint at the installed inline
+    /// transaction. Facts externalized by this encoding are proved separately.
+    pub fn same_receipt_inline(&self, installed: VersionedBytes) -> Result<bool, StepError> {
+        let old = snapshot_transaction(&installed)?;
+        let limit = ByteLimit(usize::MAX);
+        Ok(old < self.transaction
+            && self
+                .encode_state(limit, true, true, &[], old)?
+                .bytes
+                .as_slice()
+                == installed.bytes.as_slice())
     }
 
     pub(crate) fn encode_transaction(
@@ -1206,7 +1251,7 @@ impl Snapshot {
         new_boxes: &[HeldBox],
         reference_facts: bool,
     ) -> Result<VersionedBytes, StepError> {
-        self.encode_state(limit, false, reference_facts, new_boxes)
+        self.encode_state(limit, false, reference_facts, new_boxes, self.transaction)
     }
 
     fn encode_state(
@@ -1215,6 +1260,7 @@ impl Snapshot {
         journal_references: bool,
         reference_facts: bool,
         held: &[HeldBox],
+        transaction: TransactionId,
     ) -> Result<VersionedBytes, StepError> {
         let local = self.writer_identity()?;
         if self
@@ -1238,7 +1284,7 @@ impl Snapshot {
         }
         let mut value = Value::Array(vec![
             Value::Uint(u64::from(STATE_SCHEMA.0)),
-            Value::Uint(self.transaction.0),
+            Value::Uint(transaction.0),
             Value::Bool(self.airplane),
             Value::Array(conversations),
             Value::Array(self.rings.iter().map(saved_ring_value).collect()),
@@ -1694,6 +1740,21 @@ fn committed_value(entry: &CommittedEntry, journal_reference: bool) -> Value {
     ])
 }
 
+fn snapshot_transaction(state: &VersionedBytes) -> Result<TransactionId, StepError> {
+    if state.version != STATE_SCHEMA {
+        return Err(StepError::UnsupportedStoreSchema);
+    }
+    let mut value = decode_strict(state.bytes.as_slice()).map_err(|_| StepError::InvalidInput)?;
+    let result = tuple(&value, 18).and_then(|fields| {
+        if fields[0].uint()? != u64::from(STATE_SCHEMA.0) {
+            return Err(WireError::Schema("state version"));
+        }
+        Ok(TransactionId(fields[1].uint()?))
+    });
+    erase_value(&mut value);
+    result.map_err(|_| StepError::InvalidInput)
+}
+
 fn parse_snapshot(
     value: &Value,
     mut resolve: Option<&mut dyn FnMut([u8; 32]) -> Option<Vec<u8>>>,
@@ -1883,6 +1944,28 @@ fn parse_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r1_receipt_inline_equality_allows_only_advancing_transaction() {
+        let limit = ByteLimit(1024);
+        let mut snapshot = Snapshot {
+            transaction: TransactionId(23),
+            ..Snapshot::default()
+        };
+        let installed = || {
+            Snapshot {
+                transaction: TransactionId(23),
+                ..Snapshot::default()
+            }
+            .encode_reference_state(limit)
+            .unwrap()
+        };
+        assert!(!snapshot.same_receipt_inline(installed()).unwrap());
+        snapshot.transaction = TransactionId(24); // CBOR uint width changes.
+        assert!(snapshot.same_receipt_inline(installed()).unwrap());
+        snapshot.batch.marker_durable = true;
+        assert!(!snapshot.same_receipt_inline(installed()).unwrap());
+    }
 
     #[test]
     fn processing_snapshot_roundtrips_exact_bytes_and_validates_batch_membership() {
