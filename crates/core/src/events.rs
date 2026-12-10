@@ -660,6 +660,16 @@ struct CopyWork {
     checks: Vec<CopyCheck>,
     started: HashSet<(Shelf, [u8; 32])>,
 }
+impl CopyWork {
+    fn needs_check(&self, ask: Ask) -> bool {
+        matches!(ask.kind, AskKind::Get { .. })
+            && !self.started.contains(&(ask.shelf, ask.remote))
+            && self
+                .checks
+                .iter()
+                .any(|check| check.shelf == ask.shelf && check.member.id == ask.remote)
+    }
+}
 #[derive(Debug)]
 struct Attempt {
     metadata: NetworkMetadata,
@@ -3613,10 +3623,35 @@ impl Node {
         }
         Ok(effects)
     }
+    fn needs_reader_waiter(&self, consumer: PullId, ask: Ask) -> bool {
+        let Some(work) = self
+            .rings
+            .get(&ask.context.ring)
+            .filter(|work| work.ring.accepts(ask.context))
+        else {
+            return false;
+        };
+        if let Some(copy) = self.copy_consumers.get(&consumer) {
+            copy.ring == ask.context.ring
+                && self.copy_work.get(copy).is_some_and(|copy_work| {
+                    copy_work.consumer == consumer
+                        && copy_work.epoch == work.ring.epoch()
+                        && copy_work.needs_check(ask)
+                })
+        } else {
+            self.pulls
+                .get(&consumer)
+                .is_some_and(|discovery| discovery.pull.needs_ask(ask))
+        }
+    }
     fn resume_waiters(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
         let mut effects = Vec::new();
         while let Some(wait) = self.asks.take_ready_waiter() {
             let mut ask = wait.ask;
+            if !self.needs_reader_waiter(wait.consumer, ask) {
+                self.observe_ask(wait.consumer, ask, AskDecision::Stale);
+                continue;
+            }
             self.observe_ask(wait.consumer, ask, AskDecision::Resumed);
             if matches!(ask.kind, AskKind::Get { .. }) {
                 ask.kind = AskKind::Get {
@@ -5149,6 +5184,256 @@ mod observation_tests {
     }
 
     #[test]
+    fn stale_reader_waiter_unchanged_fingerprint_control() {
+        exercise_stale_reader_waiter(false);
+    }
+
+    #[test]
+    fn stale_reader_waiter_must_not_strand_a_finished_holder() {
+        exercise_stale_reader_waiter(true);
+    }
+
+    fn exercise_stale_reader_waiter(fingerprint_changes: bool) {
+        let (mut node, mut entropy, id, shelf) = pull_input();
+        let ring = node.config.rings[0].key;
+        let context = node.context_for(ring).unwrap();
+        let peer = holder_peer(9);
+        node.rings.get_mut(&ring).unwrap().ring.observe_contact(
+            context,
+            Contact {
+                peer,
+                namer: None,
+                first_hand: true,
+            },
+        );
+        let levers = ReaderLevers {
+            ask_while_discovering: true,
+            withhold: false,
+        };
+        let mut pull = Pull::new(id, context, shelf, 0, levers, vec![peer.id]);
+        pull.discover_members(&[peer.id], true);
+        node.pulls.get_mut(&id).unwrap().pull = pull;
+        let before = node.fingerprint(shelf).unwrap();
+        let asks = node.pulls[&id].pull.resume_pull(before);
+        assert!(matches!(
+            asks.as_slice(),
+            [
+                Ask {
+                    kind: AskKind::Index { .. },
+                    ..
+                },
+                Ask {
+                    kind: AskKind::Get { .. },
+                    ..
+                }
+            ]
+        ));
+        let mut sends = Vec::new();
+        for ask in asks {
+            node.schedule_ask(id, ask, &mut entropy, &mut sends)
+                .unwrap();
+        }
+        let index = only_send(&sends).metadata.request;
+        assert_eq!(node.asks.waiter_count(id), 1);
+        if fingerprint_changes {
+            let mut tenant = Tenant::new(shelf, Node::ttl(), 1024);
+            tenant.merge_verified(
+                vec![VerifiedBox {
+                    id: [91; 32],
+                    placement: shelf,
+                    bytes: vec![1],
+                }],
+                node.current_wall(),
+            );
+            node.tenants.insert(shelf, tenant);
+        }
+        let current = node.fingerprint(shelf).unwrap();
+        assert_eq!(current != before, fingerprint_changes);
+        let asks = node.pulls[&id].pull.resume_pull(current);
+        let [get] = asks.as_slice() else {
+            panic!("expected another scheduling pass for the same GET intent");
+        };
+        assert_eq!(get.remote, peer.id);
+        let mut blocked = Vec::new();
+        node.schedule_ask(id, *get, &mut entropy, &mut blocked)
+            .unwrap();
+        assert!(blocked.is_empty());
+        let queued = node.asks.waiter_count(id);
+
+        // Model semantic replies at the ownership handoff without transport.
+        assert!(node.attempts.remove(&index).is_some());
+        assert_eq!(node.asks.close(index), vec![id]);
+        let first = node.resume_waiters(&mut entropy).unwrap();
+        let first = only_send(&first);
+        let first_token = first.metadata.request;
+        assert!(matches!(
+            airgraph_wire::schema::decode_verb(first.body.as_slice()).unwrap(),
+            Verb::Get { recognition: Recognition::Fingerprint(fp), .. } if fp == current
+        ));
+        assert!(node.attempts.remove(&first_token).is_some());
+        assert_eq!(node.asks.close(first_token), vec![id]);
+        let pull = &mut node.pulls.get_mut(&id).unwrap().pull;
+        assert!(pull.observe_data(peer.id, false, false, true));
+        assert_eq!(pull.holder_membership(peer.id), (false, false, true));
+
+        let second = node.resume_waiters(&mut entropy).unwrap();
+        if !second.is_empty() {
+            let second = only_send(&second).metadata.request;
+            assert_ne!(second, first_token);
+            assert!(node.attempts.remove(&second).is_some());
+            assert_eq!(node.asks.close(second), vec![id]);
+            // A stale second GET receives admitted, unequal, nonempty DATA.
+            node.pulls
+                .get_mut(&id)
+                .unwrap()
+                .pull
+                .observe_data(peer.id, true, false, true);
+        }
+        let pull = &mut node.pulls.get_mut(&id).unwrap().pull;
+        let residual = pull.holder_membership(peer.id);
+        let schedulable = pull.resume_pull(current).len();
+        assert!(!node.asks.owns(id));
+        assert!(node.attempts.is_empty());
+        let retired = pull.finish_if_terminal(&node.asks);
+        assert!(
+            retired,
+            "settled pull suppresses cadence: queued={queued}, stale sends={}, \
+             holders/in-flight/finished={residual:?}, schedulable={schedulable}",
+            second.len(),
+        );
+        assert_eq!(queued, 1);
+        assert!(second.is_empty());
+    }
+
+    #[test]
+    fn stale_reader_waiter_is_discarded_if_pull_no_longer_needs_holder() {
+        let (mut node, mut entropy, id, _) = pull_input();
+        let context = node.pulls[&id].pull.context;
+        let remote = node.peer_for(context.ring).unwrap().id;
+        let pull = &mut node.pulls.get_mut(&id).unwrap().pull;
+        pull.discover_members(&[remote], true);
+        let mut sends = Vec::new();
+        let index = pull.resume_pull([0; 16])[0];
+        node.schedule_ask(id, index, &mut entropy, &mut sends)
+            .unwrap();
+        let index_token = only_send(&sends).metadata.request;
+        let get = node.pulls[&id].pull.resume_pull([0; 16])[0];
+        node.schedule_ask(id, get, &mut entropy, &mut Vec::new())
+            .unwrap();
+        assert_eq!(node.asks.waiter_count(id), 1);
+
+        node.pulls
+            .get_mut(&id)
+            .unwrap()
+            .pull
+            .observe_data(remote, false, false, true);
+        node.close_failed_reader(index_token);
+        assert!(node.resume_waiters(&mut entropy).unwrap().is_empty());
+        assert!(!node.asks.owns(id));
+        assert!(
+            node.pulls
+                .get_mut(&id)
+                .unwrap()
+                .pull
+                .finish_if_terminal(&node.asks)
+        );
+    }
+
+    #[test]
+    fn stale_reader_waiter_copy_uses_empty_recognition_only_for_unstarted_check() {
+        for already_started in [false, true] {
+            let (mut node, mut entropy, id, shelf) = pull_input();
+            let context = node.pulls[&id].pull.context;
+            let member = node.peer_for(context.ring).unwrap();
+            let consumer = PullId(1);
+            let placement = Shelf::cut(shelf.depth() + 1, shelf.key()).unwrap();
+            let boxed = VerifiedBox {
+                id: [91; 32],
+                placement,
+                bytes: vec![1],
+            };
+            let copy = CopyKey {
+                ring: context.ring,
+                blob: boxed.id(),
+            };
+            node.copy_consumers.insert(consumer, copy);
+            node.copy_work.insert(
+                copy,
+                CopyWork {
+                    consumer,
+                    epoch: node.rings[&context.ring].ring.epoch(),
+                    original: [8; 32],
+                    boxed,
+                    lookups: BTreeMap::new(),
+                    checks: vec![CopyCheck {
+                        shelf,
+                        member,
+                        blob_id: copy.blob,
+                    }],
+                    started: HashSet::new(),
+                },
+            );
+            let mut tenant = Tenant::new(shelf, Node::ttl(), 1024);
+            tenant.merge_verified(
+                vec![VerifiedBox {
+                    id: [92; 32],
+                    placement: shelf,
+                    bytes: vec![1],
+                }],
+                node.current_wall(),
+            );
+            node.tenants.insert(shelf, tenant);
+            let empty = empty_fingerprint().unwrap();
+            assert_ne!(node.fingerprint(shelf).unwrap(), empty);
+            let index = Ask {
+                context,
+                shelf,
+                remote: member.id,
+                kind: AskKind::Index { epoch: 0 },
+            };
+            let mut sends = Vec::new();
+            node.schedule_ask(id, index, &mut entropy, &mut sends)
+                .unwrap();
+            node.schedule_ask(
+                consumer,
+                Ask {
+                    kind: AskKind::Get { fingerprint: empty },
+                    ..index
+                },
+                &mut entropy,
+                &mut Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(node.asks.waiter_count(consumer), 1);
+
+            if already_started {
+                node.copy_work
+                    .get_mut(&copy)
+                    .unwrap()
+                    .started
+                    .insert((shelf, member.id));
+            }
+            node.close_failed_reader(only_send(&sends).metadata.request);
+            let resumed = node.resume_waiters(&mut entropy).unwrap();
+            if already_started {
+                assert!(resumed.is_empty());
+                assert!(!node.asks.owns(consumer));
+            } else {
+                let request = only_send(&resumed);
+                assert!(matches!(
+                    airgraph_wire::schema::decode_verb(request.body.as_slice()).unwrap(),
+                    Verb::Get { recognition: Recognition::Fingerprint(fp), .. } if fp == empty
+                ));
+                assert_eq!(
+                    node.asks.consumers(request.metadata.request),
+                    vec![consumer]
+                );
+                assert!(node.copy_work[&copy].started.contains(&(shelf, member.id)));
+            }
+        }
+    }
+
+    #[test]
     fn joining_ring_closes_validated_requests_without_serving_state() {
         let (mut node, mut entropy, _, shelf) = pull_input();
         let ring = node.config.rings[0].key;
@@ -5238,10 +5523,28 @@ mod observation_tests {
                 },
                 ..ask
             };
-            node.schedule_ask(PullId(2), conflict, &mut entropy, &mut effects)
+            let waiter = PullId(2);
+            node.pulls.insert(
+                waiter,
+                Discovery {
+                    lookup: Lookup::new(shelf.key(), vec![]),
+                    pull: Pull::new(
+                        waiter,
+                        context,
+                        shelf,
+                        0,
+                        ReaderLevers {
+                            ask_while_discovering: true,
+                            withhold: false,
+                        },
+                        vec![remote],
+                    ),
+                },
+            );
+            node.schedule_ask(waiter, conflict, &mut entropy, &mut effects)
                 .unwrap();
             let before = node.take_observations();
-            node.schedule_ask(PullId(2), conflict, &mut entropy, &mut effects)
+            node.schedule_ask(waiter, conflict, &mut entropy, &mut effects)
                 .unwrap();
             assert!(
                 node.take_observations().is_empty(),
