@@ -179,3 +179,13 @@ observation ages on its conversation's clock. A detected conflict retains
 exact archive references and explicit missing markers while any observation
 remains. It does not burn the signing cert. Re-provision schema 9 test
 stores; no migration, no wire change, and no outer store format change.
+
+## Runtime snapshot schema 11
+
+The runtime checkpoint distinguishes an unfinished receive batch from its
+durable completion marker and records the box IDs still to process (SPEC
+3.13). The marker records the recovery cutoff to use if a crash interrupts
+erase-behind. Unheld ciphertext needed for resume has a `Processing` reference
+in the shared body store. The reference header has a new role value; its
+layout, outer image framing and the wire are unchanged. Re-provision
+schema 10 test stores; no migration.

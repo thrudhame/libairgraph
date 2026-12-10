@@ -2,7 +2,7 @@
 
 use crate::{ErrorKind, StoreError, platform};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -22,6 +22,8 @@ pub enum BoxRole {
     Indexer = 3,
     Census = 4,
     Fork = 5,
+    /// Temporary custody for reader work, not a serving holding.
+    Processing = 6,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +65,7 @@ impl BoxHeader {
             3 => BoxRole::Indexer,
             4 => BoxRole::Census,
             5 => BoxRole::Fork,
+            6 => BoxRole::Processing,
             _ => return None,
         };
         let conversation = match bytes[2] {
@@ -436,18 +439,35 @@ impl BoxFiles {
     /// by the receipt clock. An interrupted image publish may leave a ref.
     pub(crate) fn prune_checkpoint_refs(
         &mut self,
-        forks: &std::collections::BTreeSet<[u8; 32]>,
-        census: &std::collections::BTreeSet<([u8; 32], u64)>,
+        forks: &BTreeSet<[u8; 32]>,
+        census: &BTreeSet<([u8; 32], u64)>,
+    ) -> Result<(), StoreError> {
+        self.prune_references(|file| match file.header.role {
+            BoxRole::Fork => !forks.contains(&file.body),
+            BoxRole::Census => !census.contains(&(file.body, file.key.expires)),
+            _ => false,
+        })
+    }
+
+    pub(crate) fn prune_processing_refs(
+        &mut self,
+        retained: &BTreeSet<([u8; 32], u64)>,
+    ) -> Result<(), StoreError> {
+        self.prune_references(|file| {
+            file.header.role == BoxRole::Processing
+                && !retained.contains(&(file.body, file.key.expires))
+        })
+    }
+
+    fn prune_references(
+        &mut self,
+        mut is_stale: impl FnMut(&BoxFile) -> bool,
     ) -> Result<(), StoreError> {
         let stale: Vec<_> = self
             .index
             .values()
-            .filter(|file| match file.header.role {
-                BoxRole::Fork => !forks.contains(&file.body),
-                BoxRole::Census => !census.contains(&(file.body, file.key.expires)),
-                _ => false,
-            })
             .copied()
+            .filter(|file| is_stale(file))
             .collect();
         for file in stale {
             let bucket = self.bucket(file.key.expires);

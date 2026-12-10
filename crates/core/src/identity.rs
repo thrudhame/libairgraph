@@ -152,10 +152,35 @@ impl Knowledge {
             .find(|row| cert_digest(&row.cert).ok().as_ref() == Some(cert))
     }
     pub fn advance_clock(&mut self, now: WallTime, work: u64) -> Result<bool, IdentityError> {
-        // M1 knowledge is a published-channel receive capability. Keep its
-        // single forward-only base for the recoverable archive, not just for
-        // the live shelf pair. Author::tip has its own erase-behind policy.
-        let floor = *self.clock.recovery_epochs(now).start();
+        // Ordinary calendar retention is independent of recovery completion.
+        self.advance_receive_base(*self.clock.recovery_epochs(now).start(), work)
+    }
+
+    fn private_recovery_floor(&self, cutoff: WallTime) -> Option<u64> {
+        self.is_established()
+            .then(|| self.clock.epoch(cutoff).saturating_sub(1))
+    }
+
+    pub(crate) fn needs_private_wipe(&self, cutoff: WallTime) -> bool {
+        self.private_recovery_floor(cutoff).is_some_and(|floor| {
+            self.writers
+                .iter()
+                .any(|row| row.tip.as_ref().is_some_and(|tip| tip.epoch < floor))
+        })
+    }
+
+    pub(crate) fn wipe_private_slice(
+        &mut self,
+        cutoff: WallTime,
+        work: u64,
+    ) -> Result<bool, IdentityError> {
+        match self.private_recovery_floor(cutoff) {
+            Some(floor) => self.advance_receive_base(floor, work),
+            None => Ok(false),
+        }
+    }
+
+    fn advance_receive_base(&mut self, floor: u64, work: u64) -> Result<bool, IdentityError> {
         let mut changed = false;
         for row in &mut self.writers {
             let Some(tip) = row.tip.as_ref().filter(|tip| tip.epoch < floor) else {

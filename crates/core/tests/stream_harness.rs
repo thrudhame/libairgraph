@@ -1129,6 +1129,41 @@ fn cadence_is_not_needed_when_reader_listing_arrives_before_writer_merge() {
     listing_order(true);
 }
 
+fn entry_checkpoint(
+    trace: &[kernel::Trace],
+    node: usize,
+    entry_id: [u8; 32],
+) -> Option<(usize, TransactionId)> {
+    trace.iter().enumerate().find_map(|(at, item)| match item {
+        kernel::Trace::EntryCheckpoint {
+            node: owner,
+            entry_id: id,
+            transaction,
+        } if *owner == node && *id == entry_id => Some((at, *transaction)),
+        _ => None,
+    })
+}
+
+fn assert_entry_delivery_order(
+    trace: &[kernel::Trace],
+    node: usize,
+    entry_id: [u8; 32],
+) -> (usize, usize) {
+    use kernel::Trace;
+    let (checkpoint, transaction) =
+        entry_checkpoint(trace, node, entry_id).expect("durable checkpoint for the exact entry");
+    let receipt = trace
+        .iter()
+        .position(|item| matches!(item, Trace::Receipt { node: owner, transaction: id } if *owner == node && *id == transaction))
+        .expect("input receipt for the entry checkpoint");
+    let message = trace
+        .iter()
+        .position(|item| matches!(item, Trace::Message { node: owner, entry_id: id } if *owner == node && *id == entry_id))
+        .expect("message for the exact entry");
+    assert!(checkpoint < receipt && receipt < message);
+    (checkpoint, message)
+}
+
 fn listing_order(listing_first: bool) {
     use airgraph_core::events::PolicyObservation::*;
     use airgraph_core::pull::AskKind;
@@ -1311,6 +1346,7 @@ fn listing_order(listing_first: bool) {
         kernel.drain();
         tick
     };
+    kernel.watch_entry_checkpoint(READER, entry.entry_id);
     // Entry scanning also takes a real, already due node deadline. Do not run
     // any network timer other than the explicitly selected reader cadence.
     loop {
@@ -1339,25 +1375,12 @@ fn listing_order(listing_first: bool) {
         &|record| matches!(record, Trace::Policy { node: READER, observation: DataVerified { peer, boxes, .. } } if peer.id == writer_id && boxes.contains(&entry.boxed.id())),
         "reader verifies writer DATA",
     );
-    let marker = index_of(
-        &trace[data..],
-        &|record| {
-            matches!(
-                record,
-                Trace::Durable {
-                    node: READER,
-                    operation: "marker"
-                }
-            )
-        },
-        "reader durable process marker",
-    ) + data;
-    let message = index_of(
-        trace,
-        &|record| matches!(record, Trace::Message { node: READER, entry_id } if *entry_id == entry.entry_id),
-        "reader message",
-    );
-    assert!(index < get && get < data && data < marker && marker < message);
+    let marker = kernel
+        .first_process_marker(READER, pull_started)
+        .expect("reader durable process marker")
+        - pull_started;
+    let (checkpoint, message) = assert_entry_delivery_order(trace, READER, entry.entry_id);
+    assert!(index < get && get < data && data < checkpoint && message < marker);
     let delivered: Vec<_> = kernel
         .events
         .iter()
@@ -1416,6 +1439,7 @@ fn node_publish_pull_decrypt_and_restart_follow_actual_store_receipts() {
     });
     let entry = placed(&kernel, 0, None);
     let exact = entry.boxed.bytes().to_vec();
+    let entry_id = entry.entry_id;
     let position = entry.position;
     let reserve = kernel
         .trace
@@ -1444,30 +1468,33 @@ fn node_publish_pull_decrypt_and_restart_follow_actual_store_receipts() {
         })
         .unwrap();
     assert!(reserve < committed);
+    let reader_start = kernel.trace.len();
+    kernel.watch_entry_checkpoint(1, entry_id);
     kernel.command(1, Command::Start);
-    kernel.until(|kernel| {
-        kernel.events.iter().any(|(owner, event)| {
-            *owner == 1
-                && matches!(event,NodeEvent::Message {payload,..} if payload==b"kernel to listener")
-        })
-    });
-    let entry_id = kernel
-        .events
-        .iter()
-        .find_map(|(owner, event)| match event {
-            NodeEvent::Message {
-                entry_id,
+    let marker = kernel.until_process_marker(1, reader_start);
+    kernel.drain();
+    let (_, delivered) = assert_entry_delivery_order(&kernel.trace[reader_start..], 1, entry_id);
+    assert!(reader_start + delivered < marker);
+    let messages = |events: &[(usize, NodeEvent)]| {
+        let mut count = 0;
+        for (owner, event) in events {
+            if let NodeEvent::Message {
+                entry_id: id,
                 position: received,
                 payload,
                 ..
-            } if *owner == 1 => {
+            } = event
+                && *owner == 1
+            {
+                assert_eq!(*id, entry_id);
                 assert_eq!(*received, position);
                 assert_eq!(payload, b"kernel to listener");
-                Some(*entry_id)
+                count += 1;
             }
-            _ => None,
-        })
-        .unwrap();
+        }
+        count
+    };
+    assert_eq!(messages(&kernel.events), 1);
     let state = kernel.recovered(1);
     assert!(state.sole_conversation().unwrap().author.is_none());
     assert!(state.batch.marker_durable);
@@ -1478,25 +1505,6 @@ fn node_publish_pull_decrypt_and_restart_follow_actual_store_receipts() {
             .iter()
             .any(|(_, boxed, _)| boxed.bytes() == exact)
     );
-    let marker = kernel
-        .trace
-        .iter()
-        .rposition(|item| {
-            matches!(
-                item,
-                Trace::Durable {
-                    node: 1,
-                    operation: "marker"
-                }
-            )
-        })
-        .unwrap();
-    let delivered = kernel
-        .trace
-        .iter()
-        .position(|item| matches!(item,Trace::Message {node:1,entry_id:id} if *id==entry_id))
-        .unwrap();
-    assert!(marker < delivered);
     assert!(
         kernel.recovered(1).rings[0]
             .seeds
@@ -1504,13 +1512,16 @@ fn node_publish_pull_decrypt_and_restart_follow_actual_store_receipts() {
     );
     let previous = kernel.nodes[1].core.peer_for(context().ring).unwrap();
     let before = kernel.events.len();
+    let reader_start = kernel.trace.len();
+    // Restart the published listener with an unacknowledged message. The
+    // private receive-root wipe is tested separately.
     kernel.restart(1, network_config(2, Vec::new()));
     kernel.command(1, Command::Start);
-    kernel.until(|kernel| {
-        kernel.events[before..].iter().any(|(owner, event)| {
-            *owner == 1 && matches!(event,NodeEvent::Message {entry_id:id,..} if *id==entry_id)
-        })
-    });
+    kernel.until_process_marker(1, reader_start);
+    kernel.drain();
+    let replay_batch = kernel.recovered(1).batch.number;
+    assert!(replay_batch > state.batch.number);
+    assert_eq!(messages(&kernel.events[before..]), 1);
     assert_eq!(
         kernel.nodes[1].core.peer_for(context().ring).unwrap(),
         previous
@@ -1518,19 +1529,13 @@ fn node_publish_pull_decrypt_and_restart_follow_actual_store_receipts() {
     kernel.command(1, Command::Acknowledge { entry_id });
     kernel.until(|kernel| kernel.recovered(1).acknowledged.contains(&entry_id));
     let before = kernel.events.len();
+    let reader_start = kernel.trace.len();
     kernel.restart(1, network_config(2, Vec::new()));
     kernel.command(1, Command::Start);
-    kernel.until(|kernel| {
-        kernel.events[before..]
-            .iter()
-            .any(|(owner, event)| *owner == 1 && matches!(event, NodeEvent::LocalReady { .. }))
-    });
-    assert!(
-        !kernel.events[before..]
-            .iter()
-            .any(|(owner, event)| *owner == 1
-                && matches!(event,NodeEvent::Message {entry_id:id,..} if *id==entry_id))
-    );
+    kernel.until_process_marker(1, reader_start);
+    kernel.drain();
+    assert!(kernel.recovered(1).batch.number > replay_batch);
+    assert_eq!(messages(&kernel.events[before..]), 0);
     assert_eq!(placed(&kernel, 0, None).boxed.bytes(), exact);
     let writer_peer = kernel.nodes[0].core.peer_for(context().ring).unwrap();
     let before = kernel.events.len();
@@ -1686,17 +1691,22 @@ fn actual_33_box_pull_delivers_every_payload_after_first_batch_of_32() {
         assert!(durable.outbox.is_empty());
         assert_eq!(durable.held.len(), index + 1);
     }
+    let expected: std::collections::BTreeSet<_> = kernel
+        .events
+        .iter()
+        .filter_map(|(owner, event)| match event {
+            NodeEvent::ContentPlaced { entry_id, .. } if *owner == 0 => Some(*entry_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(expected.len(), 33);
+    let reader_start = kernel.trace.len();
     kernel.command(1, Command::Start);
-    kernel.until(|kernel| {
-        kernel
-            .events
-            .iter()
-            .filter(|(owner, event)| *owner == 1 && matches!(event, NodeEvent::Message { .. }))
-            .count()
-            == 33
-    });
-    let batches: Vec<_> = kernel
-        .trace
+    let first_marker = kernel.until_process_marker(1, reader_start);
+    // Read the FIRST marker checkpoint before processing its receipt or
+    // waiting on delivery. The continuation belongs to this same snapshot.
+    assert_eq!(kernel.recovered(1).batch.completed, expected);
+    let batches: Vec<_> = kernel.trace[reader_start..first_marker]
         .iter()
         .filter_map(|item| match item {
             Trace::Data {
@@ -1709,6 +1719,7 @@ fn actual_33_box_pull_delivers_every_payload_after_first_batch_of_32() {
         .collect();
     assert_eq!(batches[0], 32);
     assert!(batches[1..].iter().any(|count| *count > 0));
+    kernel.drain();
     let mut received = std::collections::BTreeMap::new();
     for (owner, event) in &kernel.events {
         if let (
@@ -1721,6 +1732,7 @@ fn actual_33_box_pull_delivers_every_payload_after_first_batch_of_32() {
             assert!(received.insert(position.counter, payload.clone()).is_none());
         }
     }
+    assert_eq!(received.len(), expected.len());
     for index in 0..33u64 {
         assert_eq!(received[&index], format!("box-{index}").into_bytes());
     }
@@ -2631,7 +2643,8 @@ fn authenticated_piece_evidence_survives_even_when_the_inner_signature_fails() {
     let root = tempfile::tempdir().unwrap();
     let mut kernel = Kernel::new(root.path(), vec![config()], vec![state], wall(72000));
     kernel.command(0, Command::Start);
-    kernel.until(|kernel| ready(kernel, 0));
+    kernel.until_process_marker(0, 0);
+    kernel.drain();
     assert!(
         !kernel
             .events
@@ -2644,50 +2657,528 @@ fn authenticated_piece_evidence_survives_even_when_the_inner_signature_fails() {
 }
 
 #[test]
-fn late_process_marker_receipt_cannot_release_expired_plaintext_or_old_keys() {
-    use kernel::Kernel;
-    let (writer, entry) = commit(b"must expire before late receipt", 1);
-    let mut state = listener(&writer);
-    let shelf = airgraph_core::tenant::Shelf::cut(4, entry.boxed.placement().key()).unwrap();
-    state.held.push((shelf, entry.boxed.clone(), wall(72000)));
+fn reconnect_marker_follows_all_objects_in_the_finite_snapshot() {
+    use kernel::{Kernel, Trace};
+    let writer = snapshot(7);
+    let mut snapshot = listener(&writer);
+    for (counter, tag) in [(0, 80), (1, 81)] {
+        let boxed = authenticated_batch_variant(&writer, &[inner_case(counter, 1)], tag, [tag; 32]);
+        snapshot.held.push((boxed.placement(), boxed, wall(72000)));
+    }
     let root = tempfile::tempdir().unwrap();
-    let mut kernel = Kernel::new(root.path(), vec![config()], vec![state], wall(72000));
+    let mut kernel = Kernel::new(root.path(), vec![config()], vec![snapshot], wall(72000));
     kernel.command(0, Command::Start);
     kernel.until(|kernel| {
-        kernel
-            .recovered(0)
-            .batch
-            .completed
-            .contains(&entry.entry_id)
+        kernel.trace.iter().any(|item| {
+            matches!(
+                item,
+                Trace::Durable {
+                    node: 0,
+                    operation: "marker"
+                }
+            )
+        })
     });
-    assert!(
-        !kernel
-            .events
-            .iter()
-            .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
-    ); // marker on disk, receipt still queued
-    kernel.clock.wall = wall(72000 + 2 * airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600 + 1);
-    kernel.input(0, Input::ClockAdvanced);
-    kernel.until(|kernel| ready(kernel, 0));
-    assert!(
-        !kernel
-            .events
-            .iter()
-            .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
+    let batch = kernel.recovered(0).batch;
+    assert!(batch.marker_durable);
+    assert_eq!(
+        batch.completed.len(),
+        2,
+        "the completion marker covered only part of the reconnect snapshot"
     );
-    assert!(kernel.recovered(0).held.is_empty());
-    // This box's receipt expired, but a placement near the end of its
-    // family epoch could still be held elsewhere until the shelf ages out.
-    kernel.clock.wall = wall(72000 + 2 * airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600 + 7200);
+}
+
+#[test]
+fn pre_marker_restart_resumes_only_the_remaining_box_in_the_original_batch() {
+    use kernel::Kernel;
+    use std::collections::BTreeSet;
+
+    let now = wall(72000);
+    let writer = snapshot(7);
+    let mut state = listener(&writer);
+    let fixtures = [(0, 80), (1, 81)].map(|(counter, tag)| {
+        let boxed = authenticated_batch_variant(&writer, &[inner_case(counter, 1)], tag, [tag; 32]);
+        let opened =
+            verify_open_entry(knowledge(&writer), &boxed, &[10], counter..counter + 1, 8).unwrap();
+        let [entry] = opened.entries.as_slice() else {
+            panic!("expected one valid entry in each retained box");
+        };
+        let ids = (entry.entry_id, boxed.id());
+        state.held.push((boxed.placement(), boxed, now));
+        ids
+    });
+    assert_ne!(fixtures[0].0, fixtures[1].0);
+    assert_ne!(fixtures[0].1, fixtures[1].1);
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = Kernel::new(root.path(), vec![config()], vec![state], now);
+    let messages = |events: &[(usize, NodeEvent)]| {
+        events
+            .iter()
+            .filter_map(|(node, event)| match (node, event) {
+                (0, NodeEvent::Message { entry_id, .. }) => Some(*entry_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    kernel.command(0, Command::Start);
+    kernel.until(|kernel| !messages(&kernel.events).is_empty());
+    let delivered = messages(&kernel.events);
+    let [first] = delivered.as_slice() else {
+        panic!("expected exactly one Message at the crash cut, got {delivered:?}");
+    };
+    let first = *first;
+    assert!(fixtures.iter().any(|(entry_id, _)| *entry_id == first));
+    let (second, remaining_box) = fixtures
+        .iter()
+        .copied()
+        .find(|(id, _)| *id != first)
+        .unwrap();
+
+    let checkpoint = kernel.recovered(0);
+    let original = checkpoint.batch.number;
+    let completed = BTreeSet::from([first]);
+    let remaining = Some(BTreeSet::from([remaining_box]));
+    assert_eq!(checkpoint.batch.completed, completed);
+    assert_eq!(checkpoint.batch.remaining, remaining);
+    assert!(!checkpoint.batch.marker_durable);
+    assert!(checkpoint.acknowledged.is_empty());
+
+    // Model an app that durably stored this entry_id before acknowledging it.
+    // Crash after the ACK write itself, without draining toward the marker.
+    kernel.command(0, Command::Acknowledge { entry_id: first });
+    kernel.until(|kernel| kernel.recovered(0).acknowledged.contains(&first));
+    let acknowledged = kernel.recovered(0);
+    assert_eq!(acknowledged.acknowledged, completed);
+    assert_eq!(acknowledged.batch.number, original);
+    assert_eq!(acknowledged.batch.completed, completed);
+    assert_eq!(acknowledged.batch.remaining, remaining);
+    assert!(!acknowledged.batch.marker_durable);
+    assert!(kernel.first_process_marker(0, 0).is_none());
+    assert_eq!(messages(&kernel.events), [first]);
+
+    let restart_events = kernel.events.len();
+    let restart_trace = kernel.trace.len();
+    kernel.restart(0, config());
+    kernel.command(0, Command::Start);
+    let marker = kernel.until_process_marker(0, restart_trace);
+    let resumed = kernel.recovered(0);
+    assert_eq!(resumed.batch.number, original);
+    assert_eq!(resumed.batch.completed, BTreeSet::from([first, second]));
+    assert_eq!(messages(&kernel.events[restart_events..]), [second]);
+
+    // The new reconnect's inventory can process the first box in a later
+    // batch, but its durable ACK must still suppress delivery. Leave the
+    // second entry unacknowledged; re-offer after another open is separate.
+    kernel.until_process_marker(0, marker + 1);
+    assert!(kernel.recovered(0).batch.number > original);
+    assert_eq!(messages(&kernel.events[restart_events..]), [second]);
+}
+
+#[test]
+fn full_store_restart_processes_read_only_data_in_the_original_batch() {
+    use airgraph_core::events::PolicyObservation;
+    use kernel::{Kernel, Trace};
+    use std::collections::BTreeSet;
+
+    let root = tempfile::tempdir().unwrap();
+    let writer = snapshot(7);
+    let reader = listener(&writer);
+    let reader_config = || network_config(2, vec![peer(1).pointer]);
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![network_config(1, Vec::new()), reader_config()],
+        vec![writer, reader],
+        wall(72000),
+    );
+    kernel.command(0, Command::Start);
+    kernel.until(|kernel| ready(kernel, 0));
+    let payload = b"read-only data in a sealed reconnect batch".to_vec();
+    kernel.command(
+        0,
+        Command::PublishTo {
+            conv_id: [6; 32],
+            payload: payload.clone(),
+        },
+    );
+    kernel.until(|kernel| {
+        kernel
+            .events
+            .iter()
+            .any(|(owner, event)| *owner == 0 && matches!(event, NodeEvent::ContentPlaced { .. }))
+    });
+    let Placed {
+        boxed, entry_id, ..
+    } = placed(&kernel, 0, None);
+    let box_id = boxed.id();
+
+    kernel.nodes[1].core.set_store_room(0, 1);
+    kernel.nodes[1].core.enable_observations();
+    let reader_start = kernel.trace.len();
+    kernel.command(1, Command::Start);
+    // Stop as soon as sealing is durable, before acknowledging that write
+    // and driving any of the batch's deferred open work.
+    kernel.until(|kernel| {
+        kernel.recovered(1).batch.remaining.is_some()
+            || kernel.first_process_marker(1, reader_start).is_some()
+    });
+    let checkpoint = kernel.recovered(1);
+    let original = checkpoint.batch.number;
+    assert_eq!(checkpoint.batch.remaining, Some(BTreeSet::from([box_id])));
+    assert!(!checkpoint.batch.marker_durable);
+    assert!(kernel.receipt_queued(1, checkpoint.transaction));
+    assert!(checkpoint.batch.completed.is_empty());
+    assert!(checkpoint.held.is_empty());
+    let (pending, _) = &checkpoint.batch.processing[&box_id];
+    assert_eq!(pending.bytes(), boxed.bytes());
+    assert!(kernel.trace[reader_start..].iter().any(|item| matches!(item,
+        Trace::Policy { node: 1, observation: PolicyObservation::DataVerified { boxes, .. } }
+        if boxes.contains(&box_id)
+    )));
+    assert!(!kernel.events.iter().any(|(owner, event)| {
+        *owner == 1
+            && matches!(
+                event,
+                NodeEvent::PieceArrived { .. } | NodeEvent::Message { .. }
+            )
+    }));
+
+    let restart_events = kernel.events.len();
+    let restart_trace = kernel.trace.len();
+    kernel.restart(1, reader_config());
+    kernel.nodes[1].core.set_store_room(0, 1);
+    kernel.command(1, Command::Start);
+    kernel.until_process_marker(1, restart_trace);
+    let resumed = kernel.recovered(1);
+    assert_eq!(resumed.batch.number, original);
+    assert!(resumed.batch.processing.is_empty());
+    assert!(resumed.held.is_empty());
+    // A later pull or batch must not hide loss from the original batch.
+    let delivered: Vec<_> = kernel.events[restart_events..]
+        .iter()
+        .filter_map(|(owner, event)| match (owner, event) {
+            (
+                1,
+                NodeEvent::Message {
+                    entry_id, payload, ..
+                },
+            ) => Some((*entry_id, payload.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        (resumed.batch.completed, delivered),
+        (BTreeSet::from([entry_id]), vec![(entry_id, payload)]),
+        "original batch {original} was marked complete without processing and delivering its read-only DATA"
+    );
+}
+
+#[test]
+fn c16_private_wipe_follows_the_matching_live_marker_receipt() {
+    c16_private_wipe_at_marker(false);
+}
+
+#[test]
+fn c16_private_wipe_resumes_after_reopening_the_written_marker() {
+    c16_private_wipe_at_marker(true);
+}
+
+fn c16_private_wipe_at_marker(reopen: bool) {
+    use airgraph_core::receiver::ReceiveError;
+    use kernel::{Kernel, Trace};
+    const OLD: u64 = 10;
+    const PREVIOUS: u64 = 13;
+    const HOUR: u64 = 3600;
+    let old_at = wall(OLD * 2 * HOUR);
+    let cutoff = wall((PREVIOUS + 1) * 2 * HOUR);
+    let later = wall((PREVIOUS + 2) * 2 * HOUR);
+    let (mut writer, mut reader) =
+        established_pair(12, 2, &fixture_identity(10), &fixture_identity(20), old_at);
+    let box_at = |writer: &Snapshot, epoch, payload: &'static [u8]| {
+        authenticated_batch(
+            writer,
+            &[InnerCase {
+                key_counter: 0,
+                position: Position { epoch, counter: 0 },
+                timestamp: 1,
+                payload,
+                bad_signature: false,
+            }],
+        )
+    };
+    let old = box_at(&writer, OLD, b"old private box");
+    author_mut(&mut writer).advance_clock(PREVIOUS, 8).unwrap();
+    let previous = box_at(&writer, PREVIOUS, b"previous private box");
+    // Isolate the receive wipe from ordinary author-tip progression.
+    author_mut(&mut reader)
+        .advance_clock(PREVIOUS + 2, 8)
+        .unwrap();
+    reader.held.push((old.placement(), old.clone(), old_at));
+    let sent = verify_open_entry(knowledge(&reader), &old, &[OLD], 0..1, 8).unwrap();
+    let entry_id = sent.entries[0].entry_id;
+
+    let new_config = || NodeConfig {
+        rings: vec![],
+        max_derive_ahead_epochs: 1,
+        ..config()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut kernel = Kernel::new(dir.path(), vec![new_config()], vec![reader], cutoff);
+    kernel.command(0, Command::Start);
+    kernel.until(|k| k.recovered(0).batch.remaining.is_some());
+    let sealed = kernel.recovered(0);
+    assert_eq!(sealed.batch.remaining.unwrap(), [old.id()].into());
+    assert!(kernel.receipt_queued(0, sealed.transaction));
+    assert_eq!(kernel.journal_marker(0), None);
+    // Reopen before the marker. The real old box must still be processed.
+    kernel.restart(0, new_config());
+    kernel.command(0, Command::Start);
+    let marker_write = kernel.until_process_marker(0, 0);
+    let marked = kernel.recovered(0);
+    assert_eq!(marked.batch.number, sealed.batch.number);
+    assert!(kernel.trace[..marker_write].iter().any(|item| {
+        matches!(item, Trace::Message { node: 0, entry_id: id } if *id == entry_id)
+    }));
+    assert!(kernel.receipt_queued(0, marked.transaction));
+    assert_eq!(
+        knowledge(&marked).writers[0].tip.as_ref().unwrap().epoch,
+        OLD
+    );
+    assert!(verify_open_entry(knowledge(&marked), &old, &[OLD], 0..1, 8).is_ok());
+
+    // A later wall sample would erase PREVIOUS if mistaken for marker authority.
+    assert!(later.0 < old_at.0 + airgraph_core::clock::TENANT_TTL);
+    kernel.clock.wall = later;
+    if reopen {
+        kernel.restart(0, new_config());
+        assert!(!kernel.receipt_queued(0, marked.transaction));
+        assert_eq!(kernel.journal_marker(0), Some(marked.batch.number));
+        kernel.input(0, Input::ClockAdvanced);
+    } else {
+        kernel.input_next(0, Input::Durable(sealed.transaction));
+        kernel.until(|k| matches!(k.trace.last(), Some(Trace::Receipt { node: 0, transaction }) if *transaction == sealed.transaction));
+        assert_eq!(kernel.recovered(0).transaction, marked.transaction);
+        assert!(kernel.receipt_queued(0, marked.transaction));
+        kernel.until(|k| !k.receipt_queued(0, marked.transaction));
+    }
+    if !reopen {
+        // Check the first durable slice before its continuation receipt.
+        let slice = kernel.recovered(0);
+        assert_eq!(
+            knowledge(&slice).writers[0].tip.as_ref().unwrap().epoch,
+            OLD + 1,
+            "matching marker receipt must write the first bounded private wipe slice"
+        );
+        assert!(kernel.receipt_queued(0, slice.transaction));
+    }
+    // A continuing ordinary checkpoint must not substitute for a wipe slice.
+    kernel.command(0, Command::Acknowledge { entry_id });
+    kernel.drain();
+    let wiped = kernel.recovered(0);
+    assert_eq!(
+        knowledge(&wiped).writers[0].tip.as_ref().unwrap().epoch,
+        PREVIOUS,
+        "private wipe must reach the previous epoch of the original marker wall"
+    );
+    let writes: Vec<_> = kernel
+        .trace
+        .iter()
+        .enumerate()
+        .skip(marker_write + 1)
+        .filter_map(|(index, item)| match item {
+            Trace::Durable { node: 0, operation } => Some((index, *operation)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        writes
+            .iter()
+            .map(|(_, operation)| *operation)
+            .collect::<Vec<_>>(),
+        ["erase", "erase", "erase", "replace"]
+    );
+    assert!(wiped.acknowledged.contains(&entry_id));
+    let receipt = kernel.trace.iter().position(|item| {
+        matches!(item, Trace::Receipt { node: 0, transaction } if *transaction == marked.transaction)
+    });
+    if reopen {
+        assert_eq!(receipt, None);
+    } else {
+        assert!(marker_write < receipt.unwrap() && receipt.unwrap() < writes[0].0);
+    }
+    assert_eq!(kernel.journal_marker(0), Some(marked.batch.number));
+    assert_eq!(
+        wiped.held[0].1.bytes(),
+        old.bytes(),
+        "the old ciphertext is still in TTL"
+    );
+    assert!(matches!(
+        verify_open_entry(knowledge(&wiped), &old, &[OLD], 0..1, 8),
+        Err(ReceiveError::Unopenable)
+    ));
+    let opened = verify_open_entry(knowledge(&wiped), &previous, &[PREVIOUS], 0..1, 8).unwrap();
+    assert_eq!(
+        opened.entries[0].payload.as_slice(),
+        b"previous private box"
+    );
+    assert_eq!(author(&wiped).tip.epoch, PREVIOUS + 2);
+    // A completed wipe is idempotent when the same durable marker is reopened.
+    kernel.restart(0, new_config());
     kernel.input(0, Input::ClockAdvanced);
     kernel.drain();
+    assert_eq!(kernel.recovered(0).transaction, wiped.transaction);
+}
+
+#[test]
+fn c16_private_wipe_marks_empty_inventory_only_when_a_root_needs_advancing() {
+    use kernel::Kernel;
+    let now = wall(14 * 7200);
+    let conf = || NodeConfig {
+        rings: vec![],
+        ..config()
+    };
+    for root_epoch in [13, 10] {
+        let (_, mut reader) = established_pair(
+            12,
+            2,
+            &fixture_identity(10),
+            &fixture_identity(20),
+            wall(root_epoch * 7200),
+        );
+        author_mut(&mut reader).advance_clock(14, 8).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut kernel = Kernel::new(dir.path(), vec![conf()], vec![reader], now);
+        kernel.command(0, Command::Start);
+        kernel.drain();
+        // Drain the existing immediately-ready inventory task, not cadence.
+        loop {
+            let due = kernel
+                .deadlines(0)
+                .find(|d| d.at == DeadlineAt::Calendar(now));
+            let Some(deadline) = due else { break };
+            kernel.fire(0, deadline);
+            kernel.drain();
+        }
+        assert_eq!(kernel.journal_marker(0).is_some(), root_epoch == 10);
+        assert_eq!(
+            knowledge(&kernel.recovered(0)).writers[0]
+                .tip
+                .as_ref()
+                .unwrap()
+                .epoch,
+            13
+        );
+    }
+}
+
+#[test]
+fn late_entry_receipt_cannot_release_expired_plaintext_or_keep_old_keys() {
+    use airgraph_core::clock::TENANT_TTL;
+    use airgraph_wire::v0::{NETWORK_EPOCH_HOURS, REJOIN_JITTER_SECS};
+    use kernel::{Kernel, Trace};
+    let (writer, entry) = commit(b"must expire before late receipt", 1);
+    let mut state = listener(&writer);
+    let received = wall(72000);
+    let shelf = airgraph_core::tenant::Shelf::cut(4, entry.boxed.placement().key()).unwrap();
+    state.held.push((shelf, entry.boxed.clone(), received));
+    let root = tempfile::tempdir().unwrap();
+    let holding_expiry = WallTime(received.0 + TENANT_TTL);
+    // Allow the initial join jitter without crossing the holding cutoff.
+    let start = WallTime(holding_expiry.0 - Duration::from_secs(REJOIN_JITTER_SECS + 1));
+    let network_epoch = |time: WallTime| time.0.as_secs() / (NETWORK_EPOCH_HOURS * 3600);
+    assert_eq!(network_epoch(start), network_epoch(holding_expiry));
+    let mut kernel = Kernel::new(root.path(), vec![config()], vec![state], start);
+    kernel.watch_entry_checkpoint(0, entry.entry_id);
+    kernel.command(0, Command::Start);
+    kernel.until(|kernel| {
+        kernel.clock.wall >= holding_expiry
+            || entry_checkpoint(&kernel.trace, 0, entry.entry_id).is_some()
+    });
+    assert!(
+        kernel.clock.wall < holding_expiry,
+        "fixture missed the pre-expiry write"
+    );
+    let (_, pending) = entry_checkpoint(&kernel.trace, 0, entry.entry_id).unwrap();
+    let no_message = |kernel: &Kernel| {
+        !kernel
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
+    };
+    let progress = kernel.recovered(0);
+    assert!(progress.batch.completed.contains(&entry.entry_id));
+    assert!(!progress.batch.marker_durable);
+    assert!(
+        progress
+            .held
+            .iter()
+            .any(|(_, boxed, _)| boxed.id() == entry.boxed.id())
+    );
+    assert!(kernel.receipt_queued(0, pending));
+    assert!(no_message(&kernel));
+
+    // Age the holding while the per-object receipt is still queued. Require
+    // a fresh erase before any marker, not just an already-true Ready event.
+    let before = kernel.trace.len();
+    let before_events = kernel.events.len();
+    let ring = context().ring;
+    let generation = kernel.nodes[0].core.context_for(ring).unwrap();
+    kernel.clock.wall = holding_expiry;
+    kernel.input_next(0, Input::ClockAdvanced);
+    kernel.drain();
+    assert_eq!(kernel.nodes[0].core.context_for(ring), Some(generation));
+    assert!(
+        !kernel.events[before_events..]
+            .iter()
+            .any(|(owner, event)| { *owner == 0 && matches!(event, NodeEvent::LocalReady { .. }) })
+    );
+    let erase = kernel.trace[before..]
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                Trace::Durable {
+                    node: 0,
+                    operation: "erase"
+                }
+            )
+        })
+        .expect("calendar must write a new erase checkpoint");
     assert!(
         kernel
-            .recovered(0)
-            .sole_conversation()
-            .unwrap()
-            .knowledge
-            .encoded()
-            .is_none()
+            .first_process_marker(0, 0)
+            .is_none_or(|marker| marker > before + erase)
     );
+    assert!(!kernel.receipt_queued(0, pending));
+    let expired = kernel.recovered(0);
+    assert!(expired.held.is_empty());
+    assert!(knowledge(&expired).encoded().is_some());
+    assert_eq!(
+        knowledge(&expired).writers[0].tip.as_ref().unwrap().epoch,
+        entry.position.epoch
+    );
+    assert!(no_message(&kernel));
+
+    // This box's receipt expired, but a placement near the end of its
+    // family epoch could still be held elsewhere until the shelf ages out.
+    let before = kernel.trace.len();
+    let epoch_end = knowledge(&expired)
+        .clock
+        .boundary(entry.position.epoch + 1)
+        .unwrap();
+    kernel.clock.wall = WallTime(epoch_end.0 + TENANT_TTL);
+    kernel.input(0, Input::ClockAdvanced);
+    kernel.drain();
+    assert!(kernel.trace[before..].iter().any(|item| matches!(
+        item,
+        Trace::Durable {
+            node: 0,
+            operation: "erase"
+        }
+    )));
+    let expired = kernel.recovered(0);
+    assert!(expired.held.is_empty());
+    assert!(knowledge(&expired).encoded().is_none());
+    let tip = knowledge(&expired).writers[0].tip.as_ref().unwrap();
+    assert!(tip.epoch > entry.position.epoch && tip.advance(entry.position.epoch, 1).is_err());
+    assert!(no_message(&kernel));
 }

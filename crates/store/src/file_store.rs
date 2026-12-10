@@ -206,6 +206,19 @@ impl FileStore {
         self.retire_on_error(result)
     }
 
+    /// Retire Processing references absent from the installed checkpoint's
+    /// retained `(body hash, expiry)` pairs. Call only after publishing that
+    /// checkpoint or recovering it on open. Other roles and journal pins
+    /// remain live, and ordinary expiry applies regardless of this set.
+    pub fn prune_processing_references(
+        &mut self,
+        retained: &BTreeSet<([u8; 32], u64)>,
+    ) -> Result<(), StoreError> {
+        self.active()?;
+        let result = self.boxes_mut().prune_processing_refs(retained);
+        self.retire_on_error(result)
+    }
+
     pub fn write_box(&mut self, header: BoxHeader, bytes: &[u8]) -> Result<BoxFile, StoreError> {
         let body = box_body_hash(bytes);
         self.active()?;
@@ -666,6 +679,66 @@ fn read_image(root: &Path) -> Result<(Image, ImageLengths), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BoxRole;
+
+    #[test]
+    fn processing_prune_matches_body_and_expiry_and_calendar_expiry_is_independent() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = FileStore::open(
+            temp.path().join("store"),
+            OpenMode::Create(DurableBytes::new(1, vec![])),
+        )
+        .unwrap();
+        let processing = BoxHeader {
+            role: BoxRole::Processing,
+            protocol_id: [1; 32],
+            shelf: [2; 34],
+            placement: [3; 34],
+            expires: 90,
+            conversation: None,
+            ring: [0; 9],
+        };
+        let exact = b"one exact body with different expiries";
+        let live = store.write_box(processing, exact).unwrap();
+        store
+            .write_box_reference(
+                BoxHeader {
+                    expires: 101,
+                    ..processing
+                },
+                live.body,
+            )
+            .unwrap();
+        store.write_box(processing, b"different body").unwrap();
+        let tenant = store
+            .write_box_reference(
+                BoxHeader {
+                    role: BoxRole::Tenant,
+                    expires: 89,
+                    ..processing
+                },
+                live.body,
+            )
+            .unwrap();
+
+        store
+            .prune_checkpoint_references(&BTreeSet::new(), &BTreeSet::new())
+            .unwrap();
+        assert_eq!(store.box_files().unwrap().count(), 4);
+        store
+            .prune_processing_references(&BTreeSet::from([(live.body, 90)]))
+            .unwrap();
+        assert_eq!(
+            store.box_files().unwrap().collect::<Vec<_>>(),
+            [tenant, live]
+        );
+        assert_eq!(store.usage().unwrap().body_count, 1);
+        store.expire_boxes(89).unwrap();
+        assert_eq!(store.box_files().unwrap().collect::<Vec<_>>(), [live]);
+        assert_eq!(store.read_box(live.key).unwrap(), exact);
+        store.expire_boxes(90).unwrap();
+        assert_eq!(store.used_box_bytes().unwrap(), 0);
+    }
 
     #[test]
     fn counters_do_not_wrap_and_errors_are_typed() {

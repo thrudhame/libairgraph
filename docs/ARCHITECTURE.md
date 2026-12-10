@@ -327,6 +327,26 @@ stops admitting new ordinary holds and reports a publish error, but it can
 read, serve, recover, and finish already committed work. The store enforces no
 disk cap. Re-provision old M1/M2a stores; the old layout is not migrated.
 
+Reconnect inventories retained boxes and the initial holders' ordinary pull
+results before opening the finite batch. Stop and Airplane close the inventory
+before the next wake can start a new one; ring retirement closes that ring's
+contributors without discarding their earlier replies. A closed selection is
+sealed in the offline write when possible or waits in FIFO order behind
+earlier sealed work, independently of network pull scheduling. The app receives
+still-live content after its own durable progress receipt; the batch marker
+follows processing.
+Recovery erase-behind follows that marker, while ordinary expiry still runs
+on its own clock. A private reader keeps the previous epoch readable for
+writes that landed just before the turn; published listeners use their
+separate archive floor.
+An unheld box needed to resume processing uses a `Processing` reference in
+the same body store, never a listed or served holding. The driver publishes
+body, reference, then image. It drops the reference after the object's
+progress is durable or ordinary expiry, whichever comes first. If the box
+also has a tenant reference, both references address the same body file.
+Processing is not refused at the measuring line; its bytes count in total
+store usage like any other reference and body.
+
 The test-only `ContractProbe` exercises the seam's ability to express this
 separate acknowledgement and ordered send/signal sequence. It is not a
 production author/store implementation or evidence of crash durability.

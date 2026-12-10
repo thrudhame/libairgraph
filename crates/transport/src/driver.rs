@@ -1,7 +1,7 @@
 //! Single-owner Rust facade. Core owns policy/semantic adapters; this module
 //! executes actual store and mover operations and correlates their completions.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::future::poll_fn;
 use std::path::PathBuf;
@@ -29,6 +29,7 @@ use airgraph_core::events::{
     Command, Node as CoreNode, decode_event, observed_pointer_input, validated_session_input,
 };
 use airgraph_core::recovery::{PersistOperation, Snapshot, decode_persist};
+use airgraph_core::tenant::VerifiedBox;
 use airgraph_crypto::fill_random;
 use airgraph_store::{
     BoxHeader, BoxRole, DurableBytes, DurableReceipt, ErrorKind, FileStore, OpenMode,
@@ -39,6 +40,7 @@ pub use airgraph_core::events::{ConversationInfo, NodeConfig, NodeEvent, RingCon
 pub use airgraph_core::pull::ReaderLevers;
 
 type ReadyDatagram = (RingKey, Result<DatagramRead, MoverError>);
+type ProcessingReferences = BTreeSet<([u8; 32], u64)>;
 
 const STORE_MEASURING_LINE: u64 = 8 * 1024 * 1024;
 
@@ -216,6 +218,9 @@ struct Durability {
     pending: Option<(TransactionId, Transaction, u64)>,
     archive: bool,
     measuring_line: (u64, u64),
+    // Known Processing owners, possibly including references already expired
+    // by the store. No catalog scan on writes that leave this set unchanged.
+    processing: ProcessingReferences,
 }
 
 fn archive_retained_boxes(store: &mut FileStore, snapshot: &Snapshot) -> Result<(), DriverError> {
@@ -404,6 +409,68 @@ fn prune_evidence_references(
     Ok(())
 }
 
+fn processing_header(boxed: &VerifiedBox, received: WallTime) -> BoxHeader {
+    let placement = airgraph_wire::schema::encode_placement(&boxed.placement().placement());
+    BoxHeader {
+        role: BoxRole::Processing,
+        protocol_id: boxed.id(),
+        shelf: placement,
+        placement,
+        expires: received
+            .0
+            .as_secs()
+            .saturating_add(airgraph_core::clock::TENANT_TTL.as_secs()),
+        conversation: None,
+        ring: [0; 9],
+    }
+}
+
+fn recover_processing_references(
+    store: &mut FileStore,
+    snapshot: &Snapshot,
+    now: WallTime,
+) -> Result<ProcessingReferences, DriverError> {
+    let live: BTreeMap<_, _> = snapshot
+        .batch
+        .processing
+        .values()
+        .filter_map(|(boxed, received)| {
+            let header = processing_header(boxed, *received);
+            (header.expires > now.0.as_secs())
+                .then(|| ((boxed.body_hash(), header.expires), (boxed, header)))
+        })
+        .collect();
+    let retained = live.keys().copied().collect();
+    // A crash between body/ref publication and image installation can leave
+    // excess owners. Expired descriptors do not require any body or reference.
+    store.prune_processing_references(&retained)?;
+    if live.is_empty() {
+        return Ok(retained);
+    }
+    let mut found = 0;
+    for file in store
+        .box_files()?
+        .filter(|file| file.header.role == BoxRole::Processing)
+    {
+        let (descriptor, header) = live
+            .get(&(file.body, file.key.expires))
+            .ok_or(DriverError::PersistenceProtocol)?;
+        if file.header != *header || !descriptor.is_archived() {
+            return Err(DriverError::PersistenceProtocol);
+        }
+        let exact = VerifiedBox::verify(store.read_box(file.key)?, descriptor.placement())
+            .map_err(|_| DriverError::PersistenceProtocol)?;
+        if exact.into_archive() != **descriptor {
+            return Err(DriverError::PersistenceProtocol);
+        }
+        found += 1;
+    }
+    if found != live.len() {
+        return Err(DriverError::PersistenceProtocol);
+    }
+    Ok(retained)
+}
+
 fn load_retained_boxes(
     store: &FileStore,
     snapshot: &mut Snapshot,
@@ -563,20 +630,54 @@ impl Durability {
             pending: None,
             archive: false,
             measuring_line: (0, 0),
+            processing: BTreeSet::new(),
         })
+    }
+
+    fn publish_processing(
+        &mut self,
+        checkpoint: &Snapshot,
+    ) -> Result<ProcessingReferences, DriverError> {
+        let mut retained = BTreeSet::new();
+        for (boxed, received) in checkpoint.batch.processing.values() {
+            let header = processing_header(boxed, *received);
+            let key = (boxed.body_hash(), header.expires);
+            if !self.processing.contains(&key) {
+                if boxed.is_archived() {
+                    // A new descriptor may transfer custody from the own journal.
+                    self.store.write_box_reference(header, key.0)?;
+                } else {
+                    self.store.write_box(header, boxed.bytes())?;
+                }
+                self.processing.insert(key);
+            }
+            retained.insert(key);
+        }
+        Ok(retained)
+    }
+
+    fn retire_processing(&mut self, retained: ProcessingReferences) -> Result<(), DriverError> {
+        if self.processing != retained {
+            self.store.prune_processing_references(&retained)?;
+            self.processing = retained;
+        }
+        Ok(())
     }
 
     fn journal_checkpoint(
         &mut self,
         state: &VersionedBytes,
-    ) -> Result<(DurableBytes, Snapshot), DriverError> {
+    ) -> Result<(DurableBytes, Snapshot, ProcessingReferences), DriverError> {
         let mut decoded = snapshot_copy(state)?;
-        if self.archive {
+        let retained = if self.archive {
             archive_retained_boxes(&mut self.store, &decoded)?;
             reconcile_piece_body_availability(&self.store, &mut decoded)?;
-        }
+            self.publish_processing(&decoded)?
+        } else {
+            BTreeSet::new()
+        };
         let checkpoint = decoded.encode_reference_state(ByteLimit(state.bytes.len()))?;
-        Ok((to_store(checkpoint), decoded))
+        Ok((to_store(checkpoint), decoded, retained))
     }
     fn execute(&mut self, persist: &Persist, fence: u64) -> Result<DurableCompletion, DriverError> {
         if self.pending.is_some() || persist.transaction <= self.last_core {
@@ -594,16 +695,17 @@ impl Durability {
         if self.pending.is_some() || core <= self.last_core {
             return Err(DriverError::PersistenceProtocol);
         }
-        let (receipt, airplane) = match operation {
+        let (receipt, airplane, retained) = match operation {
             PersistOperation::ReserveIntent {
                 scope,
                 state,
                 intent,
             } => {
-                let (state, checkpoint) = self.journal_checkpoint(&state)?;
+                let (state, checkpoint, retained) = self.journal_checkpoint(&state)?;
                 // Crash here may abandon a position, but can never reuse it:
                 // publish the protocol high-water state before reserving in store.
                 self.store.replace_durable(state)?;
+                self.retire_processing(retained)?;
                 let reservation = self.store.reserve_intent(to_store(intent))?;
                 if self
                     .reservations
@@ -618,6 +720,7 @@ impl Durability {
                         position: Some(reservation.position),
                     },
                     checkpoint.airplane,
+                    None,
                 )
             }
             PersistOperation::CommitExact {
@@ -626,7 +729,6 @@ impl Durability {
                 exact,
                 state,
             } => {
-                let (state, checkpoint) = self.journal_checkpoint(&state)?;
                 let (reservation, reserved_scope) = *self
                     .reservations
                     .get(&intent)
@@ -634,6 +736,7 @@ impl Durability {
                 if scope != reserved_scope {
                     return Err(DriverError::PersistenceProtocol);
                 }
+                let (state, checkpoint, retained) = self.journal_checkpoint(&state)?;
                 let digest = airgraph_crypto::digest::hash_raw(exact.bytes.as_slice());
                 let receipt = self.store.commit_exact_with_digest(
                     reservation,
@@ -643,14 +746,17 @@ impl Durability {
                 )?;
                 self.reservations.remove(&intent);
                 self.committed.insert(core, receipt.transaction);
-                (receipt, checkpoint.airplane)
+                (receipt, checkpoint.airplane, Some(retained))
             }
             PersistOperation::Replace { state } => {
-                let (state, checkpoint) = self.journal_checkpoint(&state)?;
-                (self.store.replace_durable(state)?, checkpoint.airplane)
+                let (state, checkpoint, retained) = self.journal_checkpoint(&state)?;
+                (
+                    self.store.replace_durable(state)?,
+                    checkpoint.airplane,
+                    Some(retained),
+                )
             }
             PersistOperation::Erase { state, retain } => {
-                let (state, checkpoint) = self.journal_checkpoint(&state)?;
                 let mut records = Vec::new();
                 for token in &retain {
                     records.push(
@@ -660,22 +766,27 @@ impl Durability {
                             .ok_or(DriverError::PersistenceProtocol)?,
                     );
                 }
+                let (state, checkpoint, retained) = self.journal_checkpoint(&state)?;
                 let receipt = self.store.erase_expired(state, &records)?;
                 if self.archive {
                     prune_evidence_references(&mut self.store, &checkpoint)?;
                 }
                 self.committed.retain(|token, _| retain.contains(token));
                 self.reservations.clear();
-                (receipt, checkpoint.airplane)
+                (receipt, checkpoint.airplane, Some(retained))
             }
             PersistOperation::ProcessMarker { marker, state } => {
-                let (state, checkpoint) = self.journal_checkpoint(&state)?;
+                let (state, checkpoint, retained) = self.journal_checkpoint(&state)?;
                 (
                     self.store.write_process_marker(marker, state)?,
                     checkpoint.airplane,
+                    Some(retained),
                 )
             }
         };
+        if let Some(retained) = retained {
+            self.retire_processing(retained)?;
+        }
         if receipt.transaction <= self.last_store {
             return Err(DriverError::PersistenceProtocol);
         }
@@ -846,12 +957,14 @@ impl Node {
         for warning in store.recover_boxes(sample.wall.0.as_secs())? {
             eprintln!("airgraph store box recovery: {warning:?}");
         }
+        let processing = recover_processing_references(&mut store, &snapshot, sample.wall)?;
         reconcile_piece_body_availability(&store, &mut snapshot)?;
         prune_evidence_references(&mut store, &snapshot)?;
         load_retained_boxes(&store, &mut snapshot, sample.wall)?;
         let durable_airplane = snapshot.airplane;
         let mut durable = Durability::open(store, &snapshot, &recovery)?;
         durable.archive = true;
+        durable.processing = processing;
         durable.measuring_line = (
             line,
             (geometry.box_bytes + airgraph_store::BOX_FILE_HEADER_BYTES) as u64,
@@ -1354,7 +1467,6 @@ impl Node {
     }
 
     pub fn store_status(&self) -> Result<StoreStatus, DriverError> {
-        use std::collections::BTreeSet;
         let mut own = BTreeSet::new();
         let mut others = BTreeSet::new();
         for file in self.durable.store.box_files()? {
@@ -1365,7 +1477,7 @@ impl Node {
                 BoxRole::Tenant | BoxRole::Indexer => {
                     others.insert(file.body);
                 }
-                BoxRole::Fork => (),
+                BoxRole::Fork | BoxRole::Processing => (),
             }
         }
         Ok(StoreStatus {
@@ -1803,6 +1915,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
+    mod processing_custody;
     mod receive_order;
     mod session_retirement;
 

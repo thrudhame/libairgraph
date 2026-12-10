@@ -280,6 +280,15 @@ pub struct Pull {
     settled: bool,
     width: usize,
     own_writes_released: bool,
+    reconnect: Option<ReconnectDiscovery>,
+}
+
+#[derive(Debug, Default)]
+struct ReconnectDiscovery {
+    index_results: HashSet<NodeId>,
+    initial_holders: HashSet<NodeId>,
+    terminal_holders: HashSet<NodeId>,
+    sealed: bool,
 }
 
 impl Pull {
@@ -317,6 +326,7 @@ impl Pull {
             settled: false,
             width: 1,
             own_writes_released: false,
+            reconnect: None,
         }
     }
     pub fn phase(&self) -> PullPhase {
@@ -358,6 +368,17 @@ impl Pull {
         self.update_phase();
     }
     pub fn observe_listing(&mut self, listing: Listing) {
+        if let Some(pass) = &mut self.reconnect
+            && !pass.sealed
+        {
+            pass.initial_holders.extend(
+                listing
+                    .entries
+                    .iter()
+                    .map(|entry| entry.id)
+                    .chain(listing.holder),
+            );
+        }
         for entry in listing.entries {
             if !self.listing.contains(&entry) {
                 self.listing.push(entry);
@@ -366,6 +387,41 @@ impl Pull {
         }
         if let Some(holder) = listing.holder {
             self.add_holder(holder);
+        }
+    }
+    pub(crate) fn track_reconnect(&mut self) {
+        self.reconnect = Some(ReconnectDiscovery::default());
+    }
+
+    pub(crate) fn reconnect_index_result(&mut self, member: NodeId) {
+        if let Some(pass) = &mut self.reconnect {
+            pass.index_results.insert(member);
+        }
+    }
+
+    pub(crate) fn reconnect_progress(&mut self) -> Option<(&HashSet<NodeId>, bool)> {
+        let pass = self.reconnect.as_mut()?;
+        pass.sealed |= self.settled
+            && self
+                .members
+                .iter()
+                .all(|member| pass.index_results.contains(member));
+        Some((
+            &pass.initial_holders,
+            pass.sealed && pass.initial_holders.is_subset(&pass.terminal_holders),
+        ))
+    }
+
+    pub(crate) fn reconnect_may_include(&self, remote: NodeId) -> bool {
+        self.reconnect.as_ref().is_some_and(|pass| {
+            !pass.terminal_holders.contains(&remote)
+                && (!pass.sealed || pass.initial_holders.contains(&remote))
+        })
+    }
+
+    fn reconnect_holder_finished(&mut self, id: NodeId) {
+        if let Some(pass) = &mut self.reconnect {
+            pass.terminal_holders.insert(id);
         }
     }
     fn add_holder(&mut self, id: NodeId) {
@@ -438,6 +494,7 @@ impl Pull {
         self.holders.retain(|holder| *holder != id);
     }
     pub fn holder_failed(&mut self, id: NodeId) {
+        self.reconnect_holder_finished(id);
         self.in_flight.remove(&id);
         self.holders.retain(|holder| *holder != id);
     }
@@ -454,9 +511,11 @@ impl Pull {
         }
         if !all_admitted {
             self.holders.retain(|holder| *holder != id);
+            self.reconnect_holder_finished(id);
             return false;
         }
         if !nonempty || fingerprints_equal {
+            self.reconnect_holder_finished(id);
             self.finished.insert(id);
             self.holders.retain(|holder| *holder != id);
             return self.release_own_writes(true, false);
@@ -598,5 +657,56 @@ mod tests {
         assert!(!pull.observe_data(get.remote, true, false, true));
         assert_eq!(pull.holder_membership(get.remote), (false, false, true));
         assert!(pull.finish_if_terminal(&AskPool::new(2)));
+    }
+
+    #[test]
+    fn reconnect_failed_ask_ends_inventory_participation_without_successful_write_release() {
+        let get = ask(1);
+        let member = [2; 32];
+        let mut pull = Pull::new(
+            PullId(1),
+            get.context,
+            get.shelf,
+            0,
+            ReaderLevers {
+                ask_while_discovering: false,
+                withhold: false,
+            },
+            Vec::new(),
+        );
+        pull.track_reconnect();
+        pull.discover_members(&[member], true);
+        pull.index_issued(member);
+        pull.observe_listing(Listing {
+            entries: Vec::new(),
+            holder: Some(get.remote),
+        });
+        pull.reconnect_index_result(member);
+        assert!(!pull.reconnect_progress().unwrap().1);
+        assert!(pull.needs_ask(get));
+
+        let mut pool = AskPool::new(1);
+        let request = token(get, 1);
+        assert_eq!(
+            pool.reserve_remote_ask(pull.id, get, request),
+            Reservation::Started(request)
+        );
+        pull.holder_issued(get.remote);
+        // Refusal and give-up both go through Node::close_failed_reader:
+        // close the owning ask, then give each consumer the failure.
+        assert_eq!(pool.close(request), vec![pull.id]);
+        pull.holder_failed(get.remote);
+        assert!(!pull.reconnect_may_include(get.remote));
+        assert_eq!(
+            pull.reconnect_progress(),
+            Some((&HashSet::from([get.remote]), true))
+        );
+        assert_eq!(pull.holder_membership(get.remote), (false, false, false));
+        assert!(!pull.writes_released());
+        assert!(pull.finish_if_terminal(&pool));
+        assert!(
+            pull.writes_released(),
+            "only the ordinary pull terminal releases writes"
+        );
     }
 }
