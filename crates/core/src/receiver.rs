@@ -73,10 +73,18 @@ pub(crate) enum EntryAdmission {
 }
 
 type EntryBranches = BTreeMap<[u8; 32], EntryBranch>;
-type EntryPosition = ([u8; 32], [u8; 16], Position);
+pub(crate) type EntryPosition = ([u8; 32], [u8; 16], Position);
+
+fn mark_fork_branches(branches: &mut EntryBranches) {
+    for branch in branches.values_mut() {
+        if matches!(branch.evidence, BranchEvidence::Ordinary) {
+            branch.evidence = BranchEvidence::Missing;
+        }
+    }
+}
 
 impl VerifiedEntry {
-    fn stream_position(&self) -> EntryPosition {
+    pub(crate) fn stream_position(&self) -> EntryPosition {
         (self.author_cert, self.stream_index, self.position)
     }
 }
@@ -170,6 +178,75 @@ pub struct Reader {
     tips: BTreeMap<[u8; 32], Position>,
 }
 
+/// Authenticated positions seen by the first-write verifier. Only the actual
+/// Reader may install them. A fork uses its existing branch/evidence owner.
+#[derive(Default)]
+pub(crate) struct OwnHistory {
+    entries: BTreeMap<EntryPosition, BTreeMap<[u8; 32], Vec<OwnObservation>>>,
+}
+
+struct OwnObservation {
+    entry_id: [u8; 32],
+    body: [u8; 32],
+    piece: crate::piece_history::PieceId,
+}
+
+impl OwnHistory {
+    pub(crate) fn observe(
+        &mut self,
+        entry: &VerifiedEntry,
+        body: [u8; 32],
+        piece: crate::piece_history::PieceId,
+    ) {
+        self.entries
+            .entry(entry.stream_position())
+            .or_default()
+            .entry(entry.signed_content)
+            .or_default()
+            .push(OwnObservation {
+                entry_id: entry.entry_id,
+                body,
+                piece,
+            });
+    }
+
+    pub(crate) fn positions(&self) -> impl Iterator<Item = EntryPosition> + '_ {
+        self.entries.keys().copied()
+    }
+
+    pub(crate) fn head(
+        &self,
+        mut eligible: impl FnMut([u8; 32], Position, crate::piece_history::PieceId) -> bool,
+    ) -> Option<(Position, [u8; 32])> {
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|(&(_, _, position), entries)| {
+                if entries.len() != 1 {
+                    return None;
+                }
+                entries
+                    .values()
+                    .next()?
+                    .iter()
+                    .find(|entry| eligible(entry.body, position, entry.piece))
+                    .map(|entry| (position, entry.entry_id))
+            })
+    }
+}
+
+impl OwnObservation {
+    fn evidence(&self) -> EntryBranch {
+        EntryBranch {
+            entry_id: self.entry_id,
+            body: Some(self.body),
+            installed: false,
+            flagged_receipt: false,
+            evidence: BranchEvidence::Ordinary,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReferenceOnlyEvidenceError {
     EmptyReader,
@@ -180,6 +257,44 @@ pub enum ReferenceOnlyEvidenceError {
 }
 
 impl Reader {
+    /// Compare authenticated inner records wherever they were observed. A
+    /// C19 observation never installs an ordinary branch. Only the same
+    /// position/content disagreement as PROCESS enters durable fork custody.
+    pub(crate) fn merge_own_fork(
+        &mut self,
+        position: EntryPosition,
+        history: &OwnHistory,
+        mut available: impl FnMut([u8; 32]) -> bool,
+    ) -> bool {
+        let Some(observed) = history.entries.get(&position) else {
+            return false;
+        };
+        let existing = self.entries.get(&position);
+        if observed.len() == 1
+            && !existing.is_some_and(|branches| {
+                branches.keys().any(|digest| !observed.contains_key(digest))
+            })
+        {
+            return false;
+        }
+        let branches = self.entries.entry(position).or_default();
+        let mut changed = false;
+        for (&digest, duplicates) in observed {
+            if let std::collections::btree_map::Entry::Vacant(branch) = branches.entry(digest) {
+                let first = duplicates
+                    .iter()
+                    .find(|candidate| available(candidate.body))
+                    .unwrap_or(&duplicates[0]);
+                branch.insert(first.evidence());
+                changed = true;
+            }
+        }
+        if changed {
+            mark_fork_branches(branches);
+        }
+        changed
+    }
+
     pub(crate) fn has_dispute(&self, entry: &VerifiedEntry) -> bool {
         self.entries
             .get(&entry.stream_position())
@@ -208,6 +323,7 @@ impl Reader {
         &self,
         cert: [u8; 32],
         stream_index: [u8; 16],
+        mut eligible: impl FnMut(Option<[u8; 32]>) -> bool,
     ) -> Option<(Position, [u8; 32])> {
         self.entries
             .range(
@@ -223,7 +339,8 @@ impl Reader {
             .rev()
             .find_map(|(&(_, _, position), branches)| {
                 let branch = branches.values().next()?;
-                (branches.len() == 1 && branch.installed).then_some((position, branch.entry_id))
+                (branches.len() == 1 && branch.installed && eligible(branch.body))
+                    .then_some((position, branch.entry_id))
             })
     }
 
@@ -258,11 +375,7 @@ impl Reader {
         } else {
             let fork = !branches.is_empty();
             let evidence = if fork {
-                for previous in branches.values_mut() {
-                    if matches!(previous.evidence, BranchEvidence::Ordinary) {
-                        previous.evidence = BranchEvidence::Missing;
-                    }
-                }
+                mark_fork_branches(branches);
                 log_branch_custody(&entry.signed_content, true);
                 BranchEvidence::Readable(Box::new(entry.signed.clone()))
             } else {
@@ -299,21 +412,19 @@ impl Reader {
     /// Called only for a newly proved fork; never processes a piece as ingress.
     pub(crate) fn recover_fork_branches(
         &mut self,
-        entry: &VerifiedEntry,
+        position: EntryPosition,
         knowledge: &Knowledge,
         epochs: &std::ops::RangeInclusive<u64>,
         maximum_derive: u64,
         read: &mut ReadBoxBody<'_>,
     ) {
-        let branches = self
-            .entries
-            .get_mut(&entry.stream_position())
-            .expect("recorded fork");
+        let branches = self.entries.get_mut(&position).expect("recorded fork");
         debug_assert!(branches.len() > 1);
-        let row = knowledge.row(&entry.author_cert).filter(|row| {
+        let (cert, stream, entry_position) = position;
+        let row = knowledge.row(&cert).filter(|row| {
             row.current_writer()
-                && row.stream_index == entry.stream_index
-                && epochs.contains(&entry.position.epoch)
+                && row.stream_index == stream
+                && epochs.contains(&entry_position.epoch)
         });
         for (&content, branch) in branches {
             if !matches!(branch.evidence, BranchEvidence::Missing) {
@@ -328,7 +439,7 @@ impl Reader {
                 recover_signed_branch(
                     knowledge,
                     row,
-                    entry,
+                    position,
                     maximum_derive,
                     &bytes,
                     branch.entry_id,
@@ -366,9 +477,9 @@ impl Reader {
         branch.flagged_receipt |= flag_now;
         branch.flagged_receipt
     }
-    pub(crate) fn fork_bodies(&self, entry: &VerifiedEntry) -> Vec<[u8; 32]> {
+    pub(crate) fn fork_bodies(&self, position: EntryPosition) -> Vec<[u8; 32]> {
         self.entries
-            .get(&entry.stream_position())
+            .get(&position)
             .filter(|entries| entries.len() > 1)
             .map_or_else(Vec::new, |entries| {
                 entries.values().filter_map(|branch| branch.body).collect()
@@ -861,10 +972,13 @@ fn evidence_only_can_prove_a_fork_but_cannot_install_or_be_reoffered() {
     // A separately admissible piece may carry the same signed entry later.
     assert_eq!(reader.record_verified(&entry), Installation::New);
     assert_eq!(
-        reader.undisputed_head(entry.author_cert, entry.stream_index),
+        reader.undisputed_head(entry.author_cert, entry.stream_index, |_| true),
         Some((entry.position, entry.entry_id))
     );
-    assert_eq!(reader.undisputed_head(entry.author_cert, [5; 16]), None);
+    assert_eq!(
+        reader.undisputed_head(entry.author_cert, [5; 16], |_| true),
+        None
+    );
     entry.position.counter += 1;
     assert_eq!(
         reader.record_verified_body(&entry, None, EntryAdmission::EvidenceOnly),
@@ -942,7 +1056,36 @@ impl EntryScanner {
         epochs: &[u64],
         maximum_derive: u64,
     ) -> Result<Option<Self>, ReceiveError> {
-        let Some(context) = open_context(knowledge, boxed, epochs, maximum_derive)? else {
+        Self::from_context(open_context(knowledge, boxed, epochs, maximum_derive)?)
+    }
+
+    pub(crate) fn probe_row(
+        knowledge: &Knowledge,
+        cert: [u8; 32],
+        stream: [u8; 16],
+        boxed: &VerifiedBox,
+        epochs: &[u64],
+        maximum_derive: u64,
+    ) -> Result<Option<Self>, ReceiveError> {
+        let Some(row) = knowledge
+            .row(&cert)
+            .filter(|row| row.current_writer() && row.stream_index == stream)
+        else {
+            return Ok(None);
+        };
+        let frame = checked_frame(boxed)?;
+        for &epoch in epochs {
+            if let Some(context) =
+                open_stream_piece(knowledge, row, cert, epoch, maximum_derive, &frame)?
+            {
+                return Self::from_context(Some(context));
+            }
+        }
+        Ok(None)
+    }
+
+    fn from_context(context: Option<OpenContext>) -> Result<Option<Self>, ReceiveError> {
+        let Some(context) = context else {
             return Ok(None);
         };
         let count = context.encrypted.len();
@@ -1040,9 +1183,7 @@ fn open_context(
     epochs: &[u64],
     maximum_derive: u64,
 ) -> Result<Option<OpenContext>, ReceiveError> {
-    let frame = BoxFrame::decode(boxed.bytes()).map_err(|_| ReceiveError::Outer)?;
-    airgraph_crypto::digest::verify_outer_postage(&frame, &boxed.placement().placement())
-        .map_err(|_| ReceiveError::Outer)?;
+    let frame = checked_frame(boxed)?;
     for row in knowledge.writers.iter().filter(|row| row.current_writer()) {
         verify_device_cert(&row.cert).map_err(|_| ReceiveError::Certificate)?;
         let cert = cert_digest(&row.cert).map_err(|_| ReceiveError::Certificate)?;
@@ -1055,6 +1196,13 @@ fn open_context(
         }
     }
     Ok(None)
+}
+
+fn checked_frame(boxed: &VerifiedBox) -> Result<BoxFrame, ReceiveError> {
+    let frame = BoxFrame::decode(boxed.bytes()).map_err(|_| ReceiveError::Outer)?;
+    airgraph_crypto::digest::verify_outer_postage(&frame, &boxed.placement().placement())
+        .map_err(|_| ReceiveError::Outer)?;
+    Ok(frame)
 }
 
 fn open_stream_piece(
@@ -1119,7 +1267,7 @@ fn open_stream_piece(
 fn recover_signed_branch(
     knowledge: &Knowledge,
     row: &WriterRow,
-    fork: &VerifiedEntry,
+    (cert, _, position): EntryPosition,
     maximum_derive: u64,
     bytes: &[u8],
     entry_id: [u8; 32],
@@ -1129,16 +1277,8 @@ fn recover_signed_branch(
     let frame = BoxFrame::decode(bytes).map_err(|_| ReceiveError::Outer)?;
     airgraph_crypto::digest::verify_outer_postage(&frame, &frame.placement)
         .map_err(|_| ReceiveError::Outer)?;
-    let position = fork.position;
-    let context = open_stream_piece(
-        knowledge,
-        row,
-        fork.author_cert,
-        position.epoch,
-        maximum_derive,
-        &frame,
-    )?
-    .ok_or(ReceiveError::Seal)?;
+    let context = open_stream_piece(knowledge, row, cert, position.epoch, maximum_derive, &frame)?
+        .ok_or(ReceiveError::Seal)?;
     open_receipt_member(&context, position, entry_id, signed_content).map(|entry| entry.signed)
 }
 

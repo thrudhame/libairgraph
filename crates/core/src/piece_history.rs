@@ -14,6 +14,10 @@ impl PieceId {
         Self(signer, piece.frag.blob_ref, piece.frag.index)
     }
 
+    pub(crate) fn fragment(self) -> (Digest, u64) {
+        (self.1, self.2)
+    }
+
     pub(crate) fn value(self) -> Value {
         Value::Array(vec![b(&self.0), b(&self.1), Value::Uint(self.2)])
     }
@@ -24,13 +28,13 @@ impl PieceId {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Sighting {
     epoch: u64,
     body: Digest,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Record {
     sightings: BTreeMap<(Digest, Digest), Sighting>, // (conversation, signed-content digest)
     evidence: BTreeMap<Digest, bool>,                // exact archive hash -> body available
@@ -38,6 +42,30 @@ struct Record {
 
 #[derive(Debug, Default)]
 pub struct PieceHistory(BTreeMap<PieceId, Record>);
+
+/// A verified piece observation, without ciphertext or derived material.
+pub(crate) struct PieceSighting {
+    pub id: PieceId,
+    version: Digest,
+    pub epoch: u64,
+    pub body: Digest,
+}
+
+impl PieceSighting {
+    pub(crate) fn new(
+        signer: Digest,
+        epoch: u64,
+        piece: &Piece,
+        body: Digest,
+    ) -> Result<Self, WireError> {
+        Ok(Self {
+            id: PieceId::of(signer, piece),
+            version: body_hash(&piece.signed_preimage()?),
+            epoch,
+            body,
+        })
+    }
+}
 
 impl PieceHistory {
     pub fn has_sighting(&self, signer: Digest, reference: Digest, index: u64) -> bool {
@@ -53,30 +81,45 @@ impl PieceHistory {
         epoch: u64,
         piece: &Piece,
         body: Digest,
-        mut available: impl FnMut(Digest) -> bool,
+        available: impl FnMut(Digest) -> bool,
     ) -> Result<bool, WireError> {
-        let version = body_hash(&piece.signed_preimage()?);
-        let record = self.0.entry(PieceId::of(signer, piece)).or_default();
-        let new_version = !record
-            .sightings
-            .keys()
-            .any(|(_, digest)| *digest == version);
-        let conflict = !record.evidence.is_empty() || new_version && !record.sightings.is_empty();
-        record
-            .sightings
-            .entry((conv, version))
-            .and_modify(|old| old.epoch = old.epoch.max(epoch))
-            .or_insert(Sighting { epoch, body });
-        if conflict {
-            for hash in record.sightings.values().map(|s| s.body).chain([body]) {
-                record
-                    .evidence
-                    .entry(hash)
-                    .and_modify(|present| *present |= available(hash))
-                    .or_insert_with(|| available(hash));
+        let sighting = PieceSighting::new(signer, epoch, piece, body)?;
+        Ok(self
+            .0
+            .entry(sighting.id)
+            .or_default()
+            .observe(conv, &sighting, available))
+    }
+
+    /// Test own-stream observations against the same node-wide piece rule.
+    /// Ordinary watches still belong to PROCESS. Only proved conflicts are
+    /// retained here, and only changes require a checkpoint.
+    pub(crate) fn observe_own(
+        &mut self,
+        conv: Digest,
+        groups: &BTreeMap<PieceId, Vec<PieceSighting>>,
+        mut live: impl FnMut(&PieceSighting) -> bool,
+        mut available: impl FnMut(Digest) -> bool,
+    ) -> (BTreeSet<PieceId>, BTreeSet<PieceId>) {
+        let mut changed = BTreeSet::new();
+        let mut newly_conflicted = BTreeSet::new();
+        for (&id, group) in groups {
+            let mut record = self.0.get(&id).cloned().unwrap_or_default();
+            for sighting in group.iter().filter(|sighting| live(sighting)) {
+                if record.observe(conv, sighting, &mut available) {
+                    newly_conflicted.insert(id);
+                }
+            }
+            if !record.evidence.is_empty()
+                && self.0.get(&id).is_none_or(|previous| {
+                    record.evidence != previous.evidence || record.sightings != previous.sightings
+                })
+            {
+                self.0.insert(id, record);
+                changed.insert(id);
             }
         }
-        Ok(conflict && new_version)
+        (changed, newly_conflicted)
     }
 
     pub(crate) fn conflicted(&self, piece: PieceId) -> bool {
@@ -88,7 +131,40 @@ impl PieceHistory {
     pub fn is_conflicted(&self, signer: Digest, piece: &Piece) -> bool {
         self.conflicted(PieceId::of(signer, piece))
     }
+}
 
+impl Record {
+    fn observe(
+        &mut self,
+        conv: Digest,
+        sighting: &PieceSighting,
+        mut available: impl FnMut(Digest) -> bool,
+    ) -> bool {
+        let PieceSighting {
+            version,
+            epoch,
+            body,
+            ..
+        } = *sighting;
+        let new_version = !self.sightings.keys().any(|(_, digest)| *digest == version);
+        let conflict = !self.evidence.is_empty() || new_version && !self.sightings.is_empty();
+        self.sightings
+            .entry((conv, version))
+            .and_modify(|old| old.epoch = old.epoch.max(epoch))
+            .or_insert(Sighting { epoch, body });
+        if conflict {
+            for hash in self.sightings.values().map(|s| s.body).chain([body]) {
+                self.evidence
+                    .entry(hash)
+                    .and_modify(|present| *present |= available(hash))
+                    .or_insert_with(|| available(hash));
+            }
+        }
+        conflict && new_version
+    }
+}
+
+impl PieceHistory {
     /// Individual watches age in their own family's clock. Once proved, a
     /// conflict stays disputed while any watch remains; expiry cannot pick a
     /// winner by erasing only the first variant's watch.

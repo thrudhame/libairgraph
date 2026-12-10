@@ -77,6 +77,9 @@ pub struct Kernel {
     queue: VecDeque<Work>,
     deadlines: HashMap<(usize, DeadlineToken), Deadline>,
     owners: HashMap<(usize, RequestId), (usize, RequestToken)>,
+    held_lookup: Option<(usize, [u8; 32])>,
+    held_lookup_tokens: HashSet<RequestToken>,
+    held_lookup_replies: Vec<Work>,
     pub clock: ClockSample,
     entropy: FixedEntropy,
     pub trace: Vec<Trace>,
@@ -145,6 +148,9 @@ impl Kernel {
             queue: VecDeque::new(),
             deadlines: HashMap::new(),
             owners: HashMap::new(),
+            held_lookup: None,
+            held_lookup_tokens: HashSet::new(),
+            held_lookup_replies: Vec::new(),
             clock: ClockSample {
                 wall,
                 monotonic: MonotonicTime(Duration::ZERO),
@@ -165,6 +171,15 @@ impl Kernel {
     }
     pub fn input_next(&mut self, node: usize, input: Input) {
         self.queue.push_front(Work::Input(node, input));
+    }
+    pub fn hold_lookup(&mut self, node: usize, target: [u8; 32]) {
+        assert!(self.held_lookup.replace((node, target)).is_none());
+    }
+    pub fn release_lookup(&mut self) {
+        assert!(self.held_lookup.take().is_some());
+        assert!(!self.held_lookup_replies.is_empty());
+        self.held_lookup_tokens.clear();
+        self.queue.extend(self.held_lookup_replies.drain(..));
     }
     /// Observe the first real checkpoint for this entry, before the batch marker.
     pub fn watch_entry_checkpoint(&mut self, node: usize, entry_id: [u8; 32]) {
@@ -452,13 +467,18 @@ impl Kernel {
                     count: boxes.len(),
                 });
             }
-            self.queue.push_back(Work::Input(
+            let reply = Work::Input(
                 to,
                 Input::Network(NetworkEnvelope {
                     metadata,
                     body: envelope.body,
                 }),
-            ));
+            );
+            if self.held_lookup_tokens.contains(&request) {
+                self.held_lookup_replies.push(reply);
+            } else {
+                self.queue.push_back(reply);
+            }
             return;
         }
         let to = self
@@ -474,6 +494,11 @@ impl Kernel {
             self.trace.push(Trace::Wake { from, to });
         }
         let original = envelope.metadata;
+        if let Ok(Verb::FindNode { target }) = verb
+            && self.held_lookup == Some((from, target))
+        {
+            self.held_lookup_tokens.insert(original.request);
+        }
         self.owners
             .insert((to, original.request.id), (from, original.request));
         let context = self.nodes[to]
@@ -511,6 +536,28 @@ impl Kernel {
             .filter_map(move |(&(owner, _), &deadline)| (owner == node).then_some(deadline))
     }
 
+    pub fn hold_due_calendar(&mut self, node: usize) -> Deadline {
+        let deadlines: Vec<_> = self
+            .deadlines(node)
+            .filter(|deadline| {
+                deadline.token.scope == DeadlineScope::Node
+                    && matches!(deadline.at, DeadlineAt::Calendar(at) if at <= self.clock.wall)
+            })
+            .collect();
+        let [deadline] = deadlines.as_slice() else {
+            panic!("expected one pending PROCESS deadline: {deadlines:?}")
+        };
+        self.deadlines.remove(&(node, deadline.token)).unwrap()
+    }
+
+    pub fn release_deadline(&mut self, node: usize, deadline: Deadline) {
+        assert!(
+            self.deadlines
+                .insert((node, deadline.token), deadline)
+                .is_none()
+        );
+    }
+
     pub fn fire(&mut self, node: usize, deadline: Deadline) {
         assert_eq!(
             self.deadlines.remove(&(node, deadline.token)),
@@ -534,8 +581,17 @@ impl Kernel {
     }
 
     pub fn drain_current(&mut self) {
+        self.drain_current_until(|_| false);
+    }
+
+    pub fn drain_current_until(&mut self, condition: impl Fn(&Self) -> bool) {
         loop {
-            self.drain();
+            if condition(self) {
+                return;
+            }
+            if self.step_queued() {
+                continue;
+            }
             let ready = self.deadlines.iter().find_map(|(&(node, _), &deadline)| {
                 let due = match deadline.at {
                     DeadlineAt::Calendar(wall) => wall <= self.clock.wall,
@@ -604,7 +660,7 @@ impl Kernel {
         );
     }
 
-    fn step_queued(&mut self) -> bool {
+    pub fn step_queued(&mut self) -> bool {
         let Some(work) = self.queue.pop_front() else {
             return false;
         };

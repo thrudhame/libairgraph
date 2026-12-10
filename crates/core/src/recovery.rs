@@ -809,14 +809,14 @@ impl ProcessCoverage {
     pub(crate) fn dispute_position(
         &mut self,
         conv: [u8; 32],
-        entry: &crate::receiver::VerifiedEntry,
+        (cert, stream, position): crate::receiver::EntryPosition,
     ) {
         self.retain(|id, proof| {
             *id != conv
-                || proof.cert != entry.author_cert
-                || proof.stream != entry.stream_index
-                || proof.epoch != entry.position.epoch
-                || !proof.counters.contains(&entry.position.counter)
+                || proof.cert != cert
+                || proof.stream != stream
+                || proof.epoch != position.epoch
+                || !proof.counters.contains(&position.counter)
         });
     }
 
