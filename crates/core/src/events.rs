@@ -269,6 +269,10 @@ pub enum NodeEvent {
         conv_id: [u8; 32],
         author_cert: [u8; 32],
     },
+    PayloadConflict {
+        blob_ref: [u8; 32],
+        index: u64,
+    },
     CensusPressure {
         cohort: u64,
         weighted_sum: Vec<u8>,
@@ -438,6 +442,9 @@ fn event_value(event: &NodeEvent) -> Value {
             conv_id,
             author_cert,
         } => Value::Array(vec![Value::Uint(8), b(author_cert), b(conv_id)]),
+        NodeEvent::PayloadConflict { blob_ref, index } => {
+            Value::Array(vec![Value::Uint(12), b(blob_ref), Value::Uint(*index)])
+        }
         NodeEvent::CensusPressure {
             cohort,
             weighted_sum,
@@ -532,6 +539,10 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
         }),
         (11, 2) => Ok(NodeEvent::PublishFull {
             conv_id: fields[1].fixed().map_err(bad)?,
+        }),
+        (12, 3) => Ok(NodeEvent::PayloadConflict {
+            blob_ref: fields[1].fixed().map_err(bad)?,
+            index: fields[2].uint().map_err(bad)?,
         }),
         (10, 2) => Ok(NodeEvent::Conversations(
             fields[1]
@@ -3976,15 +3987,36 @@ impl Node {
                 continue;
             };
             let (cert, piece) = scanner.authenticated_piece();
-            if conv
-                .reader
-                .record_piece(cert, scanner.epoch(), piece)
-                .is_err()
-            {
+            let signer = scanner.authenticated_signer();
+            let body = source.body_hash();
+            let held = &self.state.held;
+            let conflict = self
+                .state
+                .piece_history
+                .observe(signer, conv_id, scanner.epoch(), piece, body, |hash| {
+                    hash == body || held.iter().any(|(_, boxed, _)| boxed.body_hash() == hash)
+                })
+                .map_err(|_| StepError::InvalidInput)?;
+            if conflict {
+                events.push(NodeEvent::PayloadConflict {
+                    blob_ref: piece.frag.blob_ref,
+                    index: piece.frag.index,
+                });
                 events.push(NodeEvent::ContentFlagged {
                     conv_id,
                     author_cert: cert,
                 });
+            }
+            if self.state.piece_history.is_conflicted(signer, piece)
+                && self.new_archive_boxes.is_some()
+                && !source.is_archived()
+                && !self
+                    .state
+                    .fork_uploads
+                    .iter()
+                    .any(|existing| existing.body_hash() == body)
+            {
+                self.state.fork_uploads.push(source.clone());
             }
             self.pending_open.insert(
                 key,
@@ -4016,10 +4048,10 @@ impl Node {
             count: opened.piece.frag.count,
             kind: opened.piece.frag.kind,
         }];
-        let piece_conflict = conv
-            .reader
-            .record_piece(opened.cert, opened.epoch, &opened.piece)
-            .is_err();
+        let piece_conflict = self
+            .state
+            .piece_history
+            .is_conflicted(opened.signer, &opened.piece);
         let mut pin_source = false;
         let hash = source.body_hash();
         let admission = if piece_conflict {
@@ -4082,12 +4114,6 @@ impl Node {
         if pin_source && self.new_archive_boxes.is_some() && !source.is_archived() {
             self.state.fork_uploads.push(source.clone());
         }
-        if piece_conflict {
-            events.push(NodeEvent::ContentFlagged {
-                conv_id,
-                author_cert: opened.cert,
-            });
-        }
         self.state.batch.marker_durable = true;
         Ok(events)
     }
@@ -4143,8 +4169,13 @@ impl Node {
                         .map(|event| Self::emit(event, None)),
                 );
             }
+            let has_observation = !effects.is_empty() || !self.state.fork_uploads.is_empty();
             effects.extend(self.schedule_open_entries()?);
-            return Ok(effects);
+            return if has_observation {
+                self.persist(AfterDurable::Effects(effects))
+            } else {
+                Ok(effects)
+            };
         }
         let ids: Vec<_> = self.pending_open.keys().copied().collect();
         if ids.is_empty() {

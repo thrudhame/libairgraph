@@ -374,6 +374,36 @@ fn retain_fork_bodies(store: &mut FileStore, snapshot: &Snapshot) -> Result<(), 
     Ok(())
 }
 
+fn reconcile_piece_body_availability(
+    store: &FileStore,
+    snapshot: &mut Snapshot,
+) -> Result<(), DriverError> {
+    if snapshot
+        .piece_history
+        .evidence_bodies()
+        .any(|(_, present)| present)
+    {
+        let present = store
+            .box_files()?
+            .filter(|file| file.header.role == BoxRole::Fork)
+            .map(|file| file.body)
+            .collect();
+        snapshot.piece_history.mark_missing(&present);
+    }
+    Ok(())
+}
+
+fn prune_evidence_references(
+    store: &mut FileStore,
+    snapshot: &Snapshot,
+) -> Result<(), DriverError> {
+    store.prune_checkpoint_references(
+        &snapshot.fork_body_references(),
+        &snapshot.census.body_references(),
+    )?;
+    Ok(())
+}
+
 fn load_retained_boxes(
     store: &FileStore,
     snapshot: &mut Snapshot,
@@ -539,13 +569,14 @@ impl Durability {
     fn journal_checkpoint(
         &mut self,
         state: &VersionedBytes,
-    ) -> Result<(DurableBytes, bool), DriverError> {
-        let decoded = snapshot_copy(state)?;
+    ) -> Result<(DurableBytes, Snapshot), DriverError> {
+        let mut decoded = snapshot_copy(state)?;
         if self.archive {
             archive_retained_boxes(&mut self.store, &decoded)?;
+            reconcile_piece_body_availability(&self.store, &mut decoded)?;
         }
         let checkpoint = decoded.encode_reference_state(ByteLimit(state.bytes.len()))?;
-        Ok((to_store(checkpoint), decoded.airplane))
+        Ok((to_store(checkpoint), decoded))
     }
     fn execute(&mut self, persist: &Persist, fence: u64) -> Result<DurableCompletion, DriverError> {
         if self.pending.is_some() || persist.transaction <= self.last_core {
@@ -569,7 +600,7 @@ impl Durability {
                 state,
                 intent,
             } => {
-                let (state, airplane) = self.journal_checkpoint(&state)?;
+                let (state, checkpoint) = self.journal_checkpoint(&state)?;
                 // Crash here may abandon a position, but can never reuse it:
                 // publish the protocol high-water state before reserving in store.
                 self.store.replace_durable(state)?;
@@ -586,7 +617,7 @@ impl Durability {
                         transaction: reservation.transaction,
                         position: Some(reservation.position),
                     },
-                    airplane,
+                    checkpoint.airplane,
                 )
             }
             PersistOperation::CommitExact {
@@ -595,7 +626,7 @@ impl Durability {
                 exact,
                 state,
             } => {
-                let (state, airplane) = self.journal_checkpoint(&state)?;
+                let (state, checkpoint) = self.journal_checkpoint(&state)?;
                 let (reservation, reserved_scope) = *self
                     .reservations
                     .get(&intent)
@@ -612,14 +643,14 @@ impl Durability {
                 )?;
                 self.reservations.remove(&intent);
                 self.committed.insert(core, receipt.transaction);
-                (receipt, airplane)
+                (receipt, checkpoint.airplane)
             }
             PersistOperation::Replace { state } => {
-                let (state, airplane) = self.journal_checkpoint(&state)?;
-                (self.store.replace_durable(state)?, airplane)
+                let (state, checkpoint) = self.journal_checkpoint(&state)?;
+                (self.store.replace_durable(state)?, checkpoint.airplane)
             }
             PersistOperation::Erase { state, retain } => {
-                let (state, airplane) = self.journal_checkpoint(&state)?;
+                let (state, checkpoint) = self.journal_checkpoint(&state)?;
                 let mut records = Vec::new();
                 for token in &retain {
                     records.push(
@@ -630,13 +661,19 @@ impl Durability {
                     );
                 }
                 let receipt = self.store.erase_expired(state, &records)?;
+                if self.archive {
+                    prune_evidence_references(&mut self.store, &checkpoint)?;
+                }
                 self.committed.retain(|token, _| retain.contains(token));
                 self.reservations.clear();
-                (receipt, airplane)
+                (receipt, checkpoint.airplane)
             }
             PersistOperation::ProcessMarker { marker, state } => {
-                let (state, airplane) = self.journal_checkpoint(&state)?;
-                (self.store.write_process_marker(marker, state)?, airplane)
+                let (state, checkpoint) = self.journal_checkpoint(&state)?;
+                (
+                    self.store.write_process_marker(marker, state)?,
+                    checkpoint.airplane,
+                )
             }
         };
         if receipt.transaction <= self.last_store {
@@ -809,10 +846,8 @@ impl Node {
         for warning in store.recover_boxes(sample.wall.0.as_secs())? {
             eprintln!("airgraph store box recovery: {warning:?}");
         }
-        store.prune_checkpoint_references(
-            &snapshot.fork_body_references(),
-            &snapshot.census.body_references(),
-        )?;
+        reconcile_piece_body_availability(&store, &mut snapshot)?;
+        prune_evidence_references(&mut store, &snapshot)?;
         load_retained_boxes(&store, &mut snapshot, sample.wall)?;
         let durable_airplane = snapshot.airplane;
         let mut durable = Durability::open(store, &snapshot, &recovery)?;
@@ -1799,6 +1834,53 @@ mod tests {
             .unwrap();
         let recovery = store.recover_metadata().unwrap();
         Durability::open(store, &Snapshot::default(), &recovery).unwrap()
+    }
+
+    #[test]
+    fn piece_evidence_pins_one_exact_body_and_checkpoints_missing_hashes() {
+        use airgraph_wire::schema::{FragHeader, Piece};
+        let root = tempfile::tempdir().unwrap();
+        let mut storage = storage(&root.path().join("node"));
+        let mut snapshot = Snapshot::default();
+        let boxed = airgraph_core::census::make_heartbeat(0, 1, &mut OsEntropy).unwrap();
+        let body = boxed.body_hash();
+        let missing = [53; 32];
+        let mut piece = Piece {
+            frag: FragHeader {
+                blob_ref: [51; 32],
+                index: 0,
+                count: 1,
+                kind: 0,
+            },
+            payload: vec![1],
+            piece_sig: [0; 64],
+        };
+        snapshot
+            .piece_history
+            .observe([50; 32], [55; 32], 1, &piece, missing, |_| true)
+            .unwrap();
+        piece.payload[0] = 2;
+        snapshot
+            .piece_history
+            .observe([50; 32], [56; 32], 2, &piece, body, |_| true)
+            .unwrap();
+        snapshot.fork_uploads.push(boxed);
+        retain_fork_bodies(&mut storage.store, &snapshot).unwrap();
+        reconcile_piece_body_availability(&storage.store, &mut snapshot).unwrap();
+        let checkpoint = snapshot.encode_reference_state(ByteLimit(8192)).unwrap();
+        let restored = Snapshot::decode(checkpoint).unwrap();
+        retain_fork_bodies(&mut storage.store, &restored).unwrap();
+        assert_eq!(restored.fork_body_references(), [body].into());
+        assert!(
+            restored
+                .piece_history
+                .evidence_bodies()
+                .any(|record| record == (missing, false))
+        );
+        assert_eq!(storage.store.usage().unwrap().body_count, 1);
+        assert_eq!(storage.store.usage().unwrap().reference_count, 1);
+        prune_evidence_references(&mut storage.store, &Snapshot::default()).unwrap();
+        assert_eq!(storage.store.usage().unwrap().body_count, 0);
     }
     fn context(generation: u64) -> GenerationContext {
         GenerationContext {

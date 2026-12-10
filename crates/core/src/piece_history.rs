@@ -1,0 +1,246 @@
+//! One local piece history for each verified signing key and fragment identity.
+use airgraph_crypto::digest::body_hash;
+use airgraph_wire::codec::{Value, WireError};
+use airgraph_wire::schema::{Piece, b, tuple};
+use std::collections::{BTreeMap, BTreeSet};
+
+type Digest = [u8; 32];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PieceId(Digest, Digest, u64);
+
+impl PieceId {
+    pub(crate) fn of(signer: Digest, piece: &Piece) -> Self {
+        Self(signer, piece.frag.blob_ref, piece.frag.index)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Sighting {
+    epoch: u64,
+    body: Digest,
+}
+
+#[derive(Debug, Default)]
+struct Record {
+    sightings: BTreeMap<(Digest, Digest), Sighting>, // (conversation, signed-content digest)
+    evidence: BTreeMap<Digest, bool>,                // exact archive hash -> body available
+}
+
+#[derive(Debug, Default)]
+pub struct PieceHistory(BTreeMap<PieceId, Record>);
+
+impl PieceHistory {
+    pub fn has_sighting(&self, signer: Digest, reference: Digest, index: u64) -> bool {
+        self.0.contains_key(&PieceId(signer, reference, index))
+    }
+
+    /// Production callers pass only the signer which authenticated the piece.
+    /// Returns true on a new conflicting sighting, not on repeats.
+    pub fn observe(
+        &mut self,
+        signer: Digest,
+        conv: Digest,
+        epoch: u64,
+        piece: &Piece,
+        body: Digest,
+        mut available: impl FnMut(Digest) -> bool,
+    ) -> Result<bool, WireError> {
+        let version = body_hash(&piece.signed_preimage()?);
+        let record = self.0.entry(PieceId::of(signer, piece)).or_default();
+        let new_version = !record
+            .sightings
+            .keys()
+            .any(|(_, digest)| *digest == version);
+        let conflict = !record.evidence.is_empty() || new_version && !record.sightings.is_empty();
+        record
+            .sightings
+            .entry((conv, version))
+            .and_modify(|old| old.epoch = old.epoch.max(epoch))
+            .or_insert(Sighting { epoch, body });
+        if conflict {
+            for hash in record.sightings.values().map(|s| s.body).chain([body]) {
+                record
+                    .evidence
+                    .entry(hash)
+                    .and_modify(|present| *present |= available(hash))
+                    .or_insert_with(|| available(hash));
+            }
+        }
+        Ok(conflict && new_version)
+    }
+
+    pub(crate) fn conflicted(&self, piece: PieceId) -> bool {
+        self.0
+            .get(&piece)
+            .is_some_and(|record| !record.evidence.is_empty())
+    }
+
+    pub fn is_conflicted(&self, signer: Digest, piece: &Piece) -> bool {
+        self.conflicted(PieceId::of(signer, piece))
+    }
+
+    /// Individual watches age in their own family's clock. Once proved, a
+    /// conflict stays disputed while any watch remains; expiry cannot pick a
+    /// winner by erasing only the first variant's watch.
+    pub(crate) fn expire(&mut self, mut live: impl FnMut(Digest, u64) -> bool) -> bool {
+        let mut changed = false;
+        self.0.retain(|_, record| {
+            let before = record.sightings.len();
+            record
+                .sightings
+                .retain(|(conv, _), sighting| live(*conv, sighting.epoch));
+            changed |= record.sightings.len() != before;
+            !record.sightings.is_empty()
+        });
+        changed
+    }
+
+    pub fn evidence_bodies(&self) -> impl Iterator<Item = (Digest, bool)> + '_ {
+        self.0.values().flat_map(|record| {
+            record
+                .evidence
+                .iter()
+                .map(|(&hash, &present)| (hash, present))
+        })
+    }
+
+    pub fn mark_missing(&mut self, present: &BTreeSet<Digest>) {
+        for record in self.0.values_mut() {
+            for (hash, available) in &mut record.evidence {
+                *available &= present.contains(hash);
+            }
+        }
+    }
+
+    pub(crate) fn value(&self) -> Value {
+        Value::Array(
+            self.0
+                .iter()
+                .map(|(PieceId(key, reference, index), record)| {
+                    Value::Array(vec![
+                        b(key),
+                        b(reference),
+                        Value::Uint(*index),
+                        Value::Array(
+                            record
+                                .sightings
+                                .iter()
+                                .map(|((conv, version), sighting)| {
+                                    Value::Array(vec![
+                                        b(conv),
+                                        b(version),
+                                        Value::Uint(sighting.epoch),
+                                        b(&sighting.body),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                        Value::Array(
+                            record
+                                .evidence
+                                .iter()
+                                .map(|(hash, present)| {
+                                    Value::Array(vec![b(hash), Value::Bool(*present)])
+                                })
+                                .collect(),
+                        ),
+                    ])
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn restore(value: &Value) -> Result<Self, WireError> {
+        let mut history = Self::default();
+        for row in value.array()? {
+            let row = tuple(row, 5)?;
+            let mut record = Record::default();
+            for sighting in row[3].array()? {
+                let fields = tuple(sighting, 4)?;
+                if record
+                    .sightings
+                    .insert(
+                        (fields[0].fixed()?, fields[1].fixed()?),
+                        Sighting {
+                            epoch: fields[2].uint()?,
+                            body: fields[3].fixed()?,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(WireError::Schema("duplicate piece sighting"));
+                }
+            }
+            for body in row[4].array()? {
+                let fields = tuple(body, 2)?;
+                let Value::Bool(present) = fields[1] else {
+                    return Err(WireError::Schema("piece body availability"));
+                };
+                if record
+                    .evidence
+                    .insert(fields[0].fixed()?, present)
+                    .is_some()
+                {
+                    return Err(WireError::Schema("duplicate piece body"));
+                }
+            }
+            if record.sightings.is_empty()
+                || history
+                    .0
+                    .insert(
+                        PieceId(row[0].fixed()?, row[1].fixed()?, row[2].uint()?),
+                        record,
+                    )
+                    .is_some()
+            {
+                return Err(WireError::Schema("piece history identity"));
+            }
+        }
+        Ok(history)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use airgraph_wire::schema::FragHeader;
+
+    #[test]
+    fn conflict_keeps_available_and_missing_refs_until_last_watch_expires() {
+        let mut history = PieceHistory::default();
+        let mut piece = Piece {
+            frag: FragHeader {
+                blob_ref: [2; 32],
+                index: 0,
+                count: 1,
+                kind: 0,
+            },
+            payload: vec![1],
+            piece_sig: [0; 64],
+        };
+        let signer = [1; 32];
+        assert!(
+            !history
+                .observe(signer, [3; 32], 4, &piece, [5; 32], |_| false)
+                .unwrap()
+        );
+        piece.payload = vec![2];
+        assert!(
+            history
+                .observe(signer, [4; 32], 8, &piece, [6; 32], |hash| hash == [6; 32])
+                .unwrap()
+        );
+        let mut history = PieceHistory::restore(&history.value()).unwrap();
+        assert_eq!(
+            history.evidence_bodies().collect::<Vec<_>>(),
+            [([5; 32], false), ([6; 32], true)]
+        );
+        assert!(history.expire(|conv, _| conv == [4; 32]));
+        assert!(history.conflicted(PieceId::of(signer, &piece)));
+        history.mark_missing(&BTreeSet::new());
+        assert!(history.evidence_bodies().all(|(_, present)| !present));
+        assert!(history.expire(|_, _| false));
+        assert!(!history.conflicted(PieceId::of(signer, &piece)));
+    }
+}

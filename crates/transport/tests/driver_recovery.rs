@@ -135,7 +135,7 @@ async fn existing_corrupt_store_never_becomes_create_or_a_new_identity() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn old_store_schemas_request_reprovision_without_rewriting() {
-    for version in [6, 7, 8] {
+    for version in [6, 7, 8, 9] {
         assert_old_store_schema_requires_reprovision(version);
     }
 }
@@ -151,6 +151,8 @@ fn assert_old_store_schema_requires_reprovision(version: u32) {
     };
     if version <= 7 {
         fields.truncate(14); // Schema 8 added burn and heal state.
+    } else {
+        fields.truncate(16); // Schema 10 moved piece evidence to the node.
     }
     fields[0] = Value::Uint(u64::from(version));
     let legacy = DurableBytes::new(
