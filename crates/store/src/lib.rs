@@ -71,13 +71,11 @@ impl fmt::Debug for DurableBytes {
     }
 }
 
-/// Local storage budgets, supplied by the owner; never protocol object limits.
+/// Legacy open arguments. The store does not enforce storage budgets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoreLimits {
+    /// State encoding metadata for test and fixture adapters only.
     pub max_state_bytes: usize,
-    pub max_intent_bytes: usize,
-    pub max_outbox_bytes: usize,
-    pub max_outbox_entries: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

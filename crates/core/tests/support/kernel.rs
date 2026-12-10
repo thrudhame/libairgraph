@@ -72,9 +72,6 @@ pub struct Kernel {
 fn limits() -> StoreLimits {
     StoreLimits {
         max_state_bytes: 16 * 1024 * 1024,
-        max_intent_bytes: 4 * 1024 * 1024,
-        max_outbox_bytes: 16 * 1024 * 1024,
-        max_outbox_entries: 1024,
     }
 }
 fn durable(state: VersionedBytes) -> DurableBytes {

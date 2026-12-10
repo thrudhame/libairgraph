@@ -415,9 +415,6 @@ fn crash_between_two_stream_commits_preserves_each_reservation_and_exact_bytes()
 fn limits() -> StoreLimits {
     StoreLimits {
         max_state_bytes: 4 * 1024 * 1024,
-        max_intent_bytes: 1024 * 1024,
-        max_outbox_bytes: 4 * 1024 * 1024,
-        max_outbox_entries: 64,
     }
 }
 fn state_bytes(snapshot: &Snapshot) -> DurableBytes {
@@ -863,6 +860,41 @@ fn two_pairs_exchange_and_resume_with_verified_author_and_conversation() {
             .any(|(_, event)| matches!(event, NodeEvent::ContentFlagged { .. }))
     );
 }
+#[test]
+fn full_tenant_reads_verified_content_without_merging_it() {
+    use kernel::Kernel;
+    let root = tempfile::tempdir().unwrap();
+    let now = wall(72000);
+    let (writer, reader) =
+        established_pair(12, 2, &fixture_identity(10), &fixture_identity(20), now);
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![
+            network_config(1, vec![]),
+            network_config(2, vec![peer(1).pointer]),
+        ],
+        vec![writer, reader],
+        now,
+    );
+    for node in 0..2 {
+        kernel.command(node, Command::Start);
+        kernel.until(|kernel| ready(kernel, node));
+    }
+    kernel.nodes[1].core.set_store_room(0, 1);
+    let payload = b"read without making a new holding".to_vec();
+    kernel.command(
+        0,
+        Command::PublishTo {
+            conv_id: [12; 32],
+            payload: payload.clone(),
+        },
+    );
+    kernel.until(|kernel| kernel.events.iter().any(|(owner, event)| {
+        *owner == 1 && matches!(event, NodeEvent::Message { payload: observed, .. } if observed == &payload)
+    }));
+    assert!(kernel.recovered(1).held.is_empty());
+}
+
 fn listener(writer: &Snapshot) -> Snapshot {
     let knowledge = knowledge(writer);
     Snapshot::with_conversation(

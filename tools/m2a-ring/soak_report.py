@@ -14,6 +14,7 @@ PEERS = ('ark', 'mac', 'windows')
 PAIRS = (('ark', 'mac'), ('ark', 'windows'), ('mac', 'windows'))
 HOUR = 3_600_000
 WINDOW = 4 * HOUR
+STORE_MEASURING_LINE = 8 * 1024 * 1024
 
 
 def events(path):
@@ -85,6 +86,66 @@ def resource_lines(path, peer):
         yield f'| {peer} | {"rss_mib" if key == "rss_bytes" else key} | {full[-1][2]} | {len(seq)} | {seq[0][1]:.3f} | {seq[-1][1]:.3f} | {f(slope)} | {f(recent)} | {flag} |'
 
 
+def store_samples(path, offset, start, now):
+    fields = ('store_bytes', 'messages_sent', 'messages_received', 'held_for_others')
+    with path.open(encoding='utf-8', newline='') as stream:
+        for row in csv.DictReader(stream, delimiter='\t'):
+            if not all(row.get(key) for key in fields):
+                continue  # Includes a trailing partial row and pre-fill logs.
+            when = int(row['time_ms']) - offset
+            if start <= when <= now:
+                yield (when, *(int(row[key]) for key in fields))
+
+
+def fill_crossings(samples):
+    return [(pct, next((row for row in samples if row[1] * 100 >= STORE_MEASURING_LINE * pct), None))
+            for pct in (25, 50, 75, 100)]
+
+
+def crossed_measuring_line(directory, start, now):
+    for node in PEERS:
+        clock = json.loads((directory / f'clock-{node}.json').read_text())['best']
+        samples = store_samples(directory / f'{node}-resources.tsv', clock['local_minus_ref_ms'], start, now)
+        if any(row[1] >= STORE_MEASURING_LINE for row in samples):
+            return True
+    return False
+
+
+def fill_growth(samples):
+    if len(samples) < 2:
+        return None, None
+    _, first_bytes, first_sent, _, _ = samples[0]
+    _, last_bytes, last_sent, _, _ = samples[-1]
+    per_sent = (last_bytes - first_bytes) / (last_sent - first_sent) if last_sent > first_sent else None
+    per_hour = slope_per_hour([(when, size) for when, size, *_ in samples])
+    return per_sent, per_hour
+
+
+def fill_lines(directory, offsets, start, now, local):
+    yield '## Store fill'
+    yield ''
+    yield 'Times are the first five-minute observations at or above each share of 8 MiB. Growth is net store growth, not a count of bytes caused by own messages alone.'
+    yield ''
+    yield '| Node | Line | First observed | Store bytes | Own sent | Received | Held for others |'
+    yield '|---|---:|---|---:|---:|---:|---:|'
+    growth = []
+    for node in PEERS:
+        history = list(store_samples(directory / f'{node}-resources.tsv', offsets[node], start, now))
+        for pct, crossing in fill_crossings(history):
+            if crossing is None:
+                yield f'| {node} | {pct}% | - | - | - | - | - |'
+            else:
+                when, size, sent, received, others = crossing
+                yield f'| {node} | {pct}% | {local(when)} | {size} | {sent} | {received} | {others} |'
+        per_sent, per_hour = fill_growth(history)
+        fmt = lambda rate: '-' if rate is None else f'{rate:.1f}'
+        growth.append(f'| {node} | {fmt(per_sent)} | {fmt(per_hour)} |')
+    yield ''
+    yield '| Node | Bytes per own message | Bytes per hour |'
+    yield '|---|---:|---:|'
+    yield from growth
+
+
 def render(directory, start, now, checkpoint):
     clocks = {node: json.loads((directory / f'clock-{node}.json').read_text())['best'] for node in PEERS}
     offsets = {p: clocks[p]['local_minus_ref_ms'] for p in PEERS}
@@ -126,6 +187,8 @@ def render(directory, start, now, checkpoint):
         '| Node | Metric | PID | Samples | Start | Current | Per hour | Tail per hour | Signal |', '|---|---|---:|---:|---:|---:|---:|---:|---|'])
     for node in PEERS:
         lines.extend(resource_lines(directory / f'{node}-resources.tsv', node))
+    lines.append('')
+    lines.extend(fill_lines(directory, offsets, start, now, local))
     return '\n'.join(lines) + '\n', passed
 
 
@@ -134,9 +197,14 @@ def main():
     args.add_argument('directory', type=Path)
     args.add_argument('--start-ms', type=int, required=True)
     args.add_argument('--through-ms', type=int)
-    args.add_argument('--checkpoint', action='store_true')
+    mode = args.add_mutually_exclusive_group()
+    mode.add_argument('--checkpoint', action='store_true')
+    mode.add_argument('--when-full', action='store_true', help='exit 3 without a report before any node reaches 8 MiB')
     opt = args.parse_args()
-    report, passed = render(opt.directory, opt.start_ms, opt.through_ms or time.time_ns() // 1_000_000, opt.checkpoint)
+    now = opt.through_ms or time.time_ns() // 1_000_000
+    if opt.when_full and not crossed_measuring_line(opt.directory, opt.start_ms, now):
+        return 3
+    report, passed = render(opt.directory, opt.start_ms, now, opt.checkpoint)
     print(report, end='')
     return 0 if passed or not opt.checkpoint else 1
 

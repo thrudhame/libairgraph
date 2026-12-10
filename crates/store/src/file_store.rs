@@ -34,7 +34,6 @@ pub struct FileStore {
     directory: File,
     image: Option<Image>,
     lengths: ImageLengths,
-    limits: StoreLimits,
     boxes: Option<BoxFiles>,
     box_warnings: Vec<BoxWarning>,
     faults: Box<dyn FaultInjector>,
@@ -42,28 +41,40 @@ pub struct FileStore {
 }
 
 impl FileStore {
+    pub fn open(path: impl AsRef<Path>, mode: OpenMode) -> Result<Self, StoreError> {
+        Self::open_with_faults(path, mode, Box::new(no_fault))
+    }
+
+    /// Compatibility entry point; legacy limits are not applied.
     pub fn open_exclusive(
         path: impl AsRef<Path>,
         mode: OpenMode,
-        limits: StoreLimits,
+        _limits: StoreLimits,
     ) -> Result<Self, StoreError> {
-        Self::open_exclusive_with_faults(path, mode, limits, Box::new(no_fault))
+        Self::open(path, mode)
     }
 
-    /// Explicit diagnostic hook, not a production environment-variable switch.
+    /// Compatibility entry point; legacy limits are not applied.
     pub fn open_exclusive_with_faults(
         path: impl AsRef<Path>,
         mode: OpenMode,
-        limits: StoreLimits,
+        _limits: StoreLimits,
         faults: Box<dyn FaultInjector>,
     ) -> Result<Self, StoreError> {
-        let max_frame_bytes = frame_limit(limits)?;
+        Self::open_with_faults(path, mode, faults)
+    }
+
+    /// Explicit diagnostic hook, not a production environment-variable switch.
+    pub fn open_with_faults(
+        path: impl AsRef<Path>,
+        mode: OpenMode,
+        faults: Box<dyn FaultInjector>,
+    ) -> Result<Self, StoreError> {
         let root = path.as_ref().to_path_buf();
         let initial = match mode {
             OpenMode::Create(state) => {
                 let image = Image::initial(state);
                 journal::validate(&image)?;
-                validate_limits(&image, limits)?;
                 platform::create_directory(&root).map_err(|e| path_error("create directory", e))?;
                 Some(image)
             }
@@ -82,16 +93,14 @@ impl FileStore {
         let creating = initial.is_some();
         let (image, lengths) = match initial {
             Some(image) => (image, ImageLengths::default()),
-            None => read_image(&root, max_frame_bytes)?,
+            None => read_image(&root)?,
         };
-        validate_limits(&image, limits)?;
         let mut store = Self {
             root,
             directory,
             _lock: lock,
             image: Some(image),
             lengths,
-            limits,
             boxes: None,
             box_warnings: Vec::new(),
             faults,
@@ -115,12 +124,6 @@ impl FileStore {
                 .outbox
                 .iter()
                 .map(|record| record.body),
-        )?;
-        validate_committed_bytes(
-            &store.active()?.current.outbox,
-            &boxes,
-            limits.max_outbox_bytes,
-            None,
         )?;
         store.boxes = Some(boxes);
         store.box_warnings = warnings;
@@ -317,13 +320,6 @@ impl FileStore {
         });
         // Perform fallible image preparation before writing a body. Any error
         // after the body operation begins requires a reopen to resolve authority.
-        validate_limits(&next, self.limits)?;
-        validate_committed_bytes(
-            &next.current.outbox,
-            self.boxes()?,
-            self.limits.max_outbox_bytes,
-            Some(exact.as_slice().len() as u64),
-        )?;
         let (frame, lengths) = journal::encode(&next)?;
         self.reach(Operation::JournalBody, Boundary::Before)?;
         let faults = &mut self.faults;
@@ -525,7 +521,6 @@ impl FileStore {
         special: Option<Operation>,
     ) -> Result<DurableReceipt, StoreError> {
         // Pure encoding errors leave the active image and reservation intact.
-        validate_limits(&image, self.limits)?;
         let (frame, lengths) = journal::encode(&image)?;
         self.install(image, &frame, lengths, position, special)
     }
@@ -605,58 +600,6 @@ fn invalid(operation: &'static str) -> StoreError {
     StoreError::new(ErrorKind::InvalidOperation, operation)
 }
 
-fn frame_limit(limits: StoreLimits) -> Result<usize, StoreError> {
-    // A v2 journal row has two fixed digests, plus the three counters and schema.
-    limits
-        .max_outbox_entries
-        .checked_mul(112)
-        .and_then(|n| n.checked_add(256))
-        .and_then(|n| n.checked_add(limits.max_state_bytes))
-        .and_then(|n| n.checked_add(limits.max_intent_bytes))
-        .and_then(|n| n.checked_add(limits.max_outbox_bytes))
-        .filter(|n| u64::try_from(*n).is_ok() && *n < isize::MAX as usize)
-        .ok_or_else(|| StoreError::new(ErrorKind::LimitExceeded, "frame budget"))
-}
-
-fn validate_limits(image: &Image, limits: StoreLimits) -> Result<(), StoreError> {
-    if image.current.state.as_slice().len() > limits.max_state_bytes
-        || image.current.outbox.len() > limits.max_outbox_entries
-        || image
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.intent.as_slice().len() > limits.max_intent_bytes)
-    {
-        return Err(StoreError::new(ErrorKind::LimitExceeded, "image budget"));
-    }
-    Ok(())
-}
-
-fn validate_committed_bytes(
-    records: &[CommittedRef],
-    boxes: &BoxFiles,
-    limit: usize,
-    new_tail_len: Option<u64>,
-) -> Result<(), StoreError> {
-    let error = || StoreError::new(ErrorKind::LimitExceeded, "outbox budget");
-    let total = records
-        .iter()
-        .enumerate()
-        .try_fold(0u64, |sum, (index, row)| {
-            let len = if index + 1 == records.len()
-                && let Some(len) = new_tail_len
-            {
-                len
-            } else {
-                boxes.body_len(row.body).expect("verified journal body")
-            };
-            sum.checked_add(len).ok_or_else(error)
-        })?;
-    if total > limit as u64 {
-        return Err(error());
-    }
-    Ok(())
-}
-
 fn usage_overflow() -> StoreError {
     StoreError::new(ErrorKind::Corrupt, "store usage overflow")
 }
@@ -684,7 +627,7 @@ fn inspect_layout(root: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn read_image(root: &Path, max_frame_bytes: usize) -> Result<(Image, ImageLengths), StoreError> {
+fn read_image(root: &Path) -> Result<(Image, ImageLengths), StoreError> {
     let mut file = platform::open_file(&root.join(CURRENT), false)
         .map_err(|e| path_error("open current", e))?;
     let length = usize::try_from(
@@ -693,12 +636,6 @@ fn read_image(root: &Path, max_frame_bytes: usize) -> Result<(Image, ImageLength
             .len(),
     )
     .map_err(|_| StoreError::new(ErrorKind::Corrupt, "image file length"))?;
-    if length > max_frame_bytes {
-        return Err(StoreError::new(
-            ErrorKind::LimitExceeded,
-            "image file length",
-        ));
-    }
     // Use the actual file length, never an untrusted frame declaration. Bound
     // reads even if a noncooperating writer grows the file after metadata.
     let mut bytes = Zeroizing::new(Vec::new());
@@ -763,9 +700,6 @@ mod tests {
         let path = root.path().join("store");
         let limits = StoreLimits {
             max_state_bytes: 1024,
-            max_intent_bytes: 1024,
-            max_outbox_bytes: 1024,
-            max_outbox_entries: 4,
         };
         let mut store = FileStore::open_exclusive(
             &path,
@@ -803,9 +737,6 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let limits = StoreLimits {
             max_state_bytes: 1024,
-            max_intent_bytes: 1024,
-            max_outbox_bytes: 1024,
-            max_outbox_entries: 4,
         };
         let mut store = FileStore::open_exclusive(
             root.path().join("store"),

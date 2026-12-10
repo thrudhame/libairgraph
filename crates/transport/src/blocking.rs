@@ -81,9 +81,6 @@ impl std::error::Error for BlockingError {
     }
 }
 
-const MIB: usize = 1024 * 1024;
-const STATE_LIMIT: usize = 8 * MIB;
-
 fn node_options(options: BlockingOptions) -> Result<OpenOptions, BlockingError> {
     if options.minimum_depth > options.read_depth || options.read_depth >= 256 {
         return Err(BlockingError::InvalidOptions(
@@ -123,18 +120,15 @@ fn node_options(options: BlockingOptions) -> Result<OpenOptions, BlockingError> 
             levers: options.levers,
             read_depth: options.read_depth,
             minimum_depth: options.minimum_depth,
-            tenant_capacity: 4 * MIB,
-            deposit_capacity: 4 * MIB,
+            tenant_capacity: usize::MAX,
+            deposit_capacity: usize::MAX,
             registration_capacity: 1024,
-            state_limit: ByteLimit(STATE_LIMIT),
+            state_limit: ByteLimit(usize::MAX),
             max_derive_ahead_epochs: 128,
             max_counter_trials: 1024,
         },
         store_limits: StoreLimits {
-            max_state_bytes: STATE_LIMIT,
-            max_intent_bytes: MIB,
-            max_outbox_bytes: 4 * MIB,
-            max_outbox_entries: 64,
+            max_state_bytes: usize::MAX,
         },
     })
 }
@@ -179,6 +173,17 @@ pub struct BlockingNode {
 }
 
 impl BlockingNode {
+    pub fn publish_with_capacity(
+        &mut self,
+        conv_id: [u8; 32],
+        bytes: Vec<u8>,
+    ) -> Result<bool, BlockingError> {
+        self.call(move |runtime, node| {
+            let receipt = runtime.block_on(node.publish(conv_id, bytes))?;
+            Ok(!node.publish_was_rejected(receipt))
+        })
+    }
+
     pub fn open(options: BlockingOptions) -> Result<Self, BlockingError> {
         let options = node_options(options)?;
         let (send, receive) = sync_channel(0);
@@ -223,6 +228,10 @@ impl BlockingNode {
 
     pub fn status(&mut self) -> Result<NodeStatus, BlockingError> {
         self.call(|rt, node| rt.block_on(node.status()))
+    }
+
+    pub fn store_status(&mut self) -> Result<crate::driver::StoreStatus, BlockingError> {
+        self.call(|_, node| node.store_status())
     }
 
     /// Count queued and active outbound transfers, without polling.

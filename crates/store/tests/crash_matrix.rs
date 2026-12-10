@@ -34,9 +34,6 @@ fn bytes(value: &[u8]) -> DurableBytes {
 fn limits() -> StoreLimits {
     StoreLimits {
         max_state_bytes: 4096,
-        max_intent_bytes: 1024,
-        max_outbox_bytes: 16384,
-        max_outbox_entries: 16,
     }
 }
 

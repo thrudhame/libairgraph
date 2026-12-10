@@ -103,9 +103,14 @@ impl Writer for Node {
     }
 
     fn publish(&mut self, conv_id: [u8; 32], text: &str) -> io::Result<()> {
-        self.checked("publish", unsafe {
-            ag_publish(self.0, bytes(&conv_id)?, bytes(text.as_bytes())?)
-        })
+        match unsafe { publish_with_capacity(self.0, conv_id, text.as_bytes().to_vec()) } {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "box archive full",
+            )),
+            Err(code) => self.checked("publish", code),
+        }
     }
 }
 
@@ -435,6 +440,9 @@ fn event_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
             json!({"event":"content_flagged", "conv_id":hex(&v.conv_id), "author_cert":hex(&v.author_cert)})
         }
         AG_OFFLINE => json!({"event":"offline", "airplane":v.airplane != 0}),
+        AG_PUBLISH_FULL => {
+            json!({"event":"publish_error", "reason":"store_full", "conv_id":hex(&v.conv_id)})
+        }
         AG_POLL_WARNING => {
             json!({"event":"poll_warning", "detail":std::str::from_utf8(data).map_err(io::Error::other)?})
         }
@@ -554,7 +562,11 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
         node.checked("enable trace", unsafe { ag_enable_trace(node.0) })?;
     }
     node.checked("start", unsafe { ag_node_start(node.0) })?;
-    publications.recover(&mut node)?;
+    if let Err(err) = publications.recover(&mut node)
+        && err.kind() != io::ErrorKind::StorageFull
+    {
+        return Err(err);
+    }
     output.emit(json!({"event":"started", "profile":args.profile, "ask_while_discovering":recipe.ask_while_discovering,
         "withhold":recipe.withhold, "bind":args.bind.to_string(), "trace":args.trace}))?;
     eprintln!("airgraph> status | airplane on|off | list | publish CONV_ID TEXT | show | quit");
@@ -584,10 +596,16 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
                 let transfers = unsafe { outbound_transfers(node.0) }.map_err(|code| {
                     io::Error::other(format!("outbound transfers: result {code}"))
                 })?;
+                let store = unsafe { store_status(node.0) }
+                    .map_err(|code| io::Error::other(format!("store status: result {code}")))?;
+                let usage = store.usage;
                 output.emit(json!({"event":"status", "online":status.online != 0, "airplane":status.airplane != 0,
                     "held_boxes":status.held_boxes, "foreground":status.open_foreground, "bound":text_address(status.bound),
                     "ring_id":(status.own_pointer.family != 0).then(|| hex(&status.own_id)), "pointer":text_address(status.own_pointer),
-                    "session_slots":session_slots, "outbound_transfers":transfers}))?;
+                    "session_slots":session_slots, "outbound_transfers":transfers,
+                    "store":{"store_bytes":usage.total_bytes,"image_bytes":usage.image_bytes,"journal_bytes":usage.journal_bytes,
+                    "body_bytes":usage.body_bytes,"reference_bytes":usage.reference_bytes,"body_files":usage.body_count,
+                    "reference_files":usage.reference_count,"held_for_others":store.held_for_others}}))?;
             }
             Ok(Some(Line::Airplane(on))) => {
                 node.checked("airplane", unsafe { ag_set_airplane(node.0, u8::from(on)) })?;
@@ -596,15 +614,19 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
             Ok(Some(Line::List)) => {
                 output.emit(list_conversations(&node)?)?;
             }
-            Ok(Some(Line::Publish(conv_id, text))) => {
-                node.publish(conv_id, text)?;
-                output.emit(json!({"event":"publish_submitted", "conv_id":hex(&conv_id)}))?;
-            }
+            Ok(Some(Line::Publish(conv_id, text))) => match node.publish(conv_id, text) {
+                Ok(()) => {
+                    output.emit(json!({"event":"publish_submitted", "conv_id":hex(&conv_id)}))?
+                }
+                Err(err) if err.kind() == io::ErrorKind::StorageFull => (),
+                Err(err) => return Err(err),
+            },
             Ok(Some(Line::PublishOnce(conv_id, id, text))) => {
-                publications.publish_once(&mut node, conv_id, id, text)?;
-                output.emit(
-                    json!({"event":"publish_committed", "conv_id":hex(&conv_id), "key":id}),
-                )?;
+                match publications.publish_once(&mut node, conv_id, id, text) {
+                    Ok(()) => output.emit(json!({"event":"publish_committed", "conv_id":hex(&conv_id), "key":id}))?,
+                    Err(err) if err.kind() == io::ErrorKind::StorageFull => output.emit(json!({"event":"publish_error", "reason":"store_full", "conv_id":hex(&conv_id), "key":id}))?,
+                    Err(err) => return Err(err),
+                }
             }
             Ok(Some(Line::Show)) => {
                 let items: Vec<_> = inbox

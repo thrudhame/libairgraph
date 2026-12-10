@@ -82,9 +82,6 @@ fn random_secret() -> FixtureResult<Secret<32>> {
 pub fn fixture_limits() -> StoreLimits {
     StoreLimits {
         max_state_bytes: 16 * 1024 * 1024,
-        max_intent_bytes: 1024 * 1024,
-        max_outbox_bytes: 16 * 1024 * 1024,
-        max_outbox_entries: 1024,
     }
 }
 

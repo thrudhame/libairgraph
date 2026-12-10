@@ -11,9 +11,6 @@ fn bytes(value: &[u8]) -> DurableBytes {
 fn limits() -> StoreLimits {
     StoreLimits {
         max_state_bytes: 4096,
-        max_intent_bytes: 512,
-        max_outbox_bytes: 8192,
-        max_outbox_entries: 8,
     }
 }
 
@@ -114,33 +111,16 @@ fn incomplete_reservation_is_abandoned_and_cannot_be_signed_or_reused() {
 }
 
 #[test]
-fn budgets_and_wrong_tokens_do_not_acknowledge_or_change_state() {
+fn wrong_tokens_do_not_acknowledge_or_change_state() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("store");
     let mut store = create(&path);
-    let before = store.recover_current().unwrap();
-    assert_eq!(
-        store
-            .reserve_intent(bytes(&vec![0; 513]))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::LimitExceeded
-    );
-    assert_eq!(store.recover_current().unwrap(), before);
     let reservation = store.reserve_intent(bytes(b"intent")).unwrap();
     let reserved_state = store.recover_current().unwrap();
     assert_eq!(
         store.reserve_intent(bytes(b"second")).unwrap_err().kind(),
         ErrorKind::InvalidOperation
     );
-    assert_eq!(
-        store
-            .commit_exact(reservation, bytes(&vec![0; 8193]), bytes(b"bad"))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::LimitExceeded
-    );
-    assert_eq!(store.recover_current().unwrap(), reserved_state);
     let mut wrong = reservation;
     wrong.position.0 += 1;
     assert_eq!(
@@ -150,6 +130,8 @@ fn budgets_and_wrong_tokens_do_not_acknowledge_or_change_state() {
             .kind(),
         ErrorKind::InvalidOperation
     );
+    assert_eq!(store.recover_current().unwrap(), reserved_state);
+    assert_eq!(store.usage().unwrap().body_count, 0);
     let receipt = store
         .commit_exact(reservation, bytes(b"box"), bytes(b"good"))
         .unwrap();
@@ -166,13 +148,6 @@ fn budgets_and_wrong_tokens_do_not_acknowledge_or_change_state() {
             .unwrap()
             .as_slice(),
         b"box"
-    );
-    assert_eq!(
-        store
-            .replace_durable(bytes(&vec![0; 4097]))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::LimitExceeded
     );
 }
 

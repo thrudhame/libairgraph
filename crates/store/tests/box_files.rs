@@ -7,14 +7,18 @@ use std::path::Path;
 fn limits() -> StoreLimits {
     StoreLimits {
         max_state_bytes: 1024,
-        max_intent_bytes: 1024,
-        max_outbox_bytes: 1 << 20,
-        max_outbox_entries: 64,
     }
 }
 
 fn open(path: &Path, mode: OpenMode, now: u64) -> (FileStore, Vec<BoxWarning>) {
-    let mut store = FileStore::open_exclusive(path, mode, limits()).unwrap();
+    let mut store = FileStore::open_exclusive(
+        path,
+        mode,
+        StoreLimits {
+            max_state_bytes: 1024,
+        },
+    )
+    .unwrap();
     let warnings = store.open_boxes(200, 64, now).unwrap();
     (store, warnings)
 }
@@ -105,7 +109,9 @@ fn shared_body_outlives_its_first_holding() {
     let mut store = FileStore::open_exclusive(
         &path,
         OpenMode::Create(DurableBytes::new(1, vec![])),
-        limits(),
+        StoreLimits {
+            max_state_bytes: 1024,
+        },
     )
     .unwrap();
     let bytes = b"shared exact bytes";
@@ -224,8 +230,7 @@ fn live_missing_or_corrupt_is_fatal_but_released_missing_is_a_warning() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("store");
         let state = || DurableBytes::new(1, vec![42]);
-        let mut store =
-            FileStore::open_exclusive(&path, OpenMode::Create(state()), limits()).unwrap();
+        let mut store = FileStore::open(&path, OpenMode::Create(state())).unwrap();
         let reservation = store.reserve_intent(state()).unwrap();
         let exact = b"exact checked at reopen";
         store
@@ -243,7 +248,7 @@ fn live_missing_or_corrupt_is_fatal_but_released_missing_is_a_warning() {
         } else {
             std::fs::write(body, b"damaged").unwrap();
         }
-        let result = FileStore::open_exclusive(&path, OpenMode::Existing, limits());
+        let result = FileStore::open(&path, OpenMode::Existing);
         if released {
             let mut store = result.unwrap();
             assert_eq!(
@@ -272,7 +277,7 @@ fn journal_pins_shared_body_across_expiry_and_releases_by_hash_after_reopen() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("store");
     let state = || DurableBytes::new(1, vec![42]);
-    let mut store = FileStore::open_exclusive(&path, OpenMode::Create(state()), limits()).unwrap();
+    let mut store = FileStore::open(&path, OpenMode::Create(state())).unwrap();
     let exact = b"two journal records, one durable body file";
     let body = box_body_hash(exact);
     let digest = [93; 32];
@@ -311,7 +316,7 @@ fn journal_pins_shared_body_across_expiry_and_releases_by_hash_after_reopen() {
     let original_time = file.metadata().unwrap().modified().unwrap();
     drop(file);
     drop(store);
-    let mut store = FileStore::open_exclusive(&path, OpenMode::Existing, limits()).unwrap();
+    let mut store = FileStore::open(&path, OpenMode::Existing).unwrap();
     assert_eq!(store.usage().unwrap(), committed);
     let recovered = store.recover_metadata().unwrap();
     assert_eq!(
@@ -356,6 +361,40 @@ fn journal_pins_shared_body_across_expiry_and_releases_by_hash_after_reopen() {
     assert_eq!(store.read_box(holding.key).unwrap(), exact);
     store.expire_boxes(91).unwrap();
     assert_eq!(body_count(&path), 0);
+}
+
+#[test]
+fn no_count_or_byte_quota_even_through_legacy_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let state = || DurableBytes::new(1, vec![42]);
+    let tiny = limits();
+    let mut store = FileStore::open_exclusive(&path, OpenMode::Create(state()), tiny).unwrap();
+    store.open_boxes(1, 1, 0).unwrap();
+    let mut last = None;
+    for n in 0..67 {
+        let r = store
+            .reserve_intent(DurableBytes::new(1, vec![n; 1025]))
+            .unwrap();
+        let exact = DurableBytes::new(1, vec![n; 128 * 1024]);
+        last = Some(store.commit_exact(r, exact, state()).unwrap());
+    }
+    let large = vec![33; 8 * 1024 * 1024 + 1];
+    store
+        .replace_durable(DurableBytes::new(1, large.clone()))
+        .unwrap();
+    let usage = store.usage().unwrap();
+    assert_eq!(usage.body_count, 67);
+    assert_eq!(usage.body_bytes, 67 * 128 * 1024);
+    assert!(usage.image_bytes > 8 * 1024 * 1024);
+    drop(store);
+    let mut store = FileStore::open_exclusive(&path, OpenMode::Existing, tiny).unwrap();
+    assert_eq!(store.usage().unwrap(), usage);
+    let metadata = store.recover_metadata().unwrap();
+    assert_eq!(metadata.state.as_slice(), large);
+    assert_eq!(metadata.outbox.len(), 67);
+    let bytes = store.placement_bytes(last.unwrap().transaction).unwrap();
+    assert_eq!(bytes.as_slice(), vec![66; 128 * 1024]);
 }
 
 const CRASH_FRAME: &[u8] = b"exact frame across archive crash";
@@ -500,7 +539,7 @@ fn ten_thousand_sequential_placements_keep_one_unplaced_record_and_level_off() {
         let committed_usage = store.usage().unwrap();
         if i == 5_000 {
             drop(store);
-            store = FileStore::open_exclusive(&path, OpenMode::Existing, limits()).unwrap();
+            store = FileStore::open(&path, OpenMode::Existing).unwrap();
             assert!(store.recover_boxes(now).unwrap().is_empty());
             assert_eq!(
                 store

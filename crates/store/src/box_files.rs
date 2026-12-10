@@ -280,10 +280,6 @@ impl BoxFiles {
         self.index.values().copied()
     }
 
-    pub(crate) fn body_len(&self, hash: [u8; 32]) -> Option<u64> {
-        self.bodies_live.get(&hash).map(|body| body.len)
-    }
-
     pub(crate) fn counts(&self) -> (u64, u64, u64) {
         (
             self.body_bytes,

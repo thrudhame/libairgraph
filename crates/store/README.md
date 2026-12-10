@@ -2,7 +2,7 @@
 
 `airgraph-store` depends on no Airgraph product crate. It stores versioned opaque
 runtime bytes, one pending authoring intent, and journal records that refer to
-content-addressed exact bodies. Legacy store limits are still applied.
+content-addressed exact bodies. It enforces no count or byte quota.
 It never interprets a reader profile, signs, draws entropy, checks an epoch,
 opens a socket, mints identity, or chooses a recovery/erase policy. Cold vaults,
 future authority keys, chat history and the CLI inbox do not belong here.
@@ -78,7 +78,7 @@ Byte buffers zeroize on retirement and do not reveal bytes through Debug.
 | 3 | `UnsupportedVersion` | Unknown PRIVATE store format version; not an app schema or wire version |
 | 4 | `Locked` | Another OS lock holder owns the store |
 | 5 | `InvalidOperation` | Absent/stale reservation, missing commit, bad retain selection or regressing marker |
-| 6 | `LimitExceeded` | Local state/intent/outbox budget exceeded |
+| 6 | `LimitExceeded` | Legacy error kind; not emitted for storage quota |
 | 7 | `CounterExhausted` | No fresh u64 transaction or position remains |
 | 8 | `Poisoned` | Prior uncertain IO failure; close/reopen rather than retry or expose stale state |
 | 9 | `InsecurePermissions` | Path permissions/ownership/alias checks failed |
@@ -118,7 +118,7 @@ returns warnings for broken ordinary holdings that were skipped and removed.
 `usage()` measures logical file lengths without double-counting the journal;
 image plus journal is the physical current image's length. No admission policy
 is applied here. The legacy `recover_current()` materializes exact bytes on
-request; `open_exclusive` applies the caller's legacy limits.
+request; legacy limits at open are ignored.
 
 ## Platform scope
 

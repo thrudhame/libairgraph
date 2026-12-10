@@ -326,6 +326,11 @@ impl Directory {
     pub fn used(&self) -> usize {
         self.used
     }
+    pub(crate) fn has_reference(&self, shelf: Shelf, id: NodeId) -> bool {
+        self.references
+            .get(&shelf)
+            .is_some_and(|ids| ids.contains(&id))
+    }
     pub fn turn(&mut self, epoch: u64) {
         if epoch != self.epoch {
             self.epoch = epoch;

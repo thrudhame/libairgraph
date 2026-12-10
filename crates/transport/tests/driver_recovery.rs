@@ -23,9 +23,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 fn limits() -> StoreLimits {
     StoreLimits {
         max_state_bytes: 8 * 1024 * 1024,
-        max_intent_bytes: 1024 * 1024,
-        max_outbox_bytes: 4 * 1024 * 1024,
-        max_outbox_entries: 64,
     }
 }
 fn ring() -> RingKey {
@@ -374,6 +371,57 @@ async fn actual_author_reserve_commit_and_restart_preserve_exact_ciphertext() {
     assert_eq!(state.outbox.len(), 2);
     assert!(state.outbox[1].position > first_position);
     assert_eq!(state.outbox[0].boxed.bytes(), exact);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn whole_store_line_reports_publish_failure_without_stopping_node() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("writer");
+    writer_fixture(&path);
+    // Fill the actual logical store, not the node's measuring-line override.
+    // Opaque filler is a holding only; it cannot manufacture protocol traffic.
+    let line = 8 * 1024 * 1024;
+    let mut store = FileStore::open(&path, OpenMode::Existing).unwrap();
+    let setup_size = store.usage().unwrap().total_bytes;
+    let padding = line - setup_size + 1;
+    store
+        .write_box(
+            airgraph_store::BoxHeader {
+                role: airgraph_store::BoxRole::Tenant,
+                protocol_id: [0; 32],
+                shelf: [0; 34],
+                placement: [0; 34],
+                expires: u64::MAX - 1,
+                conversation: None,
+                ring: [0; 9],
+            },
+            &vec![1; padding as usize],
+        )
+        .unwrap();
+    assert!(store.usage().unwrap().total_bytes > line);
+    drop(store);
+    let mut node = Node::open(options(&path, pointer(), false)).unwrap();
+    node.start().await.unwrap();
+    let conv_id = node.list_conversations().await.unwrap()[0].conv_id;
+    let command = node.publish(conv_id, b"cannot fit".to_vec()).await.unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(event) = node.poll_event(Duration::from_secs(1)).await.unwrap()
+                && event.command == Some(command)
+            {
+                break event.event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(event, NodeEvent::PublishFull { conv_id });
+    assert!(node.status().await.unwrap().online);
+    assert!(node.store_status().unwrap().usage.total_bytes > line);
+    assert_eq!(node.list_conversations().await.unwrap()[0].conv_id, conv_id);
+    node.stop().await.unwrap();
+    drop(node);
+    assert!(recovered(&path).outbox.is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]

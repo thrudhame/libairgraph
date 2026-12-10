@@ -194,7 +194,7 @@ def run(root, name, bind):
 
         def read_rows():
             # The existing observer copies status with verified event facts.
-            m1_chat.DISPLAY_EVENTS = m1_chat.DISPLAY_EVENTS | {"conversations", "local_ready"}
+            m1_chat.DISPLAY_EVENTS = m1_chat.DISPLAY_EVENTS | {"conversations", "local_ready", "publish_error"}
             keep = m1_chat.DISPLAY_EVENTS | {'durable_ring', 'pull_finished', 'request_path'}
             read_node("writer", timestamped_rows(child.stdout, keep), node_log, events)
 
@@ -209,6 +209,7 @@ def run(root, name, bind):
         sampler = StatusSampler(child.pid, logs / 'resources.tsv')
         next_sample = monotonic()
         is_ready = False
+        sent = received = 0
 
         def maybe_reply(key, entry, text, cached, conversation, received_ms):
             if key in pending or not is_ready:
@@ -257,6 +258,7 @@ def run(root, name, bind):
             future.add_done_callback(lambda result: events.put(("reply", (key, conversation, entry, result))))
 
         def enqueue(row):
+            nonlocal received
             conversation = row.get('conv_id')
             if conversation not in routes:
                 return
@@ -264,6 +266,8 @@ def run(root, name, bind):
             message = remote_message(row, conversation, own_author)
             if message is None:
                 return
+            if row.get('event') == 'message':
+                received += 1
             if model_route(peer, message[1]) == 'ignore':
                 return
             if peer not in ('you', 'probe-only') and row.get('event') == 'message':
@@ -322,7 +326,7 @@ def run(root, name, bind):
                     send_command(child, "show")
             elif event == "status":
                 status = row
-                sampler.observe(status, len(routes))
+                sampler.observe(status, len(routes), sent, received)
             elif event == "message" and routes:
                 enqueue(row)
             elif event == "show" and routes:
@@ -332,6 +336,7 @@ def run(root, name, bind):
                 for job in db.execute("SELECT id,entry,text,reply,conversation FROM jobs WHERE sent=0 AND failed=0 ORDER BY id"):
                     maybe_reply(*job, row["observed_ms"])
             elif event == 'content_placed' and row.get('conv_id') in routes:
+                sent += 1
                 peer = routes[row['conv_id']][0]
                 if peer not in ('you', 'probe-only'):
                     record_event(message_log, 'sent', name, peer, row)
@@ -340,6 +345,9 @@ def run(root, name, bind):
                     db.execute("UPDATE jobs SET sent=1 WHERE id=?", (row["key"],))
                 pending.discard(row['key'])
                 print(f"[{name}] reply committed {row['key']}", flush=True)
+            elif event == "publish_error" and row.get("reason") == "store_full" and "key" in row:
+                pending.discard(row["key"])
+                print(f"[{name}] store full; reply {row['key']} is still queued", flush=True)
 
 
 def main():
