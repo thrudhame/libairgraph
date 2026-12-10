@@ -304,10 +304,15 @@ Reader progress belongs to core. It records positions, signed-content digests,
 and original ciphertext receipt IDs within the recovery window, not another
 copy of the signed piece or encrypted entry. An ordinary observation does not
 keep an archive body alive.
-A verified fork retains references and pins available bodies; the working
-implementation logs an unavailable branch and keeps its hash. SPEC names
-`CAND_MAX` without a value, so no fork-branch limit is installed. Expiry prunes
-ordinary evidence and never advances or wipes the tip merely because entries age out.
+A proved entry fork retains its independently verifiable signed inner records
+in the reader, with the public device certificate. The reader captures these
+only when authenticated entries from one cert and stream disagree at one
+position. It reopens an earlier branch only from its exact locally available
+body with live receive material; failure leaves an explicit missing marker
+under the signed-content digest. This evidence path does not deliver content
+or keep old receive keys. Available ciphertext bodies still get their existing
+pins. SPEC names `CAND_MAX` without a value, so no fork-branch limit is installed.
+Expiry prunes ordinary evidence and never advances or wipes the tip merely because entries age out.
 
 A verified fork publishes a local durable cert-wide burn with a cut for the
 forking stream. The node checks that fact for signing authority in all

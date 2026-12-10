@@ -158,6 +158,11 @@ async fn old_store_schemas_request_reprovision_without_rewriting() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn schema_12_actual_open_requires_reprovision_without_mutation() {
+    assert_old_store_schema_requires_reprovision(12);
+}
+
 fn assert_old_store_schema_requires_reprovision(version: u32) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("node");
@@ -183,7 +188,7 @@ fn assert_old_store_schema_requires_reprovision(version: u32) {
             panic!("processing batch array");
         };
         batch.truncate(3); // Schema 11 adds the remaining box inventory.
-    } else {
+    } else if version == 11 {
         let Value::Array(conversations) = &mut fields[3] else {
             panic!("conversations array");
         };

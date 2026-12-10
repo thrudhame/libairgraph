@@ -611,8 +611,12 @@ impl Kernel {
                 transaction: *transaction,
             });
         }
-        let core = &mut self.nodes[node].core;
-        let effects = core.step(input, self.clock, &mut self.entropy).unwrap();
+        let KernelNode { core, store, .. } = &mut self.nodes[node];
+        let effects = core
+            .step_with_archive(input, self.clock, &mut self.entropy, &mut |hash| {
+                store.read_box_body(hash).ok()
+            })
+            .unwrap();
         self.trace.extend(
             core.take_observations()
                 .into_iter()
@@ -621,6 +625,10 @@ impl Kernel {
         self.effects(node, effects);
         true
     }
+    pub fn store(&mut self, node: usize) -> &mut FileStore {
+        &mut self.nodes[node].store
+    }
+
     pub fn recovered(&self, node: usize) -> Snapshot {
         let state = self.nodes[node].store.recover_current().unwrap().state;
         Snapshot::decode(VersionedBytes {
