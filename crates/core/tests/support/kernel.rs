@@ -27,6 +27,15 @@ pub enum Trace {
         node: usize,
         operation: &'static str,
     },
+    EntryCheckpoint {
+        node: usize,
+        entry_id: [u8; 32],
+        transaction: TransactionId,
+    },
+    Receipt {
+        node: usize,
+        transaction: TransactionId,
+    },
     Data {
         from: usize,
         to: usize,
@@ -66,6 +75,7 @@ pub struct Kernel {
     pub clock: ClockSample,
     entropy: FixedEntropy,
     pub trace: Vec<Trace>,
+    entry_probe: Option<(usize, [u8; 32])>,
     external: HashSet<(usize, RequestId)>,
     pub replies: Vec<(usize, NetworkMetadata, Response)>,
 }
@@ -135,6 +145,7 @@ impl Kernel {
             },
             entropy: FixedEntropy(1),
             trace: Vec::new(),
+            entry_probe: None,
             external: HashSet::new(),
             replies: Vec::new(),
         }
@@ -148,6 +159,43 @@ impl Kernel {
     }
     pub fn input_next(&mut self, node: usize, input: Input) {
         self.queue.push_front(Work::Input(node, input));
+    }
+    /// Observe the first real checkpoint for this entry, before the batch marker.
+    pub fn watch_entry_checkpoint(&mut self, node: usize, entry_id: [u8; 32]) {
+        assert!(self.entry_probe.is_none());
+        assert!(!self.recovered(node).batch.completed.contains(&entry_id));
+        self.entry_probe = Some((node, entry_id));
+    }
+
+    pub fn receipt_queued(&self, node: usize, transaction: TransactionId) -> bool {
+        self.queue.iter().any(|work| {
+            matches!(work, Work::Input(owner, Input::Durable(id)) if *owner == node && *id == transaction)
+        })
+    }
+
+    pub fn first_process_marker(&self, node: usize, since: usize) -> Option<usize> {
+        self.trace[since..]
+            .iter()
+            .position(|item| {
+                matches!(item, Trace::Durable { node: owner, operation: "marker" } if *owner == node)
+            })
+            .map(|offset| since + offset)
+    }
+
+    pub fn until_process_marker(&mut self, node: usize, since: usize) -> usize {
+        self.until(|kernel| kernel.first_process_marker(node, since).is_some());
+        let batch = self.recovered(node).batch;
+        assert!(batch.marker_durable && batch.remaining.is_none());
+        assert_eq!(self.journal_marker(node), Some(batch.number));
+        self.first_process_marker(node, since).unwrap()
+    }
+
+    pub fn journal_marker(&self, node: usize) -> Option<u64> {
+        self.nodes[node]
+            .store
+            .recover_current()
+            .unwrap()
+            .process_marker
     }
     /// A deliberately controlled authenticated network fact, not a mover proof.
     pub fn request(&mut self, from: usize, to: usize, verb: Verb) -> NetworkMetadata {
@@ -281,6 +329,21 @@ impl Kernel {
             node,
             operation: label,
         });
+        // This opt-in readback does not re-decode every checkpoint in other tests.
+        if let Some((owner, entry_id)) = self.entry_probe
+            && owner == node
+        {
+            let state = self.recovered(node);
+            if !state.batch.marker_durable && state.batch.completed.contains(&entry_id) {
+                assert_eq!(state.transaction, transaction);
+                self.trace.push(Trace::EntryCheckpoint {
+                    node,
+                    entry_id,
+                    transaction,
+                });
+                self.entry_probe = None;
+            }
+        }
         // The only synthetic part is delivery of the REAL successful receipt.
         self.queue
             .push_back(Work::Input(node, Input::Durable(transaction)));
@@ -300,7 +363,7 @@ impl Kernel {
                     if let NodeEvent::Message { entry_id, .. } = &event {
                         assert!(
                             self.recovered(from).batch.completed.contains(entry_id),
-                            "plaintext must follow a REAL process marker"
+                            "plaintext must follow real durable progress for this entry"
                         );
                         self.trace.push(Trace::Message {
                             node: from,
@@ -526,6 +589,12 @@ impl Kernel {
                 (to, Input::Network(*envelope))
             }
         };
+        if let Input::Durable(transaction) = &input {
+            self.trace.push(Trace::Receipt {
+                node,
+                transaction: *transaction,
+            });
+        }
         let core = &mut self.nodes[node].core;
         let effects = core.step(input, self.clock, &mut self.entropy).unwrap();
         self.trace.extend(

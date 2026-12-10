@@ -1,8 +1,8 @@
 use airgraph_store::{
-    BoxHeader, BoxRole, BoxWarning, DurableBytes, ErrorKind, FileStore, OpenMode, StoreLimits,
-    box_body_hash,
+    BOX_FILE_HEADER_BYTES, BoxHeader, BoxRole, BoxWarning, DurableBytes, ErrorKind, FileStore,
+    OpenMode, StoreLimits, box_body_hash,
 };
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 fn limits() -> StoreLimits {
     StoreLimits {
@@ -139,6 +139,70 @@ fn shared_body_outlives_its_first_holding() {
     for shard in std::fs::read_dir(path.join("boxes/bodies")).unwrap() {
         assert_eq!(std::fs::read_dir(shard.unwrap().path()).unwrap().count(), 0);
     }
+}
+
+#[test]
+fn processing_then_tenant_share_one_body_with_separate_usage() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = FileStore::open(&path, OpenMode::Create(DurableBytes::new(1, vec![]))).unwrap();
+    let baseline = store.usage().unwrap().total_bytes;
+    let exact = b"exact bytes first kept for processing";
+    let tenant_header = header(90);
+    let processing = store
+        .write_box(
+            BoxHeader {
+                role: BoxRole::Processing,
+                ..tenant_header
+            },
+            exact,
+        )
+        .unwrap();
+    let ref_bytes = BOX_FILE_HEADER_BYTES as u64;
+    let held = store.usage().unwrap();
+    assert_eq!(held.body_count, 1);
+    assert_eq!(held.body_bytes, exact.len() as u64);
+    assert_eq!(held.reference_count, 1);
+    assert_eq!(held.reference_bytes, ref_bytes);
+    assert_eq!(held.total_bytes, baseline + held.body_bytes + ref_bytes);
+    let reference = std::fs::read_dir(path.join("boxes/refs/90"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let encoded = std::fs::read(reference.path()).unwrap();
+    assert_eq!(encoded.len(), 184);
+    assert_eq!(&encoded[..2], &[2, 6]);
+    assert_eq!(&encoded[103..111], &90u64.to_be_bytes());
+    assert_eq!(&encoded[152..], &box_body_hash(exact));
+
+    let tenant = store
+        .write_box_reference(tenant_header, processing.body)
+        .unwrap();
+    assert_ne!(processing.key, tenant.key);
+    assert_eq!(processing.body, tenant.body);
+    assert_eq!(body_count(&path), 1);
+    let shared = store.usage().unwrap();
+    assert_eq!(shared.body_count, 1);
+    assert_eq!(shared.body_bytes, held.body_bytes);
+    assert_eq!(shared.reference_count, 2);
+    assert_eq!(shared.reference_bytes, 2 * ref_bytes);
+    assert_eq!(shared.total_bytes, held.total_bytes + ref_bytes);
+    drop(store);
+
+    let (mut store, warnings) = open(&path, OpenMode::Existing, 89);
+    assert!(warnings.is_empty());
+    assert_eq!(store.usage().unwrap(), shared);
+    assert!(store.box_files().unwrap().any(|file| file == processing));
+    assert_eq!(store.read_box(processing.key).unwrap(), exact);
+    store.prune_processing_references(&BTreeSet::new()).unwrap();
+    assert_eq!(store.box_files().unwrap().collect::<Vec<_>>(), [tenant]);
+    assert_eq!(store.usage().unwrap(), held);
+    assert_eq!(body_count(&path), 1);
+    assert_eq!(store.read_box(tenant.key).unwrap(), exact);
+    store.expire_boxes(90).unwrap();
+    assert_eq!(body_count(&path), 0);
+    assert_eq!(store.usage().unwrap().total_bytes, baseline);
 }
 
 #[test]

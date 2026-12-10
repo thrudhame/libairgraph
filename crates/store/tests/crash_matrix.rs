@@ -3,10 +3,11 @@
 //! crash behavior, not power interruption or physical SSD/snapshot erasure.
 
 use airgraph_store::{
-    Boundary, CutPoint, DurableBytes, ErrorKind, FileStore, OpenMode, Operation, StoreError,
-    StoreLimits, Transaction,
+    Boundary, BoxHeader, BoxRole, CutPoint, DurableBytes, ErrorKind, FileStore, OpenMode,
+    Operation, StoreError, StoreLimits, Transaction, box_body_hash,
 };
 use std::{
+    collections::BTreeSet,
     fs::OpenOptions,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -26,6 +27,20 @@ const OLD_SECRET: &[u8] = b"expired-private-key-test-only";
 const OLD_STATE: &[u8] = b"tip:expired-private-key-test-only";
 const NEW_STATE: &[u8] = b"tip:new-dependent-state";
 const ERASED_STATE: &[u8] = b"tip:no-expired-keys";
+const PROCESSING_EXACT: &[u8] = b"exact ciphertext awaiting processing";
+const PROCESSING_COMPLETE: &[u8] = b"processing complete without a body dependency";
+
+fn processing_header() -> BoxHeader {
+    BoxHeader {
+        role: BoxRole::Processing,
+        protocol_id: [1; 32],
+        shelf: [2; 34],
+        placement: [3; 34],
+        expires: 100,
+        conversation: None,
+        ring: [0; 9],
+    }
+}
 
 fn bytes(value: &[u8]) -> DurableBytes {
     DurableBytes::new(1, value.to_vec())
@@ -180,6 +195,16 @@ fn perform(
             let transaction = store.recover_current()?.outbox[0].transaction;
             assert_eq!(store.placement_bytes(transaction)?.as_slice(), BASE_EXACT);
             append_trace(root, "exposed-exact-bytes");
+        }
+        "processing-admit" => {
+            let file = store.write_box(processing_header(), PROCESSING_EXACT)?;
+            store.replace_durable(bytes(&file.body))?;
+        }
+        "processing-complete" => {
+            // The image no longer claims a body dependency. Only after its
+            // durable write may the caller retire the Processing reference.
+            store.replace_durable(bytes(PROCESSING_COMPLETE))?;
+            store.prune_processing_references(&BTreeSet::new())?;
         }
         _ => panic!("unknown action"),
     }
@@ -382,6 +407,159 @@ fn process_exit_matrix_reopens_actual_authority_and_releases_lock() {
             assert_recovery(root.path(), action, cut, base);
         }
     }
+}
+
+#[test]
+fn processing_process_exit_matrix_recovers_admission_in_publication_order() {
+    let header = processing_header();
+    let body = box_body_hash(PROCESSING_EXACT);
+    for (label, cut, has_body, has_ref, has_image) in [
+        (
+            "before-body",
+            point(Operation::BoxWrite, Boundary::Before),
+            false,
+            false,
+            false,
+        ),
+        (
+            "after-body-before-ref",
+            point(Operation::BoxBody, Boundary::After),
+            true,
+            false,
+            false,
+        ),
+        (
+            "after-ref-before-image",
+            point(Operation::BoxWrite, Boundary::After),
+            true,
+            true,
+            false,
+        ),
+        (
+            "before-image",
+            point(Operation::Replace, Boundary::Before),
+            true,
+            true,
+            false,
+        ),
+        (
+            "after-image",
+            point(Operation::ParentSync, Boundary::After),
+            true,
+            true,
+            true,
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("store");
+        drop(FileStore::open(&root, OpenMode::Create(bytes(OLD_STATE))).unwrap());
+        run_child(temp.path(), "processing-admit", cut);
+
+        let bodies = root.join("boxes/bodies");
+        let refs = root.join("boxes/refs");
+        assert_eq!(
+            support::files(&bodies).len(),
+            usize::from(has_body),
+            "{label}"
+        );
+        assert_eq!(support::files(&refs).len(), usize::from(has_ref), "{label}");
+        assert_eq!(root.join("current.next").exists(), label == "before-image");
+
+        let mut store = FileStore::open(&root, OpenMode::Existing).unwrap();
+        assert!(
+            store.recover_boxes(header.expires - 1).unwrap().is_empty(),
+            "{label}"
+        );
+        assert!(!root.join("current.next").exists(), "{label}");
+        let recovered = store.recover_metadata().unwrap();
+        assert_eq!(
+            recovered.state.as_slice(),
+            if has_image { &body[..] } else { OLD_STATE },
+            "{label}"
+        );
+        assert!(recovered.outbox.is_empty(), "{label}");
+        let refs_before_prune = store.box_files().unwrap().collect::<Vec<_>>();
+        assert_eq!(refs_before_prune.len(), usize::from(has_ref), "{label}");
+        assert_eq!(
+            support::files(&bodies).len(),
+            usize::from(has_ref),
+            "{label}"
+        );
+        if let [file] = &refs_before_prune[..] {
+            assert_eq!(file.header, header, "{label}");
+            assert_eq!(file.body, body, "{label}");
+            assert_eq!(
+                store.read_box(file.key).unwrap(),
+                PROCESSING_EXACT,
+                "{label}"
+            );
+        }
+
+        let retained = if has_image {
+            BTreeSet::from([(body, header.expires)])
+        } else {
+            BTreeSet::new()
+        };
+        store.prune_processing_references(&retained).unwrap();
+        assert_eq!(
+            store.box_files().unwrap().count(),
+            usize::from(has_image),
+            "{label}"
+        );
+        assert_eq!(
+            support::files(&bodies).len(),
+            usize::from(has_image),
+            "{label}"
+        );
+        assert_eq!(
+            support::files(&refs).len(),
+            usize::from(has_image),
+            "{label}"
+        );
+        if has_image {
+            assert_eq!(
+                store.read_box_body(body).unwrap(),
+                PROCESSING_EXACT,
+                "{label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn processing_completion_image_survives_crash_before_prune() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("store");
+    let mut store = FileStore::open(&root, OpenMode::Create(bytes(OLD_STATE))).unwrap();
+    let file = store
+        .write_box(processing_header(), PROCESSING_EXACT)
+        .unwrap();
+    store.replace_durable(bytes(&file.body)).unwrap();
+    drop(store);
+
+    run_child(
+        temp.path(),
+        "processing-complete",
+        point(Operation::Ack, Boundary::After),
+    );
+    let mut store = FileStore::open(&root, OpenMode::Existing).unwrap();
+    assert_eq!(
+        store.recover_metadata().unwrap().state.as_slice(),
+        PROCESSING_COMPLETE
+    );
+    assert_eq!(store.box_files().unwrap().collect::<Vec<_>>(), [file]);
+    assert_eq!(store.read_box(file.key).unwrap(), PROCESSING_EXACT);
+    store.prune_processing_references(&BTreeSet::new()).unwrap();
+    drop(store);
+
+    let store = FileStore::open(&root, OpenMode::Existing).unwrap();
+    assert_eq!(
+        store.recover_metadata().unwrap().state.as_slice(),
+        PROCESSING_COMPLETE
+    );
+    assert_eq!(store.used_box_bytes().unwrap(), 0);
+    assert!(support::files(&root.join("boxes/bodies")).is_empty());
+    assert!(support::files(&root.join("boxes/refs")).is_empty());
 }
 
 #[test]

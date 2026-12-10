@@ -11,6 +11,7 @@ pub mod helper;
 pub mod identity;
 pub mod piece_history;
 pub mod pull;
+mod receive_batch;
 pub mod receiver;
 pub mod recovery;
 pub mod registration;

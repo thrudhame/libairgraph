@@ -120,6 +120,14 @@ image plus journal is the physical current image's length. No admission policy
 is applied here. The legacy `recover_current()` materializes exact bytes on
 request; legacy limits at open are ignored.
 
+A `Processing` reference gives the reader temporary custody, not a serving
+holding. It shares the existing body and reference format and usage accounting.
+Write its body and reference before checkpointing the reader state. After that
+checkpoint is durable (or on reopen), `prune_processing_references` retires only
+Processing references missing from the retained `(body hash, expiry)` pairs.
+Calendar expiry can retire them independently. Other live references or a
+journal pin keep the body available.
+
 ## Platform scope
 
 Unix creates owner-only 0700 directories / 0600 regular files and rejects

@@ -10,6 +10,7 @@ use crate::directory::{
 use crate::helper::{Helper, RequesterSession};
 use crate::identity::{IdentityError, verify_import_bundle};
 use crate::pull::{Ask, AskKind, AskPool, Pull, PullId, ReachProgress, ReaderLevers, Reservation};
+use crate::receive_batch::{BodyWork, ReconnectInventory};
 use crate::receiver::{EntryAdmission, EntryScanner, Installation, OpenedPiece};
 use crate::recovery::{AuthorIntent, PersistAction, SavedRing, Snapshot, encode_persist};
 use crate::registration::Registrations;
@@ -735,13 +736,15 @@ enum Task {
 #[derive(Debug)]
 enum AfterDurable {
     Start,
-    Offline,
+    Offline { sealed: bool },
     Imported([u8; 32]),
     Intent([u8; 32]),
     Commit([u8; 32]),
     CensusCommitted,
     Events(Vec<NodeEvent>),
     Effects(Effects),
+    BatchSealed(Effects),
+    BatchMarker,
     Scrub(Effects),
 }
 
@@ -798,7 +801,12 @@ pub struct Node {
     store_room: Option<(u64, u64)>,
     validated_sessions: HashMap<(GenerationContext, Peer), [u8; 16]>,
     pending_open: BTreeMap<OpenKey, PendingOpen>,
-    retained_replay: VecDeque<(VerifiedBox, WallTime)>,
+    reconnect_inventory: Option<ReconnectInventory>,
+    closed_reconnects: VecDeque<VecDeque<BodyWork>>,
+    recovery_batch: bool,
+    marker_wipe: Option<WallTime>,
+    batch_bodies: VecDeque<BodyWork>,
+    next_batch: BTreeMap<[u8; 32], BodyWork>,
     open_turn: usize,
     copy_work: HashMap<CopyKey, CopyWork>,
     copy_consumers: HashMap<PullId, CopyKey>,
@@ -860,7 +868,12 @@ impl Node {
             store_room: None,
             validated_sessions: HashMap::new(),
             pending_open: BTreeMap::new(),
-            retained_replay: VecDeque::new(),
+            reconnect_inventory: None,
+            closed_reconnects: VecDeque::new(),
+            recovery_batch: false,
+            marker_wipe: None,
+            batch_bodies: VecDeque::new(),
+            next_batch: BTreeMap::new(),
             open_turn: 0,
             copy_work: HashMap::new(),
             copy_consumers: HashMap::new(),
@@ -1075,17 +1088,23 @@ impl Node {
                     .map(|entry| entry.transaction)
                     .collect(),
             },
-            AfterDurable::Effects(_) if self.state.batch.marker_durable => {
-                PersistAction::ProcessMarker {
-                    marker: self.state.batch.number,
-                }
-            }
+            AfterDurable::BatchMarker => PersistAction::ProcessMarker {
+                marker: self.state.batch.number,
+            },
             _ => PersistAction::Replace,
         };
         if matches!(after, AfterDurable::Start | AfterDurable::Scrub(_)) {
             self.scrub_pending = false;
         }
         let persist = encode_persist(transaction, state, action, self.config.state_limit)?;
+        if self.new_archive_boxes.is_some()
+            && matches!(
+                after,
+                AfterDurable::BatchSealed(_) | AfterDurable::Offline { sealed: true }
+            )
+        {
+            self.archive_processing_bodies();
+        }
         self.state.deposit_uploads.clear();
         self.state.fork_uploads.clear();
         self.pending = Some((transaction, after));
@@ -1121,11 +1140,25 @@ impl Node {
             return Err(StepError::InvalidInput);
         }
         state.erase_expired(clock.wall, Self::ttl());
+        if state
+            .batch
+            .processing
+            .values()
+            .any(|(boxed, _)| !boxed.is_archived())
+        {
+            return Err(StepError::InvalidInput);
+        }
         self.last_clock = clock;
-        self.state = state;
-        self.restore_tenants();
+        self.install_restored(state);
         self.new_archive_boxes = Some(Vec::new());
         Ok(())
+    }
+
+    fn install_restored(&mut self, state: Snapshot) {
+        self.recovery_batch = state.batch.remaining.is_some();
+        self.marker_wipe = state.batch.wipe_cutoff;
+        self.state = state;
+        self.restore_tenants();
     }
 
     fn hold_box(&mut self, row: crate::recovery::HeldBox) {
@@ -1420,7 +1453,6 @@ impl Node {
             );
         }
         self.restore_tenants();
-        self.stage_retained_entries()?;
         Ok(())
     }
     fn restore_tenants(&mut self) {
@@ -1450,6 +1482,7 @@ impl Node {
         &mut self,
         clock: ClockSample,
         entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
         // Only entering online state starts a new cadence. Durable ring
         // identity work can come through here again without going offline.
@@ -1459,6 +1492,12 @@ impl Node {
             None
         };
         self.online = !self.state.airplane;
+        if initial_phase.is_some() {
+            self.reconnect_inventory = Some(ReconnectInventory::new(self.rings.keys().copied()));
+        }
+        if initial_phase.is_some() || !self.online && self.state.batch.remaining.is_some() {
+            self.stage_retained_entries(initial_phase.is_some(), read)?;
+        }
         let mut effects = self.schedule_open_entries()?;
         effects.extend(
             std::mem::take(&mut self.calendar_events)
@@ -1604,6 +1643,10 @@ impl Node {
         {
             return Ok(Vec::new());
         }
+        let reconnect = self
+            .reconnect_inventory
+            .as_mut()
+            .is_some_and(|inventory| inventory.begin_ring(key));
         // Withholding is a local live choice: release the previous random
         // contribution at the next existing wake/pull opportunity, not a timer
         // or a new serving floor. Both M1 recipes leave it disabled.
@@ -1744,7 +1787,14 @@ impl Node {
                 .cloned()
                 .unwrap_or_default();
             shuffle(&mut known, entropy)?;
-            let pull = Pull::new(id, context, shelf, epoch, self.config.levers, known);
+            let mut pull = Pull::new(id, context, shelf, epoch, self.config.levers, known);
+            if reconnect {
+                pull.track_reconnect();
+                self.reconnect_inventory
+                    .as_mut()
+                    .expect("open reconnect")
+                    .track(id);
+            }
             let candidates: Vec<_> = book
                 .iter()
                 .filter(|peer| peer.id != own.id)
@@ -1882,6 +1932,16 @@ impl Node {
                 .expect("pull")
                 .pull
                 .finish_if_terminal(&self.asks);
+            if let Some(inventory) = &mut self.reconnect_inventory
+                && let Some((holders, complete)) = self
+                    .pulls
+                    .get_mut(&id)
+                    .expect("pull")
+                    .pull
+                    .reconnect_progress()
+            {
+                inventory.progress(id, holders, complete || terminal);
+            }
             if terminal {
                 let context = self.pulls[&id].pull.context;
                 self.observe(|| PolicyObservation::PullFinished {
@@ -1909,6 +1969,7 @@ impl Node {
         for key in repeat {
             effects.extend(self.begin_pulls(key, entropy)?);
         }
+        effects.extend(self.schedule_open_entries()?);
         Ok(effects)
     }
     /// True when an immediate non-answer opens another slot in this pull's walk.
@@ -2166,6 +2227,7 @@ impl Node {
             if let Some(discovery) = self.pulls.get_mut(&waiter.consumer) {
                 if waiter.index {
                     discovery.pull.index_issued(target);
+                    discovery.pull.reconnect_index_result(target);
                 } else {
                     discovery.pull.holder_failed(target);
                 }
@@ -3435,6 +3497,7 @@ impl Node {
                     self.observe_ask(consumer, ask, AskDecision::Answered(token));
                     if let Some(discovery) = self.pulls.get_mut(&consumer) {
                         discovery.pull.observe_listing(listing.clone());
+                        discovery.pull.reconnect_index_result(ask.remote);
                     }
                 }
                 effects.extend(self.resume_waiters(entropy)?);
@@ -3564,6 +3627,9 @@ impl Node {
                     entropy,
                 )?;
                 let equal = self.fingerprint(key, ask.shelf)? == snapshot;
+                for boxed in new.iter().chain(&read_only) {
+                    self.queue_received_box(boxed, &consumers, ask.remote);
+                }
                 let mut released = false;
                 for consumer in consumers {
                     if let Some(discovery) = self.pulls.get_mut(&consumer) {
@@ -3573,19 +3639,6 @@ impl Node {
                                 .observe_data(ask.remote, nonempty, equal, all_admitted);
                     }
                 }
-                self.state.batch.number = self
-                    .state
-                    .batch
-                    .number
-                    .checked_add(1)
-                    .ok_or(StepError::InvalidInput)?;
-                self.state.batch.marker_durable = false;
-                let mut events = Vec::new();
-                for boxed in new.iter().chain(&read_only) {
-                    events.extend(self.open_box(boxed)?);
-                }
-                self.state.batch.marker_durable = true;
-                effects.extend(events.into_iter().map(|event| Self::emit(event, None)));
                 effects.extend(self.schedule_open_entries()?);
                 if released {
                     // On DATA, preserve the write merge before the read
@@ -3714,10 +3767,11 @@ impl Node {
         if let Some(ask) = self.asks.ask(token) {
             for consumer in self.asks.close(token) {
                 self.observe_ask(consumer, ask, AskDecision::Failed(token));
-                if let Some(discovery) = self.pulls.get_mut(&consumer)
-                    && matches!(ask.kind, AskKind::Get { .. })
-                {
-                    discovery.pull.holder_failed(ask.remote);
+                if let Some(discovery) = self.pulls.get_mut(&consumer) {
+                    match ask.kind {
+                        AskKind::Get { .. } => discovery.pull.holder_failed(ask.remote),
+                        AskKind::Index { .. } => discovery.pull.reconnect_index_result(ask.remote),
+                    }
                 }
             }
         }
@@ -3935,21 +3989,34 @@ impl Node {
                 .map_err(|_| StepError::InvalidInput)?,
         }))])
     }
-    fn open_box(&mut self, boxed: &VerifiedBox) -> Result<Vec<NodeEvent>, StepError> {
+    fn queue_received_box(&mut self, boxed: &VerifiedBox, consumers: &[PullId], holder: NodeId) {
         let wall = self.current_wall();
         let blob = boxed.id();
+        let hash = boxed.body_hash();
         let held = self
             .state
             .held
             .iter()
-            .find(|(_, held, _)| held.id() == blob);
+            .find(|(_, held, _)| held.id() == blob && held.body_hash() == hash);
         let received = held.map_or(wall, |(_, _, received)| *received);
-        let source = if self.new_archive_boxes.is_some() && held.is_some() {
-            boxed.clone().into_archive()
-        } else {
-            boxed.clone()
+        let work = BodyWork {
+            boxed: held.map_or_else(|| boxed.clone(), |(_, held, _)| held.clone()),
+            received,
+            replay: false,
         };
-        self.open_box_at(boxed, received, source, false)
+        let candidates = consumers.iter().copied().filter(|id| {
+            self.pulls
+                .get(id)
+                .is_some_and(|discovery| discovery.pull.reconnect_may_include(holder))
+        });
+        let later = if let Some(inventory) = &mut self.reconnect_inventory {
+            inventory.record_answer(work, candidates, holder)
+        } else {
+            Some(work)
+        };
+        if let Some(later) = later {
+            self.next_batch.entry(blob).or_insert(later);
+        }
     }
 
     fn open_box_at(
@@ -4114,34 +4181,157 @@ impl Node {
         if pin_source && self.new_archive_boxes.is_some() && !source.is_archived() {
             self.state.fork_uploads.push(source.clone());
         }
-        self.state.batch.marker_durable = true;
         Ok(events)
     }
-    fn stage_retained_entries(&mut self) -> Result<(), StepError> {
+    fn stage_retained_entries(
+        &mut self,
+        include_replay: bool,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<(), StepError> {
+        let needs_body = |id: &[u8; 32]| {
+            if self
+                .state
+                .batch
+                .remaining
+                .as_ref()
+                .is_some_and(|ids| ids.contains(id))
+            {
+                !self
+                    .batch_bodies
+                    .iter()
+                    .any(|queued| queued.boxed.id() == *id)
+                    && !self.pending_open.keys().any(|key| key.blob == *id)
+            } else {
+                include_replay
+            }
+        };
         let mut boxes: BTreeMap<_, _> = self
             .state
-            .held
+            .batch
+            .processing
             .iter()
-            .map(|(_, boxed, received)| (boxed.id(), (boxed.clone(), *received)))
+            .filter(|(id, _)| needs_body(id))
+            .map(|(&id, (boxed, received))| {
+                (
+                    id,
+                    BodyWork {
+                        boxed: boxed.clone(),
+                        received: *received,
+                        replay: false,
+                    },
+                )
+            })
             .collect();
-        for entry in &self.state.outbox {
-            boxes
-                .entry(entry.boxed.id())
-                .or_insert_with(|| (entry.boxed.clone(), entry.received));
+        for (_, boxed, received) in &self.state.held {
+            if !needs_body(&boxed.id()) {
+                continue;
+            }
+            boxes.entry(boxed.id()).or_insert_with(|| BodyWork {
+                boxed: boxed.clone(),
+                received: *received,
+                replay: true,
+            });
         }
-        self.retained_replay.clear();
-        for (boxed, received) in boxes.into_values() {
-            if boxed.is_archived() {
-                self.retained_replay.push_back((boxed, received));
+        for entry in &self.state.outbox {
+            let id = entry.boxed.id();
+            if needs_body(&id)
+                && let std::collections::btree_map::Entry::Vacant(slot) = boxes.entry(id)
+            {
+                // The journal can retire (including on an epoch turn) before
+                // this inventory seals. Keep its exact bytes until the seal
+                // can establish independent Processing or holding custody.
+                let boxed = entry
+                    .boxed
+                    .materialize(read)
+                    .ok_or(StepError::InvalidInput)?;
+                slot.insert(BodyWork {
+                    boxed,
+                    received: entry.received,
+                    replay: true,
+                });
+            }
+        }
+        for (id, body) in boxes {
+            if self
+                .state
+                .batch
+                .remaining
+                .as_ref()
+                .is_some_and(|remaining| remaining.contains(&id))
+            {
+                self.batch_bodies.push_back(body);
+            } else if let Some(inventory) = &mut self.reconnect_inventory {
+                inventory.retain_body(body);
             } else {
-                let events = self.open_box_at(&boxed, received, boxed.clone(), true)?;
-                self.calendar_events.extend(events);
+                self.next_batch.entry(id).or_insert(body);
             }
         }
         Ok(())
     }
+
+    fn reconnect_inventory_ready(&self) -> bool {
+        self.reconnect_inventory
+            .as_ref()
+            .is_some_and(|inventory| inventory.ready(|id| self.pulls.contains_key(&id)))
+    }
+
+    fn take_reconnect_selection(&mut self) -> Option<VecDeque<BodyWork>> {
+        let (initial, later) = self.reconnect_inventory.take()?.finish();
+        for body in later {
+            self.next_batch.entry(body.boxed.id()).or_insert(body);
+        }
+        Some(initial)
+    }
+
+    fn close_reconnect_inventory(&mut self) {
+        if let Some(selection) = self.take_reconnect_selection()
+            && (!selection.is_empty() || self.private_wipe_needed(self.current_wall()))
+        {
+            self.closed_reconnects.push_back(selection);
+        }
+    }
+
+    fn private_wipe_needed(&self, cutoff: WallTime) -> bool {
+        self.state
+            .conversations
+            .values()
+            .any(|conv| conv.knowledge.needs_private_wipe(cutoff))
+    }
+
+    // Called only with no write in flight. The authority comes from the
+    // matching marker receipt or a reopened durable image, never the live clock.
+    fn advance_marker_wipe(&mut self) -> Result<bool, StepError> {
+        let Some(cutoff) = self.marker_wipe else {
+            return Ok(false);
+        };
+        let mut changed = false;
+        for conv in self.state.conversations.values_mut() {
+            changed |= conv
+                .knowledge
+                .wipe_private_slice(cutoff, self.config.max_derive_ahead_epochs)
+                .map_err(|_| StepError::InvalidInput)?;
+        }
+        if !changed {
+            self.marker_wipe = None;
+        }
+        Ok(changed)
+    }
+
     fn schedule_open_entries(&mut self) -> Result<Effects, StepError> {
-        if (self.pending_open.is_empty() && self.retained_replay.is_empty())
+        if self.reconnect_inventory_ready()
+            && self
+                .reconnect_inventory
+                .as_ref()
+                .is_some_and(|inventory| !inventory.has_work())
+            && !self.private_wipe_needed(self.current_wall())
+        {
+            self.reconnect_inventory = None;
+        }
+        let ready = self.state.batch.remaining.is_some()
+            || !self.closed_reconnects.is_empty()
+            || self.reconnect_inventory_ready()
+            || self.reconnect_inventory.is_none() && !self.next_batch.is_empty();
+        if !ready
             || self
                 .deadlines
                 .values()
@@ -4155,31 +4345,190 @@ impl Node {
             Task::OpenEntries,
         )?])
     }
-    fn resume_open_entries(&mut self, read: &mut ReadBoxBody<'_>) -> Result<Effects, StepError> {
-        if self.pending_open.is_empty()
-            && let Some((held, received)) = self.retained_replay.pop_front()
+
+    fn seal_receive_batch(&mut self) -> Result<bool, StepError> {
+        if self.state.batch.remaining.is_some() {
+            return Ok(false);
+        }
+        let closed = self.closed_reconnects.pop_front();
+        let reconnect = closed.is_some() || self.reconnect_inventory_ready();
+        self.batch_bodies = if let Some(selection) = closed {
+            selection
+        } else if reconnect {
+            self.take_reconnect_selection().expect("ready inventory")
+        } else if self.reconnect_inventory.is_none() {
+            std::mem::take(&mut self.next_batch).into_values().collect()
+        } else {
+            return Ok(false);
+        };
+        let now = self.current_wall();
+        self.batch_bodies
+            .retain(|body| !crate::clock::receipt_expired(body.received, Self::ttl(), now));
+        if self.batch_bodies.is_empty() && !(reconnect && self.private_wipe_needed(now)) {
+            return Ok(false);
+        }
+        self.state.batch.number = self
+            .state
+            .batch
+            .number
+            .checked_add(1)
+            .ok_or(StepError::InvalidInput)?;
+        self.state.batch.marker_durable = false;
+        self.state.batch.wipe_cutoff = None;
+        self.recovery_batch = reconnect;
+        self.state.batch.remaining = Some(
+            self.batch_bodies
+                .iter()
+                .map(|body| body.boxed.id())
+                .collect(),
+        );
+        self.retain_processing_bodies();
+        Ok(true)
+    }
+
+    fn retain_processing_bodies(&mut self) {
+        // Use the same first holding per ID as restart. A shorter-lived or
+        // differently framed holding cannot stand in for this exact work.
+        let mut holdings = BTreeMap::new();
+        for (_, boxed, received) in &self.state.held {
+            holdings.entry(boxed.id()).or_insert((boxed, *received));
+        }
+        let journal: BTreeSet<_> = self
+            .state
+            .outbox
+            .iter()
+            .map(|entry| entry.boxed.body_hash())
+            .collect();
+        for work in &self.batch_bodies {
+            let id = work.boxed.id();
+            let hash = work.boxed.body_hash();
+            if holdings.get(&id).is_some_and(|(boxed, received)| {
+                *received == work.received && boxed.body_hash() == hash
+            }) {
+                continue;
+            }
+            let mut boxed = work.boxed.clone();
+            if self.new_archive_boxes.is_some() && journal.contains(&hash) {
+                // The adapter can attach the Processing reference to the
+                // existing body before committing the seal image.
+                boxed = boxed.into_archive();
+            }
+            self.state
+                .batch
+                .processing
+                .insert(id, (boxed, work.received));
+        }
+    }
+
+    fn archive_processing_bodies(&mut self) {
+        for work in &mut self.batch_bodies {
+            if let Some((boxed, _)) = self.state.batch.processing.get_mut(&work.boxed.id()) {
+                *boxed = boxed.archive_descriptor();
+                work.boxed = boxed.clone();
+            }
+        }
+    }
+
+    fn complete_body_when_idle(&mut self, id: [u8; 32]) {
+        if !self.pending_open.keys().any(|key| key.blob == id) {
+            self.state.batch.finish_body(&id);
+        }
+    }
+
+    fn expire_batch_work(&mut self, now: WallTime) {
+        if self
+            .batch_bodies
+            .front()
+            .is_some_and(|work| crate::clock::receipt_expired(work.received, Self::ttl(), now))
+            || self.scrub_pending
         {
+            self.batch_bodies
+                .retain(|work| !crate::clock::receipt_expired(work.received, Self::ttl(), now));
+        }
+        let mut revisit = BTreeSet::new();
+        let conversations = &self.state.conversations;
+        self.pending_open.retain(
+            |key,
+             PendingOpen {
+                 scanner, received, ..
+             }| {
+                let live = conversations.get(&scanner.conv_id()).is_some_and(|conv| {
+                    conv.knowledge
+                        .clock
+                        .recovery_epochs(now)
+                        .contains(&scanner.epoch())
+                }) && !crate::clock::receipt_expired(*received, Self::ttl(), now);
+                if !live && self.state.batch.processing.contains_key(&key.blob) {
+                    revisit.insert(key.blob);
+                }
+                live
+            },
+        );
+        // A conversation epoch can turn before the body expires. Drop the
+        // stale scanner immediately, then re-evaluate any still-live work
+        // rather than completing it at the marker without a PROCESS result.
+        for id in revisit {
+            if !self.pending_open.keys().any(|key| key.blob == id) {
+                let (boxed, received) = &self.state.batch.processing[&id];
+                self.batch_bodies.push_back(BodyWork {
+                    boxed: boxed.clone(),
+                    received: *received,
+                    replay: false,
+                });
+            }
+        }
+    }
+
+    fn resume_open_entries(&mut self, read: &mut ReadBoxBody<'_>) -> Result<Effects, StepError> {
+        if self.seal_receive_batch()? && !self.batch_bodies.is_empty() {
+            let effects = self.schedule_open_entries()?;
+            return self.persist(AfterDurable::BatchSealed(effects));
+        }
+        if let Some(work) = self.batch_bodies.front() {
+            let id = work.boxed.id();
+            let live =
+                !crate::clock::receipt_expired(work.received, Self::ttl(), self.current_wall());
+            let materialized = if live {
+                work.boxed.materialize(read)
+            } else {
+                None
+            };
+            if live && materialized.is_none() && self.state.batch.processing.contains_key(&id) {
+                // A live Processing reference promises an exact body. An IO
+                // failure is not a durable PROCESS result or calendar expiry.
+                return Err(StepError::InvalidInput);
+            }
+            let BodyWork {
+                boxed: source,
+                received,
+                replay,
+            } = self.batch_bodies.pop_front().expect("peeked work");
             let mut effects = Vec::new();
-            if self.current_wall().0 < received.0.saturating_add(Self::ttl())
-                && let Some(boxed) = held.materialize(read)
-            {
+            if let Some(boxed) = materialized {
                 effects.extend(
-                    self.open_box_at(&boxed, received, held, true)?
+                    self.open_box_at(&boxed, received, source, replay)?
                         .into_iter()
                         .map(|event| Self::emit(event, None)),
                 );
             }
-            let has_observation = !effects.is_empty() || !self.state.fork_uploads.is_empty();
+            self.complete_body_when_idle(id);
             effects.extend(self.schedule_open_entries()?);
-            return if has_observation {
-                self.persist(AfterDurable::Effects(effects))
-            } else {
-                Ok(effects)
-            };
+            return self.persist(AfterDurable::Effects(effects));
         }
         let ids: Vec<_> = self.pending_open.keys().copied().collect();
         if ids.is_empty() {
-            return Ok(Vec::new());
+            if !self.state.batch.processing.is_empty() {
+                return Err(StepError::InvalidInput);
+            }
+            if self.state.batch.remaining.take().is_some() {
+                // All available work was processed or expired. Restored
+                // missing bodies cannot prolong the old batch.
+                self.state.batch.marker_durable = true;
+                self.state.batch.wipe_cutoff =
+                    std::mem::take(&mut self.recovery_batch).then(|| self.current_wall());
+                return self.persist(AfterDurable::BatchMarker);
+            }
+            return self.schedule_open_entries();
         }
         let id = ids[self.open_turn % ids.len()];
         self.open_turn = self.open_turn.wrapping_add(1);
@@ -4190,6 +4539,7 @@ impl Node {
             replay,
         } = self.pending_open.remove(&id).expect("scanner selected");
         if self.current_wall().0 >= received.0.saturating_add(Self::ttl()) {
+            self.complete_body_when_idle(id.blob);
             return self.schedule_open_entries();
         }
         match scanner.advance(self.config.max_counter_trials) {
@@ -4201,15 +4551,8 @@ impl Node {
                         .and_modify(|until| *until = (*until).max(expires))
                         .or_insert(expires);
                 }
-                self.state.batch.number = self
-                    .state
-                    .batch
-                    .number
-                    .checked_add(1)
-                    .ok_or(StepError::InvalidInput)?;
-                self.state.batch.marker_durable = false;
                 let events = self.accept_opened(opened, &source, replay)?;
-                self.state.batch.marker_durable = true;
+                self.complete_body_when_idle(id.blob);
                 let mut effects: Effects = events
                     .into_iter()
                     .map(|event| Self::emit(event, None))
@@ -4229,12 +4572,28 @@ impl Node {
                 );
                 self.schedule_open_entries()
             }
-            Err(_) => self.schedule_open_entries(),
+            Err(_) => {
+                self.complete_body_when_idle(id.blob);
+                let effects = self.schedule_open_entries()?;
+                self.persist(AfterDurable::Effects(effects))
+            }
         }
     }
 }
 
 impl Node {
+    fn suspend_network(&mut self) -> Result<Effects, StepError> {
+        self.online = false;
+        self.close_reconnect_inventory();
+        let mut effects = self.cancel_network();
+        // Checkpoint the oldest closed selection in the existing offline
+        // write if it can own PROCESS now. Otherwise keep it separate and
+        // let the earlier marker receipt release it.
+        let sealed = !self.closed_reconnects.is_empty() && self.seal_receive_batch()?;
+        effects.extend(self.persist(AfterDurable::Offline { sealed })?);
+        Ok(effects)
+    }
+
     fn cancel_network(&mut self) -> Effects {
         self.observe_retired_asks(None);
         self.attempts.clear();
@@ -4267,6 +4626,20 @@ impl Node {
         }
         network.into_iter().map(Effect::CancelDeadline).collect()
     }
+
+    fn retire_pull_context(&mut self, context: GenerationContext) {
+        self.asks.retire(context);
+        self.attempts.retain(|token, _| token.context != context);
+        self.pulls
+            .retain(|_, discovery| discovery.pull.context != context);
+        if let Some(inventory) = &mut self.reconnect_inventory {
+            inventory.retire_ring(context.ring);
+        }
+        if self.reconnect_inventory_ready() {
+            self.close_reconnect_inventory();
+        }
+    }
+
     fn retire_copy_ring(&mut self, key: RingKey) {
         let consumers: Vec<_> = self
             .copy_work
@@ -4336,20 +4709,7 @@ impl Node {
                     .map_err(|_| StepError::InvalidInput)?;
             }
         }
-        let conversations = &self.state.conversations;
-        self.pending_open.retain(
-            |_,
-             PendingOpen {
-                 scanner, received, ..
-             }| {
-                conversations.get(&scanner.conv_id()).is_some_and(|conv| {
-                    conv.knowledge
-                        .clock
-                        .recovery_epochs(clock.wall)
-                        .contains(&scanner.epoch())
-                }) && clock.wall.0 < received.0.saturating_add(Self::ttl())
-            },
-        );
+        self.expire_batch_work(clock.wall);
         self.message_validity.retain(|_, until| *until > clock.wall);
         let epoch = Self::network_epoch(clock);
         for sample in &mut self.state.census.samples {
@@ -4373,14 +4733,11 @@ impl Node {
             let old = self.rings[&key].ring.context();
             self.observe_retired_asks(Some(old));
             self.retire_copy_ring(key);
+            self.retire_pull_context(old);
             let work = self.rings.get_mut(&key).expect("ring");
             let pointer = work.ring.peer().pointer;
             work.directory.turn(epoch);
             work.helper.invalidate();
-            self.asks.retire(old);
-            self.attempts.retain(|token, _| token.context != old);
-            self.pulls
-                .retain(|_, discovery| discovery.pull.context != old);
             self.registration_lookups
                 .retain(|(ring, _), _| *ring != key);
             self.registration_scheduled.retain(|(ring, _)| *ring != key);
@@ -4433,19 +4790,11 @@ impl Node {
                 self.initialize_rings(clock, entropy)?;
                 self.persist(AfterDurable::Start)
             }
-            Command::Stop => {
-                self.online = false;
-                let mut effects = self.cancel_network();
-                effects.extend(self.persist(AfterDurable::Offline)?);
-                Ok(effects)
-            }
+            Command::Stop => self.suspend_network(),
             Command::Airplane(on) => {
                 self.state.airplane = on;
                 if on {
-                    self.online = false;
-                    let mut effects = self.cancel_network();
-                    effects.extend(self.persist(AfterDurable::Offline)?);
-                    Ok(effects)
+                    self.suspend_network()
                 } else {
                     self.initialize_rings(clock, entropy)?;
                     self.persist(AfterDurable::Start)
@@ -4624,10 +4973,7 @@ impl Node {
         work.join = Lookup::new(work.ring.peer().id, Vec::new());
         work.seed_pending = 0;
         self.observe_retired_asks(Some(context));
-        self.asks.retire(context);
-        self.attempts.retain(|token, _| token.context != context);
-        self.pulls
-            .retain(|_, discovery| discovery.pull.context != context);
+        self.retire_pull_context(context);
         self.retire_copy_ring(context.ring);
         self.registration_lookups
             .retain(|(ring, _), _| *ring != context.ring);
@@ -4693,25 +5039,31 @@ impl Node {
         transaction: TransactionId,
         clock: ClockSample,
         entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
         if self.pending.as_ref().map(|(pending, _)| *pending) != Some(transaction) {
             return Ok(Vec::new());
         }
         let (_, after) = self.pending.take().expect("matching transaction");
+        let batch_finished =
+            matches!(after, AfterDurable::BatchMarker) || self.marker_wipe.is_some();
         let effects = match after {
             AfterDurable::Start => {
                 self.rejoin_pending = false;
-                self.start_after_durable(clock, entropy)?
+                self.start_after_durable(clock, entropy, read)?
             }
-            AfterDurable::Offline => vec![Self::emit(
-                NodeEvent::Offline {
-                    airplane: self.state.airplane,
-                },
-                None,
-            )],
+            AfterDurable::Offline { .. } => {
+                let mut effects = self.schedule_open_entries()?;
+                effects.push(Self::emit(
+                    NodeEvent::Offline {
+                        airplane: self.state.airplane,
+                    },
+                    None,
+                ));
+                effects
+            }
             AfterDurable::Imported(conv_id) => {
-                self.pending_open.clear();
-                self.stage_retained_entries()?;
+                self.stage_retained_entries(true, read)?;
                 let mut effects = vec![Self::emit(NodeEvent::Imported { conv_id }, None)];
                 effects.extend(
                     std::mem::take(&mut self.calendar_events)
@@ -4791,31 +5143,38 @@ impl Node {
                 .into_iter()
                 .map(|event| Self::emit(event, None))
                 .collect(),
-            AfterDurable::Effects(effects) => effects,
+            AfterDurable::Effects(effects) | AfterDurable::BatchSealed(effects) => effects,
+            AfterDurable::BatchMarker => {
+                self.marker_wipe = self.state.batch.wipe_cutoff;
+                Vec::new()
+            }
             AfterDurable::Scrub(effects) => effects,
         };
         // A durable disk result cannot revive an offline or retired network context.
-        let effects = self.filter_current_effects(effects);
+        let mut effects = self.filter_current_effects(effects);
+        if self.pending.is_none() && self.advance_marker_wipe()? {
+            return self.persist_scrub(effects);
+        }
         if self.rejoin_pending && self.pending.is_none() {
             return self.persist(AfterDurable::Start);
+        }
+        if batch_finished {
+            effects.extend(self.schedule_open_entries()?);
         }
         if !self.placed_outbox.is_empty() && self.pending.is_none() {
             return self.checkpoint_placement(effects);
         }
         if self.scrub_pending && self.pending.is_none() {
-            let mut effects = effects;
-            effects.extend(
-                std::mem::take(&mut self.calendar_events)
-                    .into_iter()
-                    .map(|event| Self::emit(event, None)),
-            );
-            return self.persist(AfterDurable::Scrub(effects));
+            return self.persist_scrub(effects);
         }
         Ok(effects)
     }
-    fn checkpoint_placement(&mut self, mut effects: Effects) -> Result<Effects, StepError> {
+    fn checkpoint_placement(&mut self, effects: Effects) -> Result<Effects, StepError> {
         self.state
             .retire_placed(&std::mem::take(&mut self.placed_outbox));
+        self.persist_scrub(effects)
+    }
+    fn persist_scrub(&mut self, mut effects: Effects) -> Result<Effects, StepError> {
         effects.extend(
             std::mem::take(&mut self.calendar_events)
                 .into_iter()
@@ -5082,26 +5441,29 @@ impl Node {
             self.queued.push_back(input);
             return Ok(Vec::new());
         }
+        if self.pending.is_none()
+            && !matches!(input, Input::Durable(_) | Input::Restore(_))
+            && self.advance_marker_wipe()?
+        {
+            self.queued.push_back(input);
+            return self.persist_scrub(Vec::new());
+        }
         if self.rejoin_pending && self.pending.is_none() && !matches!(input, Input::Durable(_)) {
             self.queued.push_back(input);
             return self.persist(AfterDurable::Start);
         }
         if self.scrub_pending && self.pending.is_none() && !matches!(input, Input::Durable(_)) {
             self.queued.push_back(input);
-            let events = std::mem::take(&mut self.calendar_events)
-                .into_iter()
-                .map(|event| Self::emit(event, None))
-                .collect();
-            return self.persist(AfterDurable::Scrub(events));
+            return self.persist_scrub(Vec::new());
         }
         let mut effects = match input {
             Input::Restore(state) => {
                 if self.online || self.pending.is_some() {
                     return Err(StepError::InvalidInput);
                 }
-                self.state = Snapshot::decode(state)?;
-                self.state.erase_expired(clock.wall, Self::ttl());
-                self.restore_tenants();
+                let mut state = Snapshot::decode(state)?;
+                state.erase_expired(clock.wall, Self::ttl());
+                self.install_restored(state);
                 Vec::new()
             }
             Input::Command(envelope) => self.handle_command(envelope, clock, entropy)?,
@@ -5109,7 +5471,9 @@ impl Node {
             Input::NetworkCompletion(completion) => self.completion(completion, entropy)?,
             Input::Deadline(token) => self.deadline(token, entropy, read)?,
             Input::ClockAdvanced => Vec::new(),
-            Input::Durable(transaction) => self.finish_durable(transaction, clock, entropy)?,
+            Input::Durable(transaction) => {
+                self.finish_durable(transaction, clock, entropy, read)?
+            }
             Input::PersistenceFailed { transaction, .. } => {
                 if self
                     .pending
@@ -5142,6 +5506,402 @@ impl Node {
 #[cfg(test)]
 mod observation_tests {
     use super::*;
+    use crate::recovery::{PersistOperation, decode_persist};
+
+    fn c16_interrupted_inventory(
+        backlog: bool,
+        waiting_ring: bool,
+    ) -> (Node, Sequence, VerifiedBox, NetworkMetadata, Response) {
+        let (mut node, mut entropy, id, _) = pull_input();
+        let key = node.config.rings[0].key;
+        if waiting_ring {
+            node.config.rings.push(RingConfig {
+                key: RingKey {
+                    connection: ConnectionId(2),
+                    ..key
+                },
+                ..node.config.rings[0].clone()
+            });
+            node.initialize_rings(node.last_clock, &mut entropy)
+                .unwrap();
+        }
+        if backlog {
+            let boxed = make_heartbeat(0, 1, &mut entropy).unwrap();
+            node.next_batch.insert(
+                boxed.id(),
+                BodyWork {
+                    boxed,
+                    received: node.current_wall(),
+                    replay: false,
+                },
+            );
+            let effects = node.resume_open_entries(&mut |_| None).unwrap();
+            node.step(persistence_receipt(effects), node.last_clock, &mut entropy)
+                .unwrap();
+        } else {
+            node.new_archive_boxes = Some(Vec::new());
+        }
+        node.online = true;
+        node.config.read_depth = 0;
+        node.config.minimum_depth = 0;
+        node.set_store_room(0, 1);
+        node.enable_observations();
+        let shelf = Shelf::cut(0, [0; 32]).unwrap();
+        let ring = &mut node.rings.get_mut(&key).unwrap().ring;
+        let context = ring.context();
+        let first = holder_peer(9);
+        let second = holder_peer(190);
+        for peer in [first, second] {
+            ring.observe_contact(
+                context,
+                Contact {
+                    peer,
+                    namer: None,
+                    first_hand: true,
+                },
+            );
+        }
+        let mut pull = Pull::new(id, context, shelf, 0, node.config.levers, vec![]);
+        pull.track_reconnect();
+        pull.discover_members(&[first.id], true);
+        pull.index_issued(first.id);
+        pull.observe_listing(Listing {
+            entries: vec![ListingEntry {
+                id: first.id,
+                write_depth: 0,
+            }],
+            holder: Some(second.id),
+        });
+        pull.reconnect_index_result(first.id);
+        let mut inventory = ReconnectInventory::new(node.rings.keys().copied());
+        assert!(inventory.begin_ring(key));
+        inventory.track(id);
+        let (holders, done) = pull.reconnect_progress().unwrap();
+        inventory.progress(id, holders, done);
+        node.reconnect_inventory = Some(inventory);
+        node.pulls.insert(
+            id,
+            Discovery {
+                lookup: Lookup::new(shelf.key(), vec![]),
+                pull,
+            },
+        );
+        let get = |effects: &Effects| {
+            effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Send(send)
+                        if matches!(
+                            airgraph_wire::decode_verb(send.body.as_slice()),
+                            Ok(Verb::Get { .. })
+                        ) =>
+                    {
+                        Some(send.metadata)
+                    }
+                    _ => None,
+                })
+                .expect("open holder GET")
+        };
+        let issued = get(&node.advance_pulls(&mut entropy).unwrap());
+        let boxed = make_heartbeat(0, 1, &mut entropy).unwrap();
+        let retired = make_heartbeat(0, 1, &mut entropy).unwrap();
+        let response = |boxed: &VerifiedBox| {
+            Response::Data(Verb::Data {
+                shelf: shelf.placement(),
+                snapshot: [0; 16],
+                boxes: vec![boxed.bytes().to_vec()],
+            })
+        };
+        let effects = receive_answer(&mut node, issued, response(&boxed), &mut entropy);
+        let released = node
+            .step(persistence_receipt(effects), node.last_clock, &mut entropy)
+            .unwrap();
+        let pending = get(&released);
+        assert_ne!(issued.recipient, pending.recipient);
+        assert!(node.state.held.is_empty());
+        assert!(!node.reconnect_inventory_ready());
+        assert!(node.take_observations().iter().any(|event| matches!(event,
+            PolicyObservation::DataVerified { boxes, .. } if boxes == &[boxed.id()]
+        )));
+        (node, entropy, boxed, pending, response(&retired))
+    }
+
+    fn c16_checkpoint(effects: &Effects) -> (Snapshot, Input) {
+        let persist = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Persist(persist) => Some(persist),
+                _ => None,
+            })
+            .expect("expected checkpoint");
+        let state = match decode_persist(persist).unwrap() {
+            PersistOperation::Replace { state }
+            | PersistOperation::Erase { state, .. }
+            | PersistOperation::ProcessMarker { state, .. } => state,
+            _ => panic!("not a batch or lifecycle checkpoint"),
+        };
+        (
+            Snapshot::decode(state).unwrap(),
+            Input::Durable(persist.transaction),
+        )
+    }
+
+    fn c16_open_entries(node: &mut Node, entropy: &mut Sequence) -> Effects {
+        let token = *node
+            .deadlines
+            .iter()
+            .find(|(_, task)| matches!(task, Task::OpenEntries))
+            .expect("closed inventory must be runnable ahead of any new discovery")
+            .0;
+        node.step(Input::Deadline(token), node.last_clock, entropy)
+            .unwrap()
+    }
+
+    fn c16_assert_exact_batch(state: &Snapshot, boxed: &VerifiedBox) {
+        assert_eq!(
+            state.batch.remaining,
+            Some(BTreeSet::from([boxed.id()])),
+            "the old finite selection must contain exactly the verified read-only DATA"
+        );
+        assert_eq!(state.batch.processing[&boxed.id()].0.bytes(), boxed.bytes());
+    }
+
+    fn c16_sleep_and_wake(airplane: bool, backlog: bool) {
+        let (mut node, mut entropy, boxed, pending, late) =
+            c16_interrupted_inventory(backlog, false);
+        let now = node.last_clock;
+        let old_batch = node.state.batch.number;
+        let command = if airplane {
+            Command::Airplane(true)
+        } else {
+            Command::Stop
+        };
+        let effects = node
+            .step(command.encode(CommandId(1)).unwrap(), now, &mut entropy)
+            .unwrap();
+        let (offline, receipt) = c16_checkpoint(&effects);
+        let effects = node.step(receipt, now, &mut entropy).unwrap();
+        assert!(effects.iter().any(|effect| matches!(effect,
+            Effect::Emit(event) if decode_event(event) == Ok(NodeEvent::Offline { airplane })
+        )));
+        if airplane {
+            let effects = node
+                .step(
+                    Command::Start.encode(CommandId(2)).unwrap(),
+                    now,
+                    &mut entropy,
+                )
+                .unwrap();
+            let (_, receipt) = c16_checkpoint(&effects);
+            node.step(receipt, now, &mut entropy).unwrap();
+            assert!(!node.online, "Start does not clear Airplane mode");
+        }
+        let command = if airplane {
+            Command::Airplane(false)
+        } else {
+            Command::Start
+        };
+        let effects = node
+            .step(command.encode(CommandId(3)).unwrap(), now, &mut entropy)
+            .unwrap();
+        let (started, receipt) = c16_checkpoint(&effects);
+        let effects = node.step(receipt, now, &mut entropy).unwrap();
+        assert!(node.online);
+        assert!(!node.attempts.contains_key(&pending.request));
+        assert!(effects.iter().any(|effect| matches!(effect,
+            Effect::ArmDeadline(deadline) if matches!(node.deadlines[&deadline.token], Task::Join(_))
+        )), "new network scheduling must not await processing");
+        assert!(receive_answer(&mut node, pending, late, &mut entropy).is_empty());
+        if backlog {
+            assert_eq!(offline.batch.number, old_batch);
+            assert_eq!(started.batch.remaining, offline.batch.remaining);
+            for _ in 0..2 {
+                let effects = c16_open_entries(&mut node, &mut entropy);
+                let (_, receipt) = c16_checkpoint(&effects);
+                node.step(receipt, now, &mut entropy).unwrap();
+            }
+            assert!(node.state.batch.marker_durable);
+            let effects = c16_open_entries(&mut node, &mut entropy);
+            let (sealed, _) = c16_checkpoint(&effects);
+            assert_eq!(sealed.batch.number, old_batch + 1);
+            c16_assert_exact_batch(&sealed, &boxed);
+        } else {
+            c16_assert_exact_batch(&offline, &boxed);
+            assert_eq!(started.batch.remaining, offline.batch.remaining);
+        }
+    }
+
+    #[test]
+    fn c16_suspend_stop_seals_before_immediate_start() {
+        c16_sleep_and_wake(false, false);
+    }
+
+    #[test]
+    fn c16_suspend_airplane_seals_before_immediate_wake() {
+        c16_sleep_and_wake(true, false);
+    }
+
+    #[test]
+    fn c16_suspend_preserves_a_separate_batch_behind_sealed_work() {
+        c16_sleep_and_wake(false, true);
+    }
+
+    #[test]
+    fn c16_suspend_epoch_closes_old_contributors_and_excludes_retired_reply() {
+        let (mut node, mut entropy, boxed, pending, late) = c16_interrupted_inventory(false, true);
+        let now = ClockSample {
+            wall: WallTime(Duration::from_secs(v0::NETWORK_EPOCH_HOURS * 3600)),
+            ..node.last_clock
+        };
+        let effects = node.step(Input::ClockAdvanced, now, &mut entropy).unwrap();
+        let (_, receipt) = c16_checkpoint(&effects);
+        node.step(receipt, now, &mut entropy).unwrap();
+        assert_ne!(
+            node.context_for(pending.request.context.ring),
+            Some(pending.request.context)
+        );
+        assert!(receive_answer(&mut node, pending, late, &mut entropy).is_empty());
+        assert!(node.next_batch.is_empty());
+        let effects = c16_open_entries(&mut node, &mut entropy);
+        c16_assert_exact_batch(&c16_checkpoint(&effects).0, &boxed);
+    }
+
+    fn checkpoint(effects: &Effects) -> PersistOperation {
+        let [Effect::Persist(persist)] = effects.as_slice() else {
+            panic!("expected one checkpoint: {effects:?}");
+        };
+        decode_persist(persist).unwrap()
+    }
+
+    #[test]
+    fn processing_ciphertext_is_transferred_only_at_seal_and_unreadable_is_not_done() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        node.new_archive_boxes = Some(Vec::new());
+        let boxed = make_heartbeat(0, 1, &mut entropy).unwrap();
+        let id = boxed.id();
+        let received = node.current_wall();
+        node.next_batch.insert(
+            id,
+            BodyWork {
+                boxed: boxed.clone(),
+                received,
+                replay: false,
+            },
+        );
+
+        let effects = node
+            .resume_open_entries(&mut |_| panic!("the seal must not read"))
+            .unwrap();
+        let PersistOperation::Replace { state } = checkpoint(&effects) else {
+            panic!("not a seal")
+        };
+        let transfer = Snapshot::decode(state).unwrap();
+        assert_eq!(transfer.batch.processing[&id], (boxed.clone(), received));
+        assert!(node.state.batch.processing[&id].0.is_archived());
+        assert!(node.batch_bodies[0].boxed.is_archived());
+        assert!(node.shelf_boxes(boxed.placement()).is_empty());
+
+        node.pending.take();
+        let effects = node.persist(AfterDurable::Effects(Vec::new())).unwrap();
+        let PersistOperation::Replace { state } = checkpoint(&effects) else {
+            panic!("not a progress checkpoint")
+        };
+        assert!(
+            Snapshot::decode(state).unwrap().batch.processing[&id]
+                .0
+                .is_archived()
+        );
+        node.pending.take();
+
+        assert!(matches!(
+            node.resume_open_entries(&mut |_| None),
+            Err(StepError::InvalidInput)
+        ));
+        assert_eq!(node.state.batch.remaining, Some(BTreeSet::from([id])));
+        assert!(!node.state.batch.marker_durable);
+        assert!(node.pending.is_none());
+        let effects = node
+            .resume_open_entries(&mut |hash| {
+                assert_eq!(hash, boxed.body_hash());
+                Some(boxed.bytes().to_vec())
+            })
+            .unwrap();
+        let PersistOperation::Replace { state } = checkpoint(&effects) else {
+            panic!("no PROCESS checkpoint")
+        };
+        let done = Snapshot::decode(state).unwrap();
+        assert_eq!(done.batch.remaining, Some(BTreeSet::new()));
+        assert!(done.batch.processing.is_empty());
+        assert!(!done.batch.marker_durable);
+    }
+
+    #[test]
+    fn retired_outbox_body_can_be_sealed_without_its_journal_reference() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        node.new_archive_boxes = Some(Vec::new());
+        let boxed = make_heartbeat(0, 1, &mut entropy).unwrap();
+        let received = node.current_wall();
+        node.state.outbox.push(crate::author::CommittedEntry {
+            conv_id: [0; 32],
+            stream_index: [0; 16],
+            transaction: TransactionId(1),
+            position: Position {
+                epoch: 0,
+                counter: 0,
+            },
+            entry_id: [0; 32],
+            boxed: boxed.archive_descriptor(),
+            received,
+            expires: WallTime(received.0 + Node::ttl()),
+        });
+        node.stage_retained_entries(true, &mut |hash| {
+            assert_eq!(hash, boxed.body_hash());
+            Some(boxed.bytes().to_vec())
+        })
+        .unwrap();
+        node.state
+            .retire_placed(&BTreeSet::from([TransactionId(1)]));
+        let effects = node
+            .resume_open_entries(&mut |_| panic!("journal is no longer present"))
+            .unwrap();
+        let PersistOperation::Replace { state } = checkpoint(&effects) else {
+            panic!("not a seal")
+        };
+        assert_eq!(
+            Snapshot::decode(state).unwrap().batch.processing[&boxed.id()],
+            (boxed, received)
+        );
+    }
+
+    #[test]
+    fn processing_custody_expires_at_ttl_in_an_erase_checkpoint_without_body_io() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        let boxed = make_heartbeat(0, 1, &mut entropy).unwrap().into_archive();
+        let received = node.current_wall();
+        let id = boxed.id();
+        node.state.batch.remaining = Some(BTreeSet::from([id]));
+        node.state.batch.processing.insert(id, (boxed, received));
+        node.stage_retained_entries(false, &mut |_| panic!("only stage reference"))
+            .unwrap();
+        assert!(!node.batch_bodies[0].replay);
+        let at_cutoff = ClockSample {
+            wall: WallTime(received.0 + Node::ttl()),
+            ..node.last_clock
+        };
+        let effects = node
+            .step_with_archive(Input::ClockAdvanced, at_cutoff, &mut entropy, &mut |_| {
+                panic!("never read a body at its cutoff")
+            })
+            .unwrap();
+        let PersistOperation::Erase { state, .. } = checkpoint(&effects) else {
+            panic!("no calendar scrub")
+        };
+        let expired = Snapshot::decode(state).unwrap();
+        assert!(expired.batch.processing.is_empty());
+        assert_eq!(expired.batch.remaining, Some(BTreeSet::new()));
+        assert!(!expired.batch.marker_durable);
+        assert!(node.batch_bodies.is_empty());
+    }
 
     #[test]
     fn get_serves_only_its_rings_deposits_and_shares_tenant_boxes() {

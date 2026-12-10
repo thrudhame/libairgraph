@@ -120,7 +120,10 @@ impl VerifiedBox {
         if self.archive.is_some() {
             return self;
         }
-        Self::archive_reference(self.id, self.placement, self.body_hash(), self.bytes.len())
+        self.archive_descriptor()
+    }
+    pub(crate) fn archive_descriptor(&self) -> Self {
+        Self::archive_reference(self.id, self.placement, self.body_hash(), self.byte_len())
     }
     pub(crate) fn archive_reference(
         id: NodeId,

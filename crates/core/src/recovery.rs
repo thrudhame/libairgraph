@@ -58,7 +58,7 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(10);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(11);
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,6 +306,108 @@ pub struct ProcessingBatch {
     pub number: u64,
     pub completed: BTreeSet<[u8; 32]>,
     pub marker_durable: bool,
+    pub remaining: Option<BTreeSet<[u8; 32]>>,
+    /// Exact bodies without stable holding custody, never served as holdings.
+    pub processing: BTreeMap<[u8; 32], (VerifiedBox, WallTime)>,
+    /// Wall authority for a completed recovery batch, at family-clock resolution.
+    pub(crate) wipe_cutoff: Option<WallTime>,
+}
+
+impl ProcessingBatch {
+    pub(crate) fn finish_body(&mut self, id: &[u8; 32]) {
+        if let Some(remaining) = &mut self.remaining {
+            remaining.remove(id);
+        }
+        self.processing.remove(id);
+    }
+
+    fn erase_expired(&mut self, now: WallTime, ttl: Duration) -> bool {
+        let before = self.processing.len();
+        self.processing.retain(|id, (_, received)| {
+            if crate::clock::receipt_expired(*received, ttl, now) {
+                if let Some(remaining) = &mut self.remaining {
+                    remaining.remove(id);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.processing.len() != before
+    }
+
+    fn processing_value(&self, references: bool) -> Value {
+        Value::Array(
+            self.processing
+                .iter()
+                .map(|(id, (boxed, received))| {
+                    Value::Array(vec![
+                        b(id),
+                        boxed.placement().value(),
+                        if references {
+                            boxed.archive_descriptor().transfer_value()
+                        } else {
+                            boxed.transfer_value()
+                        },
+                        Value::Uint(received.0.as_secs()),
+                    ])
+                })
+                .collect(),
+        )
+    }
+
+    fn restore(value: &Value) -> Result<Self, WireError> {
+        let progress = tuple(value, 6)?;
+        let Value::Bool(marker_durable) = progress[2] else {
+            return Err(WireError::Schema("marker"));
+        };
+        let wipe_cutoff = match &progress[5] {
+            Value::Null => None,
+            cutoff if marker_durable => Some(WallTime(Duration::from_secs(cutoff.uint()?))),
+            _ => return Err(WireError::Schema("wipe cutoff without marker")),
+        };
+        let mut remaining = None;
+        if progress[3] != Value::Null {
+            if marker_durable {
+                return Err(WireError::Schema("complete batch has remaining work"));
+            }
+            let mut ids = BTreeSet::new();
+            for id in progress[3].array()? {
+                if !ids.insert(id.fixed()?) {
+                    return Err(WireError::Schema("duplicate remaining box"));
+                }
+            }
+            remaining = Some(ids);
+        }
+        let mut processing = BTreeMap::new();
+        for row in progress[4].array()? {
+            let row = tuple(row, 4)?;
+            let id = row[0].fixed()?;
+            let placement = Shelf::from_value(&row[1])?;
+            let boxed = VerifiedBox::transfer_restore(&row[2], placement)?;
+            if remaining.as_ref().is_none_or(|ids| !ids.contains(&id))
+                || boxed.id() != id
+                || boxed.placement() != placement
+                || processing
+                    .insert(id, (boxed, WallTime(Duration::from_secs(row[3].uint()?))))
+                    .is_some()
+            {
+                return Err(WireError::Schema("invalid processing box"));
+            }
+        }
+        Ok(Self {
+            number: progress[0].uint()?,
+            completed: progress[1]
+                .array()?
+                .iter()
+                .map(Value::fixed)
+                .collect::<Result<_, _>>()?,
+            marker_durable,
+            remaining,
+            processing,
+            wipe_cutoff,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -546,8 +648,8 @@ impl Snapshot {
         self.encode_state(limit, false, &self.held)
     }
 
-    /// The adapter uses this form for disk: the WAL alone owns exact pending
-    /// bytes. The core checkpoint commits only the digest used to resolve them.
+    /// The adapter uses this form for disk: the archive owns exact pending
+    /// bytes. The core checkpoint records only descriptors used to resolve them.
     pub fn encode_reference_state(&self, limit: ByteLimit) -> Result<VersionedBytes, StepError> {
         self.encode_state(limit, true, &[])
     }
@@ -609,6 +711,16 @@ impl Snapshot {
                 Value::Uint(self.batch.number),
                 Value::Array(self.batch.completed.iter().map(|id| b(id)).collect()),
                 Value::Bool(self.batch.marker_durable),
+                self.batch
+                    .remaining
+                    .as_ref()
+                    .map_or(Value::Null, |remaining| {
+                        Value::Array(remaining.iter().map(|id| b(id)).collect())
+                    }),
+                self.batch.processing_value(journal_references),
+                self.batch
+                    .wipe_cutoff
+                    .map_or(Value::Null, |wall| Value::Uint(wall.0.as_secs())),
             ]),
             Value::Array(
                 self.indexers
@@ -717,7 +829,8 @@ impl Snapshot {
                 self.batch.completed.remove(&id);
             }
         }
-        evidence_changed
+        self.batch.erase_expired(now, ttl)
+            | evidence_changed
             | self.piece_history.expire(|conv, epoch| {
                 self.conversations.get(&conv).is_some_and(|state| {
                     epoch >= *state.knowledge.clock.recovery_epochs(now).start()
@@ -998,10 +1111,6 @@ fn parse_snapshot(
         }
         outbox.push(entry);
     }
-    let progress = tuple(&fields[8], 3)?;
-    let Value::Bool(marker_durable) = progress[2] else {
-        return Err(WireError::Schema("marker"));
-    };
     let mut indexers = Vec::new();
     for item in fields[9].array()? {
         let item = tuple(item, 3)?;
@@ -1036,15 +1145,7 @@ fn parse_snapshot(
             .iter()
             .map(Value::fixed)
             .collect::<Result<_, _>>()?,
-        batch: ProcessingBatch {
-            number: progress[0].uint()?,
-            completed: progress[1]
-                .array()?
-                .iter()
-                .map(Value::fixed)
-                .collect::<Result<_, _>>()?,
-            marker_durable,
-        },
+        batch: ProcessingBatch::restore(&fields[8])?,
         indexers,
         deposit_uploads: fields[12]
             .array()?
@@ -1073,6 +1174,68 @@ fn parse_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn processing_snapshot_roundtrips_exact_bytes_and_validates_batch_membership() {
+        struct EntropySequence(u8);
+        impl Entropy for EntropySequence {
+            fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+                self.0 = self.0.wrapping_add(1);
+                bytes.fill(self.0);
+                Ok(())
+            }
+        }
+
+        let boxed = crate::census::make_heartbeat(0, 1, &mut EntropySequence(0)).unwrap();
+        let id = boxed.id();
+        let received = WallTime(Duration::from_secs(42));
+        let limit = ByteLimit(1 << 20);
+        let mut state = Snapshot::default();
+        state.batch.remaining = Some(BTreeSet::from([id]));
+        state.batch.processing.insert(id, (boxed.clone(), received));
+
+        let transfer = Snapshot::decode(state.encode(limit).unwrap()).unwrap();
+        assert_eq!(transfer.batch.processing[&id], (boxed.clone(), received));
+        let refs = Snapshot::decode(state.encode_reference_state(limit).unwrap()).unwrap();
+        assert_eq!(
+            refs.batch.processing[&id],
+            (boxed.archive_descriptor(), received)
+        );
+
+        let encoded = state.encode(limit).unwrap();
+        let mut value = decode_strict(encoded.bytes.as_slice()).unwrap();
+        let Value::Array(fields) = &mut value else {
+            unreachable!()
+        };
+        let Value::Array(batch) = &mut fields[8] else {
+            unreachable!()
+        };
+        let Value::Array(rows) = &mut batch[4] else {
+            unreachable!()
+        };
+        rows.push(rows[0].clone());
+        assert!(parse_snapshot(&value, None).is_err());
+
+        state.batch.remaining = Some(BTreeSet::new());
+        assert!(Snapshot::decode(state.encode(limit).unwrap()).is_err());
+        state.batch.remaining = Some(BTreeSet::from([[0; 32]]));
+        state.batch.processing.clear();
+        state.batch.processing.insert([0; 32], (boxed, received));
+        assert!(Snapshot::decode(state.encode(limit).unwrap()).is_err());
+    }
+
+    #[test]
+    fn private_wipe_cutoff_roundtrips_only_on_a_completed_marker() {
+        let wall = WallTime(Duration::from_secs(12345));
+        let mut snapshot = Snapshot::default();
+        snapshot.batch.wipe_cutoff = Some(wall);
+        let limit = ByteLimit(4096);
+        assert!(Snapshot::decode(snapshot.encode(limit).unwrap()).is_err());
+        snapshot.batch.marker_durable = true;
+        let restored = Snapshot::decode(snapshot.encode_reference_state(limit).unwrap()).unwrap();
+        assert_eq!(restored.batch.wipe_cutoff, Some(wall));
+    }
+
     #[test]
     fn marker_replay_and_calendar_erasure_are_independent() {
         let mut batch = ProcessingBatch::default();
