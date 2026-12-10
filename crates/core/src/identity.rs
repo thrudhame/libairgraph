@@ -10,6 +10,7 @@ use airgraph_crypto::{CryptoError, Secret};
 use airgraph_wire::codec::{Value, WireError, decode_strict, encode_canonical};
 use airgraph_wire::schema::{Card, DeviceCert, b, tuple, u, validate_object};
 use airgraph_wire::v0::{TYPE_BUNDLE, TYPE_BUNDLE_HOP};
+use std::ops::RangeInclusive;
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,16 +154,33 @@ impl Knowledge {
     }
     pub fn advance_clock(&mut self, now: WallTime, work: u64) -> Result<bool, IdentityError> {
         // Ordinary calendar retention is independent of recovery completion.
-        self.advance_receive_base(*self.clock.recovery_epochs(now).start(), work)
+        self.advance_receive_clock(now, work, false)
     }
 
-    fn private_recovery_floor(&self, cutoff: WallTime) -> Option<u64> {
+    pub(crate) fn receive_epochs(&self, now: WallTime, private_live: bool) -> RangeInclusive<u64> {
+        if let Some(floor) = self.private_overlap_floor(now).filter(|_| private_live) {
+            floor..=self.clock.epoch(now)
+        } else {
+            self.clock.recovery_epochs(now)
+        }
+    }
+
+    pub(crate) fn advance_receive_clock(
+        &mut self,
+        now: WallTime,
+        work: u64,
+        private_live: bool,
+    ) -> Result<bool, IdentityError> {
+        self.advance_receive_base(*self.receive_epochs(now, private_live).start(), work)
+    }
+
+    fn private_overlap_floor(&self, cutoff: WallTime) -> Option<u64> {
         self.is_established()
             .then(|| self.clock.epoch(cutoff).saturating_sub(1))
     }
 
     pub(crate) fn needs_private_wipe(&self, cutoff: WallTime) -> bool {
-        self.private_recovery_floor(cutoff).is_some_and(|floor| {
+        self.private_overlap_floor(cutoff).is_some_and(|floor| {
             self.writers
                 .iter()
                 .any(|row| row.tip.as_ref().is_some_and(|tip| tip.epoch < floor))
@@ -174,7 +192,7 @@ impl Knowledge {
         cutoff: WallTime,
         work: u64,
     ) -> Result<bool, IdentityError> {
-        match self.private_recovery_floor(cutoff) {
+        match self.private_overlap_floor(cutoff) {
             Some(floor) => self.advance_receive_base(floor, work),
             None => Ok(false),
         }

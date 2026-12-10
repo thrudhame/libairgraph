@@ -336,9 +336,13 @@ earlier sealed work, independently of network pull scheduling. The app receives
 still-live content after its own durable progress receipt; the batch marker
 follows processing.
 Recovery erase-behind follows that marker, while ordinary expiry still runs
-on its own clock. A private reader keeps the previous epoch readable for
-writes that landed just before the turn; published listeners use their
-separate archive floor.
+on its own clock. Once online with no reconnect selection, PROCESS, or marker
+wipe outstanding, a private reader keeps only current and previous family
+epochs readable. The family turn advances its receive roots in bounded
+slices through the existing erase checkpoint and drops older scanners and
+delayed plaintext without waiting for a Network Epoch turn. Offline calendar
+expiry, the author tip, and the published listener's archive floor are
+unchanged.
 An unheld box needed to resume processing uses a `Processing` reference in
 the same body store, never a listed or served holding. The driver publishes
 body, reference, then image. It drops the reference after the object's
