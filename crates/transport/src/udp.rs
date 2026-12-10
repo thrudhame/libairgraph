@@ -785,7 +785,9 @@ pub struct UdpMover {
     attempt_owners: HashMap<RequestToken, AttemptOwner>,
     assembly: Reassembler,
     announced: HashMap<(GenerationContext, Peer), [u8; 16]>,
-    invalidations: Vec<MoverEvent>,
+    invalidations: Vec<(GenerationContext, Peer)>,
+    // Session-fact sync must not take the terminal events of retired requests.
+    retired_completions: Vec<NetworkCompletion>,
     observations: Option<Vec<RequestObservation>>,
     slot_refusal_snapshot: Option<SessionSlotsSnapshot>,
     traced_full_slots: bool,
@@ -817,6 +819,7 @@ impl UdpMover {
             assembly: Reassembler::default(),
             announced: HashMap::new(),
             invalidations: Vec::new(),
+            retired_completions: Vec::new(),
             observations: None,
             slot_refusal_snapshot: None,
             traced_full_slots: false,
@@ -994,12 +997,9 @@ impl UdpMover {
             );
         }
         for ((context, peer), _) in self.announced.drain() {
-            self.invalidations.push(MoverEvent::ValidatedSession {
-                context,
-                peer,
-                session: None,
-            });
+            self.invalidations.push((context, peer));
         }
+        self.retired_completions.clear();
         self.queued.clear();
         self.queued_bytes = 0;
         self.outgoing_bytes = 0;
@@ -1013,7 +1013,14 @@ impl UdpMover {
         self.assembly = Reassembler::default();
     }
     pub fn take_session_events(&mut self) -> Vec<MoverEvent> {
-        std::mem::take(&mut self.invalidations)
+        self.invalidations
+            .drain(..)
+            .map(|(context, peer)| MoverEvent::ValidatedSession {
+                context,
+                peer,
+                session: None,
+            })
+            .collect()
     }
     fn announce_session(
         &mut self,
@@ -1175,8 +1182,7 @@ impl UdpMover {
         queued: Option<&Queued>,
         now: Duration,
     ) -> Result<bool, MoverError> {
-        let retired = self.reclaim_sessions(now);
-        self.invalidations.extend(retired);
+        self.reclaim_sessions(now);
         let has_route = match queued {
             Some(work) if work.origin.initial_request => self
                 .queued_key(work, now)
@@ -1410,8 +1416,7 @@ impl UdpMover {
                 MAX_SESSION_MESSAGES,
             ))
         } else if candidate.reply_path.is_some() {
-            let retired = self.reclaim_sessions(now);
-            self.invalidations.extend(retired);
+            self.reclaim_sessions(now);
             if self.queued_key(&candidate, now).is_none() {
                 Some(("reply_session_unavailable", 0, 1))
             } else {
@@ -1698,8 +1703,7 @@ impl UdpMover {
                     wall_secs,
                     now,
                 )?;
-                let retired = self.reclaim_sessions(now);
-                self.invalidations.extend(retired);
+                self.reclaim_sessions(now);
                 if let Some(existing) = self.sessions.get_mut(&candidate.id()) {
                     if existing.peer() != observed {
                         return Err(MoverError::WrongPeer);
@@ -2474,8 +2478,7 @@ impl UdpMover {
             })],
         })
     }
-    fn reclaim_sessions(&mut self, now: Duration) -> Vec<MoverEvent> {
-        let mut events = Vec::new();
+    fn reclaim_sessions(&mut self, now: Duration) {
         let expired = self
             .sessions
             .iter()
@@ -2494,11 +2497,7 @@ impl UdpMover {
                 .collect::<Vec<_>>();
             for (context, peer) in facts {
                 self.announced.remove(&(context, peer));
-                events.push(MoverEvent::ValidatedSession {
-                    context,
-                    peer,
-                    session: None,
-                });
+                self.invalidations.push((context, peer));
             }
             if let Some(session) = self.sessions.remove(&id) {
                 self.stale_request_paths.remove(&(id, session.peer()));
@@ -2528,18 +2527,12 @@ impl UdpMover {
                     if let Some(events) = &mut self.observations {
                         events.push(outgoing.observe(key, "mover_retired", "session_expired"));
                     }
-                    if outgoing.reply {
-                        continue;
-                    }
-                    events.push(MoverEvent::Completion(NetworkCompletion {
-                        metadata: outgoing.metadata,
-                        outcome: NetworkOutcome::GaveUp,
-                    }));
+                    self.retired_completions
+                        .extend(abandoned_send(outgoing.metadata, outgoing.reply));
                 }
             }
         }
         self.reset_slot_refusal_if_room();
-        events
     }
     fn owns_initial_round(&self, metadata: NetworkMetadata, round: u64) -> bool {
         self.attempt_owners
@@ -2618,11 +2611,8 @@ impl UdpMover {
         if self.socket.is_none() {
             return Err(MoverError::Offline);
         }
-        let mut output = MoverOutput {
-            datagrams: Vec::new(),
-            events: self.take_session_events(),
-        };
-        output.events.extend(self.reclaim_sessions(now));
+        let mut output = MoverOutput::default();
+        self.reclaim_sessions(now);
         let rto = retransmission_timeout(Duration::ZERO);
         self.rounds.retain(|_, (_, last)| {
             now >= *last && now - *last < Duration::from_secs(REQUEST_LIFETIME_SECS)
@@ -3031,6 +3021,18 @@ impl UdpMover {
             output.packet(pointer, frame)?;
             pending.last = Some(now);
             pending.attempts += 1;
+        }
+        // Keep pending retirements owned until send progression succeeds, and
+        // report them before outcomes produced by that progression.
+        if !self.invalidations.is_empty() || !self.retired_completions.is_empty() {
+            let mut events = self.take_session_events();
+            events.extend(
+                self.retired_completions
+                    .drain(..)
+                    .map(MoverEvent::Completion),
+            );
+            events.append(&mut output.events);
+            output.events = events;
         }
         Ok(output)
     }

@@ -1381,6 +1381,7 @@ mod tests {
     };
 
     mod receive_order;
+    mod session_retirement;
 
     fn limits() -> StoreLimits {
         StoreLimits {
