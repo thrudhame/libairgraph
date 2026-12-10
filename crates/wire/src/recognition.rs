@@ -213,6 +213,9 @@ impl RecognitionAsk {
                 let salt = *self.challenge.get_or_insert(fresh_salt);
                 return Ok(RecognitionSelection::Challenge { token, salt });
             }
+            Recognition::Fingerprint(fp) if *fp == shelf.fingerprint => {
+                return Ok(RecognitionSelection::Boxes(vec![]));
+            }
             Recognition::Fingerprint(_) => None,
             Recognition::Bloom { bloom, .. } => {
                 if self.challenge != Some(bloom.salt) {
@@ -221,14 +224,15 @@ impl RecognitionAsk {
                 Some(bloom.as_ref())
             }
         };
-        if shelf.fingerprint == request.fingerprint() {
-            return Ok(RecognitionSelection::Boxes(vec![]));
-        }
         let mut selected = Vec::new();
         for offset in 0..randomized_ids.len() {
             let id = randomized_ids[(self.cursor + offset) % randomized_ids.len()];
-            let seen = known.is_some_and(|ids| ids.contains(&id))
-                || bloom.is_some_and(|b| b.contains_digest(&salted_digest(&b.salt, &id)));
+            // A fallback replaces fingerprint recognition. In particular, the
+            // holder's own short fingerprint can be the ambiguous one.
+            let seen = match bloom {
+                Some(b) => b.contains_digest(&salted_digest(&b.salt, &id)),
+                None => known.is_some_and(|ids| ids.contains(&id)),
+            };
             if !seen && !self.sent.contains(&id) {
                 selected.push(id);
                 if selected.len() == BATCH {
@@ -251,5 +255,52 @@ impl RecognitionAsk {
         }
         self.sent.extend(selected.iter().copied());
         Ok(RecognitionSelection::Boxes(selected))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_colliding_fingerprint_uses_same_ask_bloom() {
+        let held = [1; 32];
+        let missing = [2; 32];
+        let fingerprint = [3; 16];
+        let token = [4; 32];
+        let salt = [5; 16];
+        let mut history = SnapshotHistory::default();
+        history.remember(fingerprint, [held]);
+        history.remember(fingerprint, [held, missing]);
+        let shelf = RecognitionShelf {
+            fingerprint,
+            randomized_ids: &[missing, held],
+            history: &history,
+        };
+        let digest = |_: &[u8; BLOOM_SALT_BYTES], id: &Digest| {
+            if *id == held { [0; 32] } else { [255; 32] }
+        };
+        let mut ask = RecognitionAsk::new(token);
+        assert_eq!(
+            ask.select(
+                token,
+                &Recognition::Fingerprint(fingerprint),
+                shelf,
+                salt,
+                digest,
+            )
+            .unwrap(),
+            RecognitionSelection::Challenge { token, salt },
+        );
+        let mut bloom = Bloom::empty(salt);
+        bloom.insert_digest(&digest(&salt, &held));
+        let fallback = Recognition::Bloom {
+            fingerprint,
+            bloom: Box::new(bloom),
+        };
+        assert_eq!(
+            ask.select(token, &fallback, shelf, salt, digest).unwrap(),
+            RecognitionSelection::Boxes(vec![missing]),
+        );
     }
 }
