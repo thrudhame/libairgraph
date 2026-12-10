@@ -9,8 +9,8 @@ use crate::parts::{
 };
 use crate::provenance::{AdmissionOutcome, Enqueuer, Producer, TransferAdmission};
 use crate::session::{
-    AuthenticatedFrame, CookieJar, Initiator, OriginProbe, ReversePath, Session, accept_confirm,
-    classify_delivery, validate_reverse_path,
+    AuthenticatedFrame, CookieJar, Initiator, OriginProbe, ReversePath, Session, ValidatedPath,
+    accept_confirm, classify_delivery, validate_reverse_path,
 };
 use crate::trace::RequestObservation;
 use crate::{IoDetail, MoverError};
@@ -21,7 +21,7 @@ use airgraph_wire::mover_frame::{Frame, FrameKind, MessageOpen, SelectiveAck, de
 use airgraph_wire::schema::{Digest, Response, Verb, b, decode_verb, tuple};
 use airgraph_wire::v0::*;
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -530,11 +530,19 @@ struct Queued {
     metadata: NetworkMetadata,
     body: BoundedBytes,
     wire: PendingKey,
+    reply_path: Option<ValidatedPath>,
     open: MessageOpen,
     origin: EnqueueOrigin,
+    // A moved request keeps the lifetime of the first concrete reservation.
+    retry_born: Option<Duration>,
 }
 
 impl Queued {
+    fn retry_expired(&self, now: Duration) -> bool {
+        self.retry_born
+            .is_some_and(|born| request_expired(born, now))
+    }
+
     fn observe(
         &self,
         stage: &'static str,
@@ -580,6 +588,7 @@ impl PendingKey {
 struct EnqueueOrigin {
     producer: Producer,
     verb: &'static str,
+    initial_request: bool,
 }
 
 impl EnqueueOrigin {
@@ -724,6 +733,11 @@ struct AttemptOwner {
     last: Duration,
 }
 
+fn request_expired(born: Duration, now: Duration) -> bool {
+    now.checked_sub(born)
+        .is_none_or(|age| age >= Duration::from_secs(REQUEST_LIFETIME_SECS))
+}
+
 #[derive(Debug, Default)]
 struct ResponderSessions {
     candidate: Option<[u8; 16]>,
@@ -739,6 +753,9 @@ pub struct UdpMover {
     sessions: HashMap<[u8; 16], Session>,
     peers: HashMap<SocketAddr, [u8; 16]>,
     responder: HashMap<SocketAddr, ResponderSessions>,
+    // Negative evidence for new requests only; existing transfers and reply
+    // capabilities can still use the session until normal retirement.
+    stale_request_paths: HashSet<([u8; 16], SocketAddr)>,
     handshakes: HashMap<SocketAddr, HandshakeAttempt>,
     queued: VecDeque<Queued>,
     queued_bytes: usize,
@@ -769,6 +786,7 @@ impl UdpMover {
             sessions: HashMap::new(),
             peers: HashMap::new(),
             responder: HashMap::new(),
+            stale_request_paths: HashSet::new(),
             handshakes: HashMap::new(),
             queued: VecDeque::new(),
             queued_bytes: 0,
@@ -912,6 +930,7 @@ impl UdpMover {
         self.sessions.clear();
         self.peers.clear();
         self.responder.clear();
+        self.stale_request_paths.clear();
         self.handshakes.clear();
         self.session_sent.clear();
         self.reset_slot_refusal_if_room();
@@ -969,21 +988,27 @@ impl UdpMover {
         }
     }
     fn current_session_id(&self, peer: SocketAddr, now: Duration) -> Option<[u8; 16]> {
-        let preferred = self
-            .peers
-            .get(&peer)
-            .copied()
-            .filter(|id| self.sessions.get(id).is_some_and(|s| s.is_current(now)));
+        self.select_session(peer, now, |_| true)
+    }
+    fn select_session(
+        &self,
+        peer: SocketAddr,
+        now: Duration,
+        eligible: impl Fn(&Session) -> bool,
+    ) -> Option<[u8; 16]> {
+        let usable = |id: &[u8; 16]| {
+            self.sessions
+                .get(id)
+                .is_some_and(|s| s.is_current(now) && eligible(s))
+        };
+        let preferred = self.peers.get(&peer).copied().filter(usable);
         preferred
             .filter(|id| self.has_session_budget(*id))
             .or_else(|| {
                 self.responder
                     .get(&peer)
                     .and_then(|r| r.proven)
-                    .filter(|id| {
-                        self.sessions.get(id).is_some_and(|s| s.is_current(now))
-                            && self.has_session_budget(*id)
-                    })
+                    .filter(|id| usable(id) && self.has_session_budget(*id))
             })
             .or(preferred)
     }
@@ -1096,9 +1121,23 @@ impl UdpMover {
         peer: SocketAddr,
         now: Duration,
     ) -> Result<bool, MoverError> {
+        self.try_ensure_send_route(peer, None, now)
+    }
+    fn try_ensure_send_route(
+        &mut self,
+        peer: SocketAddr,
+        queued: Option<&Queued>,
+        now: Duration,
+    ) -> Result<bool, MoverError> {
         let retired = self.reclaim_sessions(now);
         self.invalidations.extend(retired);
-        if self.session_id(peer, now).is_some() || self.handshakes.contains_key(&peer) {
+        let has_route = match queued {
+            Some(work) if work.origin.initial_request => self
+                .queued_key(work, now)
+                .is_some_and(|key| self.has_session_budget(key.session)),
+            _ => self.session_id(peer, now).is_some(),
+        };
+        if has_route || self.handshakes.contains_key(&peer) {
             return Ok(true);
         }
         if self.session_slots_occupied() >= MAX_SESSIONS {
@@ -1195,7 +1234,7 @@ impl UdpMover {
                 Some(round.checked_add(1).ok_or(MoverError::Exhausted)?),
             )
         };
-        let forwarded_for = if reply {
+        let (forwarded_for, reply_path) = if reply {
             let reverse = metadata.reverse_path.ok_or(MoverError::Unvalidated)?;
             let incoming = self
                 .incoming
@@ -1213,7 +1252,7 @@ impl UdpMover {
             };
             metadata.recipient = incoming.path.origin();
             metadata.path = NetworkPath::Direct;
-            None
+            (None, Some(incoming.path.path()))
         } else if metadata.origin.id != local {
             let reverse = metadata.reverse_path.ok_or(MoverError::Unvalidated)?;
             let inbound = self
@@ -1228,9 +1267,9 @@ impl UdpMover {
                 return Err(MoverError::WrongPeer);
             }
             // forwarded_for comes from the validated observed inbound path.
-            Some(inbound.path.origin().pointer)
+            (Some(inbound.path.origin().pointer), None)
         } else {
-            None
+            (None, None)
         };
         let target = if reply || forwarded_for.is_some() {
             metadata.recipient.pointer
@@ -1256,6 +1295,7 @@ impl UdpMover {
                 reply,
                 round,
             },
+            reply_path,
             open: MessageOpen {
                 sender_id: metadata.origin.id,
                 recipient_id: match metadata.path {
@@ -1272,9 +1312,18 @@ impl UdpMover {
             origin: EnqueueOrigin {
                 producer,
                 verb: verb_name,
+                initial_request: track_owner,
             },
+            retry_born: None,
         };
-        if let Some(admission) = self.queued_collision(&candidate, now) {
+        let bytes = self
+            .queued_bytes
+            .checked_add(self.outgoing_bytes)
+            .and_then(|n| n.checked_add(body_len))
+            .ok_or(MoverError::InvalidState)?;
+        let queue_full =
+            bytes > REASSEMBLY_BYTES || self.outbound_transfers() >= MAX_SESSION_MESSAGES;
+        if let Some(admission) = self.queued_collision(&candidate, now, queue_full) {
             if let Some(events) = &mut self.observations {
                 let reason = match admission.outcome {
                     AdmissionOutcome::Duplicate => "duplicate",
@@ -1284,11 +1333,6 @@ impl UdpMover {
             }
             return Ok(QueueAdmission::Reused(admission));
         }
-        let bytes = self
-            .queued_bytes
-            .checked_add(self.outgoing_bytes)
-            .and_then(|n| n.checked_add(body_len))
-            .ok_or(MoverError::InvalidState)?;
         // Validate first, then admit all resources before changing request state.
         let tracking_limit = MAX_SESSION_MESSAGES * MAX_SESSIONS;
         let limit = if track_owner
@@ -1313,7 +1357,17 @@ impl UdpMover {
                 self.outbound_transfers(),
                 MAX_SESSION_MESSAGES,
             ))
-        } else if !self.try_ensure_handshake(target, now)? {
+        } else if let Some(path) = candidate.reply_path {
+            let retired = self.reclaim_sessions(now);
+            self.invalidations.extend(retired);
+            if self.queued_key(&candidate, now).is_none() {
+                Some(("reply_session_unavailable", 0, 1))
+            } else if !self.has_session_budget(path.session()) {
+                Some(("session_budget", MAX_SESSION_MESSAGES, MAX_SESSION_MESSAGES))
+            } else {
+                None
+            }
+        } else if !self.try_ensure_send_route(target, Some(&candidate), now)? {
             Some(("session_slots", self.session_slots_occupied(), MAX_SESSIONS))
         } else {
             None
@@ -1322,7 +1376,11 @@ impl UdpMover {
             if let Some(events) = &mut self.observations {
                 events.push(
                     candidate
-                        .observe("mover_refused", reason, None)
+                        .observe(
+                            "mover_refused",
+                            reason,
+                            reply_path.map(|path| path.session()),
+                        )
                         .occupancy(occupied, bound),
                 );
             }
@@ -1346,7 +1404,7 @@ impl UdpMover {
         }
         self.queued_bytes += body_len;
         if self.observations.is_some() {
-            let session = self.current_session_id(target, now);
+            let session = self.queued_key(&candidate, now).map(|key| key.session);
             let reason = match session {
                 Some(id) if self.has_session_budget(id) => "session_available",
                 Some(_) => "session_budget",
@@ -1387,34 +1445,68 @@ impl UdpMover {
         Ok(QueueAdmission::Queued)
     }
 
+    fn validated_reply_key(&self, queued: &Queued, now: Duration) -> Option<MessageKey> {
+        let path = queued.reply_path?;
+        let target = queued.wire.target;
+        let session = self.sessions.get(&path.session())?;
+        if path.peer() != target
+            || session.peer() != target
+            || !path.is_current(now)
+            || !session.is_current(now)
+        {
+            return None;
+        }
+        Some(queued.wire.resolve(path.session()))
+    }
+
+    fn queued_key(&self, queued: &Queued, now: Duration) -> Option<MessageKey> {
+        if queued.reply_path.is_some() {
+            return self.validated_reply_key(queued, now);
+        }
+        let target = queued.wire.target;
+        self.select_session(target, now, |session| {
+            !queued.origin.initial_request
+                || (!self.stale_request_paths.contains(&(session.id(), target))
+                    && (queued.retry_born.is_none() || session.peer_is_using()))
+        })
+        .map(|id| queued.wire.resolve(id))
+    }
+
     fn queued_collision(
         &self,
         candidate: &Queued,
         now: Duration,
+        queue_full: bool,
     ) -> Option<Box<TransferAdmission>> {
-        let key = self
-            .current_session_id(candidate.wire.target, now)
-            .map(|id| candidate.wire.resolve(id));
-        // A full session still owns existing transfers and must not cause a
-        // second reservation merely to compare a live key.
+        let key = self.queued_key(candidate, now);
+        // An unpublished address route remains pending for enqueue diagnostics
+        // and reports an active collision at promotion. Publication controls
+        // comparison timing only: the key always comes from the reply capability.
+        // Under capacity pressure compare now so a live owner is never refused.
+        let resolved_at_enqueue = candidate.reply_path.is_none()
+            || self
+                .current_session_id(candidate.wire.target, now)
+                .is_some();
         if let Some(key) = key
+            && (resolved_at_enqueue || queue_full || !self.has_session_budget(key.session))
             && let Some(active) = self.outgoing.get(&key)
         {
             return Some(active.collision(key, candidate));
         }
         self.queued
             .iter()
-            .find(|pending| {
-                pending.wire == candidate.wire
-                    || key.is_some_and(|key| {
-                        self.current_session_id(pending.wire.target, now)
-                            .is_some_and(|id| pending.wire.resolve(id) == key)
-                    })
+            .find(|pending| match (key, self.queued_key(pending, now)) {
+                (None, None) => {
+                    candidate.reply_path.is_none()
+                        && pending.reply_path.is_none()
+                        && pending.wire == candidate.wire
+                }
+                (key, pending_key) => key == pending_key,
             })
             .map(|pending| {
                 candidate.collision(
                     pending.enqueuer(),
-                    key,
+                    key.filter(|_| resolved_at_enqueue),
                     pending.body.as_slice() == candidate.body.as_slice(),
                 )
             })
@@ -1669,10 +1761,12 @@ impl UdpMover {
             .get_mut(&frame.session)
             .ok_or(MoverError::Unvalidated)?;
         let authenticated = session.authenticate(observed, &frame, now)?;
+        // An authenticated reply proves the key is installed, not that the
+        // peer selected it for new work: a reply can follow the request's key.
         self.confirm_session_use(
             observed,
             frame.session,
-            matches!(frame.kind, FrameKind::RequestOpen | FrameKind::ReplyOpen),
+            frame.kind == FrameKind::RequestOpen,
             now,
         );
         match frame.kind {
@@ -1840,7 +1934,35 @@ impl UdpMover {
             if open.forwarded_for.is_some() {
                 return Err(MoverError::Unvalidated);
             }
-            let owned=self.outgoing.iter_mut().find(|(key,outgoing)|key.round==open.round&&!outgoing.reply&&outgoing.metadata.request.id.0==frame.token&&outgoing.metadata.request.context==context&&((outgoing.metadata.recipient.pointer==remote.pointer&&(outgoing.metadata.recipient.id==remote.id||outgoing.metadata.recipient.id==[0;32]))||matches!(outgoing.metadata.path,NetworkPath::Carried{carrier}if carrier==remote))).map(|(_,outgoing)|outgoing).ok_or(MoverError::UnknownRequest)?;
+            let request = RequestToken {
+                context,
+                id: RequestId(frame.token),
+            };
+            let owned = self
+                .outgoing
+                .iter()
+                .find(|(key, outgoing)| {
+                    if key.round != open.round
+                        || outgoing.reply
+                        || outgoing.metadata.request != request
+                    {
+                        return false;
+                    }
+                    let recipient = outgoing.metadata.recipient;
+                    let from_recipient = recipient.pointer == remote.pointer
+                        && (recipient.id == remote.id || recipient.id == [0; 32]);
+                    match outgoing.metadata.path {
+                        NetworkPath::Direct => key.session == frame.session && from_recipient,
+                        NetworkPath::Carried { carrier } if carrier == remote => {
+                            key.session == frame.session
+                        }
+                        // The carried recipient responds over the independently
+                        // validated origin path, not the session to the carrier.
+                        NetworkPath::Carried { .. } => from_recipient,
+                    }
+                })
+                .map(|(_, outgoing)| outgoing)
+                .ok_or(MoverError::UnknownRequest)?;
             // Unknown bootstrap id is resolved only at the exact dialled,
             // authenticated pointer. Preserve the original local generation.
             if matches!(owned.metadata.path,NetworkPath::Carried{carrier}if carrier==remote) {
@@ -2326,7 +2448,9 @@ impl UdpMover {
                     session: None,
                 });
             }
-            self.sessions.remove(&id);
+            if let Some(session) = self.sessions.remove(&id) {
+                self.stale_request_paths.remove(&(id, session.peer()));
+            }
             self.session_sent.remove(&id);
             self.peers.retain(|_, value| *value != id);
             self.responder.retain(|_, responder| {
@@ -2366,6 +2490,68 @@ impl UdpMover {
         self.reset_slot_refusal_if_room();
         events
     }
+    fn owns_initial_round(&self, metadata: NetworkMetadata, round: u64) -> bool {
+        self.attempt_owners
+            .get(&metadata.request)
+            .is_some_and(|owner| owner.metadata == metadata)
+            && self
+                .rounds
+                .get(&metadata.request)
+                .is_some_and(|(next, _)| round.checked_add(1) == Some(*next))
+    }
+
+    fn retry_superseded(&self, queued: &Queued) -> bool {
+        // The queue owns the work now. Aging out lookup-only tracking is not
+        // itself a replacement; an explicitly newer round is.
+        queued.retry_born.is_some()
+            && self
+                .rounds
+                .get(&queued.metadata.request)
+                .is_some_and(|(next, _)| queued.wire.round.saturating_add(1) < *next)
+    }
+
+    fn requeue_unadmitted(&mut self, key: MessageKey, outgoing: &mut Outbound) -> bool {
+        if !outgoing.origin.initial_request
+            || outgoing.outcome.is_some()
+            || !self.owns_initial_round(outgoing.metadata, key.round)
+            || self
+                .sessions
+                .get(&key.session)
+                .is_none_or(|session| session.peer() != outgoing.target)
+        {
+            return false;
+        }
+        let Some(send) = outgoing.send.take().filter(|send| !send.admitted) else {
+            return false;
+        };
+        let Some(body) = send.window.into_unsent_body() else {
+            return false;
+        };
+        let Ok(body) = BoundedBytes::new(body, ByteLimit(REASSEMBLY_BYTES)) else {
+            return false;
+        };
+        // An opener may have reserved receiver state, so keep the exhausted
+        // session's budget charge. No part was sent and only this key moves.
+        self.stale_request_paths
+            .insert((key.session, outgoing.target));
+        self.queued_bytes += body.len();
+        self.queued.push_back(Queued {
+            metadata: outgoing.metadata,
+            open: outgoing.open.clone(),
+            body,
+            wire: PendingKey {
+                target: outgoing.target,
+                token: key.token,
+                reply: key.reply,
+                round: key.round,
+            },
+            reply_path: None,
+            origin: outgoing.origin,
+            retry_born: Some(outgoing.born),
+        });
+        true
+    }
+
     pub fn tick(&mut self, now: Duration) -> Result<MoverOutput, MoverError> {
         if self.socket.is_none() {
             return Err(MoverError::Offline);
@@ -2458,7 +2644,13 @@ impl UdpMover {
             let mut keep = VecDeque::new();
             while let Some(queued) = self.queued.pop_front() {
                 let target = queued.wire.target;
-                if target == peer {
+                let defer_retry_to_promotion = queued.retry_born.is_some()
+                    && (queued.retry_expired(now)
+                        || self.retry_superseded(&queued)
+                        || self
+                            .queued_key(&queued, now)
+                            .is_some_and(|key| self.has_session_budget(key.session)));
+                if target == peer && queued.reply_path.is_none() && !defer_retry_to_promotion {
                     self.queued_bytes -= queued.body.len();
                     if let Some(events) = &mut self.observations {
                         events.push(queued.observe("mover_retired", "handshake_expired", session));
@@ -2490,10 +2682,19 @@ impl UdpMover {
         self.reset_slot_refusal_if_room();
         let mut wait = VecDeque::new();
         while let Some(queued) = self.queued.pop_front() {
+            if queued.retry_expired(now) {
+                self.queued_bytes -= queued.body.len();
+                output.events.extend(
+                    abandoned_send(queued.metadata, queued.wire.reply).map(MoverEvent::Completion),
+                );
+                continue;
+            }
+            if self.retry_superseded(&queued) {
+                self.queued_bytes -= queued.body.len();
+                continue;
+            }
             let target = queued.wire.target;
-            let key = self
-                .current_session_id(target, now)
-                .map(|id| queued.wire.resolve(id));
+            let key = self.queued_key(&queued, now);
             // A pending route can acquire a concrete key only now. Recheck
             // against the owner first, even if this session cannot admit more.
             if let Some(key) = key
@@ -2513,7 +2714,29 @@ impl UdpMover {
                 continue;
             }
             let Some(key) = key.filter(|key| self.has_session_budget(key.session)) else {
-                if self.try_ensure_handshake(target, now)? {
+                if let Some(path) = queued.reply_path {
+                    self.queued_bytes -= queued.body.len();
+                    if let Some(events) = &mut self.observations {
+                        let reason = if key.is_some() {
+                            "session_budget"
+                        } else {
+                            "reply_session_unavailable"
+                        };
+                        events.push(queued.observe("mover_retired", reason, Some(path.session())));
+                    }
+                    continue;
+                }
+                let route = if queued.origin.initial_request {
+                    self.try_ensure_send_route(target, Some(&queued), now)
+                } else {
+                    self.try_ensure_handshake(target, now)
+                };
+                let (ensured, reason) = match route {
+                    Ok(ensured) => (ensured, "session_slots"),
+                    Err(_) if queued.retry_born.is_some() => (false, "handshake_error"),
+                    Err(error) => return Err(error),
+                };
+                if ensured {
                     wait.push_back(queued);
                 } else {
                     self.queued_bytes -= queued.body.len();
@@ -2521,11 +2744,7 @@ impl UdpMover {
                     if let Some(events) = &mut self.observations {
                         events.push(
                             queued
-                                .observe(
-                                    "mover_retired",
-                                    "session_slots",
-                                    key.map(|key| key.session),
-                                )
+                                .observe("mover_retired", reason, key.map(|key| key.session))
                                 .occupancy(occupied, MAX_SESSIONS),
                         );
                     }
@@ -2569,11 +2788,12 @@ impl UdpMover {
                     }),
                     reply: key.reply,
                     outcome: None,
-                    born: now,
+                    born: queued.retry_born.unwrap_or(now),
                 },
             );
         }
         self.queued = wait;
+        let mut open_exhausted = Vec::new();
         let mut give_up = Vec::new();
         let mut retire_reasons = self.observations.as_ref().map(|_| Vec::new());
         let mut retire = |key, reason| {
@@ -2583,9 +2803,7 @@ impl UdpMover {
             }
         };
         for (key, outgoing) in &mut self.outgoing {
-            if now < outgoing.born
-                || now - outgoing.born >= Duration::from_secs(REQUEST_LIFETIME_SECS)
-            {
+            if request_expired(outgoing.born, now) {
                 retire(*key, "request_lifetime");
                 continue;
             }
@@ -2605,7 +2823,7 @@ impl UdpMover {
                     continue;
                 }
                 if send.open_attempts > MOVER_RETRIES {
-                    retire(*key, "open_retries");
+                    open_exhausted.push(*key);
                     continue;
                 }
                 let kind = if outgoing.reply {
@@ -2671,6 +2889,25 @@ impl UdpMover {
                     output.packet(session.peer(), frame)?;
                     send.open_attempts += 1;
                     send.open_last = Some(now);
+                }
+            }
+        }
+        for key in open_exhausted {
+            if let Some(mut outgoing) = self.remove_outgoing(key) {
+                let moved = self.requeue_unadmitted(key, &mut outgoing);
+                if let Some(events) = &mut self.observations {
+                    let stage = if moved {
+                        "mover_reresolved"
+                    } else {
+                        "mover_retired"
+                    };
+                    events.push(outgoing.observe(key, stage, "open_retries"));
+                }
+                if !moved {
+                    output.events.extend(
+                        abandoned_send(outgoing.metadata, outgoing.reply)
+                            .map(MoverEvent::Completion),
+                    );
                 }
             }
         }
@@ -2743,8 +2980,12 @@ impl UdpMover {
         }
     }
     fn remove_outgoing(&mut self, key: MessageKey) -> Option<Outbound> {
-        self.release_outgoing_body(key);
-        self.outgoing.remove(&key)
+        let outgoing = self.outgoing.remove(&key)?;
+        if outgoing.send.is_some() {
+            self.outgoing_bytes -= outgoing.open.body_bytes;
+            self.outgoing_active -= 1;
+        }
+        Some(outgoing)
     }
     pub fn next_deadline(&self, now: Duration) -> Option<Duration> {
         self.socket.as_ref()?;
@@ -2774,9 +3015,17 @@ impl UdpMover {
             let rto = retransmission_timeout(self.sessions.get(&id)?.rtt());
             Some(o.last.and_then(|last| last.checked_add(rto)).unwrap_or(now))
         });
+        let reroutes = self.queued.iter().filter_map(|queued| {
+            let born = queued.retry_born?;
+            if !self.handshakes.contains_key(&queued.wire.target) {
+                return Some(now);
+            }
+            born.checked_add(Duration::from_secs(REQUEST_LIFETIME_SECS))
+        });
         handshake
             .chain(outgoing)
             .chain(origins)
+            .chain(reroutes)
             .chain(self.sessions.values().map(|session| {
                 self.drain_deadline(session, now)
                     .map_or(session.expires_at(), |at| at.min(session.expires_at()))
