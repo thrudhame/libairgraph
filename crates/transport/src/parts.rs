@@ -74,6 +74,9 @@ impl Reassembler {
     pub(crate) fn pending(&self, key: &MessageKey) -> bool {
         self.pending.contains_key(key)
     }
+    pub(crate) fn active_messages(&self) -> usize {
+        self.pending.len()
+    }
     #[cfg(test)]
     pub(crate) fn deadline_for_test(&self, key: &MessageKey) -> Option<Duration> {
         self.pending.get(key).map(|partial| partial.deadline)
@@ -113,8 +116,8 @@ impl Reassembler {
             return Err(MoverError::Replay);
         }
         let session_count = self
-            .used
-            .iter()
+            .pending
+            .keys()
             .filter(|k| k.session == key.session)
             .count();
         if session_count >= MAX_SESSION_MESSAGES

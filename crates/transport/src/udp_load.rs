@@ -221,6 +221,115 @@ impl Chat {
         }
         inputs
     }
+
+    fn begin_turnover_at_capacity(&mut self, from: usize, to: usize) -> Datagram {
+        let peer = self.peers[to].pointer;
+        let old = self.movers[from].session_id(peer, self.now).unwrap();
+        for _ in 0..MAX_SESSION_MESSAGES {
+            self.get_from(from, to).unwrap();
+        }
+        let mover = &mut self.movers[from];
+        let opens = mover.tick(self.now).unwrap().datagrams;
+        assert_eq!(opens.len(), MAX_SESSION_MESSAGES);
+        assert_eq!(mover.session_active_sends(old), MAX_SESSION_MESSAGES);
+        // The count guard still rejects another ordinary enqueue. Exercise
+        // route discovery with real live sends, without inventing a 65th.
+        assert!(mover.try_ensure_handshake(peer, self.now).unwrap());
+        assert!(mover.handshakes.contains_key(&peer));
+        let mut ready = Vec::new();
+        let delivered = self.scripted_pump(
+            opens.into_iter().map(|open| (from, open)).collect(),
+            &mut ready,
+            |src, dst, frame| (src, dst, frame.kind) == (to, from, FrameKind::Ready),
+        );
+        assert_eq!(delivered.len(), 2 * MAX_SESSION_MESSAGES);
+        assert_eq!(self.movers[from].session_active_sends(old), 0);
+        let [(_, ready)] = <[_; 1]>::try_from(ready).unwrap();
+        assert_ne!(decode_frame(&ready.bytes).unwrap().session, old);
+        ready
+    }
+}
+
+#[tokio::test]
+async fn sequential_exchanges_reuse_one_session_beyond_64_messages() {
+    let mut chat = Chat::new();
+    let mut session = None;
+    for _ in 0..(MAX_SESSION_MESSAGES * 3) {
+        chat.get(1).unwrap();
+        let (requests, delivered) = chat.pump(false);
+        assert_eq!(delivered, 1);
+        assert_eq!(requests.len(), 1);
+        let active = chat.movers[0].peers[&chat.peers[1].pointer];
+        assert_eq!(*session.get_or_insert(active), active);
+        chat.reply(requests[0]);
+        assert_eq!(chat.pump(true).0.len(), 1);
+        assert!(chat.movers[..2].iter().all(|mover| {
+            mover.sessions.len() == 1
+                && mover.queued.is_empty()
+                && mover.outgoing.is_empty()
+                && mover.outgoing_active == 0
+                && mover.outgoing_bytes == 0
+        }));
+    }
+}
+
+#[tokio::test]
+async fn full_reverse_session_queues_reply_until_a_send_completes() {
+    let mut chat = Chat::new();
+    chat.get(1).unwrap();
+    let (requests, delivered) = chat.pump(false);
+    assert_eq!(delivered, 1);
+    let ask = requests[0].1;
+    let session = chat.movers[0].peers[&chat.peers[1].pointer];
+    // Use this same authenticated route for 64 genuinely in-flight requests.
+    chat.movers[1].peers.insert(chat.peers[0].pointer, session);
+    for _ in 0..MAX_SESSION_MESSAGES {
+        chat.get_from(1, 0).unwrap();
+    }
+    let held = chat.movers[1].tick(chat.now).unwrap().datagrams;
+    assert_eq!(held.len(), MAX_SESSION_MESSAGES);
+    assert_eq!(chat.movers[1].outgoing_active, MAX_SESSION_MESSAGES);
+    chat.reply((1, ask));
+    let output = chat.movers[1].tick(chat.now).unwrap();
+    assert!(output.datagrams.is_empty());
+    assert_eq!(chat.movers[1].queued.len(), 1);
+    assert_eq!(
+        chat.movers[1].queued[0].reply_path.unwrap().session(),
+        session
+    );
+    assert!(chat.movers[1].handshakes.is_empty());
+    assert!(chat.movers[1].next_deadline(chat.now).unwrap() > chat.now);
+    // A real delivery frees a slot, without changing the route or the clock.
+    let mut held = held.into_iter();
+    let first = held.next().unwrap();
+    let check_route = |_, _, frame: &Frame| {
+        assert!(!matches!(
+            frame.kind,
+            FrameKind::Hello | FrameKind::Challenge | FrameKind::Confirm | FrameKind::Ready
+        ));
+        if frame.kind == FrameKind::ReplyOpen && frame.token == ask.request.id.0 {
+            assert_eq!(frame.session, session);
+        }
+        false
+    };
+    let mut received = chat.scripted_pump([(1, first)].into(), &mut Vec::new(), check_route);
+    assert_eq!(chat.movers[1].outgoing_active, MAX_SESSION_MESSAGES - 1);
+    assert_eq!(chat.movers[1].next_deadline(chat.now), Some(chat.now));
+    // The receive path releases the send; the owner promotes on its next tick.
+    received.extend(chat.scripted_pump(VecDeque::new(), &mut Vec::new(), check_route));
+    assert_eq!(
+        received
+            .iter()
+            .filter(|(dst, metadata, body)| {
+                *dst == 0 && metadata.request == ask.request && body == &chat.bodies[1]
+            })
+            .count(),
+        1,
+    );
+    assert!(chat.movers[1].queued.is_empty());
+    assert_eq!(chat.movers[1].outgoing_active, MAX_SESSION_MESSAGES - 1);
+    assert!(chat.movers[1].handshakes.is_empty());
+    assert_eq!(held.count(), MAX_SESSION_MESSAGES - 1);
 }
 
 #[tokio::test]
@@ -470,9 +579,9 @@ async fn strict_direct_reply_correlates_the_original_session() {
 
 #[tokio::test]
 async fn strict_direct_reply_refuses_unserviceable_bound_route() {
-    for state in ["absent", "expired", "exhausted", "exhausted after enqueue"] {
+    for state in ["absent", "expired", "expired after enqueue"] {
         let (mut chat, ask, request, alternate) = strict_reply_pair();
-        if state == "exhausted after enqueue" {
+        if state == "expired after enqueue" {
             chat.reply((1, ask));
         }
         let responder = &mut chat.movers[1];
@@ -480,17 +589,13 @@ async fn strict_direct_reply_refuses_unserviceable_bound_route() {
             "absent" => {
                 responder.sessions.remove(&request.session).unwrap();
             }
-            "expired" => {
+            "expired" | "expired after enqueue" => {
                 chat.now = responder.sessions[&request.session].expires_at();
             }
-            _ => {
-                responder
-                    .session_sent
-                    .insert(request.session, MAX_SESSION_MESSAGES);
-            }
+            _ => unreachable!(),
         }
         let alternate_count = responder.session_sent.get(&alternate).copied();
-        if state != "exhausted after enqueue" {
+        if state != "expired after enqueue" {
             assert!(
                 matches!(
                     responder.queue(tests::response(ask, Response::Pong), chat.now),
@@ -503,7 +608,7 @@ async fn strict_direct_reply_refuses_unserviceable_bound_route() {
         assert!(output.datagrams.is_empty(), "reply escaped when {state}");
         assert!(responder.queued.is_empty());
         assert!(responder.handshakes.is_empty());
-        if state != "expired" {
+        if state == "absent" {
             assert_eq!(
                 responder.session_sent.get(&alternate).copied(),
                 alternate_count
@@ -552,7 +657,7 @@ async fn chat_session_turnover_keeps_serving_the_same_peers() {
     chat.sample("initial");
     let mut peak = 0;
     for turn in 0..160 {
-        chat.now += Duration::from_secs(1);
+        chat.now += Duration::from_secs(SESSION_LIFETIME_SECS / 40);
         for peer in 1..=3 {
             for _ in 0..18 {
                 if let Err(error) = chat.get(peer) {
@@ -568,6 +673,13 @@ async fn chat_session_turnover_keeps_serving_the_same_peers() {
             chat.reply(request);
         }
         assert_eq!(chat.pump(true).0.len(), delivered);
+        if turn == 0 {
+            let ready = chat.begin_turnover_at_capacity(0, 1);
+            assert!(
+                chat.scripted_pump([(1, ready)].into(), &mut Vec::new(), |_, _, _| false)
+                    .is_empty()
+            );
+        }
         peak = peak.max(chat.movers[0].sessions.len());
         assert!(chat.movers.iter().all(|mover| mover.queued.is_empty()
             && mover.outgoing.is_empty()
@@ -778,16 +890,9 @@ async fn chat_session_turnover_under_asymmetric_load_preserves_get() {
     chat.now += Duration::from_secs(REQUEST_LIFETIME_SECS);
     // Eligible slots must be reclaimed at admission, not only by a prior tick.
     let (_next, _, _delayed_ready) = confirm(&mut chat.movers[1], ptr, chat.now);
-    // The real reader still has its validated independent old path.
-    for _ in 0..MAX_SESSION_MESSAGES - 2 {
-        chat.get(1).unwrap();
-    }
-    let (requests, delivered) = chat.pump(false);
-    assert_eq!(delivered, MAX_SESSION_MESSAGES - 2);
-    for request in requests {
-        chat.reply(request);
-    }
-    chat.pump(true);
+    // Begin turnover on a genuinely full reader route, then let the traffic
+    // drain while withholding the new READY. Old DATA can still use its key.
+    let delayed_ready = chat.begin_turnover_at_capacity(0, 1);
     chat.get(1).unwrap();
     let (requests, _) = chat.pump(false);
     let old_token = requests[0].1.request.id;
@@ -801,7 +906,7 @@ async fn chat_session_turnover_under_asymmetric_load_preserves_get() {
         !held.is_empty(),
         "delay actual old DATA parts, not a core GET intent"
     );
-    assert_eq!(chat.movers[0].session_sent[&old_key], MAX_SESSION_MESSAGES);
+    assert!(chat.movers[0].sessions[&old_key].is_current(chat.now));
     chat.bodies[1] = Response::Data(Verb::Data {
         shelf: Placement::new([0; 32], 0).unwrap(),
         snapshot: [0x77; FINGERPRINT_BYTES],
@@ -820,20 +925,29 @@ async fn chat_session_turnover_under_asymmetric_load_preserves_get() {
         id[..8].copy_from_slice(&chat.id.to_be_bytes());
         id
     });
+    let ready_id = decode_frame(&delayed_ready.bytes).unwrap().session;
+    assert!(!chat.movers[0].sessions.contains_key(&ready_id));
+    let fresh = chat.movers[0]
+        .ingest(&delayed_ready.bytes, chat.peers[1].pointer, 300, chat.now)
+        .unwrap();
+    assert!(fresh.datagrams.iter().any(|datagram| {
+        let frame = decode_frame(&datagram.bytes).unwrap();
+        (frame.kind, frame.token, frame.session)
+            == (FrameKind::RequestOpen, fresh_token.0, ready_id)
+    }));
     chat.get_from(1, 0).unwrap();
     chat.get_from(2, 3).unwrap();
-    let mut ready = Vec::new();
     inputs.extend(
-        chat.scripted_pump(VecDeque::new(), &mut ready, |src, dst, frame| {
-            src == 1 && dst == 0 && frame.kind == FrameKind::Ready
-        }),
+        chat.scripted_pump(
+            fresh
+                .datagrams
+                .into_iter()
+                .map(|datagram| (0, datagram))
+                .collect(),
+            &mut Vec::new(),
+            |_, _, _| false,
+        ),
     );
-    assert!(
-        !ready.is_empty(),
-        "exercise delayed READY during crossed turnover"
-    );
-    let ready_id = decode_frame(&ready[0].1.bytes).unwrap().session;
-    inputs.extend(chat.scripted_pump(ready.into(), &mut Vec::new(), |_, _, _| false));
     assert!(
         chat.movers[0].sessions.contains_key(&ready_id),
         "the intended renewal reached READY"
