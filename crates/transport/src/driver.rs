@@ -36,6 +36,8 @@ pub use airgraph_core::pull::ReaderLevers;
 
 type ReadyDatagram = (RingKey, Result<DatagramRead, MoverError>);
 
+const STORE_MEASURING_LINE: u64 = 8 * 1024 * 1024;
+
 #[derive(Debug)]
 pub enum DriverError {
     Core(StepError),
@@ -198,6 +200,7 @@ struct Durability {
     serial: u64,
     pending: Option<(TransactionId, Transaction, u64)>,
     archive: bool,
+    measuring_line: (u64, u64),
 }
 
 fn archive_retained_boxes(store: &mut FileStore, snapshot: &Snapshot) -> Result<(), DriverError> {
@@ -514,6 +517,7 @@ impl Durability {
             serial: 0,
             pending: None,
             archive: false,
+            measuring_line: (0, 0),
         })
     }
 
@@ -704,6 +708,12 @@ pub struct NodeStatus {
     pub bound: Vec<(RingKey, std::net::SocketAddr)>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct StoreStatus {
+    pub usage: airgraph_store::StoreUsage,
+    pub held_for_others: usize,
+}
+
 pub struct Node {
     core: CoreNode,
     durable: Durability,
@@ -726,9 +736,23 @@ pub struct Node {
 }
 
 impl Node {
+    pub fn publish_was_rejected(&self, command: CommandId) -> bool {
+        self.events.iter().any(|output| {
+            matches!(output, Output::Event(OwnedEvent {
+            command: Some(id), event: NodeEvent::PublishFull { .. },
+        }) if *id == command)
+        })
+    }
+
     /// Explicit create never falls back after an existing/corrupt store error.
     /// No network is bound until Start and its recovery/erase commit succeeds.
     pub fn open(options: OpenOptions) -> Result<Self, DriverError> {
+        Self::open_with_measuring_line(options, STORE_MEASURING_LINE)
+    }
+
+    /// Override the production measuring line only in verification harnesses.
+    #[doc(hidden)]
+    pub fn open_with_measuring_line(options: OpenOptions, line: u64) -> Result<Self, DriverError> {
         let clock = SystemClock::default();
         let sample = clock.sample()?;
         let limit = options.core.state_limit;
@@ -737,7 +761,9 @@ impl Node {
         } else {
             OpenMode::Existing
         };
-        let mut store = FileStore::open_exclusive(&options.path, mode, options.store_limits)?;
+        let mut store = FileStore::open(&options.path, mode)?;
+        let geometry =
+            airgraph_wire::derive_box_geometry().map_err(|_| DriverError::PersistenceProtocol)?;
         for warning in store.recover_boxes(sample.wall.0.as_secs())? {
             eprintln!("airgraph store box recovery: {warning:?}");
         }
@@ -751,6 +777,10 @@ impl Node {
         let durable_airplane = snapshot.airplane;
         let mut durable = Durability::open(store, &snapshot, &recovery)?;
         durable.archive = true;
+        durable.measuring_line = (
+            line,
+            (geometry.box_bytes + airgraph_store::BOX_FILE_HEADER_BYTES) as u64,
+        );
         let movers = options
             .core
             .rings
@@ -811,6 +841,11 @@ impl Node {
     ) -> Result<ProducedEffects, DriverError> {
         if self.durable.archive {
             self.durable.store.expire_boxes(clock.wall.0.as_secs())?;
+            let (line, cost) = self.durable.measuring_line;
+            self.core.set_store_room(
+                line.saturating_sub(self.durable.store.usage()?.total_bytes),
+                cost,
+            );
         }
         // Local diagnostic ordering only; this never allocates a protocol ID.
         self.step_sequence = self.step_sequence.saturating_add(1);
@@ -1241,6 +1276,27 @@ impl Node {
             .values()
             .map(|mover| mover.outbound_transfers())
             .sum()
+    }
+
+    pub fn store_status(&self) -> Result<StoreStatus, DriverError> {
+        use std::collections::BTreeSet;
+        let mut own = BTreeSet::new();
+        let mut others = BTreeSet::new();
+        for file in self.durable.store.box_files()? {
+            match file.header.role {
+                BoxRole::Own | BoxRole::Census => {
+                    own.insert(file.body);
+                }
+                BoxRole::Tenant | BoxRole::Indexer => {
+                    others.insert(file.body);
+                }
+                BoxRole::Fork => (),
+            }
+        }
+        Ok(StoreStatus {
+            usage: self.durable.store.usage()?,
+            held_for_others: others.difference(&own).count(),
+        })
     }
 
     /// Snapshot the current tables without issuing a core command, touching
@@ -1677,9 +1733,6 @@ mod tests {
     fn limits() -> StoreLimits {
         StoreLimits {
             max_state_bytes: 1024 * 1024,
-            max_intent_bytes: 1024 * 1024,
-            max_outbox_bytes: 1024 * 1024,
-            max_outbox_entries: 64,
         }
     }
     fn state(transaction: u64) -> VersionedBytes {

@@ -2,7 +2,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from soak_report import delivery_stats, events, group_deliveries, quantiles, slope_per_hour
+from soak_report import (crossed_measuring_line, delivery_stats, events, fill_crossings, fill_growth, group_deliveries,
+                         quantiles, slope_per_hour, store_samples)
 
 
 class ReporterTests(unittest.TestCase):
@@ -24,3 +25,28 @@ class ReporterTests(unittest.TestCase):
             data = Path(directory) / 'events'
             data.write_text('{"ok":true}\n{"partial":')
             self.assertEqual(list(events(data)), [{'ok': True}])
+
+    def test_fill_crossings_keep_first_sample_and_message_counts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory) / 'resources.tsv'
+            data.write_text('time_ms\tstore_bytes\tmessages_sent\tmessages_received\theld_for_others\n'
+                            '105\t0\t0\t0\t0\n'
+                            '3600105\t4194304\t8\t10\t7\n'
+                            '7200105\t8388608\t16\t19\t17\n'
+                            '9999999\t111\n')
+            samples = list(store_samples(data, 5, 100, 9_999_999))
+        self.assertEqual(fill_crossings(samples), [(25, samples[1]), (50, samples[1]),
+                                                   (75, samples[2]), (100, samples[2])])
+        self.assertEqual(fill_growth(samples), (524288, 4194304))
+        self.assertIsNone(fill_crossings(samples[:2])[-1][1])
+
+    def test_watch_reports_only_after_a_node_has_crossed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for node in ('ark', 'mac', 'windows'):
+                (root / f'clock-{node}.json').write_text('{"best":{"local_minus_ref_ms":5}}\n')
+                (root / f'{node}-resources.tsv').write_text(
+                    'time_ms\tstore_bytes\tmessages_sent\tmessages_received\theld_for_others\n'
+                    f'105\t{8388608 if node == "windows" else 1}\t9\t8\t7\n')
+            self.assertFalse(crossed_measuring_line(root, 0, 99))
+            self.assertTrue(crossed_measuring_line(root, 0, 100))

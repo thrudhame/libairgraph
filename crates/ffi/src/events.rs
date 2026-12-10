@@ -39,6 +39,7 @@ pub const AG_POLL_WARNING: u32 = 24;
 pub const AG_TRANSFER_ADMISSION: u32 = 25;
 pub const AG_TRACE_REQUEST: u32 = 26;
 pub const AG_TRACE_SESSION_SLOTS: u32 = 27;
+pub const AG_PUBLISH_FULL: u32 = 28;
 
 pub const AG_REQUEST_CONTEXT: u64 = 1;
 pub const AG_REQUEST_TOKEN: u64 = 2;
@@ -117,6 +118,10 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> (AgEvent, Vec<u8>) {
         NodeEvent::Imported { conv_id } => {
             view.kind = AG_IMPORTED;
             view.id = conv_id;
+            view.conv_id = conv_id;
+        }
+        NodeEvent::PublishFull { conv_id } => {
+            view.kind = AG_PUBLISH_FULL;
             view.conv_id = conv_id;
         }
         NodeEvent::ContentPlaced {

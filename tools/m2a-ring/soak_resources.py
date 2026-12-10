@@ -6,8 +6,11 @@ import sys
 from time import time_ns
 
 
+STORE_FIELDS = ('store_bytes', 'image_bytes', 'body_bytes', 'reference_bytes', 'journal_bytes',
+                'body_files', 'reference_files', 'held_for_others')
 FIELDS = ('time_ms', 'pid', 'rss_bytes', 'open_files', 'windows_handles', 'threads',
-          'cpu_seconds', 'sessions', 'outbound_transfers', 'foreground_asks', 'conversations')
+          'cpu_seconds', 'sessions', 'outbound_transfers', 'foreground_asks', 'conversations',
+          *STORE_FIELDS, 'messages_sent', 'messages_received')
 
 
 def cpu_seconds(text):
@@ -43,9 +46,11 @@ def process_metrics(pid):
     raise ValueError(f'unsupported system {sys.platform}')
 
 
-def sample_row(pid, resource, status, conversations, now):
+def sample_row(pid, resource, status, conversations, now, sent=0, received=0):
+    store = status.get('store', {})
     return (now, pid, *resource, sum(m['occupied'] for m in status['session_slots']),
-            status['outbound_transfers'], status['foreground'], conversations)
+            status['outbound_transfers'], status['foreground'], conversations,
+            *(store.get(field, '') for field in STORE_FIELDS), sent, received)
 
 
 class StatusSampler:
@@ -57,12 +62,13 @@ class StatusSampler:
     def request(self):
         self.waiting = True
 
-    def observe(self, status, conversations):
+    def observe(self, status, conversations, sent, received):
         if not self.waiting or not conversations:
             return
         self.waiting = False
         try:
-            row = sample_row(self.pid, process_metrics(self.pid), status, conversations, time_ns() // 1_000_000)
+            row = sample_row(self.pid, process_metrics(self.pid), status, conversations,
+                             time_ns() // 1_000_000, sent, received)
         except (OSError, subprocess.SubprocessError, ValueError) as error:
             print(f'resource sample failed: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
             return

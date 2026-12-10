@@ -66,8 +66,12 @@ class PeerTests(unittest.TestCase):
         self.assertEqual(windows_metrics('1024,6,3,687.5'), (1024, '', 6, 3, 0.6875))
         row = sample_row(11, (100, 4, '', 3, 1.25),
                          {'session_slots':[{'occupied': 4}, {'occupied': 3}],
-                          'outbound_transfers': 8, 'foreground': 2}, 4, 567)
-        self.assertEqual(row, (567, 11, 100, 4, '', 3, 1.25, 7, 8, 2, 4))
+                          'outbound_transfers': 8, 'foreground': 2,
+                          'store': dict(store_bytes=1000, image_bytes=80, body_bytes=760,
+                                        reference_bytes=150, journal_bytes=10, body_files=4,
+                                        reference_files=5, held_for_others=3)}, 4, 567, 2, 1)
+        self.assertEqual(row, (567, 11, 100, 4, '', 3, 1.25, 7, 8, 2, 4,
+                               1000, 80, 760, 150, 10, 4, 5, 3, 2, 1))
 
 
 if __name__ == "__main__":

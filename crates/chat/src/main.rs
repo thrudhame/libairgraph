@@ -352,6 +352,7 @@ impl Chat {
     ) -> io::Result<Option<Id>> {
         match event {
             NodeEvent::LocalReady { .. } => writeln!(out, "Network ready.")?,
+            NodeEvent::PublishFull { .. } => writeln!(out, "Message not sent: store full.")?,
             NodeEvent::RemoteJoined { .. } => writeln!(out, "Remote peer joined.")?,
             NodeEvent::ContentPlaced { conv_id, .. } => {
                 if let Some(row) = self.conversations.get_mut(&conv_id) {

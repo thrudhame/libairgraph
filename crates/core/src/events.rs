@@ -240,6 +240,9 @@ pub enum NodeEvent {
         blob_id: [u8; 32],
         position: Position,
     },
+    PublishFull {
+        conv_id: [u8; 32],
+    },
     Message {
         conv_id: [u8; 32],
         author_cert: [u8; 32],
@@ -377,6 +380,7 @@ fn event_value(event: &NodeEvent) -> Value {
             airgraph_wire::schema::pointer_value(peer.pointer),
         ]),
         NodeEvent::Imported { conv_id } => Value::Array(vec![Value::Uint(2), b(conv_id)]),
+        NodeEvent::PublishFull { conv_id } => Value::Array(vec![Value::Uint(11), b(conv_id)]),
         NodeEvent::ContentPlaced {
             conv_id,
             entry_id,
@@ -525,6 +529,9 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
         (8, 3) => Ok(NodeEvent::ContentFlagged {
             author_cert: fields[1].fixed().map_err(bad)?,
             conv_id: fields[2].fixed().map_err(bad)?,
+        }),
+        (11, 2) => Ok(NodeEvent::PublishFull {
+            conv_id: fields[1].fixed().map_err(bad)?,
         }),
         (10, 2) => Ok(NodeEvent::Conversations(
             fields[1]
@@ -770,6 +777,7 @@ pub struct Node {
     scrub_pending: bool,
     placed_outbox: BTreeSet<TransactionId>,
     new_archive_boxes: Option<Vec<crate::recovery::HeldBox>>,
+    store_room: Option<(u64, u64)>,
     validated_sessions: HashMap<(GenerationContext, Peer), [u8; 16]>,
     pending_open: BTreeMap<OpenKey, (EntryScanner, WallTime, VerifiedBox)>,
     retained_replay: VecDeque<(VerifiedBox, WallTime)>,
@@ -832,6 +840,7 @@ impl Node {
             scrub_pending: false,
             placed_outbox: BTreeSet::new(),
             new_archive_boxes: None,
+            store_room: None,
             validated_sessions: HashMap::new(),
             pending_open: BTreeMap::new(),
             retained_replay: VecDeque::new(),
@@ -1133,6 +1142,20 @@ impl Node {
         }
     }
 
+    pub fn set_store_room(&mut self, remaining_below_line: u64, box_cost: u64) {
+        self.store_room = Some((remaining_below_line, box_cost));
+    }
+
+    /// The last admission may cross the measuring line. Existing holdings
+    /// and already committed writes never depend on remaining headroom.
+    fn archive_tenant_slots(&self) -> usize {
+        self.store_room.map_or(usize::MAX, |(available, cost)| {
+            let pending = self.new_archive_boxes.as_ref().map_or(0, Vec::len);
+            usize::try_from(available.div_ceil(cost.max(1)))
+                .unwrap_or(usize::MAX)
+                .saturating_sub(pending.saturating_add(self.state.deposit_uploads.len()))
+        })
+    }
     fn arm(
         &mut self,
         scope: DeadlineScope,
@@ -2910,6 +2933,11 @@ impl Node {
             let Ok(boxed) = VerifiedBox::verify(bytes, shelf) else {
                 continue;
             };
+            if self.archive_tenant_slots() == 0
+                && !self.rings[&key].directory.has_reference(shelf, boxed.id())
+            {
+                continue;
+            }
             let holding = self.holding(&boxed);
             let result = self
                 .rings
@@ -3473,11 +3501,18 @@ impl Node {
                 }
                 let now = self.current_wall();
                 let mut new = Vec::new();
+                let mut read_only = Vec::new();
+                let mut slots = self.archive_tenant_slots();
                 let mut admission = Vec::new();
                 for boxed in verified {
                     if !self.state.held.iter().any(|(shelf, existing, _)| {
                         *shelf == ask.shelf && existing.id() == boxed.id()
                     }) {
+                        if slots == 0 {
+                            read_only.push(boxed);
+                            continue;
+                        }
+                        slots -= 1;
                         new.push(boxed.clone());
                     }
                     admission.push(self.holding(&boxed));
@@ -3495,7 +3530,7 @@ impl Node {
                         })
                         .merge_verified(admission, now)
                 };
-                let all_admitted = all_valid && merged.rejected == 0;
+                let all_admitted = all_valid && merged.rejected == 0 && read_only.is_empty();
                 let new: Vec<_> = new
                     .into_iter()
                     .filter(|boxed| self.tenants[&ask.shelf].ids().contains(&boxed.id()))
@@ -3526,7 +3561,7 @@ impl Node {
                     .ok_or(StepError::InvalidInput)?;
                 self.state.batch.marker_durable = false;
                 let mut events = Vec::new();
-                for boxed in &new {
+                for boxed in new.iter().chain(&read_only) {
                     events.extend(self.open_box(boxed)?);
                 }
                 self.state.batch.marker_durable = true;
@@ -3542,7 +3577,7 @@ impl Node {
                 effects.extend(self.resume_waiters(entropy)?);
                 effects.extend(self.advance_pulls(entropy)?);
                 effects.extend(self.advance_copies(key, entropy)?);
-                if !new.is_empty() || census_changed {
+                if !new.is_empty() || !read_only.is_empty() || census_changed {
                     return self.persist(AfterDurable::Effects(effects));
                 }
             }
@@ -4351,6 +4386,12 @@ impl Node {
             }
             Command::ListConversations => self.conversation_output(envelope.id),
             Command::PublishTo { conv_id, payload } => {
+                if self.store_room.is_some_and(|(remaining, _)| remaining == 0) {
+                    return Ok(vec![Self::emit(
+                        NodeEvent::PublishFull { conv_id },
+                        Some(envelope.id),
+                    )]);
+                }
                 self.publish_to(conv_id, payload, clock.wall)
             }
             Command::Acknowledge { entry_id } => {
@@ -4988,6 +5029,69 @@ impl Node {
 #[cfg(test)]
 mod observation_tests {
     use super::*;
+
+    #[test]
+    fn full_tenant_still_serves_using_the_current_file_read() {
+        let (mut node, mut entropy, _, shelf) = pull_input();
+        let inline = make_heartbeat(0, shelf.depth() + 1, &mut entropy).unwrap();
+        let shelf = Shelf::cut(shelf.depth(), inline.placement().key()).unwrap();
+        let ring = node.config.rings[0].key;
+        let own = node.peer_for(ring).unwrap();
+        let metadata = |id| NetworkMetadata {
+            request: RequestToken {
+                context: node.context_for(ring).unwrap(),
+                id: RequestId([id; 32]),
+            },
+            origin: holder_peer(90),
+            recipient: own,
+            path: NetworkPath::Direct,
+            origin_validation: OriginValidation::ReturnRoutable,
+            reverse_path: None,
+        };
+        let [first, second] = [metadata(50), metadata(51)];
+        let exact = inline.bytes().to_vec();
+        let digest = inline.body_hash();
+        let mut tenant = Tenant::new(shelf, Node::ttl(), usize::MAX);
+        let received = node.current_wall();
+        tenant.merge_verified(vec![inline.into_archive()], received);
+        node.tenants.insert(shelf, tenant);
+        let absent = empty_fingerprint().unwrap();
+        node.histories
+            .entry(shelf)
+            .or_default()
+            .remember(absent, []);
+        node.set_store_room(0, 1);
+        assert_eq!(node.archive_tenant_slots(), 0);
+        let reply = node
+            .serve_get(
+                first,
+                shelf,
+                Recognition::Fingerprint(absent),
+                &mut entropy,
+                &mut |hash| {
+                    assert_eq!(hash, digest);
+                    Some(exact.clone())
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(Response::decode(only_send(&reply).body.as_slice()).unwrap(),
+            Response::Data(Verb::Data { boxes, .. }) if boxes == vec![exact])
+        );
+        let reply = node
+            .serve_get(
+                second,
+                shelf,
+                Recognition::Fingerprint(absent),
+                &mut entropy,
+                &mut |_| None,
+            )
+            .unwrap();
+        assert!(
+            matches!(Response::decode(only_send(&reply).body.as_slice()).unwrap(),
+            Response::Data(Verb::Data { boxes, .. }) if boxes.is_empty())
+        );
+    }
 
     #[test]
     fn completed_gets_release_recognition_state() {

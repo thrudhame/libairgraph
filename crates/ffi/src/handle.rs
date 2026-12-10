@@ -480,6 +480,48 @@ pub unsafe extern "C" fn ag_publish(
     }
 }
 
+/// Rust-only synchronous admission result for the CLI's keyed journal. The
+/// owned PublishFull event remains queued for normal delivery.
+///
+/// # Safety
+/// Pass a live node handle and serialize access to it.
+pub unsafe fn publish_with_capacity(
+    handle: *mut AgNode,
+    conv_id: [u8; 32],
+    bytes: Vec<u8>,
+) -> Result<bool, AgResult> {
+    let mut accepted = false;
+    let code = unsafe {
+        node_boundary("ag_publish", handle, |live| {
+            let (node, _) = require_node(live)?;
+            accepted = node.publish_with_capacity(conv_id, bytes)?;
+            Ok(())
+        })
+    };
+    if code == crate::AG_OK {
+        Ok(accepted)
+    } else {
+        Err(code)
+    }
+}
+
+/// Rust-only snapshot for the CLI's soak resource log.
+///
+/// # Safety
+/// Pass a live node handle and serialize access to it.
+pub unsafe fn store_status(
+    handle: *mut AgNode,
+) -> Result<airgraph_transport::driver::StoreStatus, AgResult> {
+    let mut status = None;
+    let code = unsafe {
+        node_boundary("store_status", handle, |live| {
+            status = Some(require_node(live)?.0.store_status()?);
+            Ok(())
+        })
+    };
+    status.ok_or(code)
+}
+
 /// Rust-only CLI status diagnostic; not part of the public C ABI.
 ///
 /// # Safety
