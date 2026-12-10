@@ -293,12 +293,20 @@ retiring the journal reference in the image. Recovery requires an exact match
 for each live own journal reference; a later missing held box is logged and
 skipped.
 
+Reader progress belongs to core. It records positions, identifiers, and
+digests within the recovery window, not another copy of the signed piece or
+encrypted entry. An ordinary observation does not keep an archive body alive.
+A verified fork retains references and pins available bodies; the working
+implementation logs an unavailable branch and keeps its hash. SPEC names
+`CAND_MAX` without a value, so no fork-branch limit is installed. Expiry prunes
+ordinary evidence and never advances or wipes the tip merely because entries age out.
+
 The archive stores one exact body per BLAKE2b-256 digest under
 `boxes/bodies/<prefix>/`. Each holding has its own hashed file under
 `boxes/refs/<expiry>/`. Publication orders body, reference, then runtime
 checkpoint. Expiry removes references durably before removing an unreferenced
 body. Recovery rebuilds the catalog from the file names and verified contents;
-the image is not a catalog.
+the image is not a catalog. Census checkpoints name their bodies by hash.
 Core selects holdings by metadata and the driver lends one body read at a time;
 the serving path has no application body cache. Re-provision old M1/M2a stores; the old layout is not migrated.
 

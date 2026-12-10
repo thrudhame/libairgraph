@@ -283,10 +283,84 @@ fn archive_retained_boxes(store: &mut FileStore, snapshot: &Snapshot) -> Result<
             store.write_box(header, deposit.boxed.bytes())?;
         }
     }
+    for record in snapshot
+        .census
+        .records
+        .iter()
+        .filter(|record| !record.boxed.is_archived())
+    {
+        let shelf = record
+            .read_shelf()
+            .ok_or(DriverError::PersistenceProtocol)?;
+        store.write_box(
+            BoxHeader {
+                role: BoxRole::Census,
+                protocol_id: record.boxed.id(),
+                shelf: encode_placement(&shelf.placement()),
+                placement: encode_placement(&record.boxed.placement().placement()),
+                expires: record
+                    .received
+                    .0
+                    .as_secs()
+                    .saturating_add(airgraph_core::clock::TENANT_TTL.as_secs()),
+                conversation: None,
+                ring: [0; 9],
+            },
+            record.boxed.bytes(),
+        )?;
+    }
+    retain_fork_bodies(store, snapshot)?;
     Ok(())
 }
 
-fn load_retained_boxes(store: &FileStore, snapshot: &mut Snapshot) -> Result<(), DriverError> {
+fn retain_fork_bodies(store: &mut FileStore, snapshot: &Snapshot) -> Result<(), DriverError> {
+    let hashes = snapshot.fork_body_references();
+    if hashes.is_empty() {
+        return Ok(());
+    }
+    let pinned: std::collections::BTreeSet<_> = store
+        .box_files()?
+        .filter(|file| file.header.role == BoxRole::Fork)
+        .map(|file| file.body)
+        .collect();
+    for &hash in hashes.difference(&pinned) {
+        let header = BoxHeader {
+            role: BoxRole::Fork,
+            protocol_id: hash,
+            shelf: [0; 34],
+            placement: [0; 34],
+            expires: u64::MAX,
+            conversation: None,
+            ring: [0; 9],
+        };
+        if let Some(boxed) = snapshot
+            .fork_uploads
+            .iter()
+            .find(|boxed| boxed.body_hash() == hash)
+        {
+            store.write_box(header, boxed.bytes())?;
+        } else {
+            match store.write_box_reference(header, hash) {
+                Ok(_) => (),
+                Err(error) if error.kind() == ErrorKind::Corrupt => {
+                    eprintln!(
+                        "airgraph: fork body {hash:02x?} unavailable; retaining evidence hash only"
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        eprintln!("airgraph: retained verified fork body {hash:02x?}");
+    }
+    Ok(())
+}
+
+fn load_retained_boxes(
+    store: &FileStore,
+    snapshot: &mut Snapshot,
+    now: WallTime,
+) -> Result<(), DriverError> {
     use airgraph_core::tenant::{Shelf, VerifiedBox};
     use airgraph_wire::schema::decode_placement;
     let mut deposits = Vec::new();
@@ -351,6 +425,25 @@ fn load_retained_boxes(store: &FileStore, snapshot: &mut Snapshot) -> Result<(),
         ));
     }
     snapshot.restore_archive_deposits(deposits)?;
+    snapshot
+        .census
+        .restore_box_references(now, |hash, received| {
+            let expires = received
+                .0
+                .as_secs()
+                .saturating_add(airgraph_core::clock::TENANT_TTL.as_secs());
+            let file = store.box_files().ok()?.find(|file| {
+                file.body == hash
+                    && file.header.role == BoxRole::Census
+                    && file.header.expires == expires
+            })?;
+            let shelf = Shelf::from_placement(decode_placement(&file.header.shelf).ok()?);
+            let frame = VerifiedBox::verify(store.read_box(file.key).ok()?, shelf).ok()?;
+            (frame.id() == file.header.protocol_id
+                && frame.placement().placement()
+                    == decode_placement(&file.header.placement).ok()?)
+            .then_some(frame)
+        });
     Ok(())
 }
 
@@ -650,7 +743,11 @@ impl Node {
         }
         let recovery = store.recover_metadata()?;
         let mut snapshot = recover_snapshot(&recovery, limit)?;
-        load_retained_boxes(&store, &mut snapshot)?;
+        store.prune_checkpoint_references(
+            &snapshot.fork_body_references(),
+            &snapshot.census.body_references(),
+        )?;
+        load_retained_boxes(&store, &mut snapshot, sample.wall)?;
         let durable_airplane = snapshot.airplane;
         let mut durable = Durability::open(store, &snapshot, &recovery)?;
         durable.archive = true;
