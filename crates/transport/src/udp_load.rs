@@ -224,6 +224,295 @@ impl Chat {
 }
 
 #[tokio::test]
+async fn reply_preserves_validated_reverse_session() {
+    let mut chat = Chat::new();
+    let requester = chat.peers[0];
+    let responder = chat.peers[1];
+
+    // Establish the responder's independently initiated send key first.
+    chat.get_from(1, 0).unwrap();
+    let (requests, delivered) = chat.pump(false);
+    assert_eq!(delivered, 1);
+    chat.reply(requests[0]);
+    assert_eq!(chat.pump(true).0.len(), 1);
+    let predecessor = chat.movers[1].peers[&requester.pointer];
+    assert!(chat.movers[0].sessions.contains_key(&predecessor));
+
+    // Restart only the requester, keeping its exact socket pointer.
+    chat.movers[0].suspend_network().unwrap();
+    let mut restarted = UdpMover::offline(requester.pointer).unwrap();
+    assert_eq!(restarted.start().unwrap(), requester.pointer);
+    restarted.activate(chat.context, requester.id).unwrap();
+    chat.movers[0] = restarted;
+
+    chat.get(1).unwrap();
+    let (requests, delivered) = chat.pump(false);
+    assert_eq!(delivered, 1);
+    let [(1, ask)] = requests.as_slice() else {
+        panic!("expected one validated request at the responder")
+    };
+    let (request_key, incoming) = chat.movers[1]
+        .incoming
+        .iter()
+        .find(|(_, incoming)| incoming.metadata == *ask)
+        .unwrap();
+    let reverse = incoming.path.path();
+    let session = reverse.session();
+    assert_eq!(reverse.peer(), requester.pointer);
+    assert_eq!(request_key.session, session);
+    assert_ne!(session, predecessor);
+    assert_eq!(
+        chat.movers[1].session_id(requester.pointer, chat.now),
+        Some(predecessor),
+        "new sends still prefer the predecessor"
+    );
+    assert!(!chat.movers[0].sessions.contains_key(&predecessor));
+    assert!(chat.movers[0].outgoing.contains_key(request_key));
+
+    chat.reply((1, *ask));
+    let mut opens = 0;
+    let mut held = Vec::new();
+    let replies = chat.scripted_pump(VecDeque::new(), &mut held, |src, dst, frame| {
+        if frame.kind == FrameKind::ReplyOpen {
+            assert_eq!((src, dst), (1, 0));
+            assert_eq!(frame.token, ask.request.id.0);
+            assert_eq!(frame.session, session, "reply must use the reverse session");
+            opens += 1;
+        }
+        false
+    });
+    assert_eq!(opens, 1);
+    let [(0, received, body)] = replies.as_slice() else {
+        panic!("expected exactly one reply at the restarted requester")
+    };
+    assert_eq!(body, &chat.bodies[1]);
+    assert_eq!(received.request, ask.request);
+    assert_eq!(received.origin, responder);
+    assert_eq!(received.recipient, requester);
+    assert_eq!(received.path, NetworkPath::Direct);
+    assert_eq!(received.origin_validation, OriginValidation::ReturnRoutable);
+    assert!(chat.movers[0].outgoing.is_empty());
+    assert_eq!(chat.pump(true), (vec![], 0));
+}
+
+#[tokio::test]
+async fn request_reresolves_after_peer_restart() {
+    let mut chat = Chat::new();
+    let requester = chat.peers[0];
+    let responder = chat.peers[1];
+
+    chat.get(1).unwrap();
+    let (prior, delivered) = chat.pump(false);
+    assert_eq!(delivered, 1);
+    let stale = chat.movers[0].peers[&responder.pointer];
+    assert!(chat.movers[1].sessions.contains_key(&stale));
+    let prior_key = chat.movers[0]
+        .outgoing
+        .keys()
+        .find(|key| key.token == prior[0].1.request.id.0)
+        .copied()
+        .unwrap();
+
+    chat.get(1).unwrap();
+    let first = chat.movers[0].tick(chat.now).unwrap();
+    let [open] = first.datagrams.as_slice() else {
+        panic!("expected a single opener before the restart");
+    };
+    let open = decode_frame(&open.bytes).unwrap();
+    assert_eq!(open.kind, FrameKind::RequestOpen);
+    assert_eq!(open.session, stale);
+    let old_key = MessageKey {
+        session: stale,
+        token: open.token,
+        reply: false,
+        round: MessageOpen::decode(&open.payload).unwrap().round,
+    };
+    assert!(
+        !chat.movers[0].outgoing[&old_key]
+            .send
+            .as_ref()
+            .unwrap()
+            .admitted
+    );
+
+    chat.movers[1].suspend_network().unwrap();
+    let mut restarted = UdpMover::offline(responder.pointer).unwrap();
+    assert_eq!(restarted.start().unwrap(), responder.pointer);
+    restarted.activate(chat.context, responder.id).unwrap();
+    chat.movers[1] = restarted;
+    assert!(!chat.movers[1].sessions.contains_key(&stale));
+
+    let mut missed = vec![(0, first.datagrams.into_iter().next().unwrap())];
+    let mut inputs = Vec::new();
+    let mut fresh_opens = Vec::new();
+    let rto = retransmission_timeout(Duration::ZERO);
+    for _ in 0..(2 * usize::from(MOVER_RETRIES) + 4) {
+        chat.now += rto;
+        inputs.extend(
+            chat.scripted_pump(VecDeque::new(), &mut missed, |src, dst, frame| {
+                if (src, dst, frame.kind) == (0, 1, FrameKind::RequestOpen) {
+                    assert_eq!(frame.token, old_key.token);
+                    assert_eq!(
+                        MessageOpen::decode(&frame.payload).unwrap().round,
+                        old_key.round
+                    );
+                    if frame.session == stale {
+                        // The restarted endpoint cannot admit work on the old route.
+                        return true;
+                    }
+                    fresh_opens.push(frame.session);
+                }
+                false
+            }),
+        );
+    }
+    assert_eq!(missed.len(), usize::from(MOVER_RETRIES) + 1);
+    let [(1, received, request), (0, answered, reply)] = inputs.as_slice() else {
+        panic!("expected one request and one semantic reply after restart, got {inputs:?}");
+    };
+    assert_eq!(request, &chat.bodies[0]);
+    assert_eq!(reply, &chat.bodies[1]);
+    assert_eq!(received.request, answered.request);
+    assert_eq!(received.request.id.0, old_key.token);
+    assert_eq!(received.request.context, chat.context);
+    assert_eq!(
+        (received.origin, received.recipient),
+        (requester, responder)
+    );
+    assert_eq!(received.path, NetworkPath::Direct);
+    assert_eq!(received.origin_validation, OriginValidation::ReturnRoutable);
+    let [fresh] = fresh_opens.as_slice() else {
+        panic!("expected one opener on the fresh route");
+    };
+    assert_ne!(*fresh, stale);
+    assert!(chat.movers[0].sessions.contains_key(fresh));
+    assert!(chat.movers[1].sessions.contains_key(fresh));
+    assert!(chat.movers[0].outgoing.contains_key(&prior_key));
+    assert_eq!(chat.movers[0].outbound_transfers(), 0);
+    assert_eq!(
+        chat.movers[0].queued_bytes + chat.movers[0].outgoing_bytes,
+        0
+    );
+}
+
+fn strict_reply_pair() -> (Chat, NetworkMetadata, MessageKey, [u8; 16]) {
+    let mut chat = Chat::new();
+    chat.get(1).unwrap();
+    chat.get_from(1, 0).unwrap();
+    let (requests, delivered) = chat.pump(false);
+    assert_eq!(delivered, 2);
+    let ask = requests.iter().find(|(dst, _)| *dst == 1).unwrap().1;
+    let request = *chat.movers[0]
+        .outgoing
+        .keys()
+        .find(|key| key.token == ask.request.id.0)
+        .unwrap();
+    let alternate = chat.movers[1]
+        .session_id(chat.peers[0].pointer, chat.now)
+        .unwrap();
+    assert_ne!(request.session, alternate);
+    assert!(chat.movers[..2].iter().all(|mover| {
+        [request.session, alternate]
+            .iter()
+            .all(|id| mover.sessions[id].is_current(chat.now))
+    }));
+    (chat, ask, request, alternate)
+}
+
+#[tokio::test]
+async fn strict_direct_reply_correlates_the_original_session() {
+    let (mut chat, ask, request, alternate) = strict_reply_pair();
+    chat.reply((1, ask));
+    let mut packets = chat.movers[1].tick(chat.now).unwrap().datagrams;
+    assert_eq!(packets.len(), 1);
+    let Some(normal) = packets.pop() else {
+        panic!("expected one normal reply opener");
+    };
+    let frame = decode_frame(&normal.bytes).unwrap();
+    assert_eq!(frame.kind, FrameKind::ReplyOpen);
+    assert_eq!(frame.session, request.session);
+
+    // Same normal reply and round, authenticated by the same peer on the
+    // other jointly established session. Address and identity still match.
+    let misrouted = chat.movers[1]
+        .sessions
+        .get_mut(&alternate)
+        .unwrap()
+        .sign_frame(frame, chat.now)
+        .unwrap();
+    let result = chat.movers[0].ingest(
+        &misrouted.encode().unwrap(),
+        chat.peers[1].pointer,
+        300,
+        chat.now,
+    );
+    assert!(
+        matches!(result, Err(MoverError::UnknownRequest)),
+        "ordinary direct reply on the alternate session: {result:?}"
+    );
+    assert!(chat.movers[0].outgoing.contains_key(&request));
+    assert!(!chat.movers[0].incoming.contains_key(&MessageKey {
+        session: alternate,
+        reply: true,
+        ..request
+    }));
+
+    let replies = chat.scripted_pump([(1, normal)].into(), &mut Vec::new(), |_, _, _| false);
+    let [(0, received, body)] = replies.as_slice() else {
+        panic!("expected exactly one normal semantic reply");
+    };
+    assert_eq!(received.request, ask.request);
+    assert_eq!(received.origin, chat.peers[1]);
+    assert_eq!(received.recipient, chat.peers[0]);
+    assert_eq!(body, &chat.bodies[1]);
+    assert!(!chat.movers[0].outgoing.contains_key(&request));
+}
+
+#[tokio::test]
+async fn strict_direct_reply_refuses_unserviceable_bound_route() {
+    for state in ["absent", "expired", "exhausted", "exhausted after enqueue"] {
+        let (mut chat, ask, request, alternate) = strict_reply_pair();
+        if state == "exhausted after enqueue" {
+            chat.reply((1, ask));
+        }
+        let responder = &mut chat.movers[1];
+        match state {
+            "absent" => {
+                responder.sessions.remove(&request.session).unwrap();
+            }
+            "expired" => {
+                chat.now = responder.sessions[&request.session].expires_at();
+            }
+            _ => {
+                responder
+                    .session_sent
+                    .insert(request.session, MAX_SESSION_MESSAGES);
+            }
+        }
+        let alternate_count = responder.session_sent.get(&alternate).copied();
+        if state != "exhausted after enqueue" {
+            assert!(
+                matches!(
+                    responder.queue(tests::response(ask, Response::Pong), chat.now),
+                    Err(MoverError::Limit)
+                ),
+                "local admission must fail when the reverse session is {state}"
+            );
+        }
+        let output = responder.tick(chat.now).unwrap();
+        assert!(output.datagrams.is_empty(), "reply escaped when {state}");
+        assert!(responder.queued.is_empty());
+        assert!(responder.handshakes.is_empty());
+        if state != "expired" {
+            assert_eq!(
+                responder.session_sent.get(&alternate).copied(),
+                alternate_count
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn chat_delivery_releases_body_capacity_before_semantic_reply() {
     let mut chat = Chat::new();
     chat.sample("initial");

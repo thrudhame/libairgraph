@@ -346,6 +346,16 @@ impl SendWindow {
                 .zip(chunks)
                 .all(|(part, chunk)| part.bytes == chunk)
     }
+    pub(crate) fn into_unsent_body(self) -> Option<Vec<u8>> {
+        if self.parts.iter().any(|part| part.attempts != 0) {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(self.parts.iter().map(|part| part.bytes.len()).sum());
+        for part in self.parts {
+            bytes.extend(part.bytes);
+        }
+        Some(bytes)
+    }
     pub fn next_deadline(&self) -> Option<Duration> {
         self.parts
             .iter()
