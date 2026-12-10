@@ -8,7 +8,7 @@ use airgraph_crypto::sign::verify_strict;
 use airgraph_wire::codec::{Value, decode_padded_one, decode_strict};
 use airgraph_wire::schema::{BoxFrame, InnerEnvelope, Piece, tuple};
 use airgraph_wire::v0::TYPE_ENTRIES;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -46,31 +46,41 @@ pub enum Installation {
     Older,
 }
 
-type EvidenceBranches = BTreeMap<[u8; 32], Vec<u8>>;
+type EvidenceBranches = BTreeSet<[u8; 32]>;
+type EntryBranches = BTreeMap<[u8; 32], Option<[u8; 32]>>;
 type EntryPosition = ([u8; 32], Position);
 type PiecePosition = ([u8; 32], [u8; 32], u64);
 
 #[derive(Debug, Default)]
 pub struct Reader {
-    entries: BTreeMap<EntryPosition, EvidenceBranches>,
+    entries: BTreeMap<EntryPosition, EntryBranches>,
     tips: BTreeMap<[u8; 32], Position>,
-    pieces: BTreeMap<PiecePosition, EvidenceBranches>,
+    pieces: BTreeMap<PiecePosition, (u64, EvidenceBranches)>,
 }
 
 impl Reader {
     pub fn record_verified(&mut self, entry: &VerifiedEntry) -> Installation {
+        self.record_verified_body(entry, None)
+    }
+
+    pub(crate) fn record_verified_body(
+        &mut self,
+        entry: &VerifiedEntry,
+        body: Option<[u8; 32]>,
+    ) -> Installation {
         let branches = self
             .entries
             .entry((entry.author_cert, entry.position))
             .or_default();
-        if branches.contains_key(&entry.entry_id) {
+        if let Some(previous) = branches.get_mut(&entry.entry_id) {
+            *previous = previous.or(body);
             return if branches.len() > 1 {
                 Installation::Fork
             } else {
                 Installation::Duplicate
             };
         }
-        branches.insert(entry.entry_id, entry.encrypted.clone());
+        branches.insert(entry.entry_id, body);
         if branches.len() > 1 {
             return Installation::Fork;
         }
@@ -84,14 +94,20 @@ impl Reader {
         self.tips.insert(entry.author_cert, entry.position);
         Installation::New
     }
-    pub fn record_piece(&mut self, cert: [u8; 32], piece: &Piece) -> Result<(), ReceiveError> {
+    pub fn record_piece(
+        &mut self,
+        cert: [u8; 32],
+        epoch: u64,
+        piece: &Piece,
+    ) -> Result<(), ReceiveError> {
         let bytes = piece.signed_preimage().map_err(|_| ReceiveError::Shape)?;
         let digest = hash_raw(&bytes);
-        let versions = self
+        let (latest, versions) = self
             .pieces
             .entry((cert, piece.frag.blob_ref, piece.frag.index))
             .or_default();
-        versions.entry(digest).or_insert(bytes);
+        *latest = (*latest).max(epoch);
+        versions.insert(digest);
         if versions.len() > 1 {
             Err(ReceiveError::PieceConflict)
         } else {
@@ -104,6 +120,8 @@ impl Reader {
             .filter(|branches| branches.len() > 1)
             .count()
     }
+    /// The caller's recovery window is also the window in which ordinary
+    /// entries can be reopened. Keep per-stream tips even after that window.
     pub fn value(&self) -> Value {
         let entries = Value::Array(
             self.entries
@@ -112,7 +130,19 @@ impl Reader {
                     Value::Array(vec![
                         Value::Bytes(cert.to_vec()),
                         position.value(),
-                        versions_value(branches),
+                        Value::Array(
+                            branches
+                                .iter()
+                                .map(|(id, body)| {
+                                    Value::Array(vec![
+                                        Value::Bytes(id.to_vec()),
+                                        body.map_or(Value::Null, |hash| {
+                                            Value::Bytes(hash.to_vec())
+                                        }),
+                                    ])
+                                })
+                                .collect(),
+                        ),
                     ])
                 })
                 .collect(),
@@ -120,59 +150,73 @@ impl Reader {
         let pieces = Value::Array(
             self.pieces
                 .iter()
-                .map(|((cert, reference, index), versions)| {
+                .map(|((cert, reference, index), (epoch, versions))| {
                     Value::Array(vec![
                         Value::Bytes(cert.to_vec()),
                         Value::Bytes(reference.to_vec()),
                         Value::Uint(*index),
+                        Value::Uint(*epoch),
                         versions_value(versions),
                     ])
                 })
                 .collect(),
         );
-        Value::Array(vec![entries, pieces])
+        let tips = Value::Array(
+            self.tips
+                .iter()
+                .map(|(cert, tip)| Value::Array(vec![Value::Bytes(cert.to_vec()), tip.value()]))
+                .collect(),
+        );
+        Value::Array(vec![entries, pieces, tips])
     }
     pub fn restore(value: &Value) -> Result<Self, ReceiveError> {
         let mut reader = Self::default();
-        let sections = tuple(value, 2).map_err(|_| ReceiveError::Shape)?;
+        let sections = tuple(value, 3).map_err(|_| ReceiveError::Shape)?;
+        for tip in sections[2].array().map_err(|_| ReceiveError::Shape)? {
+            let fields = tuple(tip, 2).map_err(|_| ReceiveError::Shape)?;
+            let cert = fields[0].fixed().map_err(|_| ReceiveError::Shape)?;
+            let tip = Position::from_value(&fields[1]).map_err(|_| ReceiveError::Shape)?;
+            if reader.tips.insert(cert, tip).is_some() {
+                return Err(ReceiveError::Shape);
+            }
+        }
         for record in sections[0].array().map_err(|_| ReceiveError::Shape)? {
             let fields = tuple(record, 3).map_err(|_| ReceiveError::Shape)?;
             let cert = fields[0].fixed().map_err(|_| ReceiveError::Shape)?;
             let position = Position::from_value(&fields[1]).map_err(|_| ReceiveError::Shape)?;
-            let branches = restore_versions(&fields[2])?;
+            let mut branches = EntryBranches::new();
+            for row in fields[2].array().map_err(|_| ReceiveError::Shape)? {
+                let row = tuple(row, 2).map_err(|_| ReceiveError::Shape)?;
+                let id = row[0].fixed().map_err(|_| ReceiveError::Shape)?;
+                let body = if row[1] == Value::Null {
+                    None
+                } else {
+                    Some(row[1].fixed().map_err(|_| ReceiveError::Shape)?)
+                };
+                if branches.insert(id, body).is_some() {
+                    return Err(ReceiveError::Shape);
+                }
+            }
+            if branches.is_empty() {
+                return Err(ReceiveError::Shape);
+            }
             if reader.entries.insert((cert, position), branches).is_some() {
                 return Err(ReceiveError::Shape);
             }
-            reader
-                .tips
-                .entry(cert)
-                .and_modify(|tip| *tip = (*tip).max(position))
-                .or_insert(position);
+            if reader.tips.get(&cert).is_none_or(|tip| *tip < position) {
+                return Err(ReceiveError::Shape);
+            }
         }
         for record in sections[1].array().map_err(|_| ReceiveError::Shape)? {
-            let fields = tuple(record, 4).map_err(|_| ReceiveError::Shape)?;
+            let fields = tuple(record, 5).map_err(|_| ReceiveError::Shape)?;
             let cert = fields[0].fixed().map_err(|_| ReceiveError::Shape)?;
             let reference = fields[1].fixed().map_err(|_| ReceiveError::Shape)?;
             let index = fields[2].uint().map_err(|_| ReceiveError::Shape)?;
-            let versions = restore_versions(&fields[3])?;
-            for bytes in versions.values() {
-                let value = decode_strict(bytes).map_err(|_| ReceiveError::Shape)?;
-                let fields = tuple(&value, 3).map_err(|_| ReceiveError::Shape)?;
-                if fields[0].uint().map_err(|_| ReceiveError::Shape)?
-                    != u64::from(airgraph_wire::v0::TYPE_PIECE)
-                {
-                    return Err(ReceiveError::Shape);
-                }
-                let frag = airgraph_wire::schema::FragHeader::from_value(&fields[1])
-                    .map_err(|_| ReceiveError::Shape)?;
-                if frag.blob_ref != reference || frag.index != index {
-                    return Err(ReceiveError::Shape);
-                }
-                fields[2].bytes().map_err(|_| ReceiveError::Shape)?;
-            }
+            let epoch = fields[3].uint().map_err(|_| ReceiveError::Shape)?;
+            let versions = restore_versions(&fields[4])?;
             if reader
                 .pieces
-                .insert((cert, reference, index), versions)
+                .insert((cert, reference, index), (epoch, versions))
                 .is_some()
             {
                 return Err(ReceiveError::Shape);
@@ -182,23 +226,19 @@ impl Reader {
     }
 }
 
-fn versions_value(versions: &BTreeMap<[u8; 32], Vec<u8>>) -> Value {
+fn versions_value(versions: &EvidenceBranches) -> Value {
     Value::Array(
         versions
             .iter()
-            .map(|(id, bytes)| {
-                Value::Array(vec![Value::Bytes(id.to_vec()), Value::Bytes(bytes.clone())])
-            })
+            .map(|id| Value::Bytes(id.to_vec()))
             .collect(),
     )
 }
-fn restore_versions(value: &Value) -> Result<BTreeMap<[u8; 32], Vec<u8>>, ReceiveError> {
-    let mut versions = BTreeMap::new();
+fn restore_versions(value: &Value) -> Result<EvidenceBranches, ReceiveError> {
+    let mut versions = BTreeSet::new();
     for version in value.array().map_err(|_| ReceiveError::Shape)? {
-        let pair = tuple(version, 2).map_err(|_| ReceiveError::Shape)?;
-        let id = pair[0].fixed().map_err(|_| ReceiveError::Shape)?;
-        let bytes = pair[1].bytes().map_err(|_| ReceiveError::Shape)?.to_vec();
-        if hash_raw(&bytes) != id || versions.insert(id, bytes).is_some() {
+        let id = version.fixed().map_err(|_| ReceiveError::Shape)?;
+        if !versions.insert(id) {
             return Err(ReceiveError::Shape);
         }
     }

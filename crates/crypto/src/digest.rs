@@ -30,6 +30,12 @@ pub fn hash_raw(bytes: &[u8]) -> [u8; 32] {
     personalized_hash(RAW_PERSONAL, bytes)
 }
 
+/// Local archive address; not a protocol identity or a wire hash domain.
+pub fn body_hash(bytes: &[u8]) -> [u8; 32] {
+    let result = blake2b_simd::Params::new().hash_length(32).hash(bytes);
+    result.as_bytes().try_into().expect("32-byte digest")
+}
+
 pub fn hash_canonical(value: &Value) -> Result<[u8; 32], CryptoError> {
     let bytes = canonical_array(value)?;
     Ok(personalized_hash(HASH_PERSONAL, &bytes))

@@ -12,7 +12,52 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(4);
+pub type HeldBox = (Shelf, VerifiedBox, WallTime);
+
+#[derive(Debug)]
+pub struct ArchivedDeposit {
+    pub ring: RingKey,
+    pub shelf: Shelf,
+    pub boxed: VerifiedBox,
+    pub epoch: u64,
+}
+
+impl ArchivedDeposit {
+    fn value(&self) -> Value {
+        Value::Array(vec![
+            Value::Uint(self.ring.connection.0),
+            Value::Uint(if self.ring.family == AddressFamily::Ipv4 {
+                4
+            } else {
+                6
+            }),
+            self.shelf.value(),
+            self.boxed.transfer_value(),
+            Value::Uint(self.epoch),
+        ])
+    }
+    fn parse(value: &Value) -> Result<Self, WireError> {
+        let fields = tuple(value, 5)?;
+        let ring = RingKey {
+            connection: ConnectionId(fields[0].uint()?),
+            family: match fields[1].uint()? {
+                4 => AddressFamily::Ipv4,
+                6 => AddressFamily::Ipv6,
+                _ => return Err(WireError::Schema("archive deposit ring")),
+            },
+        };
+        let shelf = Shelf::from_value(&fields[2])?;
+        let boxed = VerifiedBox::transfer_restore(&fields[3], shelf)?;
+        Ok(Self {
+            ring,
+            shelf,
+            boxed,
+            epoch: fields[4].uint()?,
+        })
+    }
+}
+
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(6);
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,12 +397,13 @@ pub struct Snapshot {
     pub airplane: bool,
     pub conversations: BTreeMap<[u8; 32], Conversation>,
     pub rings: Vec<SavedRing>,
-    pub held: Vec<(Shelf, VerifiedBox, WallTime)>,
+    pub held: Vec<HeldBox>,
     pub outbox: Vec<CommittedEntry>,
     pub acknowledged: BTreeSet<[u8; 32]>,
     pub batch: ProcessingBatch,
     pub indexers: Vec<(RingKey, Value)>,
     pub census: crate::census::CensusState,
+    pub deposit_uploads: Vec<ArchivedDeposit>,
 }
 
 impl Default for Snapshot {
@@ -373,6 +419,7 @@ impl Default for Snapshot {
             batch: ProcessingBatch::default(),
             indexers: Vec::new(),
             census: crate::census::CensusState::default(),
+            deposit_uploads: Vec::new(),
         }
     }
 }
@@ -403,6 +450,29 @@ impl Snapshot {
     }
 
     pub fn encode(&self, limit: ByteLimit) -> Result<VersionedBytes, StepError> {
+        self.encode_state(limit, false, &self.held)
+    }
+
+    /// The adapter uses this form for disk: the WAL alone owns exact pending
+    /// bytes. The core checkpoint commits only the digest used to resolve them.
+    pub fn encode_reference_state(&self, limit: ByteLimit) -> Result<VersionedBytes, StepError> {
+        self.encode_state(limit, true, &[])
+    }
+
+    pub(crate) fn encode_transaction(
+        &self,
+        limit: ByteLimit,
+        new_boxes: &[HeldBox],
+    ) -> Result<VersionedBytes, StepError> {
+        self.encode_state(limit, false, new_boxes)
+    }
+
+    fn encode_state(
+        &self,
+        limit: ByteLimit,
+        journal_references: bool,
+        held: &[HeldBox],
+    ) -> Result<VersionedBytes, StepError> {
         let local = self.writer_identity()?;
         if self
             .conversations
@@ -411,11 +481,15 @@ impl Snapshot {
         {
             return Err(StepError::InvalidInput);
         }
-        let mut outbox: Vec<_> = self.outbox.iter().map(committed_value).collect();
+        let mut outbox: Vec<_> = self
+            .outbox
+            .iter()
+            .map(|entry| committed_value(entry, journal_references))
+            .collect();
         let mut conversations = Vec::with_capacity(self.conversations.len());
         for conv in self.conversations.values() {
             if let Some(committed) = conv.author.as_ref().and_then(Author::pending_committed) {
-                outbox.push(committed_value(committed));
+                outbox.push(committed_value(committed, journal_references));
             }
             conversations.push(conv.value());
         }
@@ -426,12 +500,11 @@ impl Snapshot {
             Value::Array(conversations),
             Value::Array(self.rings.iter().map(saved_ring_value).collect()),
             Value::Array(
-                self.held
-                    .iter()
+                held.iter()
                     .map(|(shelf, boxed, received)| {
                         Value::Array(vec![
                             shelf.value(),
-                            b(boxed.bytes()),
+                            boxed.transfer_value(),
                             Value::Uint(received.0.as_secs()),
                         ])
                     })
@@ -462,6 +535,14 @@ impl Snapshot {
             ),
             self.census.value(),
             local.map(local_identity_value).unwrap_or(Value::Null),
+            Value::Array(
+                self.deposit_uploads
+                    .iter()
+                    .filter(|_| !journal_references)
+                    .map(ArchivedDeposit::value)
+                    .collect(),
+            ),
+            Value::Array(Vec::new()),
         ]);
         let bytes = encode_canonical(&value);
         erase_value(&mut value);
@@ -484,12 +565,26 @@ impl Snapshot {
         Ok(Some(first))
     }
     pub fn decode(state: VersionedBytes) -> Result<Self, StepError> {
+        Self::decode_state(state, None)
+    }
+
+    pub fn decode_reference_state(
+        state: VersionedBytes,
+        mut resolve: impl FnMut([u8; 32]) -> Option<Vec<u8>>,
+    ) -> Result<Self, StepError> {
+        Self::decode_state(state, Some(&mut resolve))
+    }
+
+    fn decode_state(
+        state: VersionedBytes,
+        resolve: Option<&mut dyn FnMut([u8; 32]) -> Option<Vec<u8>>>,
+    ) -> Result<Self, StepError> {
         if state.version != STATE_SCHEMA {
             return Err(StepError::InvalidInput);
         }
         let mut value =
             decode_strict(state.bytes.as_slice()).map_err(|_| StepError::InvalidInput)?;
-        let parsed = parse_snapshot(&value);
+        let parsed = parse_snapshot(&value, resolve);
         erase_value(&mut value);
         parsed.map_err(|_| StepError::InvalidInput)
     }
@@ -498,10 +593,51 @@ impl Snapshot {
     pub fn erase_expired(&mut self, now: WallTime, ttl: Duration) {
         self.held
             .retain(|(_, _, received)| now.0 < received.0.saturating_add(ttl));
-        self.outbox.retain(|entry| entry.expires > now);
+        self.outbox.retain(|entry| {
+            entry.expires > now
+                && self
+                    .conversations
+                    .get(&entry.conv_id)
+                    .is_some_and(|conv| conv.knowledge.clock.epoch(now) == entry.position.epoch)
+        });
         self.census
             .records
             .retain(|record| now.0 < record.received.0.saturating_add(ttl));
+    }
+
+    pub(crate) fn retire_placed(&mut self, placed: &BTreeSet<TransactionId>) {
+        self.outbox
+            .retain(|entry| !placed.contains(&entry.transaction));
+    }
+
+    pub fn restore_archive_deposits(
+        &mut self,
+        deposits: Vec<ArchivedDeposit>,
+    ) -> Result<(), StepError> {
+        use crate::directory::{Admission, Directory};
+        let mut dirs = std::collections::HashMap::new();
+        for (ring, value) in &mut self.indexers {
+            dirs.insert(
+                *ring,
+                Directory::restore(value, airgraph_wire::v0::N_IDX, usize::MAX, usize::MAX)
+                    .map_err(|_| StepError::InvalidInput)?,
+            );
+        }
+        for deposit in deposits {
+            if let Some(dir) = dirs.get_mut(&deposit.ring)
+                && dir.epoch() == deposit.epoch
+                && !matches!(
+                    dir.admit_deposit(deposit.shelf, deposit.epoch, deposit.boxed, &[]),
+                    Admission::Accepted | Admission::Duplicate
+                )
+            {
+                return Err(StepError::InvalidInput);
+            }
+        }
+        for (ring, value) in &mut self.indexers {
+            *value = dirs.remove(ring).expect("saved indexer").snapshot();
+        }
+        Ok(())
     }
 }
 
@@ -588,11 +724,16 @@ fn parse_author(
             .collect::<Result<_, _>>()?,
     ))
 }
-fn committed_value(entry: &CommittedEntry) -> Value {
+fn committed_value(entry: &CommittedEntry, journal_reference: bool) -> Value {
+    let reference = if journal_reference {
+        entry.boxed.clone().into_archive().transfer_value()
+    } else {
+        entry.boxed.transfer_value()
+    };
     Value::Array(vec![
         entry.position.value(),
         b(&entry.entry_id),
-        b(entry.boxed.bytes()),
+        reference,
         Value::Uint(entry.received.0.as_secs()),
         Value::Uint(entry.expires.0.as_secs()),
         Value::Uint(entry.transaction.0),
@@ -601,8 +742,11 @@ fn committed_value(entry: &CommittedEntry) -> Value {
     ])
 }
 
-fn parse_snapshot(value: &Value) -> Result<Snapshot, WireError> {
-    let fields = tuple(value, 12)?;
+fn parse_snapshot(
+    value: &Value,
+    mut resolve: Option<&mut dyn FnMut([u8; 32]) -> Option<Vec<u8>>>,
+) -> Result<Snapshot, WireError> {
+    let fields = tuple(value, 14)?;
     if fields[0].uint()? != u64::from(STATE_SCHEMA.0) {
         return Err(WireError::Schema("state version"));
     }
@@ -667,19 +811,36 @@ fn parse_snapshot(value: &Value) -> Result<Snapshot, WireError> {
     for item in fields[5].array()? {
         let item = tuple(item, 3)?;
         let shelf = Shelf::from_value(&item[0])?;
-        let boxed = VerifiedBox::verify(item[1].bytes()?.to_vec(), shelf)
-            .map_err(|_| WireError::Schema("held box"))?;
+        let boxed = VerifiedBox::transfer_restore(&item[1], shelf)?;
         held.push((shelf, boxed, WallTime(Duration::from_secs(item[2].uint()?))));
     }
     let mut outbox = Vec::new();
     let mut committed_transactions = BTreeSet::new();
     for item in fields[6].array()? {
         let item = tuple(item, 8)?;
-        let bytes = item[2].bytes()?.to_vec();
-        let frame = airgraph_wire::schema::BoxFrame::decode(&bytes)?;
-        let placement = Shelf::from_placement(frame.placement);
-        let boxed = VerifiedBox::verify(bytes, placement)
-            .map_err(|_| WireError::Schema("committed box"))?;
+        let boxed = if let Value::Bytes(bytes) = &item[2] {
+            let frame = airgraph_wire::schema::BoxFrame::decode(bytes)?;
+            let placement = Shelf::from_placement(frame.placement);
+            VerifiedBox::verify(bytes.clone(), placement)
+                .map_err(|_| WireError::Schema("committed box"))?
+        } else {
+            let fields = tuple(&item[2], 4)?;
+            let placement = Shelf::from_value(&fields[1])?;
+            let archived = VerifiedBox::transfer_restore(&item[2], placement)?;
+            if let Some(resolve) = resolve.as_deref_mut() {
+                let exact = archived
+                    .materialize(resolve)
+                    .ok_or(WireError::Schema("missing committed box"))?;
+                let verified = VerifiedBox::verify(exact.bytes().to_vec(), placement)
+                    .map_err(|_| WireError::Schema("committed box"))?;
+                if verified.id() != archived.id() || verified.placement() != placement {
+                    return Err(WireError::Schema("committed box metadata"));
+                }
+                verified
+            } else {
+                archived
+            }
+        };
         let entry = CommittedEntry {
             conv_id: item[6].fixed()?,
             stream_index: item[7].fixed()?,
@@ -753,6 +914,11 @@ fn parse_snapshot(value: &Value) -> Result<Snapshot, WireError> {
             marker_durable,
         },
         indexers,
+        deposit_uploads: fields[12]
+            .array()?
+            .iter()
+            .map(ArchivedDeposit::parse)
+            .collect::<Result<_, _>>()?,
         census: crate::census::CensusState::restore(&fields[10])?,
     })
 }

@@ -94,6 +94,10 @@ mod native {
     }
 
     pub fn sync_publication(directory: &File, _current: &Path) -> io::Result<()> {
+        sync_directory(directory)
+    }
+
+    pub fn sync_directory(directory: &File) -> io::Result<()> {
         directory.sync_all()
     }
 
@@ -113,7 +117,8 @@ compile_error!("airgraph-store requires Unix or Windows file durability primitiv
 #[cfg(unix)]
 pub(crate) use native::sync_created_parent;
 pub(crate) use native::{
-    create_directory, open_directory, open_file, replace, sync_file, sync_publication,
+    create_directory, open_directory, open_file, replace, sync_directory, sync_file,
+    sync_publication,
 };
 
 /// Every acquired store lock has one logical owner, including while opening

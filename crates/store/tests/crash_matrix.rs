@@ -18,6 +18,8 @@ use std::{
 };
 
 const EXIT_AT_CUT: i32 = 86;
+
+mod support;
 const BASE_EXACT: &[u8] = b"base-exact-box";
 const NEW_EXACT: &[u8] = b"new-exact-box:nonce-must-not-change";
 const OLD_SECRET: &[u8] = b"expired-private-key-test-only";
@@ -71,6 +73,13 @@ fn action_points(action: &str) -> Vec<CutPoint> {
         ];
     }
     let mut points = mutation_points();
+    if action == "commit" {
+        points.splice(
+            0..0,
+            [Boundary::Before, Boundary::During, Boundary::After]
+                .map(|boundary| point(Operation::JournalBody, boundary)),
+        );
+    }
     let special = match action {
         "marker" => Some(Operation::ProcessMarker),
         "erase" => Some(Operation::Erase),
@@ -183,7 +192,11 @@ fn perform(
 
 fn reached_replace(action: &str, point: CutPoint) -> bool {
     match point.operation {
-        Operation::Write | Operation::FileSync => false,
+        Operation::JournalBody
+        | Operation::BoxBody
+        | Operation::BoxWrite
+        | Operation::Write
+        | Operation::FileSync => false,
         Operation::Replace => point.boundary == Boundary::After,
         Operation::ParentSync | Operation::Ack | Operation::Publish => true,
         Operation::ProcessMarker => action == "marker" && point.boundary == Boundary::After,
@@ -203,6 +216,10 @@ fn assert_recovery(root: &Path, action: &str, cut: CutPoint, base: Transaction) 
         }
         "commit" => {
             assert_eq!(recovered.outbox.len(), if installed { 2 } else { 1 });
+            assert_eq!(
+                store.usage().unwrap().body_count,
+                recovered.outbox.len() as u64
+            );
             assert_eq!(
                 recovered.state.as_slice(),
                 if installed { NEW_STATE } else { OLD_STATE }
@@ -238,6 +255,10 @@ fn assert_recovery(root: &Path, action: &str, cut: CutPoint, base: Transaction) 
                 if installed { ERASED_STATE } else { OLD_STATE }
             );
             assert_eq!(recovered.outbox.len(), if installed { 0 } else { 1 });
+            assert_eq!(
+                store.usage().unwrap().body_count,
+                recovered.outbox.len() as u64
+            );
             // A crash BEFORE erase publication leaves the old authoritative state.
             // Apply the core-owned deadline before any network/readback exposure.
             store.erase_expired(bytes(ERASED_STATE), &[]).unwrap();
@@ -245,19 +266,6 @@ fn assert_recovery(root: &Path, action: &str, cut: CutPoint, base: Transaction) 
                 store.placement_bytes(base).unwrap_err().kind(),
                 ErrorKind::InvalidOperation
             );
-            for file in std::fs::read_dir(root.join("store")).unwrap() {
-                let data = std::fs::read(file.unwrap().path()).unwrap();
-                assert!(
-                    !data
-                        .windows(OLD_SECRET.len())
-                        .any(|part| part == OLD_SECRET)
-                );
-                assert!(
-                    !data
-                        .windows(BASE_EXACT.len())
-                        .any(|part| part == BASE_EXACT)
-                );
-            }
         }
         "publish" => {
             assert_eq!(recovered.outbox.len(), 1);
@@ -269,6 +277,15 @@ fn assert_recovery(root: &Path, action: &str, cut: CutPoint, base: Transaction) 
         assert_eq!(store.placement_bytes(base).unwrap().as_slice(), BASE_EXACT);
     }
     assert!(!root.join("store/current.next").exists());
+    let body_files: usize = std::fs::read_dir(root.join("store/boxes/bodies"))
+        .unwrap()
+        .map(|entry| std::fs::read_dir(entry.unwrap().path()).unwrap().count())
+        .sum();
+    assert_eq!(
+        body_files as u64,
+        store.usage().unwrap().body_count,
+        "no orphan or staging body after {action} {cut:?}"
+    );
     let trace = std::fs::read_to_string(root.join("trace")).unwrap();
     assert!(!trace.contains("returned-success"));
     if action == "reserve" {
@@ -285,6 +302,24 @@ fn assert_recovery(root: &Path, action: &str, cut: CutPoint, base: Transaction) 
         assert!(next.position.0 > 2);
     }
     assert!(next.transaction > recovered.transaction_high_water);
+    // Windows locks the store lock file over its byte range. Inspect the same
+    // files on all platforms, after the recovery owner releases the lock.
+    drop(store);
+    if action == "erase" {
+        for file in support::files(&root.join("store")) {
+            let data = std::fs::read(file).unwrap();
+            assert!(
+                !data
+                    .windows(OLD_SECRET.len())
+                    .any(|part| part == OLD_SECRET)
+            );
+            assert!(
+                !data
+                    .windows(BASE_EXACT.len())
+                    .any(|part| part == BASE_EXACT)
+            );
+        }
+    }
 }
 
 #[test]
@@ -469,7 +504,7 @@ fn observed_order_is_write_sync_replace_parent_ack_then_exposure() {
     let receipt = store
         .commit_exact(reservation, bytes(NEW_EXACT), bytes(NEW_STATE))
         .unwrap();
-    assert_eq!(*points.lock().unwrap(), mutation_points());
+    assert_eq!(*points.lock().unwrap(), action_points("commit"));
     points.lock().unwrap().clear();
     assert_eq!(
         store

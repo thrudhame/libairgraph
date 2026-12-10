@@ -16,7 +16,7 @@ use crate::registration::Registrations;
 use crate::ring::{Lookup, Ring, RingPhase};
 use crate::seats::{NodeId, class_of, seat_members};
 use crate::stream::{Position, erase_value, stream_shelf};
-use crate::tenant::{Shelf, Tenant, VerifiedBox};
+use crate::tenant::{ReadBoxBody, Shelf, Tenant, VerifiedBox};
 use crate::wake::Cascade;
 use airgraph_crypto::digest::hash_canonical;
 use airgraph_wire::codec::{Value, decode_strict, encode_canonical};
@@ -26,7 +26,7 @@ use airgraph_wire::recognition::{
 };
 use airgraph_wire::schema::{NodeInfo, Response, Verb, b, tuple};
 use airgraph_wire::v0;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::Duration;
 use zeroize::Zeroize;
@@ -768,8 +768,11 @@ pub struct Node {
     registration_depths: HashMap<(RingKey, Shelf), u16>,
     rejoin_pending: bool,
     scrub_pending: bool,
+    placed_outbox: BTreeSet<TransactionId>,
+    new_archive_boxes: Option<Vec<crate::recovery::HeldBox>>,
     validated_sessions: HashMap<(GenerationContext, Peer), [u8; 16]>,
     pending_open: BTreeMap<OpenKey, (EntryScanner, WallTime)>,
+    retained_replay: VecDeque<(VerifiedBox, WallTime)>,
     open_turn: usize,
     copy_work: HashMap<CopyKey, CopyWork>,
     copy_consumers: HashMap<PullId, CopyKey>,
@@ -827,8 +830,11 @@ impl Node {
             registration_depths: HashMap::new(),
             rejoin_pending: false,
             scrub_pending: false,
+            placed_outbox: BTreeSet::new(),
+            new_archive_boxes: None,
             validated_sessions: HashMap::new(),
             pending_open: BTreeMap::new(),
+            retained_replay: VecDeque::new(),
             open_turn: 0,
             copy_work: HashMap::new(),
             copy_consumers: HashMap::new(),
@@ -1002,7 +1008,12 @@ impl Node {
         );
         self.save_rings();
         let transaction = self.state.transaction;
-        let state = self.state.encode(self.config.state_limit)?;
+        let state = match &mut self.new_archive_boxes {
+            Some(new) => self
+                .state
+                .encode_transaction(self.config.state_limit, &std::mem::take(new))?,
+            None => self.state.encode(self.config.state_limit)?,
+        };
         let action = match &after {
             AfterDurable::Intent(conv_id) => {
                 let (intent, scope) = self.pending_author_intent(*conv_id)?;
@@ -1049,6 +1060,7 @@ impl Node {
             self.scrub_pending = false;
         }
         let persist = encode_persist(transaction, state, action, self.config.state_limit)?;
+        self.state.deposit_uploads.clear();
         self.pending = Some((transaction, after));
         Ok(vec![Effect::Persist(persist)])
     }
@@ -1062,9 +1074,64 @@ impl Node {
                 seeds: work.ring.seed_pointers(),
             });
             self.state.indexers.retain(|(saved, _)| *saved != *key);
-            self.state.indexers.push((*key, work.directory.snapshot()));
+            let value = if self.new_archive_boxes.is_some() {
+                work.directory.catalogless_snapshot()
+            } else {
+                work.directory.snapshot()
+            };
+            self.state.indexers.push((*key, value));
         }
     }
+
+    /// Restore verified durable state supplied by the driver before networking.
+    /// Subsequent persistence requests transfer only newly held boxes.
+    pub fn restore_archive(
+        &mut self,
+        mut state: Snapshot,
+        clock: ClockSample,
+    ) -> Result<(), StepError> {
+        if self.online || self.pending.is_some() || self.new_archive_boxes.is_some() {
+            return Err(StepError::InvalidInput);
+        }
+        state.erase_expired(clock.wall, Self::ttl());
+        self.last_clock = clock;
+        self.state = state;
+        self.restore_tenants();
+        self.new_archive_boxes = Some(Vec::new());
+        Ok(())
+    }
+
+    fn hold_box(&mut self, row: crate::recovery::HeldBox) {
+        let (shelf, boxed, received) = row;
+        let boxed = if let Some(new) = &mut self.new_archive_boxes {
+            if !boxed.is_archived() {
+                new.push((shelf, boxed.clone(), received));
+            }
+            boxed.into_archive()
+        } else {
+            boxed
+        };
+        self.state.held.push((shelf, boxed, received));
+    }
+
+    fn hold_own_box(&mut self, row: crate::recovery::HeldBox) {
+        if row.1.is_archived()
+            && let Some(new) = &mut self.new_archive_boxes
+        {
+            new.push(row.clone());
+        }
+        self.hold_box(row);
+    }
+
+    fn holding(&self, boxed: &VerifiedBox) -> VerifiedBox {
+        let boxed = boxed.clone();
+        if self.new_archive_boxes.is_some() {
+            boxed.into_archive()
+        } else {
+            boxed
+        }
+    }
+
     fn arm(
         &mut self,
         scope: DeadlineScope,
@@ -2221,6 +2288,7 @@ impl Node {
         verified: &[VerifiedBox],
         snapshot: Fingerprint,
         entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
         let mut effects = Vec::new();
         let held_ids: Vec<_> = verified.iter().map(VerifiedBox::id).collect();
@@ -2246,9 +2314,11 @@ impl Node {
                 hash_canonical(&set_fingerprint_preimage([copy.blob]))
                     .map_err(|_| StepError::InvalidInput)?,
             );
-            let boxed = work.boxed.clone();
             let epoch = work.epoch;
-            if snapshot != own_set && finish_copy_check(&check, &held_ids) {
+            if snapshot != own_set
+                && finish_copy_check(&check, &held_ids)
+                && let Some(boxed) = work.boxed.materialize(read)
+            {
                 effects.push(self.send_request(
                     copy.ring,
                     check.member,
@@ -2454,6 +2524,7 @@ impl Node {
             .iter()
             .filter(|entry| {
                 entry.expires > now
+                    && !self.placed_outbox.contains(&entry.transaction)
                     && self
                         .state
                         .conversations
@@ -2469,15 +2540,14 @@ impl Node {
         for entry in entries {
             let shelf = Shelf::cut(self.config.read_depth, entry.boxed.placement().key())
                 .ok_or(StepError::InvalidInput)?;
+            let holding = self.holding(&entry.boxed);
             let result = self
                 .tenants
                 .entry(shelf)
                 .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
-                .merge_verified(vec![entry.boxed.clone()], entry.received);
+                .merge_verified(vec![holding.clone()], entry.received);
             if result.new_boxes > 0 {
-                self.state
-                    .held
-                    .push((shelf, entry.boxed.clone(), entry.received));
+                self.hold_own_box((shelf, entry.boxed.clone(), entry.received));
                 self.withhold_merge(shelf, &[entry.boxed.id()], entropy)?;
                 effects.push(Self::emit(
                     NodeEvent::ContentPlaced {
@@ -2489,6 +2559,13 @@ impl Node {
                     None,
                 ));
                 effects.extend(self.cascade_merge(shelf, result.new_boxes, true, entropy)?);
+            }
+            if self.tenants[&shelf]
+                .boxes()
+                .into_iter()
+                .any(|held| held == &holding)
+            {
+                self.placed_outbox.insert(entry.transaction);
             }
         }
         let records: Vec<_> = self
@@ -2515,7 +2592,7 @@ impl Node {
                 .merge_verified(vec![record.boxed.clone()], record.received);
             if result.new_boxes > 0 {
                 let id = record.boxed.id();
-                self.state.held.push((shelf, record.boxed, record.received));
+                self.hold_box((shelf, record.boxed, record.received));
                 self.withhold_merge(shelf, &[id], entropy)?;
                 effects.extend(self.cascade_merge(shelf, result.new_boxes, true, entropy)?);
             }
@@ -2676,6 +2753,7 @@ impl Node {
         shelf: Shelf,
         recognition: Recognition,
         entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
         let mut boxes = self.visible_boxes(shelf);
         shuffle(&mut boxes, entropy)?;
@@ -2733,7 +2811,8 @@ impl Node {
                         boxes
                             .iter()
                             .find(|boxed| boxed.id() == *id)
-                            .map(|boxed| boxed.bytes().to_vec())
+                            .and_then(|boxed| boxed.materialize(read))
+                            .map(|boxed| boxed.bytes)
                     })
                     .collect(),
             }),
@@ -2748,6 +2827,7 @@ impl Node {
         &mut self,
         envelope: NetworkEnvelope,
         entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
         let metadata = envelope.metadata;
         let key = metadata.request.context.ring;
@@ -2771,7 +2851,7 @@ impl Node {
                 return Ok(Vec::new());
             }
             if let Ok(response) = Response::decode(envelope.body.as_slice()) {
-                return self.network_response(metadata, response, entropy);
+                return self.network_response(metadata, response, entropy, read);
             }
             // Self-owned INDEX/GET still use the same request/reply machinery,
             // but are a local loop, not a second remote authority.
@@ -2795,7 +2875,7 @@ impl Node {
             recipient: own,
             ..metadata
         };
-        self.dispatch_request(metadata, verb, entropy)
+        self.dispatch_request(metadata, verb, entropy, read)
     }
     fn admit_deposit_batch(
         &mut self,
@@ -2815,16 +2895,38 @@ impl Node {
             let Ok(boxed) = VerifiedBox::verify(bytes, shelf) else {
                 continue;
             };
+            let holding = self.holding(&boxed);
             let result = self
                 .rings
                 .get_mut(&key)
                 .expect("ring")
                 .directory
-                .admit_deposit(shelf, epoch, boxed.clone(), &book);
+                .admit_deposit(shelf, epoch, holding.clone(), &book);
             match result {
                 Admission::Accepted => {
                     changed = true;
-                    self.begin_ancestor_copies(key, depositor, shelf, epoch, boxed)?;
+                    if self.new_archive_boxes.is_some() {
+                        let durable_box = self.rings[&key]
+                            .directory
+                            .held_deposits(shelf)
+                            .into_iter()
+                            .find(|held| held.id() == boxed.id())
+                            .expect("admitted deposit")
+                            .clone();
+                        self.state
+                            .deposit_uploads
+                            .push(crate::recovery::ArchivedDeposit {
+                                ring: key,
+                                shelf,
+                                boxed: if durable_box == holding {
+                                    boxed
+                                } else {
+                                    durable_box
+                                },
+                                epoch,
+                            });
+                    }
+                    self.begin_ancestor_copies(key, depositor, shelf, epoch, holding)?;
                     response.get_or_insert(Response::Accepted);
                 }
                 Admission::Duplicate => {
@@ -2843,6 +2945,7 @@ impl Node {
         metadata: NetworkMetadata,
         verb: Verb,
         entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
         let key = metadata.request.context.ring;
         let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
@@ -2985,6 +3088,7 @@ impl Node {
                     Shelf::from_placement(shelf),
                     recognition,
                     entropy,
+                    read,
                 )?);
             }
             Verb::Deposit {
@@ -3099,6 +3203,7 @@ impl Node {
         metadata: NetworkMetadata,
         response: Response,
         entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
         let token = metadata.request;
         let key = token.context.ring;
@@ -3310,9 +3415,9 @@ impl Node {
                     self.observe_ask(consumer, ask, decision);
                 }
                 if all_valid {
-                    effects.extend(
-                        self.finish_copy_consumers(&consumers, ask, &verified, snapshot, entropy)?,
-                    );
+                    effects.extend(self.finish_copy_consumers(
+                        &consumers, ask, &verified, snapshot, entropy, read,
+                    )?);
                 }
                 // A mailbox single-check reads no tenancy and stores no other
                 // shelf content. Shared real pull consumers retain their own duty.
@@ -3338,27 +3443,31 @@ impl Node {
                         ask.shelf,
                         v0::CENSUS_GAP_CAP,
                     );
-                    let mut census_boxes = self.shelf_boxes(ask.shelf);
-                    census_boxes.extend(verified.iter().cloned());
-                    for boxed in &census_boxes {
+                    let local = self.shelf_boxes(ask.shelf);
+                    for boxed in local.iter().chain(&verified) {
+                        let Some(boxed) = boxed.materialize(read) else {
+                            continue;
+                        };
                         census_changed |= self.state.census.observe_box(
                             network_epoch,
                             ask.shelf,
-                            boxed,
+                            &boxed,
                             v0::CENSUS_GAP_CAP,
                         );
                     }
                 }
                 let now = self.current_wall();
                 let mut new = Vec::new();
-                for boxed in &verified {
+                let mut admission = Vec::new();
+                for boxed in verified {
                     if !self.state.held.iter().any(|(shelf, existing, _)| {
                         *shelf == ask.shelf && existing.id() == boxed.id()
                     }) {
                         new.push(boxed.clone());
                     }
+                    admission.push(self.holding(&boxed));
                 }
-                let merged = if verified.is_empty() {
+                let merged = if admission.is_empty() {
                     crate::tenant::MergeResult {
                         new_boxes: 0,
                         rejected: 0,
@@ -3369,7 +3478,7 @@ impl Node {
                         .or_insert_with(|| {
                             Tenant::new(ask.shelf, Self::ttl(), self.config.tenant_capacity)
                         })
-                        .merge_verified(verified, now)
+                        .merge_verified(admission, now)
                 };
                 let all_admitted = all_valid && merged.rejected == 0;
                 let new: Vec<_> = new
@@ -3377,7 +3486,7 @@ impl Node {
                     .filter(|boxed| self.tenants[&ask.shelf].ids().contains(&boxed.id()))
                     .collect();
                 for boxed in &new {
-                    self.state.held.push((ask.shelf, boxed.clone(), now));
+                    self.hold_box((ask.shelf, boxed.clone(), now));
                 }
                 self.withhold_merge(
                     ask.shelf,
@@ -3759,13 +3868,22 @@ impl Node {
     fn open_box(&mut self, boxed: &VerifiedBox) -> Result<Vec<NodeEvent>, StepError> {
         let wall = self.current_wall();
         let blob = boxed.id();
-        let received = self
+        let held = self
             .state
             .held
             .iter()
-            .find(|(_, held, _)| held.id() == blob)
-            .map(|(_, _, received)| *received)
-            .unwrap_or(wall);
+            .find(|(_, held, _)| held.id() == blob);
+        let received = held.map_or(wall, |(_, _, received)| *received);
+        self.open_box_at(boxed, received)
+    }
+
+    fn open_box_at(
+        &mut self,
+        boxed: &VerifiedBox,
+        received: WallTime,
+    ) -> Result<Vec<NodeEvent>, StepError> {
+        let wall = self.current_wall();
+        let blob = boxed.id();
         let mut events = Vec::new();
         // A transport shelf is a prefix shared by any number of local
         // streams. Its discovery has one owner but yields all open contexts.
@@ -3792,7 +3910,11 @@ impl Node {
                 continue;
             };
             let (cert, piece) = scanner.authenticated_piece();
-            if conv.reader.record_piece(cert, piece).is_err() {
+            if conv
+                .reader
+                .record_piece(cert, scanner.epoch(), piece)
+                .is_err()
+            {
                 events.push(NodeEvent::ContentFlagged {
                     conv_id,
                     author_cert: cert,
@@ -3817,7 +3939,7 @@ impl Node {
         }];
         let piece_conflict = conv
             .reader
-            .record_piece(opened.cert, &opened.piece)
+            .record_piece(opened.cert, opened.epoch, &opened.piece)
             .is_err();
         for entry in opened.entries {
             match conv.reader.record_verified(&entry) {
@@ -3854,21 +3976,26 @@ impl Node {
             .state
             .held
             .iter()
-            .map(|(_, boxed, _)| (boxed.id(), boxed.clone()))
+            .map(|(_, boxed, received)| (boxed.id(), (boxed.clone(), *received)))
             .collect();
         for entry in &self.state.outbox {
             boxes
                 .entry(entry.boxed.id())
-                .or_insert_with(|| entry.boxed.clone());
+                .or_insert_with(|| (entry.boxed.clone(), entry.received));
         }
-        for boxed in boxes.into_values() {
-            let events = self.open_box(&boxed)?;
-            self.calendar_events.extend(events);
+        self.retained_replay.clear();
+        for (boxed, received) in boxes.into_values() {
+            if boxed.is_archived() {
+                self.retained_replay.push_back((boxed, received));
+            } else {
+                let events = self.open_box_at(&boxed, received)?;
+                self.calendar_events.extend(events);
+            }
         }
         Ok(())
     }
     fn schedule_open_entries(&mut self) -> Result<Effects, StepError> {
-        if self.pending_open.is_empty()
+        if (self.pending_open.is_empty() && self.retained_replay.is_empty())
             || self
                 .deadlines
                 .values()
@@ -3882,7 +4009,23 @@ impl Node {
             Task::OpenEntries,
         )?])
     }
-    fn resume_open_entries(&mut self) -> Result<Effects, StepError> {
+    fn resume_open_entries(&mut self, read: &mut ReadBoxBody<'_>) -> Result<Effects, StepError> {
+        if self.pending_open.is_empty()
+            && let Some((held, received)) = self.retained_replay.pop_front()
+        {
+            let mut effects = Vec::new();
+            if self.current_wall().0 < received.0.saturating_add(Self::ttl())
+                && let Some(boxed) = held.materialize(read)
+            {
+                effects.extend(
+                    self.open_box_at(&boxed, received)?
+                        .into_iter()
+                        .map(|event| Self::emit(event, None)),
+                );
+            }
+            effects.extend(self.schedule_open_entries()?);
+            return Ok(effects);
+        }
         let ids: Vec<_> = self.pending_open.keys().copied().collect();
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -4423,13 +4566,16 @@ impl Node {
                 self.persist(AfterDurable::Commit(conv_id))?
             }
             AfterDurable::Commit(conv_id) => {
-                let entry = self
+                let mut entry = self
                     .state
                     .conversations
                     .get_mut(&conv_id)
                     .and_then(|conv| conv.author.as_mut())
                     .and_then(|author| author.place_committed(transaction))
                     .ok_or(StepError::InvalidInput)?;
+                if self.new_archive_boxes.is_some() {
+                    entry.boxed = entry.boxed.into_archive();
+                }
                 self.state.outbox.push(entry);
                 let rings: Vec<_> = self.rings.keys().copied().collect();
                 let mut effects = Vec::new();
@@ -4458,6 +4604,9 @@ impl Node {
         if self.rejoin_pending && self.pending.is_none() {
             return self.persist(AfterDurable::Start);
         }
+        if !self.placed_outbox.is_empty() && self.pending.is_none() {
+            return self.checkpoint_placement(effects);
+        }
         if self.scrub_pending && self.pending.is_none() {
             let mut effects = effects;
             effects.extend(
@@ -4468,6 +4617,16 @@ impl Node {
             return self.persist(AfterDurable::Scrub(effects));
         }
         Ok(effects)
+    }
+    fn checkpoint_placement(&mut self, mut effects: Effects) -> Result<Effects, StepError> {
+        self.state
+            .retire_placed(&std::mem::take(&mut self.placed_outbox));
+        effects.extend(
+            std::mem::take(&mut self.calendar_events)
+                .into_iter()
+                .map(|event| Self::emit(event, None)),
+        );
+        self.persist(AfterDurable::Scrub(effects))
     }
     fn filter_current_effects(&self, effects: Effects) -> Effects {
         effects
@@ -4621,6 +4780,7 @@ impl Node {
         &mut self,
         token: DeadlineToken,
         entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
         if let DeadlineScope::Ring(context) = token.scope
             && self
@@ -4635,7 +4795,7 @@ impl Node {
             return Ok(Vec::new());
         };
         if matches!(task, Task::OpenEntries) {
-            return self.resume_open_entries();
+            return self.resume_open_entries(read);
         }
         if !self.online || self.state.airplane {
             return Ok(Vec::new());
@@ -4687,6 +4847,20 @@ impl CoreStep for Node {
         clock: ClockSample,
         entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
+        self.step_with_archive(input, clock, entropy, &mut |_| None)
+    }
+}
+
+impl Node {
+    /// The driver lends a hash resolver only for the current step. The core
+    /// retains no storage handle or body cache.
+    pub fn step_with_archive(
+        &mut self,
+        input: Input,
+        clock: ClockSample,
+        entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<Effects, StepError> {
         if self.poisoned {
             return Err(StepError::InvalidInput);
         }
@@ -4736,9 +4910,9 @@ impl CoreStep for Node {
                 Vec::new()
             }
             Input::Command(envelope) => self.handle_command(envelope, clock, entropy)?,
-            Input::Network(envelope) => self.network_input(envelope, entropy)?,
+            Input::Network(envelope) => self.network_input(envelope, entropy, read)?,
             Input::NetworkCompletion(completion) => self.completion(completion, entropy)?,
-            Input::Deadline(token) => self.deadline(token, entropy)?,
+            Input::Deadline(token) => self.deadline(token, entropy, read)?,
             Input::ClockAdvanced => Vec::new(),
             Input::Durable(transaction) => self.finish_durable(transaction, clock, entropy)?,
             Input::PersistenceFailed { transaction, .. } => {
@@ -4756,12 +4930,15 @@ impl CoreStep for Node {
                 }
             }
         };
+        if self.pending.is_none() && !self.placed_outbox.is_empty() && !self.poisoned {
+            effects = self.checkpoint_placement(effects)?;
+        }
         effects = self.loopback_effects(effects);
         while self.pending.is_none() && !self.poisoned {
             let Some(queued) = self.queued.pop_front() else {
                 break;
             };
-            effects.extend(self.step(queued, clock, entropy)?);
+            effects.extend(self.step_with_archive(queued, clock, entropy, read)?);
         }
         Ok(self.filter_current_effects(effects))
     }
@@ -4796,6 +4973,7 @@ mod observation_tests {
                     shelf,
                     Recognition::Fingerprint(fingerprint),
                     &mut entropy,
+                    &mut |_| None,
                 )
                 .unwrap();
             let Response::RecognitionChallenge { salt } =
@@ -4812,6 +4990,7 @@ mod observation_tests {
                         bloom: Box::new(Bloom::empty(salt)),
                     },
                     &mut entropy,
+                    &mut |_| None,
                 )
                 .unwrap();
             assert!(matches!(
@@ -4845,6 +5024,7 @@ mod observation_tests {
                 shelf,
                 Recognition::Fingerprint(fingerprint),
                 &mut entropy,
+                &mut |_| None,
             )
             .unwrap();
         let Response::RecognitionChallenge { salt } =
@@ -4859,6 +5039,7 @@ mod observation_tests {
                 shelf,
                 Recognition::Fingerprint(fingerprint),
                 &mut entropy,
+                &mut |_| None,
             )
             .unwrap();
         assert_eq!(first.len(), repeated.len());
@@ -4889,6 +5070,7 @@ mod observation_tests {
                     bloom: Box::new(Bloom::empty(salt)),
                 },
                 &mut entropy,
+                &mut |_| None,
             )
             .unwrap();
         assert_eq!(
@@ -5238,11 +5420,7 @@ mod observation_tests {
         if fingerprint_changes {
             let mut tenant = Tenant::new(shelf, Node::ttl(), 1024);
             tenant.merge_verified(
-                vec![VerifiedBox {
-                    id: [91; 32],
-                    placement: shelf,
-                    bytes: vec![1],
-                }],
+                vec![VerifiedBox::inline([91; 32], shelf, vec![1])],
                 node.current_wall(),
             );
             node.tenants.insert(shelf, tenant);
@@ -5347,11 +5525,7 @@ mod observation_tests {
             let member = node.peer_for(context.ring).unwrap();
             let consumer = PullId(1);
             let placement = Shelf::cut(shelf.depth() + 1, shelf.key()).unwrap();
-            let boxed = VerifiedBox {
-                id: [91; 32],
-                placement,
-                bytes: vec![1],
-            };
+            let boxed = VerifiedBox::inline([91; 32], placement, vec![1]);
             let copy = CopyKey {
                 ring: context.ring,
                 blob: boxed.id(),
@@ -5375,11 +5549,7 @@ mod observation_tests {
             );
             let mut tenant = Tenant::new(shelf, Node::ttl(), 1024);
             tenant.merge_verified(
-                vec![VerifiedBox {
-                    id: [92; 32],
-                    placement: shelf,
-                    bytes: vec![1],
-                }],
+                vec![VerifiedBox::inline([92; 32], shelf, vec![1])],
                 node.current_wall(),
             );
             node.tenants.insert(shelf, tenant);
@@ -5479,6 +5649,7 @@ mod observation_tests {
                         body: BoundedBytes::new(bytes, limit).unwrap(),
                     },
                     &mut entropy,
+                    &mut |_| None,
                 )
                 .unwrap();
             if serial == 2 {
@@ -6158,6 +6329,7 @@ mod observation_tests {
                     shelf,
                     Recognition::Fingerprint([0x5a; 16]),
                     &mut entropy,
+                    &mut |_| None,
                 )
                 .unwrap();
             let send = only_send(&effects);
@@ -6215,7 +6387,12 @@ mod observation_tests {
         let alive = metadata(&seeds, live.pointer);
         let dead = metadata(&seeds, down);
         let answered = node
-            .network_response(receive(alive), Response::Nodes(vec![]), &mut entropy)
+            .network_response(
+                receive(alive),
+                Response::Nodes(vec![]),
+                &mut entropy,
+                &mut |_| None,
+            )
             .unwrap();
         assert!(!has_local_ready(&answered));
         let extra = answered.iter().find_map(|effect| match effect {
@@ -6227,7 +6404,12 @@ mod observation_tests {
         if let Some(extra) = extra {
             assert!(!has_local_ready(
                 &node
-                    .network_response(receive(extra), Response::Nodes(vec![]), &mut entropy)
+                    .network_response(
+                        receive(extra),
+                        Response::Nodes(vec![]),
+                        &mut entropy,
+                        &mut |_| None
+                    )
                     .unwrap()
             ));
         }
@@ -6286,10 +6468,10 @@ mod observation_tests {
             holder: Some(own.id),
         };
         let plain_reply = plain
-            .network_response(a.metadata, listing(), &mut left)
+            .network_response(a.metadata, listing(), &mut left, &mut |_| None)
             .unwrap();
         let traced_reply = traced
-            .network_response(b.metadata, listing(), &mut right)
+            .network_response(b.metadata, listing(), &mut right, &mut |_| None)
             .unwrap();
         let get = only_send(&traced_reply);
         assert_eq!(only_send(&plain_reply).metadata, get.metadata);
@@ -6311,6 +6493,7 @@ mod observation_tests {
                     boxes: vec![],
                 }),
                 &mut right,
+                &mut |_| None,
             )
             .unwrap();
         let events = traced.take_observations();

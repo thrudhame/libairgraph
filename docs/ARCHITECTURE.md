@@ -286,6 +286,22 @@ ID. This local state is distinct from the portable signed bundle and from the
 store's outer framing. The M2a runtime does not migrate or reset version-1 M1
 stores. Preserve old test state separately and provision a new state directory.
 
+The archive body is the single durable copy of an exact box, including at the
+own commit boundary. Core and the journal keep position/digest metadata and
+the body address. Placement publishes a holding for that existing body before
+retiring the journal reference in the image. Recovery requires an exact match
+for each live own journal reference; a later missing held box is logged and
+skipped.
+
+The archive stores one exact body per BLAKE2b-256 digest under
+`boxes/bodies/<prefix>/`. Each holding has its own hashed file under
+`boxes/refs/<expiry>/`. Publication orders body, reference, then runtime
+checkpoint. Expiry removes references durably before removing an unreferenced
+body. Recovery rebuilds the catalog from the file names and verified contents;
+the image is not a catalog.
+Core selects holdings by metadata and the driver lends one body read at a time;
+the serving path has no application body cache. Re-provision old M1/M2a stores; the old layout is not migrated.
+
 The test-only `ContractProbe` exercises the seam's ability to express this
 separate acknowledgement and ordered send/signal sequence. It is not a
 production author/store implementation or evidence of crash durability.

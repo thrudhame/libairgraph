@@ -54,6 +54,7 @@ pub struct KernelNode {
     store: FileStore,
     intents: HashMap<TransactionId, (Reservation, AuthorIntent)>,
     commits: HashMap<TransactionId, Transaction>,
+    placements: HashMap<[u8; 32], [u8; 32]>,
     path: PathBuf,
 }
 pub struct Kernel {
@@ -120,6 +121,7 @@ impl Kernel {
                     store,
                     intents: HashMap::new(),
                     commits: HashMap::new(),
+                    placements: HashMap::new(),
                     path,
                 }
             })
@@ -233,6 +235,38 @@ impl Kernel {
                 owned.store.replace_durable(durable(state)).unwrap();
             }
             PersistOperation::Erase { state, retain } => {
+                let before = owned.store.recover_current().unwrap();
+                let previous = Snapshot::decode(VersionedBytes {
+                    version: SchemaVersion(before.state.schema()),
+                    bytes: BoundedBytes::new(before.state.as_slice().to_vec(), ByteLimit(16 << 20))
+                        .unwrap(),
+                })
+                .unwrap();
+                let next = Snapshot::decode(VersionedBytes {
+                    version: state.version,
+                    bytes: BoundedBytes::new(state.bytes.as_slice().to_vec(), ByteLimit(16 << 20))
+                        .unwrap(),
+                })
+                .unwrap();
+                for entry in previous
+                    .outbox
+                    .iter()
+                    .filter(|e| !retain.contains(&e.transaction))
+                {
+                    if let Some((_, held, _)) = next
+                        .held
+                        .iter()
+                        .find(|(_, held, _)| held.id() == entry.boxed.id())
+                    {
+                        assert_eq!(held.bytes(), entry.boxed.bytes());
+                        let core_commit = owned.commits[&entry.transaction];
+                        assert_eq!(
+                            owned.store.placement_bytes(core_commit).unwrap().as_slice(),
+                            held.bytes()
+                        );
+                        owned.placements.insert(entry.entry_id, held.id());
+                    }
+                }
                 let retain: Vec<_> = retain
                     .iter()
                     .map(|core| *owned.commits.get(core).expect("core/store commit map"))
@@ -281,21 +315,14 @@ impl Kernel {
                     } = &event
                     {
                         let recovered = self.recovered(from);
-                        let entry = recovered
-                            .outbox
-                            .iter()
-                            .find(|entry| entry.entry_id == *entry_id)
-                            .expect("placement depends on committed state");
-                        assert_eq!(entry.boxed.id(), *blob_id);
-                        let transaction = self.nodes[from].commits[&entry.transaction];
-                        assert_eq!(
-                            self.nodes[from]
-                                .store
-                                .placement_bytes(transaction)
-                                .unwrap()
-                                .as_slice(),
-                            entry.boxed.bytes()
+                        assert!(recovered.outbox.iter().all(|e| e.entry_id != *entry_id));
+                        assert!(
+                            recovered
+                                .held
+                                .iter()
+                                .any(|(_, box_, _)| box_.id() == *blob_id)
                         );
+                        assert_eq!(self.nodes[from].placements.remove(entry_id), Some(*blob_id));
                         self.trace.push(Trace::Placed {
                             node: from,
                             entry_id: *entry_id,
@@ -534,6 +561,7 @@ impl Kernel {
             store,
             intents: _,
             commits,
+            placements,
             path,
         } = self.nodes.remove(index);
         drop(store);
@@ -560,6 +588,7 @@ impl Kernel {
                 store,
                 intents: HashMap::new(),
                 commits,
+                placements,
                 path,
             },
         );

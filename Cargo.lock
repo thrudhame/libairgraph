@@ -137,6 +137,7 @@ dependencies = [
 name = "airgraph-store"
 version = "0.0.0"
 dependencies = [
+ "blake2b_simd",
  "libc",
  "minicbor",
  "sha2",

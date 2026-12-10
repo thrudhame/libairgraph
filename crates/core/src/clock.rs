@@ -3,7 +3,7 @@ use crate::contract::WallTime;
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
-pub(crate) const TENANT_TTL: Duration =
+pub const TENANT_TTL: Duration =
     Duration::from_secs(2 * airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
