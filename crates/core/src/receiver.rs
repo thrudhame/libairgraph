@@ -162,6 +162,15 @@ pub struct Reader {
     tips: BTreeMap<[u8; 32], Position>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceOnlyEvidenceError {
+    EmptyReader,
+    EmptyPosition,
+    Fork,
+    MissingBodyReference,
+    RetainedDerivedEvidence,
+}
+
 impl Reader {
     pub(crate) fn undisputed_head(
         &self,
@@ -346,6 +355,33 @@ impl Reader {
             .filter(|branches| branches.len() > 1)
             .count()
     }
+
+    /// Conformance audit for a workload expected to leave only ordinary
+    /// reader evidence. Counts positions, without exposing checkpoint layout.
+    pub fn audit_reference_only_evidence(&self) -> Result<usize, ReferenceOnlyEvidenceError> {
+        use ReferenceOnlyEvidenceError::{
+            EmptyPosition, EmptyReader, Fork, MissingBodyReference, RetainedDerivedEvidence,
+        };
+
+        if self.entries.is_empty() {
+            return Err(EmptyReader);
+        }
+        for branches in self.entries.values() {
+            let mut branches = branches.values();
+            let branch = branches.next().ok_or(EmptyPosition)?;
+            if branches.next().is_some() {
+                return Err(Fork);
+            }
+            // Width is checked by restore and carried by these typed fields.
+            let _: &[u8; 32] = &branch.entry_id;
+            let _: &[u8; 32] = branch.body.as_ref().ok_or(MissingBodyReference)?;
+            if !matches!(branch.evidence, BranchEvidence::Ordinary) {
+                return Err(RetainedDerivedEvidence);
+            }
+        }
+        Ok(self.entries.len())
+    }
+
     /// The caller's recovery window is also the window in which ordinary
     /// entries can be reopened. Keep per-stream tips even after that window.
     pub(crate) fn erase_before(&mut self, epoch: u64) -> (bool, Vec<[u8; 32]>) {
@@ -528,6 +564,130 @@ fn sign_fixture_branch(entry: &mut VerifiedEntry) {
         certificate,
         bytes: encode_inner_secret(&inner, true).unwrap(),
     };
+}
+
+#[cfg(test)]
+fn reference_audit_entry() -> VerifiedEntry {
+    VerifiedEntry {
+        entry_id: [1; 32],
+        signed_content: [2; 32],
+        author_cert: [3; 32],
+        stream_index: [4; 16],
+        position: Position {
+            epoch: 10,
+            counter: 0,
+        },
+        parents: vec![],
+        display_timestamp: 0,
+        payload: Zeroizing::new(vec![42]),
+        encrypted: vec![],
+        signed: unsigned_fixture_branch(),
+    }
+}
+
+#[test]
+fn reference_only_audit_counts_ordinary_positions_after_restore() {
+    let mut reader = Reader::default();
+    let mut entry = reference_audit_entry();
+    assert_eq!(
+        reader.record_verified_body(&entry, Some([5; 32]), EntryAdmission::Install),
+        Installation::New
+    );
+    entry.position.counter += 1;
+    entry.entry_id = [6; 32];
+    entry.signed_content = [7; 32];
+    assert_eq!(
+        reader.record_verified_body(&entry, Some([8; 32]), EntryAdmission::Install),
+        Installation::New
+    );
+    let reader = Reader::restore(&reader.value()).unwrap();
+    assert_eq!(reader.audit_reference_only_evidence(), Ok(2));
+}
+
+#[test]
+fn reference_only_audit_rejects_an_empty_reader() {
+    assert_eq!(
+        Reader::default().audit_reference_only_evidence(),
+        Err(ReferenceOnlyEvidenceError::EmptyReader)
+    );
+}
+
+#[test]
+fn reference_only_audit_rejects_an_empty_position() {
+    let mut reader = Reader::default();
+    reader.entries.insert(
+        reference_audit_entry().stream_position(),
+        EntryBranches::new(),
+    );
+    assert_eq!(
+        reader.audit_reference_only_evidence(),
+        Err(ReferenceOnlyEvidenceError::EmptyPosition)
+    );
+}
+
+#[test]
+fn reference_only_audit_rejects_a_fork() {
+    let mut reader = Reader::default();
+    let mut entry = reference_audit_entry();
+    sign_fixture_branch(&mut entry);
+    assert_eq!(
+        reader.record_verified_body(&entry, Some([5; 32]), EntryAdmission::Install),
+        Installation::New
+    );
+    entry.entry_id = [6; 32];
+    entry.display_timestamp += 1;
+    sign_fixture_branch(&mut entry);
+    assert_eq!(
+        reader.record_verified_body(&entry, Some([8; 32]), EntryAdmission::Install),
+        Installation::Fork
+    );
+    let reader = Reader::restore(&reader.value()).unwrap();
+    assert_eq!(
+        reader.audit_reference_only_evidence(),
+        Err(ReferenceOnlyEvidenceError::Fork)
+    );
+}
+
+#[test]
+fn reference_only_audit_rejects_a_missing_body_reference() {
+    let mut reader = Reader::default();
+    assert_eq!(
+        reader.record_verified(&reference_audit_entry()),
+        Installation::New
+    );
+    let reader = Reader::restore(&reader.value()).unwrap();
+    assert_eq!(
+        reader.audit_reference_only_evidence(),
+        Err(ReferenceOnlyEvidenceError::MissingBodyReference)
+    );
+}
+
+#[test]
+fn reference_only_audit_rejects_retained_derived_evidence() {
+    let mut reader = Reader::default();
+    let mut entry = reference_audit_entry();
+    sign_fixture_branch(&mut entry);
+    assert_eq!(
+        reader.record_verified_body(&entry, Some([5; 32]), EntryAdmission::Install),
+        Installation::New
+    );
+    let position = entry.stream_position();
+    for evidence in [
+        BranchEvidence::Missing,
+        BranchEvidence::Readable(Box::new(entry.signed)),
+    ] {
+        reader
+            .entries
+            .get_mut(&position)
+            .unwrap()
+            .get_mut(&entry.signed_content)
+            .unwrap()
+            .evidence = evidence;
+        assert_eq!(
+            reader.audit_reference_only_evidence(),
+            Err(ReferenceOnlyEvidenceError::RetainedDerivedEvidence)
+        );
+    }
 }
 
 #[test]
