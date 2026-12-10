@@ -1734,11 +1734,20 @@ fn authenticated_batch_with_nonce(
     cases: &[InnerCase],
     nonce_base: u8,
 ) -> VerifiedBox {
+    authenticated_batch_variant(state, cases, nonce_base, [71; 32])
+}
+
+fn authenticated_batch_variant(
+    state: &Snapshot,
+    cases: &[InnerCase],
+    nonce_base: u8,
+    blob_ref: [u8; 32],
+) -> VerifiedBox {
     let author = author(state);
     let knowledge = knowledge(state);
     let tip = &author.tip;
     let frag = FragHeader {
-        blob_ref: [71; 32],
+        blob_ref,
         index: 0,
         count: 1,
         kind: 0,
@@ -1894,6 +1903,134 @@ fn signed_content_not_ciphertext_identifies_reader_branches_across_restore() {
     assert_eq!(reader.record_verified(&first), Installation::Duplicate);
     assert_eq!(reader.record_verified(&other), Installation::Duplicate);
     assert_eq!(reader.entry_forks(), 1);
+}
+
+#[test]
+fn a_fork_burns_the_cert_across_conversations_after_restore() {
+    use kernel::Kernel;
+    let now = wall(72000);
+    let sender = fixture_identity(10);
+    let peer = fixture_identity(20);
+    let (mut a, _) = established_pair(12, 2, &sender, &peer, now);
+    let (b, _) = established_pair(24, 2, &sender, &peer, now);
+    let make_box = |state, counter, tag, payload: &'static [u8]| {
+        let mut case = inner_case(counter, 1);
+        case.payload = payload;
+        let boxed = authenticated_batch_variant(state, &[case], tag, [tag; 32]);
+        (boxed.placement(), boxed, now)
+    };
+    let first = make_box(&a, 1, 80, b"fork A");
+    let second = make_box(&a, 1, 81, b"fork B");
+    let early = make_box(&a, 0, 82, b"pre-fork position");
+    let later = make_box(&a, 2, 83, b"after fork position");
+    let old_other = make_box(&b, 0, 84, b"before elsewhere");
+    let new_other = make_box(&b, 1, 85, b"after elsewhere");
+
+    {
+        let [first_id, second_id] = [knowledge(&a).conv_id, knowledge(&b).conv_id];
+        a.conversations.extend(b.conversations);
+        // Process the other conversation's earlier receipt before the fork exists.
+        a.held = vec![old_other.clone()];
+        for (held, wanted) in [
+            (a.held.clone(), b"before elsewhere".as_slice()),
+            (vec![first.clone(), second.clone()], b"".as_slice()),
+            (
+                vec![early, later, old_other, new_other],
+                b"after elsewhere".as_slice(),
+            ),
+        ] {
+            a.held = held;
+            let root = tempfile::tempdir().unwrap();
+            let mut kernel = Kernel::new(root.path(), vec![config()], vec![a], now);
+            kernel.command(0, Command::Start);
+            kernel.until(|kernel| {
+                let restored = kernel.recovered(0);
+                if wanted.is_empty() {
+                    restored.conversations[&first_id].reader.entry_forks() == 1
+                } else {
+                    kernel.events.iter().any(|(_, event)| {
+                        matches!(event, NodeEvent::Message { payload, .. } if payload == wanted)
+                    })
+                }
+            });
+            if wanted == b"after elsewhere" {
+                kernel.until(|kernel| {
+                    [
+                        b"pre-fork position".as_slice(),
+                        b"after fork position",
+                        b"before elsewhere",
+                    ]
+                    .into_iter()
+                    .all(|wanted| {
+                        kernel.events.iter().any(|(_, event)| {
+                            matches!(event, NodeEvent::Message { payload, .. } if payload == wanted)
+                        })
+                    })
+                });
+                for id in [first_id, second_id] {
+                    assert_eq!(kernel.events.iter().filter(|(_, event)| {
+                        matches!(event, NodeEvent::ContentFlagged { conv_id, .. } if *conv_id == id)
+                    }).count(), 1, "one newly flagged receipt in conversation {}", id[0]);
+                }
+                let input = Command::PublishTo {
+                    conv_id: second_id,
+                    payload: b"must not sign".to_vec(),
+                }
+                .encode(CommandId(990))
+                .unwrap();
+                kernel.drain();
+                assert!(matches!(
+                    kernel.nodes[0]
+                        .core
+                        .step(input, kernel.clock, &mut FixedEntropy(16)),
+                    Err(StepError::CommandRejected(
+                        CommandRejection::WriterIdentity(_)
+                    )),
+                ));
+            }
+            a = kernel.recovered(0);
+        }
+    }
+}
+
+#[test]
+fn a_healthy_observer_records_heal_arming_at_its_next_publish() {
+    use kernel::Kernel;
+    let now = wall(72000);
+    let sender = fixture_identity(10);
+    let observer = fixture_identity(20);
+    let (writer, mut reader) = established_pair(12, 2, &sender, &observer, now);
+    for (tag, payload) in [(90, b"first".as_slice()), (91, b"second".as_slice())] {
+        let mut case = inner_case(0, 1);
+        case.payload = payload;
+        let boxed = authenticated_batch_variant(&writer, &[case], tag, [tag; 32]);
+        reader.held.push((boxed.placement(), boxed, now));
+    }
+    let conv_id = knowledge(&reader).conv_id;
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = Kernel::new(root.path(), vec![config()], vec![reader], now);
+    kernel.command(0, Command::Start);
+    kernel.until(|kernel| {
+        kernel.recovered(0).conversations[&conv_id]
+            .reader
+            .entry_forks()
+            == 1
+    });
+    assert!(kernel.recovered(0).membership_heals_armed.is_empty());
+    kernel.command(
+        0,
+        Command::PublishTo {
+            conv_id,
+            payload: b"ordinary reply".to_vec(),
+        },
+    );
+    kernel.until(|kernel| {
+        kernel
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, NodeEvent::ContentPlaced { .. }))
+    });
+    assert_eq!(kernel.recovered(0).membership_heals_armed, [conv_id].into());
 }
 
 #[test]

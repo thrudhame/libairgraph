@@ -57,7 +57,7 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(7);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(8);
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,6 +391,90 @@ impl Conversation {
     }
 }
 
+type ForkCuts = BTreeMap<[u8; 32], BTreeMap<[u8; 32], Position>>;
+
+/// Durable local authority facts. A cert-wide fact outlives any particular
+/// reader; its chain-position cut applies only to the stream that proved it.
+#[derive(Debug, Default)]
+pub struct CertificateBurns(ForkCuts);
+
+impl CertificateBurns {
+    pub(crate) fn record_fork(&mut self, cert: [u8; 32], conv: [u8; 32], pos: Position) {
+        self.0
+            .entry(cert)
+            .or_default()
+            .entry(conv)
+            .and_modify(|cut| *cut = (*cut).min(pos))
+            .or_insert(pos);
+    }
+
+    pub fn is_burned(&self, cert: &[u8; 32]) -> bool {
+        self.0.contains_key(cert)
+    }
+
+    pub(crate) fn flags_new_content(
+        &self,
+        cert: &[u8; 32],
+        conv: &[u8; 32],
+        pos: Position,
+    ) -> bool {
+        self.0
+            .get(cert)
+            .is_some_and(|cuts| cuts.get(conv).is_none_or(|cut| pos >= *cut))
+    }
+
+    fn value(&self) -> Value {
+        Value::Array(
+            self.0
+                .iter()
+                .flat_map(|(cert, cuts)| {
+                    cuts.iter()
+                        .map(move |(conv, cut)| Value::Array(vec![b(cert), b(conv), cut.value()]))
+                })
+                .collect(),
+        )
+    }
+
+    fn restore(value: &Value) -> Result<Self, WireError> {
+        let mut burns = Self::default();
+        for record in value.array()? {
+            let row = tuple(record, 3)?;
+            let cert = row[0].fixed()?;
+            let conv = row[1].fixed()?;
+            let cut = Position::from_value(&row[2])?;
+            if burns.0.entry(cert).or_default().insert(conv, cut).is_some() {
+                return Err(WireError::Schema("duplicate fork cut"));
+            }
+        }
+        Ok(burns)
+    }
+
+    pub(crate) fn requires_membership_heal(&self, knowledge: &Knowledge) -> bool {
+        knowledge.writers.iter().any(|row| {
+            crate::identity::cert_digest(&row.cert).is_ok_and(|cert| self.is_burned(&cert))
+        })
+    }
+}
+
+#[test]
+fn burn_roundtrip_keeps_earliest_cut_only_in_the_forked_stream() {
+    let cert = [1; 32];
+    let stream = [2; 32];
+    let other = [3; 32];
+    let pos = |counter| Position { epoch: 7, counter };
+    let mut burns = CertificateBurns::default();
+    assert!(!burns.is_burned(&cert));
+    burns.record_fork(cert, stream, pos(4));
+    burns.record_fork(cert, stream, pos(2));
+    burns.record_fork(cert, stream, pos(6));
+    let burns = CertificateBurns::restore(&burns.value()).unwrap();
+    assert!(burns.is_burned(&cert));
+    assert!(!burns.flags_new_content(&cert, &stream, pos(1)));
+    assert!(burns.flags_new_content(&cert, &stream, pos(2)));
+    assert!(burns.flags_new_content(&cert, &other, pos(0)));
+    assert!(!burns.flags_new_content(&[9; 32], &stream, pos(9)));
+}
+
 #[derive(Debug)]
 pub struct Snapshot {
     pub transaction: TransactionId,
@@ -405,6 +489,8 @@ pub struct Snapshot {
     pub census: crate::census::CensusState,
     pub deposit_uploads: Vec<ArchivedDeposit>,
     pub fork_uploads: Vec<VerifiedBox>,
+    pub certificate_burns: CertificateBurns,
+    pub membership_heals_armed: BTreeSet<[u8; 32]>,
 }
 
 impl Default for Snapshot {
@@ -422,6 +508,8 @@ impl Default for Snapshot {
             census: crate::census::CensusState::default(),
             deposit_uploads: Vec::new(),
             fork_uploads: Vec::new(),
+            certificate_burns: CertificateBurns::default(),
+            membership_heals_armed: BTreeSet::new(),
         }
     }
 }
@@ -553,6 +641,8 @@ impl Snapshot {
                     })
                     .collect(),
             ),
+            self.certificate_burns.value(),
+            Value::Array(self.membership_heals_armed.iter().map(|id| b(id)).collect()),
         ]);
         let bytes = encode_canonical(&value);
         erase_value(&mut value);
@@ -774,7 +864,7 @@ fn parse_snapshot(
     value: &Value,
     mut resolve: Option<&mut dyn FnMut([u8; 32]) -> Option<Vec<u8>>>,
 ) -> Result<Snapshot, WireError> {
-    let fields = tuple(value, 14)?;
+    let fields = tuple(value, 16)?;
     if fields[0].uint()? != u64::from(STATE_SCHEMA.0) {
         return Err(WireError::Schema("state version"));
     }
@@ -955,6 +1045,12 @@ fn parse_snapshot(
                 let fields = tuple(item, 2)?;
                 VerifiedBox::transfer_restore(&fields[1], Shelf::from_value(&fields[0])?)
             })
+            .collect::<Result<_, _>>()?,
+        certificate_burns: CertificateBurns::restore(&fields[14])?,
+        membership_heals_armed: fields[15]
+            .array()?
+            .iter()
+            .map(Value::fixed)
             .collect::<Result<_, _>>()?,
     })
 }

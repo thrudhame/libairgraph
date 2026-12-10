@@ -134,7 +134,13 @@ async fn existing_corrupt_store_never_becomes_create_or_a_new_identity() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn schema_six_store_open_requests_reprovision_without_rewriting() {
+async fn old_store_schemas_request_reprovision_without_rewriting() {
+    for version in [6, 7] {
+        assert_old_store_schema_requires_reprovision(version);
+    }
+}
+
+fn assert_old_store_schema_requires_reprovision(version: u32) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("node");
     let snapshot = state_bytes(&Snapshot::default());
@@ -143,9 +149,10 @@ async fn schema_six_store_open_requests_reprovision_without_rewriting() {
     else {
         panic!("runtime snapshot array");
     };
-    fields[0] = Value::Uint(6);
+    fields.truncate(14); // Both previous schemas used this outer snapshot shape.
+    fields[0] = Value::Uint(u64::from(version));
     let legacy = DurableBytes::new(
-        6,
+        version,
         airgraph_wire::codec::encode_canonical(&Value::Array(fields)),
     );
     drop(FileStore::open_exclusive(&path, OpenMode::Create(legacy), limits()).unwrap());
@@ -153,7 +160,7 @@ async fn schema_six_store_open_requests_reprovision_without_rewriting() {
     let before = std::fs::read(&image).unwrap();
     let error = Node::open(options(&path, pointer(), false))
         .err()
-        .expect("schema 6 must not be opened");
+        .expect("an old schema must not be opened");
     assert!(
         error
             .to_string()

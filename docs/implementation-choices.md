@@ -154,3 +154,12 @@ a new branch. The protocol entry address and wire format are unchanged.
 Schema 6 has no signed-content identity and is not migrated. Opening it
 reports `unsupported store schema, re-provision`. Preserve old fixtures and
 provision fresh test stores. The outer store framing is unchanged.
+
+## Runtime snapshot schema 8
+
+The snapshot records cert-wide burns and their per-conversation fork cuts,
+plus the membership-heal arms reached at a healthy writer's next publish.
+Heals do not execute in M2a. Other conversations flag newly processed
+content after burn observation; already processed content is not relabeled.
+Re-offered receipts retain their original flag status.
+Re-provision schema 7 test stores; no migration or wire changes.
