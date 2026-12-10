@@ -6,12 +6,16 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
-    CommittedRef, DurableBytes, ErrorKind, Position, RecoveryMetadata, Reservation, StoreError,
-    Transaction,
+    CommittedRef, DurableBytes, ErrorKind, FactRoot, Position, RecoveryMetadata, Reservation,
+    StoreError, Transaction,
 };
 
 const MAGIC: &[u8; 8] = b"AGSTORE\0";
-const FORMAT: u32 = 2;
+// Version 3 fences earlier archives before any staging or archive repair.
+const FORMAT: u32 = 3;
+// Rootless frames stay byte-for-byte format 3. An installed root is never
+// accepted by a pre-fact opener, including when its projection is empty.
+const FACT_FORMAT: u32 = 4;
 const HEADER_LEN: usize = 52;
 // A definite array of four integers and two 32-byte strings.
 const MIN_RECORD_LEN: usize = 1 + 4 + 2 * (2 + 32);
@@ -33,6 +37,7 @@ pub(crate) struct Pending {
 pub(crate) struct Image {
     pub current: RecoveryMetadata,
     pub pending: Option<Pending>,
+    pub fact_root: Option<FactRoot>,
 }
 
 impl Image {
@@ -46,6 +51,7 @@ impl Image {
                 process_marker: None,
             },
             pending: None,
+            fact_root: None,
         }
     }
 }
@@ -96,7 +102,7 @@ fn encode_bytes(e: &mut Encoder<&mut Vec<u8>>, bytes: &DurableBytes) -> Result<(
 
 fn encode_body(image: &Image, body: &mut Vec<u8>) -> Result<usize, EncodeError> {
     let mut e = Encoder::new(body);
-    e.array(6)?
+    e.array(6 + u64::from(image.fact_root.is_some()))?
         .u64(image.current.transaction_high_water.0)?
         .u64(image.current.position_high_water.0)?;
     encode_bytes(&mut e, &image.current.state)?;
@@ -127,7 +133,11 @@ fn encode_body(image: &Image, body: &mut Vec<u8>) -> Result<usize, EncodeError> 
             .bytes(&entry.digest)?
             .bytes(&entry.body)?;
     }
-    Ok(pending_len + (e.writer().len() - records_start))
+    let journal_len = pending_len + (e.writer().len() - records_start);
+    if let Some(root) = image.fact_root {
+        e.bytes(root.as_bytes())?;
+    }
+    Ok(journal_len)
 }
 
 fn checksum(prefix: &[u8], body: &[u8]) -> [u8; 32] {
@@ -146,7 +156,7 @@ pub(crate) fn encode(image: &Image) -> Result<(Zeroizing<Vec<u8>>, ImageLengths)
         .outbox
         .len()
         .checked_mul(MAX_RECORD_LEN)
-        .and_then(|n| n.checked_add(HEADER_LEN + 128))
+        .and_then(|n| n.checked_add(HEADER_LEN + 128 + 34))
         .and_then(|n| n.checked_add(image.current.state.as_slice().len()))
         .and_then(|n| {
             n.checked_add(
@@ -162,7 +172,12 @@ pub(crate) fn encode(image: &Image) -> Result<(Zeroizing<Vec<u8>>, ImageLengths)
         .try_reserve_exact(capacity)
         .map_err(|_| allocation())?;
     frame.extend_from_slice(MAGIC);
-    frame.extend_from_slice(&FORMAT.to_be_bytes());
+    let version = if image.fact_root.is_some() {
+        FACT_FORMAT
+    } else {
+        FORMAT
+    };
+    frame.extend_from_slice(&version.to_be_bytes());
     frame.resize(HEADER_LEN, 0);
     let journal = encode_body(image, &mut frame).map_err(|_| corrupt())? as u64;
     let frame_len = frame.len() as u64;
@@ -224,9 +239,9 @@ fn hash(d: &mut Decoder<'_>) -> Result<[u8; 32], StoreError> {
         .ok_or_else(corrupt)
 }
 
-fn decode_body(body: &[u8]) -> Result<(Image, u64), StoreError> {
+fn decode_body(body: &[u8], has_facts: bool) -> Result<(Image, u64), StoreError> {
     let mut d = Decoder::new(body);
-    array(&mut d, 6)?;
+    array(&mut d, 6 + u64::from(has_facts))?;
     let transaction_high_water = Transaction(uint(&mut d)?);
     let position_high_water = Position(uint(&mut d)?);
     let state = decode_bytes(&mut d)?;
@@ -276,6 +291,12 @@ fn decode_body(body: &[u8]) -> Result<(Image, u64), StoreError> {
             body: hash(&mut d)?,
         });
     }
+    let journal_len = pending_len + (d.position() - records_start);
+    let fact_root = if has_facts {
+        Some(FactRoot(hash(&mut d)?))
+    } else {
+        None
+    };
     if d.position() != body.len() {
         return Err(corrupt());
     }
@@ -288,9 +309,10 @@ fn decode_body(body: &[u8]) -> Result<(Image, u64), StoreError> {
             process_marker,
         },
         pending,
+        fact_root,
     };
     validate(&image)?;
-    Ok((image, (pending_len + (body.len() - records_start)) as u64))
+    Ok((image, journal_len as u64))
 }
 
 pub(crate) fn decode(frame: &[u8]) -> Result<(Image, ImageLengths), StoreError> {
@@ -298,7 +320,7 @@ pub(crate) fn decode(frame: &[u8]) -> Result<(Image, ImageLengths), StoreError> 
         return Err(corrupt());
     }
     let version = u32::from_be_bytes(frame[8..12].try_into().map_err(|_| corrupt())?);
-    if version != FORMAT {
+    if version != FORMAT && version != FACT_FORMAT {
         return Err(StoreError::new(
             ErrorKind::UnsupportedVersion,
             "snapshot version",
@@ -312,7 +334,7 @@ pub(crate) fn decode(frame: &[u8]) -> Result<(Image, ImageLengths), StoreError> 
     if digest.as_slice() != &frame[20..HEADER_LEN] {
         return Err(corrupt());
     }
-    let (image, journal) = decode_body(&frame[HEADER_LEN..])?;
+    let (image, journal) = decode_body(&frame[HEADER_LEN..], version == FACT_FORMAT)?;
     Ok((
         image,
         ImageLengths {
@@ -361,6 +383,19 @@ mod tests {
     }
 
     #[test]
+    fn c15_root_is_a_fixed_width_image_field_not_a_journal_record() {
+        let mut image = sample();
+        let (before, before_lengths) = encode(&image).unwrap();
+        assert_eq!(&before[8..12], &FORMAT.to_be_bytes());
+        image.fact_root = Some(FactRoot([13; 32]));
+        let (after, after_lengths) = encode(&image).unwrap();
+        assert_eq!(&after[8..12], &FACT_FORMAT.to_be_bytes());
+        assert_eq!(after_lengths.frame, before_lengths.frame + 34);
+        assert_eq!(after_lengths.journal, before_lengths.journal);
+        assert_eq!(decode(&after).unwrap(), (image, after_lengths));
+    }
+
+    #[test]
     fn partial_corrupt_trailing_and_future_images_fail_closed() {
         let (frame, _) = encode(&sample()).unwrap();
         for end in 0..frame.len() {
@@ -398,18 +433,24 @@ mod tests {
 
     #[test]
     fn fixed_shapes_reject_indefinite_arrays_and_unbounded_counts() {
-        assert!(decode_body(&[0x9f, 0xff]).is_err());
-        assert!(decode_body(&[0x80]).is_err());
+        assert!(decode_body(&[0x9f, 0xff], false).is_err());
+        assert!(decode_body(&[0x80], false).is_err());
         // [1, 0, [1, h''], null, null, array(2^64-1)]
         let bad = [
             0x86, 1, 0, 0x82, 1, 0x40, 0xf6, 0xf6, 0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
             0xff,
         ];
-        assert_eq!(decode_body(&bad).unwrap_err().kind(), ErrorKind::Corrupt);
+        assert_eq!(
+            decode_body(&bad, false).unwrap_err().kind(),
+            ErrorKind::Corrupt
+        );
         // A declared state byte string larger than the remaining slice.
         let bad = [
             0x86, 1, 0, 0x82, 1, 0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
         ];
-        assert_eq!(decode_body(&bad).unwrap_err().kind(), ErrorKind::Corrupt);
+        assert_eq!(
+            decode_body(&bad, false).unwrap_err().kind(),
+            ErrorKind::Corrupt
+        );
     }
 }

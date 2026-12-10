@@ -17,10 +17,11 @@ fn open_bot(home: &Path) -> FixtureResult<Bot> {
         FileStore::open_exclusive(home.join("state"), OpenMode::Existing, fixture_limits())?;
     let recovery = store.recover_current()?;
     let limit = ByteLimit(fixture_limits().max_state_bytes);
-    let snapshot = Snapshot::decode(VersionedBytes {
+    let mut snapshot = Snapshot::decode(VersionedBytes {
         version: SchemaVersion(recovery.state.schema()),
         bytes: BoundedBytes::new(recovery.state.as_slice().to_vec(), limit)?,
     })?;
+    snapshot.restore_reference_facts(store.reference_facts()?)?;
     let contacts = Contacts::load(&home.join(FILE_NAME))?;
     let conversation = snapshot
         .sole_conversation()
@@ -142,7 +143,7 @@ pub fn extend_soak_fixtures(homes: [&Path; 3], probe: &Path, now: WallTime) -> F
         .iter()
         .map(|bot| {
             bot.snapshot
-                .encode(ByteLimit(fixture_limits().max_state_bytes))
+                .encode_reference_state(ByteLimit(fixture_limits().max_state_bytes))
         })
         .collect::<Result<Vec<_>, _>>()?;
     write_snapshot(&probe.join("state"), &probe_snapshot)?;
@@ -165,7 +166,7 @@ mod tests {
             FileStore::open_exclusive(home.join("state"), OpenMode::Existing, fixture_limits())
                 .unwrap();
         let recovery = store.recover_current().unwrap();
-        let snapshot = Snapshot::decode(VersionedBytes {
+        let mut snapshot = Snapshot::decode(VersionedBytes {
             version: SchemaVersion(recovery.state.schema()),
             bytes: BoundedBytes::new(
                 recovery.state.as_slice().to_vec(),
@@ -174,6 +175,9 @@ mod tests {
             .unwrap(),
         })
         .unwrap();
+        snapshot
+            .restore_reference_facts(store.reference_facts().unwrap())
+            .unwrap();
         (snapshot, recovery)
     }
 

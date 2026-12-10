@@ -28,12 +28,16 @@ use airgraph_core::contract::*;
 use airgraph_core::events::{
     Command, Node as CoreNode, decode_event, observed_pointer_input, validated_session_input,
 };
-use airgraph_core::recovery::{PersistOperation, PublicationResult, Snapshot, decode_persist};
+use airgraph_core::recognition_history::{ServingLifetime, ServingProjection};
+use airgraph_core::recovery::{
+    PersistOperation, PublicationResult, ReferenceFactDelta, STATE_SCHEMA, Snapshot, decode_persist,
+};
 use airgraph_core::tenant::VerifiedBox;
 use airgraph_crypto::fill_random;
 use airgraph_store::{
-    BoxHeader, BoxRole, DurableBytes, DurableReceipt, ErrorKind, FileStore, OpenMode,
-    RecoveryMetadata, Reservation, StoreError, StoreLimits, Transaction,
+    BoxHeader, BoxRole, BoxSequence, DurableBytes, DurableReceipt, ErrorKind, FactChange,
+    FactUpdate, FileStore, OpenMode, RecoveryMetadata, Reservation, StoreError, StoreLimits,
+    Transaction,
 };
 
 pub use airgraph_core::events::{ConversationInfo, NodeConfig, NodeEvent, RingConfig};
@@ -276,7 +280,7 @@ fn archive_retained_boxes(store: &mut FileStore, snapshot: &Snapshot) -> Result<
             conversation,
             ring: [0; 9],
         };
-        if journal_own {
+        if journal_own || boxed.is_archived() {
             store.write_box_reference(header, body)?;
         } else {
             store.write_box(header, boxed.bytes())?;
@@ -332,21 +336,23 @@ fn archive_retained_boxes(store: &mut FileStore, snapshot: &Snapshot) -> Result<
             record.boxed.bytes(),
         )?;
     }
-    retain_fork_bodies(store, snapshot)?;
     Ok(())
 }
 
-fn retain_fork_bodies(store: &mut FileStore, snapshot: &Snapshot) -> Result<(), DriverError> {
-    let hashes = snapshot.fork_body_references();
+fn retain_fork_bodies(
+    store: &mut FileStore,
+    snapshot: &Snapshot,
+    hashes: &BTreeSet<[u8; 32]>,
+) -> Result<BTreeSet<[u8; 32]>, DriverError> {
     if hashes.is_empty() {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
-    let pinned: std::collections::BTreeSet<_> = store
+    let mut pinned: BTreeSet<_> = store
         .box_files()?
         .filter(|file| file.header.role == BoxRole::Fork)
         .map(|file| file.body)
         .collect();
-    for &hash in hashes.difference(&pinned) {
+    for hash in hashes.difference(&pinned).copied().collect::<Vec<_>>() {
         let header = BoxHeader {
             role: BoxRole::Fork,
             protocol_id: hash,
@@ -374,9 +380,10 @@ fn retain_fork_bodies(store: &mut FileStore, snapshot: &Snapshot) -> Result<(), 
                 Err(error) => return Err(error.into()),
             }
         }
+        pinned.insert(hash);
         eprintln!("airgraph: retained verified fork body {hash:02x?}");
     }
-    Ok(())
+    Ok(pinned)
 }
 
 fn reconcile_piece_body_availability(
@@ -475,10 +482,11 @@ fn load_retained_boxes(
     store: &FileStore,
     snapshot: &mut Snapshot,
     now: WallTime,
-) -> Result<(), DriverError> {
+) -> Result<bool, DriverError> {
     use airgraph_core::tenant::{Shelf, VerifiedBox};
     use airgraph_wire::schema::decode_placement;
     let mut deposits = Vec::new();
+    let mut verified = true;
     for file in store.box_files()? {
         if !matches!(
             file.header.role,
@@ -491,10 +499,12 @@ fn load_retained_boxes(
         );
         let Ok(bytes) = store.read_box(file.key) else {
             eprintln!("airgraph: skipping unreadable placed box {:?}", file.key);
+            verified = false;
             continue;
         };
         let Ok(frame) = VerifiedBox::verify(bytes, shelf) else {
             eprintln!("airgraph: skipping invalid placed box {:?}", file.key);
+            verified = false;
             continue;
         };
         if frame.id() != file.header.protocol_id
@@ -503,6 +513,7 @@ fn load_retained_boxes(
                     .map_err(|_| DriverError::PersistenceProtocol)?
         {
             eprintln!("airgraph: skipping mismatched placed box {:?}", file.key);
+            verified = false;
             continue;
         }
         if file.header.role == BoxRole::Indexer {
@@ -559,7 +570,72 @@ fn load_retained_boxes(
                     == decode_placement(&file.header.placement).ok()?)
             .then_some(frame)
         });
-    Ok(())
+    Ok(verified)
+}
+
+fn ordered_recognition(
+    store: &FileStore,
+    high_water: BoxSequence,
+) -> Result<Option<Vec<ServingLifetime>>, DriverError> {
+    use airgraph_core::tenant::Shelf;
+    use airgraph_wire::schema::decode_placement;
+    let facts = store.box_reference_history()?;
+    let ordinals: BTreeSet<_> = facts
+        .iter()
+        .flat_map(|fact| [Some(fact.admission), fact.removal].into_iter().flatten())
+        .collect();
+    // This interface supplies neither a durable compaction floor nor a
+    // temporal boundary for repaired-away facts. A hole is not a removal.
+    if u64::try_from(ordinals.len()) != Ok(high_water.0)
+        || ordinals.last().is_some_and(|last| *last != high_water)
+    {
+        return Ok(None);
+    }
+    let placement = |bytes: &[u8]| decode_placement(bytes).ok().map(Shelf::from_placement);
+    let mut serving = Vec::new();
+    for fact in facts {
+        if !matches!(
+            fact.header.role,
+            BoxRole::Own | BoxRole::Tenant | BoxRole::Indexer
+        ) {
+            // In particular, a Census custody pin never starts tenancy.
+            continue;
+        }
+        let Some(shelf) = placement(&fact.header.shelf) else {
+            return Ok(None);
+        };
+        let Some(paid) = placement(&fact.header.placement) else {
+            return Ok(None);
+        };
+        if !shelf.covers(paid) {
+            return Ok(None);
+        }
+        let projection = if fact.header.role == BoxRole::Indexer {
+            let family = match fact.header.ring[8] {
+                4 => AddressFamily::Ipv4,
+                6 => AddressFamily::Ipv6,
+                _ => return Ok(None),
+            };
+            ServingProjection::Mailbox {
+                ring: RingKey {
+                    connection: ConnectionId(u64::from_be_bytes(
+                        fact.header.ring[..8].try_into().expect("ring width"),
+                    )),
+                    family,
+                },
+                shelf,
+            }
+        } else {
+            ServingProjection::Shared { paid }
+        };
+        serving.push(ServingLifetime {
+            id: fact.header.protocol_id,
+            projection,
+            admitted: fact.admission.0,
+            removed: fact.removal.map(|ordinal| ordinal.0),
+        });
+    }
+    Ok(Some(serving))
 }
 
 fn to_store(state: VersionedBytes) -> DurableBytes {
@@ -583,11 +659,23 @@ fn snapshot_copy(state: &VersionedBytes) -> Result<Snapshot, DriverError> {
     })?)
 }
 
+/// Read the same authoritative typed checkpoint for node restore and offline
+/// inspection, without loading serving references or running calendar policy.
+pub fn recover_reference_snapshot(
+    store: &FileStore,
+    limit: ByteLimit,
+) -> Result<Snapshot, DriverError> {
+    recover_snapshot(store, &store.recover_metadata()?, limit)
+}
+
 fn recover_snapshot(
+    store: &FileStore,
     recovery: &RecoveryMetadata,
     limit: ByteLimit,
 ) -> Result<Snapshot, DriverError> {
-    Ok(Snapshot::decode(to_core(&recovery.state, limit)?)?)
+    let mut snapshot = Snapshot::decode(to_core(&recovery.state, limit)?)?;
+    snapshot.restore_reference_facts(store.reference_facts()?)?;
+    Ok(snapshot)
 }
 
 fn recover_commit_map(
@@ -668,10 +756,9 @@ impl Durability {
         &mut self,
         state: &VersionedBytes,
     ) -> Result<(DurableBytes, Snapshot, ProcessingReferences), DriverError> {
-        let mut decoded = snapshot_copy(state)?;
+        let decoded = snapshot_copy(state)?;
         let retained = if self.archive {
             archive_retained_boxes(&mut self.store, &decoded)?;
-            reconcile_piece_body_availability(&self.store, &mut decoded)?;
             self.publish_processing(&decoded)?
         } else {
             BTreeSet::new()
@@ -679,33 +766,99 @@ impl Durability {
         let checkpoint = decoded.encode_reference_state(ByteLimit(state.bytes.len()))?;
         Ok((to_store(checkpoint), decoded, retained))
     }
-    fn execute(&mut self, persist: &Persist, fence: u64) -> Result<DurableCompletion, DriverError> {
+    fn execute(
+        &mut self,
+        persist: &Persist,
+        facts: ReferenceFactDelta,
+        fence: u64,
+    ) -> Result<DurableCompletion, DriverError> {
         if self.pending.is_some() || persist.transaction <= self.last_core {
             return Err(DriverError::PersistenceProtocol);
         }
         let operation = decode_persist(persist)?;
-        self.execute_operation(persist.transaction, operation, fence)
+        self.execute_with_facts(persist.transaction, operation, facts, fence)
     }
+    #[cfg(test)]
     fn execute_operation(
         &mut self,
         core: TransactionId,
         operation: PersistOperation,
         fence: u64,
     ) -> Result<DurableCompletion, DriverError> {
+        let state = match &operation {
+            PersistOperation::ReserveIntent { state, .. }
+            | PersistOperation::CommitExact { state, .. }
+            | PersistOperation::Replace { state }
+            | PersistOperation::Erase { state, .. }
+            | PersistOperation::ProcessMarker { state, .. } => state,
+        };
+        let facts = snapshot_copy(state)?.fixture_reference_facts();
+        self.execute_with_facts(core, operation, facts, fence)
+    }
+
+    fn execute_with_facts(
+        &mut self,
+        core: TransactionId,
+        operation: PersistOperation,
+        mut facts: ReferenceFactDelta,
+        fence: u64,
+    ) -> Result<DurableCompletion, DriverError> {
         if self.pending.is_some() || core <= self.last_core {
             return Err(DriverError::PersistenceProtocol);
         }
+        // Do not publish a body or fact for a malformed dependent operation.
+        match &operation {
+            PersistOperation::CommitExact { scope, intent, .. }
+                if self
+                    .reservations
+                    .get(intent)
+                    .is_none_or(|(_, reserved)| reserved != scope) =>
+            {
+                return Err(DriverError::PersistenceProtocol);
+            }
+            PersistOperation::Erase { retain, .. }
+                if retain
+                    .iter()
+                    .any(|token| !self.committed.contains_key(token)) =>
+            {
+                return Err(DriverError::PersistenceProtocol);
+            }
+            _ => {}
+        }
+        let state = match &operation {
+            PersistOperation::ReserveIntent { state, .. }
+            | PersistOperation::CommitExact { state, .. }
+            | PersistOperation::Replace { state }
+            | PersistOperation::Erase { state, .. }
+            | PersistOperation::ProcessMarker { state, .. } => state,
+        };
+        let (checkpoint, decoded, processing) = self.journal_checkpoint(state)?;
+        if self.archive && !facts.fork_bodies().is_empty() {
+            let present = retain_fork_bodies(&mut self.store, &decoded, facts.fork_bodies())?;
+            facts.retain_piece_custody(|hash| present.contains(&hash));
+        }
+        let rows: Vec<_> = facts.encode().collect();
+        let changes: Vec<_> = rows
+            .iter()
+            .map(|(key, value)| FactChange {
+                key,
+                value: value.as_ref().map(|v| v.as_slice()),
+            })
+            .collect();
+        let update = if facts.compact {
+            FactUpdate::Compact(&changes)
+        } else if changes.is_empty() {
+            FactUpdate::Unchanged
+        } else {
+            FactUpdate::Delta(&changes)
+        };
+        let airplane = decoded.airplane;
         let (receipt, airplane, retained) = match operation {
-            PersistOperation::ReserveIntent {
-                scope,
-                state,
-                intent,
-            } => {
-                let (state, checkpoint, retained) = self.journal_checkpoint(&state)?;
+            PersistOperation::ReserveIntent { scope, intent, .. } => {
                 // Crash here may abandon a position, but can never reuse it:
                 // publish the protocol high-water state before reserving in store.
-                self.store.replace_durable(state)?;
-                self.retire_processing(retained)?;
+                self.store.replace_with_facts(checkpoint, update)?;
+                self.retire_processing(processing)?;
                 let reservation = self.store.reserve_intent(to_store(intent))?;
                 if self
                     .reservations
@@ -719,7 +872,7 @@ impl Durability {
                         transaction: reservation.transaction,
                         position: Some(reservation.position),
                     },
-                    checkpoint.airplane,
+                    airplane,
                     None,
                 )
             }
@@ -727,7 +880,7 @@ impl Durability {
                 scope,
                 intent,
                 exact,
-                state,
+                ..
             } => {
                 let (reservation, reserved_scope) = *self
                     .reservations
@@ -736,27 +889,24 @@ impl Durability {
                 if scope != reserved_scope {
                     return Err(DriverError::PersistenceProtocol);
                 }
-                let (state, checkpoint, retained) = self.journal_checkpoint(&state)?;
                 let digest = airgraph_crypto::digest::hash_raw(exact.bytes.as_slice());
-                let receipt = self.store.commit_exact_with_digest(
+                let receipt = self.store.commit_exact_with_digest_and_facts(
                     reservation,
                     to_store(exact),
                     digest,
-                    state,
+                    checkpoint,
+                    update,
                 )?;
                 self.reservations.remove(&intent);
                 self.committed.insert(core, receipt.transaction);
-                (receipt, checkpoint.airplane, Some(retained))
+                (receipt, airplane, Some(processing))
             }
-            PersistOperation::Replace { state } => {
-                let (state, checkpoint, retained) = self.journal_checkpoint(&state)?;
-                (
-                    self.store.replace_durable(state)?,
-                    checkpoint.airplane,
-                    Some(retained),
-                )
-            }
-            PersistOperation::Erase { state, retain } => {
+            PersistOperation::Replace { .. } => (
+                self.store.replace_with_facts(checkpoint, update)?,
+                airplane,
+                Some(processing),
+            ),
+            PersistOperation::Erase { retain, .. } => {
                 let mut records = Vec::new();
                 for token in &retain {
                     records.push(
@@ -766,23 +916,24 @@ impl Durability {
                             .ok_or(DriverError::PersistenceProtocol)?,
                     );
                 }
-                let (state, checkpoint, retained) = self.journal_checkpoint(&state)?;
-                let receipt = self.store.erase_expired(state, &records)?;
+                let limit = ByteLimit(checkpoint.as_slice().len());
+                let receipt = self
+                    .store
+                    .erase_expired_with_facts(checkpoint, &records, update)?;
                 if self.archive {
+                    let checkpoint = recover_reference_snapshot(&self.store, limit)?;
                     prune_evidence_references(&mut self.store, &checkpoint)?;
                 }
                 self.committed.retain(|token, _| retain.contains(token));
                 self.reservations.clear();
-                (receipt, checkpoint.airplane, Some(retained))
+                (receipt, airplane, Some(processing))
             }
-            PersistOperation::ProcessMarker { marker, state } => {
-                let (state, checkpoint, retained) = self.journal_checkpoint(&state)?;
-                (
-                    self.store.write_process_marker(marker, state)?,
-                    checkpoint.airplane,
-                    Some(retained),
-                )
-            }
+            PersistOperation::ProcessMarker { marker, .. } => (
+                self.store
+                    .write_process_marker_with_facts(marker, checkpoint, update)?,
+                airplane,
+                Some(processing),
+            ),
         };
         if let Some(retained) = retained {
             self.retire_processing(retained)?;
@@ -886,6 +1037,7 @@ pub struct StoreStatus {
 pub struct Node {
     core: CoreNode,
     durable: Durability,
+    recognition_source: Option<BoxSequence>,
     movers: HashMap<RingKey, UdpMover>,
     deadlines: Deadlines,
     events: VecDeque<Output>,
@@ -952,13 +1104,21 @@ impl Node {
         let sample = clock.sample()?;
         let limit = options.core.state_limit;
         let mode = if options.create {
-            OpenMode::Create(to_store(Snapshot::default().encode(limit)?))
+            OpenMode::Create(to_store(Snapshot::default().encode_reference_state(limit)?))
         } else {
             OpenMode::Existing
         };
-        let mut store = FileStore::open(&options.path, mode)?;
+        let mut store =
+            FileStore::open_for_schema(&options.path, mode, STATE_SCHEMA.0).map_err(|error| {
+                if error.kind() == ErrorKind::UnsupportedVersion {
+                    DriverError::UnsupportedStoreSchema
+                } else {
+                    error.into()
+                }
+            })?;
         let recovery = store.recover_metadata()?;
-        let mut snapshot = recover_snapshot(&recovery, limit)?;
+        let mut snapshot = recover_snapshot(&store, &recovery, limit)?;
+        store.prune_reference_facts()?;
         let geometry =
             airgraph_wire::derive_box_geometry().map_err(|_| DriverError::PersistenceProtocol)?;
         for warning in store.recover_boxes(sample.wall.0.as_secs())? {
@@ -967,7 +1127,7 @@ impl Node {
         let processing = recover_processing_references(&mut store, &snapshot, sample.wall)?;
         reconcile_piece_body_availability(&store, &mut snapshot)?;
         prune_evidence_references(&mut store, &snapshot)?;
-        load_retained_boxes(&store, &mut snapshot, sample.wall)?;
+        let verified = load_retained_boxes(&store, &mut snapshot, sample.wall)?;
         let durable_airplane = snapshot.airplane;
         let mut durable = Durability::open(store, &snapshot, &recovery)?;
         durable.archive = true;
@@ -984,9 +1144,17 @@ impl Node {
             .collect::<Result<HashMap<_, _>, MoverError>>()?;
         let mut core = CoreNode::new(options.core)?;
         core.restore_archive(snapshot, sample)?;
+        let recognition_source = if verified {
+            let high_water = durable.store.box_reference_high_water()?;
+            core.set_archive_recognition(ordered_recognition(&durable.store, high_water)?);
+            Some(high_water)
+        } else {
+            None
+        };
         let node = Self {
             core,
             durable,
+            recognition_source,
             movers,
             deadlines: Deadlines::default(),
             events: VecDeque::new(),
@@ -1037,6 +1205,16 @@ impl Node {
     ) -> Result<ProducedEffects, DriverError> {
         if self.durable.archive {
             self.durable.store.expire_boxes(clock.wall.0.as_secs())?;
+            if let Some(previous) = self.recognition_source {
+                let high_water = self.durable.store.box_reference_high_water()?;
+                if previous != high_water {
+                    self.core.set_archive_recognition(ordered_recognition(
+                        &self.durable.store,
+                        high_water,
+                    )?);
+                    self.recognition_source = Some(high_water);
+                }
+            }
             let (line, cost) = self.durable.measuring_line;
             self.core.set_store_room(
                 line.saturating_sub(self.durable.store.usage()?.total_bytes),
@@ -1100,10 +1278,11 @@ impl Node {
         let Ok(recovery) = self.durable.store.recover_metadata() else {
             return;
         };
-        let Ok(state) = to_core(&recovery.state, ByteLimit(recovery.state.as_slice().len())) else {
-            return;
-        };
-        let Ok(snapshot) = Snapshot::decode(state) else {
+        let Ok(snapshot) = recover_snapshot(
+            &self.durable.store,
+            &recovery,
+            ByteLimit(recovery.state.as_slice().len()),
+        ) else {
             return;
         };
         self.events
@@ -1152,7 +1331,8 @@ impl Node {
                             }));
                         }
                         Effect::Persist(persist) => {
-                            match self.durable.execute(&persist, self.fence) {
+                            let facts = self.core.take_archive_fact_delta(persist.transaction)?;
+                            match self.durable.execute(&persist, facts, self.fence) {
                                 Ok(completion) => {
                                     completions.push_back(EffectCompletion::Durable(completion));
                                 }
@@ -2027,6 +2207,7 @@ mod tests {
     mod fifo_poll;
     mod processing_custody;
     mod receive_order;
+    mod recognition_reopen;
     mod session_retirement;
 
     fn limits() -> StoreLimits {
@@ -2088,11 +2269,34 @@ mod tests {
             .observe([50; 32], [56; 32], 2, &piece, body, |_| true)
             .unwrap();
         snapshot.fork_uploads.push(boxed);
-        retain_fork_bodies(&mut storage.store, &snapshot).unwrap();
+        retain_fork_bodies(
+            &mut storage.store,
+            &snapshot,
+            &snapshot.fork_body_references(),
+        )
+        .unwrap();
         reconcile_piece_body_availability(&storage.store, &mut snapshot).unwrap();
         let checkpoint = snapshot.encode_reference_state(ByteLimit(8192)).unwrap();
-        let restored = Snapshot::decode(checkpoint).unwrap();
-        retain_fork_bodies(&mut storage.store, &restored).unwrap();
+        let delta = snapshot.fixture_reference_facts();
+        let encoded: Vec<_> = delta.encode().collect();
+        let changes: Vec<_> = encoded
+            .iter()
+            .map(|(key, value)| FactChange {
+                key,
+                value: value.as_ref().map(|v| v.as_slice()),
+            })
+            .collect();
+        storage
+            .store
+            .replace_with_facts(to_store(checkpoint), FactUpdate::Delta(&changes))
+            .unwrap();
+        let restored = recover_reference_snapshot(&storage.store, ByteLimit(8192)).unwrap();
+        retain_fork_bodies(
+            &mut storage.store,
+            &restored,
+            &restored.fork_body_references(),
+        )
+        .unwrap();
         assert_eq!(restored.fork_body_references(), [body].into());
         assert!(
             restored

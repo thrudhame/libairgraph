@@ -71,11 +71,568 @@ fn seal(node: &mut Node, boxed: VerifiedBox) {
 }
 
 fn recovered(node: &Node) -> Snapshot {
-    recover_snapshot(&node.durable.store.recover_metadata().unwrap(), STATE_LIMIT).unwrap()
+    recover_reference_snapshot(&node.durable.store, STATE_LIMIT).unwrap()
 }
 
 fn heartbeat() -> VerifiedBox {
     airgraph_core::census::make_heartbeat(0, 1, &mut OsEntropy).unwrap()
+}
+
+const R1_FRAG: [u8; 32] = [24; 32];
+
+struct AuthoredEntropy(bool);
+
+impl Entropy for AuthoredEntropy {
+    fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+        if std::mem::replace(&mut self.0, false) {
+            bytes.copy_from_slice(&R1_FRAG);
+            Ok(())
+        } else {
+            OsEntropy.fill(bytes)
+        }
+    }
+}
+
+fn authored_box() -> (
+    airgraph_core::identity::Knowledge,
+    airgraph_core::author::CommittedEntry,
+) {
+    let (knowledge, mut author) = receipt_author();
+    let exact = author_receipt(
+        &knowledge,
+        &mut author,
+        1,
+        b"exact R1 receipt",
+        &mut AuthoredEntropy(true),
+    );
+    (knowledge, exact)
+}
+
+fn receipt_author() -> (
+    airgraph_core::identity::Knowledge,
+    airgraph_core::author::Author,
+) {
+    use airgraph_core::{
+        author::{Author, LocalIdentity, WriterIdentity},
+        clock::FamilyClock,
+        identity::{Knowledge, WriterRow, mint_device_cert},
+        stream::Tip,
+    };
+    use airgraph_crypto::{Secret, sign::public_key};
+    use airgraph_wire::schema::Card;
+
+    let persona_seed = Secret::new([11; 32]);
+    let device_seed = Secret::new([12; 32]);
+    let cert = mint_device_cert(&persona_seed, public_key(&device_seed)).unwrap();
+    let now = WallTime(Duration::from_secs(RECEIVED + 10));
+    let family = FamilyClock::new(2, 2, 8192).unwrap();
+    let tip = |n| Tip {
+        epoch: family.epoch(now),
+        chain: Secret::new([n; 32]),
+    };
+    let stream_index = [11; 16];
+    let rows = [11, 21].map(|n| {
+        let cert =
+            mint_device_cert(&Secret::new([n; 32]), public_key(&Secret::new([n + 1; 32]))).unwrap();
+        WriterRow {
+            cert,
+            card: Card {
+                persona_pub: cert.persona_pub,
+                h_next: [n; 32],
+                pq_fp: [n; 32],
+            },
+            generation: 1,
+            stream_index: [n; 16],
+            status: 0,
+            tip: Some(tip(n)),
+        }
+    });
+    let knowledge = Knowledge::established([17; 32], Secret::new([18; 32]), family, rows).unwrap();
+    let author = Author::new(
+        WriterIdentity {
+            local: Arc::new(LocalIdentity {
+                persona_seed,
+                device_seed,
+                cert,
+            }),
+            stream_index,
+        },
+        tip(11),
+        None,
+        vec![],
+    );
+    (knowledge, author)
+}
+
+fn author_receipt(
+    knowledge: &airgraph_core::identity::Knowledge,
+    author: &mut airgraph_core::author::Author,
+    tx: u64,
+    payload: &[u8],
+    entropy: &mut dyn Entropy,
+) -> airgraph_core::author::CommittedEntry {
+    use airgraph_core::author::CommitContext;
+    let now = WallTime(Duration::from_secs(RECEIVED + 10));
+    author
+        .reserve_position(
+            payload.to_vec(),
+            knowledge.clock.epoch(now),
+            TransactionId(tx),
+        )
+        .unwrap();
+    author
+        .commit_entry(
+            TransactionId(tx),
+            TransactionId(tx + 1),
+            knowledge,
+            CommitContext {
+                read_depth: 4,
+                timestamp: now.0.as_secs(),
+                now,
+                ttl: TENANT_TTL,
+                maximum_derive: 128,
+            },
+            entropy,
+        )
+        .unwrap();
+    author.place_committed(TransactionId(tx + 1)).unwrap()
+}
+
+type MessageRow = ([u8; 32], [u8; 32], airgraph_core::stream::Position, Vec<u8>);
+
+fn message_rows(node: &mut Node) -> Vec<MessageRow> {
+    node.events
+        .drain(..)
+        .filter_map(|output| match output {
+            Output::Event(OwnedEvent {
+                event:
+                    NodeEvent::Message {
+                        conv_id,
+                        entry_id,
+                        position,
+                        payload,
+                        ..
+                    },
+                ..
+            }) => Some((conv_id, entry_id, position, payload)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn c15_reopen_retries_only_unconsumed_original_and_compacts_at_expiry() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("node");
+    let (knowledge, mut author) = receipt_author();
+    let first = author_receipt(
+        &knowledge,
+        &mut author,
+        1,
+        b"consumed original",
+        &mut OsEntropy,
+    );
+    let second = author_receipt(
+        &knowledge,
+        &mut author,
+        3,
+        b"retry original",
+        &mut OsEntropy,
+    );
+    let conv = knowledge.conv_id;
+    let consumed = first.entry_id;
+    let retry = (
+        conv,
+        second.entry_id,
+        second.position,
+        b"retry original".to_vec(),
+    );
+    let mut snapshot = sealed_snapshot(first.boxed.clone());
+    snapshot.conversations.insert(
+        conv,
+        airgraph_core::recovery::Conversation::new(knowledge, None),
+    );
+    snapshot
+        .batch
+        .remaining
+        .as_mut()
+        .unwrap()
+        .insert(second.boxed.id());
+    snapshot.batch.processing.insert(
+        second.boxed.id(),
+        (
+            second.boxed.clone(),
+            WallTime(Duration::from_secs(RECEIVED)),
+        ),
+    );
+    let mut node = open(path.clone(), true, RECEIVED + 10).unwrap();
+    for boxed in [first.boxed, second.boxed] {
+        let placement = encode_placement(&boxed.placement().placement());
+        node.durable
+            .store
+            .write_box(
+                BoxHeader {
+                    role: BoxRole::Tenant,
+                    protocol_id: boxed.id(),
+                    shelf: placement,
+                    placement,
+                    expires: EXPIRY,
+                    conversation: None,
+                    ring: [0; 9],
+                },
+                boxed.bytes(),
+            )
+            .unwrap();
+    }
+    install_test_batch(&mut node, snapshot);
+    drop(node);
+    let mut node = open(path.clone(), false, RECEIVED + 10).unwrap();
+    node.start().await.unwrap();
+    let mut offered = Vec::new();
+    while !recovered(&node).batch.marker_durable {
+        let input = next_processing_input(&mut node);
+        node.input(input).unwrap();
+        offered.extend(message_rows(&mut node));
+    }
+    assert_eq!(offered.len(), 2);
+    assert!(offered.contains(&retry));
+    assert!(
+        offered
+            .iter()
+            .any(|row| row.1 == consumed && row.3 == b"consumed original")
+    );
+    let root_before = node.durable.store.reference_fact_root().unwrap();
+    node.acknowledge(consumed).await.unwrap();
+    let root_after = node.durable.store.reference_fact_root().unwrap();
+    assert_ne!(root_before, root_after);
+    let counters_before = node.durable.store.recover_metadata().unwrap();
+    node.acknowledge(consumed).await.unwrap();
+    node.acknowledge([255; 32]).await.unwrap();
+    assert_eq!(
+        node.durable.store.reference_fact_root().unwrap(),
+        root_after
+    );
+    assert!(node.durable.store.recover_metadata().unwrap() == counters_before);
+    drop(node);
+
+    let mut node = open(path.clone(), false, RECEIVED + 10).unwrap();
+    assert_eq!(recovered(&node).acknowledged, [consumed].into());
+    node.set_airplane(false).await.unwrap();
+    let before_retry = node.durable.store.recover_metadata().unwrap();
+    let input = next_processing_input(&mut node);
+    node.input(input).unwrap();
+    assert_eq!(message_rows(&mut node), [retry]);
+    assert!(
+        node.durable.store.recover_metadata().unwrap() == before_retry,
+        "retry reprocessed exact body or rewrote progress"
+    );
+    assert_eq!(
+        node.durable.store.reference_fact_root().unwrap(),
+        root_after
+    );
+    node.acknowledge(offered.iter().find(|row| row.1 != consumed).unwrap().1)
+        .await
+        .unwrap();
+    let before_expiry = node.durable.store.usage().unwrap().reference_bytes;
+    node.set_airplane(true).await.unwrap();
+    drop(node);
+
+    // Move beyond both the body TTL and the family recovery floor; immutable
+    // history is compacted by the normal startup erase, not by an ACK hook.
+    let mut node = open(path.clone(), false, EXPIRY + 2 * 3600).unwrap();
+    node.start().await.unwrap();
+    assert!(message_rows(&mut node).is_empty());
+    assert!(recovered(&node).acknowledged.is_empty());
+    assert_eq!(node.durable.store.reference_facts().unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read_dir(path.join("boxes/facts")).unwrap().count(),
+        1
+    );
+    assert!(node.durable.store.usage().unwrap().reference_bytes < before_expiry);
+    let after_expiry = node.durable.store.recover_metadata().unwrap();
+    node.acknowledge(consumed).await.unwrap();
+    assert!(node.durable.store.recover_metadata().unwrap() == after_expiry);
+}
+
+fn install_test_batch(node: &mut Node, snapshot: Snapshot) {
+    let completion = node
+        .durable
+        .execute_operation(
+            snapshot.transaction,
+            PersistOperation::Replace {
+                state: snapshot.encode(STATE_LIMIT).unwrap(),
+            },
+            0,
+        )
+        .unwrap();
+    assert!(node.durable.finish_durable(&completion));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("node");
+    let (knowledge, mut author) = receipt_author();
+    let conv = knowledge.conv_id;
+    let mut snapshot = Snapshot::with_conversation(receipt_author().0, None);
+    snapshot.airplane = true;
+    snapshot.transaction = TransactionId(1024);
+    snapshot.batch.number = 100;
+    let mut node = open(path.clone(), true, RECEIVED + 10).unwrap();
+    let mut sizes = Vec::new();
+    let mut physical_facts = Vec::new();
+    let mut all_ids = BTreeSet::new();
+    let mut ack_writes = 0;
+    for round in 0..3 {
+        snapshot.batch = Default::default();
+        snapshot.batch.number = 101 + round;
+        snapshot.batch.remaining = Some(BTreeSet::new());
+        let mut expected = BTreeSet::new();
+        for index in round * 32..(round + 1) * 32 {
+            let payload = format!("authenticated C15 receive {index:02}").into_bytes();
+            let exact = author_receipt(
+                &knowledge,
+                &mut author,
+                2 * index + 1,
+                &payload,
+                &mut OsEntropy,
+            );
+            let id = exact.boxed.id();
+            snapshot.batch.remaining.as_mut().unwrap().insert(id);
+            snapshot
+                .batch
+                .processing
+                .insert(id, (exact.boxed, WallTime(Duration::from_secs(RECEIVED))));
+            expected.insert((conv, exact.entry_id, exact.position, payload));
+        }
+        install_test_batch(&mut node, snapshot);
+        drop(node);
+        node = open(path.clone(), false, RECEIVED + 10).unwrap();
+        node.start().await.unwrap();
+        let mut offered = BTreeSet::new();
+        for _ in 0..256 {
+            let input = next_processing_input(&mut node);
+            node.input(input).unwrap();
+            for row in message_rows(&mut node) {
+                let checkpoint = recovered(&node);
+                assert!(
+                    checkpoint.conversations[&conv]
+                        .reader
+                        .audit_entry_ids()
+                        .any(|seen| seen == (row.1, true))
+                );
+                let before = node
+                    .durable
+                    .store
+                    .recover_metadata()
+                    .unwrap()
+                    .transaction_high_water;
+                node.acknowledge(row.1).await.unwrap();
+                let after = node
+                    .durable
+                    .store
+                    .recover_metadata()
+                    .unwrap()
+                    .transaction_high_water;
+                ack_writes += after.0 - before.0;
+                assert!(all_ids.insert(row.1));
+                assert!(offered.insert(row));
+            }
+            if recovered(&node).batch.marker_durable {
+                break;
+            }
+        }
+        assert_eq!(offered, expected);
+        snapshot = recovered(&node);
+        assert!(snapshot.batch.marker_durable);
+        assert!(snapshot.batch.completed.is_empty());
+        assert!(snapshot.batch.processing.is_empty());
+        assert_eq!(snapshot.acknowledged, all_ids);
+        assert_eq!(
+            snapshot.conversations[&conv]
+                .reader
+                .audit_reference_only_evidence(),
+            Ok(all_ids.len())
+        );
+        assert!(
+            node.durable
+                .store
+                .recover_metadata()
+                .unwrap()
+                .outbox
+                .is_empty()
+        );
+        let size = std::fs::metadata(path.join("current.agstore"))
+            .unwrap()
+            .len();
+        assert_eq!(node.store_status().unwrap().usage.image_bytes, size);
+        if node.durable.store.reference_fact_root().unwrap().is_some() {
+            assert_eq!(
+                node.durable.store.reference_facts().unwrap().count(),
+                3 * all_ids.len()
+            );
+            let mut bytes = 0;
+            for file in std::fs::read_dir(path.join("boxes/facts")).unwrap() {
+                let data = std::fs::read(file.unwrap().path()).unwrap();
+                bytes += data.len() as u64;
+                assert!(
+                    !data
+                        .windows(b"authenticated C15 receive".len())
+                        .any(|b| b == b"authenticated C15 receive")
+                );
+            }
+            // The physical counter also includes ordered archive removal
+            // records and watermarks, even though no serving references remain.
+            let box_reference_bytes: u64 = std::fs::read_dir(path.join("boxes/refs"))
+                .unwrap()
+                .flat_map(|bucket| std::fs::read_dir(bucket.unwrap().path()).unwrap())
+                .map(|file| file.unwrap().metadata().unwrap().len())
+                .sum();
+            assert_eq!(
+                node.durable.store.usage().unwrap().reference_bytes,
+                bytes + box_reference_bytes
+            );
+            physical_facts.push(bytes);
+        }
+        sizes.push(size);
+        snapshot.transaction.0 += 1;
+    }
+    eprintln!(
+        "C15 FileStore exact quiescent image bytes (32/64/96 Messages and ACKs): {sizes:?}; ACK image transactions: {ack_writes}"
+    );
+    eprintln!("C15 quiescent physical fact bytes (32/64/96): {physical_facts:?}");
+    assert_eq!(ack_writes, 96);
+    assert_eq!(
+        sizes, [sizes[0]; 3],
+        "quiescent installed image grew with retained receive/ACK history"
+    );
+    assert_eq!(
+        physical_facts.len(),
+        3,
+        "every image must select an authoritative fact projection"
+    );
+}
+
+fn next_processing_input(node: &mut Node) -> Input {
+    let clock = node.clock.sample().unwrap();
+    let mut due = node
+        .deadlines
+        .entries
+        .iter()
+        .filter(|(_, at)| deadline_due(**at, clock));
+    let token = *due.next().expect("expected an armed processing deadline").0;
+    assert!(due.next().is_none());
+    node.deadlines.entries.remove(&token);
+    Input::Deadline(token)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r1_reopened_piece_rebuilds_scanner_without_checkpoint() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("node");
+    let (knowledge, exact) = authored_box();
+    let body = exact.boxed.id();
+    let mut snapshot = sealed_snapshot(exact.boxed);
+    let signer = knowledge.writers[0].cert.device_pub;
+    let conv = knowledge.conv_id;
+    snapshot.conversations.insert(
+        conv,
+        airgraph_core::recovery::Conversation::new(knowledge, None),
+    );
+    let mut node = open(path.clone(), true, RECEIVED + 10).unwrap();
+    let completion = node
+        .durable
+        .execute_operation(
+            snapshot.transaction,
+            PersistOperation::Replace {
+                state: snapshot.encode(STATE_LIMIT).unwrap(),
+            },
+            0,
+        )
+        .unwrap();
+    assert!(node.durable.finish_durable(&completion));
+    drop(node);
+
+    let reports_message = |node: &mut Node| {
+        node.events.drain(..).any(|output| {
+            matches!(
+                output,
+                Output::Event(OwnedEvent {
+                    event: NodeEvent::Message { .. },
+                    ..
+                })
+            )
+        })
+    };
+    let mut node = open(path.clone(), false, RECEIVED + 10).unwrap();
+    node.start().await.unwrap();
+    let input = next_processing_input(&mut node);
+    node.input(input).unwrap();
+    let staged = recovered(&node);
+    assert_eq!(staged.batch.remaining, Some([body].into()));
+    assert!(staged.piece_history.has_sighting(signer, R1_FRAG, 0));
+    assert!(!staged.batch.marker_durable);
+    assert!(!reports_message(&mut node));
+    drop(node);
+
+    let mut node = open(path, false, RECEIVED + 10).unwrap();
+    node.start().await.unwrap();
+    let before = node.durable.store.recover_metadata().unwrap();
+    let input = next_processing_input(&mut node);
+    node.input(input).unwrap();
+    let after = node.durable.store.recover_metadata().unwrap();
+    assert_eq!(
+        after.transaction_high_water, before.transaction_high_water,
+        "ordinary restaging wrote a replacement image"
+    );
+    assert!(after.state == before.state);
+    assert_eq!(after.process_marker, before.process_marker);
+    assert!(!reports_message(&mut node));
+
+    let input = next_processing_input(&mut node);
+    let progress = node.step(input).unwrap();
+    let [Effect::Persist(persist)] = progress.effects.as_slice() else {
+        panic!("expected only reader checkpoint")
+    };
+    node.input(Input::Durable(TransactionId(persist.transaction.0 + 1)))
+        .unwrap();
+    assert!(node.durable.store.recover_metadata().unwrap() == before);
+    assert!(!reports_message(&mut node));
+    node.drive_effects(progress).unwrap();
+    let completed = recovered(&node);
+    assert_eq!(completed.batch.remaining, Some(Default::default()));
+    assert!(!completed.batch.marker_durable);
+    let messages = node
+        .events
+        .drain(..)
+        .filter_map(|output| match output {
+            Output::Event(OwnedEvent {
+                event:
+                    NodeEvent::Message {
+                        conv_id,
+                        entry_id,
+                        position,
+                        payload,
+                        ..
+                    },
+                ..
+            }) => Some((conv_id, entry_id, position, payload)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        messages,
+        [(
+            conv,
+            exact.entry_id,
+            exact.position,
+            b"exact R1 receipt".to_vec()
+        )]
+    );
+    let input = next_processing_input(&mut node);
+    node.input(input).unwrap();
+    assert!(recovered(&node).batch.marker_durable);
+    assert!(!reports_message(&mut node));
 }
 
 #[tokio::test(flavor = "current_thread")]

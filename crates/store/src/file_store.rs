@@ -9,11 +9,12 @@ use std::{
 use zeroize::Zeroizing;
 
 use crate::{
-    BOX_FILE_HEADER_BYTES, Boundary, BoxFile, BoxHeader, BoxKey, BoxWarning, Committed,
-    CommittedRef, CutPoint, DurableBytes, DurableReceipt, ErrorKind, FaultInjector, Operation,
-    Position, Recovery, RecoveryMetadata, Reservation, StoreError, StoreLimits, StoreUsage,
-    Transaction, box_body_hash,
+    Boundary, BoxFile, BoxHeader, BoxKey, BoxReference, BoxSequence, BoxWarning, Committed,
+    CommittedRef, CutPoint, DurableBytes, DurableReceipt, ErrorKind, FactRoot, FactUpdate,
+    FaultInjector, Operation, Position, Recovery, RecoveryMetadata, Reservation, StoreError,
+    StoreLimits, StoreUsage, Transaction, box_body_hash,
     box_files::{BOXES_DIR, BoxFiles},
+    fact_files::{FactFiles, PreparedFacts},
     journal::{self, Image, ImageLengths, Pending},
     platform,
 };
@@ -35,6 +36,7 @@ pub struct FileStore {
     image: Option<Image>,
     lengths: ImageLengths,
     boxes: Option<BoxFiles>,
+    facts: FactFiles,
     box_warnings: Vec<BoxWarning>,
     faults: Box<dyn FaultInjector>,
     _lock: platform::StoreLock,
@@ -43,6 +45,16 @@ pub struct FileStore {
 impl FileStore {
     pub fn open(path: impl AsRef<Path>, mode: OpenMode) -> Result<Self, StoreError> {
         Self::open_with_faults(path, mode, Box::new(no_fault))
+    }
+
+    /// Check the caller-owned runtime schema under the exclusive lock before
+    /// repairing the archive, removing scratch, or cancelling a reservation.
+    pub fn open_for_schema(
+        path: impl AsRef<Path>,
+        mode: OpenMode,
+        schema: u32,
+    ) -> Result<Self, StoreError> {
+        Self::open_checked(path.as_ref(), mode, Some(schema), Box::new(no_fault))
     }
 
     /// Compatibility entry point; legacy limits are not applied.
@@ -70,9 +82,28 @@ impl FileStore {
         mode: OpenMode,
         faults: Box<dyn FaultInjector>,
     ) -> Result<Self, StoreError> {
-        let root = path.as_ref().to_path_buf();
+        Self::open_checked(path.as_ref(), mode, None, faults)
+    }
+
+    fn open_checked(
+        path: &Path,
+        mode: OpenMode,
+        schema: Option<u32>,
+        faults: Box<dyn FaultInjector>,
+    ) -> Result<Self, StoreError> {
+        fn check_schema(state: &DurableBytes, schema: Option<u32>) -> Result<(), StoreError> {
+            if schema.is_some_and(|expected| state.schema() != expected) {
+                return Err(StoreError::new(
+                    ErrorKind::UnsupportedVersion,
+                    "runtime schema",
+                ));
+            }
+            Ok(())
+        }
+        let root = path.to_path_buf();
         let initial = match mode {
             OpenMode::Create(state) => {
+                check_schema(&state, schema)?;
                 let image = Image::initial(state);
                 journal::validate(&image)?;
                 platform::create_directory(&root).map_err(|e| path_error("create directory", e))?;
@@ -95,6 +126,8 @@ impl FileStore {
             Some(image) => (image, ImageLengths::default()),
             None => read_image(&root)?,
         };
+        check_schema(&image.current.state, schema)?;
+        let facts = FactFiles::open(&root, image.fact_root)?;
         let mut store = Self {
             root,
             directory,
@@ -102,6 +135,7 @@ impl FileStore {
             image: Some(image),
             lengths,
             boxes: None,
+            facts,
             box_warnings: Vec::new(),
             faults,
         };
@@ -111,10 +145,6 @@ impl FileStore {
             #[cfg(unix)]
             platform::sync_created_parent(&store.root)
                 .map_err(|e| StoreError::io("sync created parent", e))?;
-        } else {
-            // A staged image is NEVER read or promoted, including a valid newer
-            // one. Validate current first, then unlink stale secret-bearing scratch.
-            store.remove_staging()?;
         }
         let (boxes, warnings) = BoxFiles::open(
             &store.root,
@@ -125,6 +155,12 @@ impl FileStore {
                 .iter()
                 .map(|record| record.body),
         )?;
+        if !creating {
+            // A staged image is NEVER read or promoted. Reject incompatible
+            // installed images or references before unlinking stale scratch.
+            store.remove_staging()?;
+            store.facts.remove_staging()?;
+        }
         store.boxes = Some(boxes);
         store.box_warnings = warnings;
         if let Some(pending) = &store.active()?.pending {
@@ -154,15 +190,37 @@ impl FileStore {
         Ok(self.boxes()?.files())
     }
 
+    /// Verified local reference facts in admission order. A removed reference
+    /// cannot be read via its key and does not keep a body available.
+    pub fn box_reference_history(&self) -> Result<Vec<BoxReference>, StoreError> {
+        Ok(self.boxes()?.history())
+    }
+
+    pub fn box_reference_high_water(&self) -> Result<BoxSequence, StoreError> {
+        Ok(self.boxes()?.high_water())
+    }
+
+    /// Reclaim removals at or before the caller's oldest retained cut. The
+    /// caller proves that no earlier cut is still needed. A cut at the removal
+    /// already excludes that reference. Compaction cannot lower high-water.
+    pub fn compact_box_references(&mut self, oldest_cut: BoxSequence) -> Result<(), StoreError> {
+        if oldest_cut > self.box_reference_high_water()? {
+            return Err(invalid("reference compaction cut beyond high-water"));
+        }
+        let boxes = self.boxes.as_mut().expect("open boxes");
+        let result = boxes.compact(oldest_cut, self.faults.as_mut());
+        self.retire_on_error(result)
+    }
+
     pub fn used_box_bytes(&self) -> Result<u64, StoreError> {
         let usage = self.usage()?;
         Ok(usage.body_bytes + usage.reference_bytes)
     }
 
     pub fn usage(&self) -> Result<StoreUsage, StoreError> {
-        let (body_bytes, body_count, reference_count) = self.boxes()?.counts();
-        let reference_bytes = reference_count
-            .checked_mul(BOX_FILE_HEADER_BYTES as u64)
+        let (body_bytes, body_count, reference_count, reference_bytes) = self.boxes()?.counts()?;
+        let reference_bytes = reference_bytes
+            .checked_add(self.facts.bytes)
             .ok_or_else(usage_overflow)?;
         let total_bytes = self
             .lengths
@@ -181,6 +239,35 @@ impl FileStore {
         })
     }
 
+    /// The exact authority of `reference_facts` in this handle's current image.
+    pub fn reference_fact_root(&self) -> Result<Option<FactRoot>, StoreError> {
+        Ok(self.active()?.fact_root)
+    }
+
+    /// Borrow the verified projection in byte-key order, not on-disk suffixes.
+    pub fn reference_facts(&self) -> Result<impl Iterator<Item = (&[u8], &[u8])>, StoreError> {
+        self.active()?;
+        Ok(self.facts.rows())
+    }
+
+    /// Reclaim only groups unreachable from the installed root. Call after
+    /// recovery when retrying a compaction interrupted before reclamation.
+    pub fn prune_reference_facts(&mut self) -> Result<(), StoreError> {
+        self.active()?;
+        // A process may have exited after replacing the image, but before its
+        // parent sync. Do not remove that previous image's dependencies until
+        // we have reasserted the installed authority's publication boundary.
+        let sync = platform::sync_publication(&self.directory, &self.root.join(CURRENT))
+            .map_err(|e| StoreError::io("sync fact prune authority", e));
+        self.retire_on_error(sync)?;
+        self.prune_synced_reference_facts()
+    }
+
+    fn prune_synced_reference_facts(&mut self) -> Result<(), StoreError> {
+        let result = self.facts.prune(self.faults.as_mut());
+        self.retire_on_error(result)
+    }
+
     pub fn read_box(&self, key: BoxKey) -> Result<Vec<u8>, StoreError> {
         self.boxes()?.get(key)
     }
@@ -192,7 +279,8 @@ impl FileStore {
 
     pub fn expire_boxes(&mut self, now: u64) -> Result<(), StoreError> {
         self.active()?;
-        let result = self.boxes_mut().expire(now);
+        let boxes = self.boxes.as_mut().expect("open boxes");
+        let result = boxes.expire(now, self.faults.as_mut());
         self.retire_on_error(result)
     }
 
@@ -202,7 +290,8 @@ impl FileStore {
         census: &std::collections::BTreeSet<([u8; 32], u64)>,
     ) -> Result<(), StoreError> {
         self.active()?;
-        let result = self.boxes_mut().prune_checkpoint_refs(forks, census);
+        let boxes = self.boxes.as_mut().expect("open boxes");
+        let result = boxes.prune_checkpoint_refs(forks, census, self.faults.as_mut());
         self.retire_on_error(result)
     }
 
@@ -215,7 +304,8 @@ impl FileStore {
         retained: &BTreeSet<([u8; 32], u64)>,
     ) -> Result<(), StoreError> {
         self.active()?;
-        let result = self.boxes_mut().prune_processing_refs(retained);
+        let boxes = self.boxes.as_mut().expect("open boxes");
+        let result = boxes.prune_processing_refs(retained, self.faults.as_mut());
         self.retire_on_error(result)
     }
 
@@ -296,7 +386,7 @@ impl FileStore {
         state: DurableBytes,
     ) -> Result<DurableReceipt, StoreError> {
         let hash = box_body_hash(exact.as_slice());
-        self.commit_body(reservation, exact, hash, hash, state)
+        self.commit_body(reservation, exact, hash, hash, state, FactUpdate::Unchanged)
     }
 
     /// Install the exact body before publishing the journal record and dependent
@@ -308,8 +398,26 @@ impl FileStore {
         digest: [u8; 32],
         state: DurableBytes,
     ) -> Result<DurableReceipt, StoreError> {
+        self.commit_exact_with_digest_and_facts(
+            reservation,
+            exact,
+            digest,
+            state,
+            FactUpdate::Unchanged,
+        )
+    }
+
+    /// Publish fact changes under the same image commit as the exact own body.
+    pub fn commit_exact_with_digest_and_facts(
+        &mut self,
+        reservation: Reservation,
+        exact: DurableBytes,
+        digest: [u8; 32],
+        state: DurableBytes,
+        facts: FactUpdate<'_>,
+    ) -> Result<DurableReceipt, StoreError> {
         let hash = box_body_hash(exact.as_slice());
-        self.commit_body(reservation, exact, digest, hash, state)
+        self.commit_body(reservation, exact, digest, hash, state, facts)
     }
 
     fn commit_body(
@@ -319,6 +427,7 @@ impl FileStore {
         digest: [u8; 32],
         body: [u8; 32],
         state: DurableBytes,
+        facts: FactUpdate<'_>,
     ) -> Result<DurableReceipt, StoreError> {
         self.require_reservation(reservation)?;
         let mut next = self.next_image()?;
@@ -333,6 +442,7 @@ impl FileStore {
         });
         // Perform fallible image preparation before writing a body. Any error
         // after the body operation begins requires a reopen to resolve authority.
+        let prepared = self.prepare_facts(&mut next, facts)?;
         let (frame, lengths) = journal::encode(&next)?;
         self.reach(Operation::JournalBody, Boundary::Before)?;
         let faults = &mut self.faults;
@@ -350,17 +460,28 @@ impl FileStore {
                 });
         self.retire_on_error(result)?;
         self.reach(Operation::JournalBody, Boundary::After)?;
+        self.publish_facts(prepared.as_ref())?;
         let receipt = self.install(next, &frame, lengths, Some(reservation.position), None)?;
         self.boxes_mut().pin_journal(body);
+        self.finish_facts(prepared)?;
         Ok(receipt)
     }
 
     /// Generic opaque runtime checkpoint. Does not erase pending intent or outbox,
     /// and does not substitute for reserve/commit when authoring signed bytes.
     pub fn replace_durable(&mut self, state: DurableBytes) -> Result<DurableReceipt, StoreError> {
+        self.replace_with_facts(state, FactUpdate::Unchanged)
+    }
+
+    /// Bind a generic opaque checkpoint and the supplied changes in one image.
+    pub fn replace_with_facts(
+        &mut self,
+        state: DurableBytes,
+        facts: FactUpdate<'_>,
+    ) -> Result<DurableReceipt, StoreError> {
         let mut next = self.next_image()?;
         next.current.state = state;
-        self.persist(next, None, None)
+        self.persist_with_facts(next, None, facts)
     }
 
     pub fn recover_current(&self) -> Result<Recovery, StoreError> {
@@ -409,6 +530,17 @@ impl FileStore {
         state: DurableBytes,
         retain: &[Transaction],
     ) -> Result<DurableReceipt, StoreError> {
+        self.erase_expired_with_facts(state, retain, FactUpdate::Unchanged)
+    }
+
+    /// Install scrubbed state and fact deletions or a verified compact base in
+    /// the same image that releases omitted outbox records.
+    pub fn erase_expired_with_facts(
+        &mut self,
+        state: DurableBytes,
+        retain: &[Transaction],
+        facts: FactUpdate<'_>,
+    ) -> Result<DurableReceipt, StoreError> {
         let mut next = self.next_image()?;
         let retained: BTreeSet<_> = retain.iter().copied().collect();
         if retained.len() != retain.len() || retained.len() > next.current.outbox.len() {
@@ -431,7 +563,7 @@ impl FileStore {
         next.current.state = state;
         next.pending = None;
         // Only the newly installed image can stop pinning dropped hashes.
-        let receipt = self.persist(next, None, Some(Operation::Erase))?;
+        let receipt = self.persist_with_facts(next, Some(Operation::Erase), facts)?;
         for hash in released {
             let result = self.boxes_mut().unpin_journal(hash);
             self.retire_on_error(result)?;
@@ -445,13 +577,23 @@ impl FileStore {
         marker: u64,
         state: DurableBytes,
     ) -> Result<DurableReceipt, StoreError> {
+        self.write_process_marker_with_facts(marker, state, FactUpdate::Unchanged)
+    }
+
+    /// Install the marker, runtime state and dirty facts under one receipt.
+    pub fn write_process_marker_with_facts(
+        &mut self,
+        marker: u64,
+        state: DurableBytes,
+        facts: FactUpdate<'_>,
+    ) -> Result<DurableReceipt, StoreError> {
         let mut next = self.next_image()?;
         if next.current.process_marker.is_some_and(|old| marker < old) {
             return Err(invalid("process marker regression"));
         }
         next.current.process_marker = Some(marker);
         next.current.state = state;
-        self.persist(next, None, Some(Operation::ProcessMarker))
+        self.persist_with_facts(next, Some(Operation::ProcessMarker), facts)
     }
 
     /// Byte-identical readback only, not a policy decision to send. Fault tests
@@ -536,6 +678,51 @@ impl FileStore {
         // Pure encoding errors leave the active image and reservation intact.
         let (frame, lengths) = journal::encode(&image)?;
         self.install(image, &frame, lengths, position, special)
+    }
+
+    fn persist_with_facts(
+        &mut self,
+        mut image: Image,
+        special: Option<Operation>,
+        update: FactUpdate<'_>,
+    ) -> Result<DurableReceipt, StoreError> {
+        let prepared = self.prepare_facts(&mut image, update)?;
+        let (frame, lengths) = journal::encode(&image)?;
+        self.publish_facts(prepared.as_ref())?;
+        let receipt = self.install(image, &frame, lengths, None, special)?;
+        self.finish_facts(prepared)?;
+        Ok(receipt)
+    }
+
+    fn prepare_facts<'a>(
+        &self,
+        image: &mut Image,
+        update: FactUpdate<'a>,
+    ) -> Result<Option<PreparedFacts<'a>>, StoreError> {
+        let prepared = self.facts.prepare(image.fact_root, update)?;
+        if let Some(facts) = &prepared {
+            image.fact_root = Some(facts.root);
+        }
+        Ok(prepared)
+    }
+
+    fn publish_facts(&mut self, prepared: Option<&PreparedFacts<'_>>) -> Result<(), StoreError> {
+        if let Some(prepared) = prepared {
+            let result = self.facts.publish(prepared, self.faults.as_mut());
+            self.retire_on_error(result)?;
+        }
+        Ok(())
+    }
+
+    fn finish_facts(&mut self, prepared: Option<PreparedFacts<'_>>) -> Result<(), StoreError> {
+        if let Some(prepared) = prepared {
+            let compact = prepared.compact;
+            self.facts.install(prepared);
+            if compact {
+                self.prune_synced_reference_facts()?;
+            }
+        }
+        Ok(())
     }
 
     fn install(
@@ -737,7 +924,8 @@ mod tests {
         assert_eq!(store.box_files().unwrap().collect::<Vec<_>>(), [live]);
         assert_eq!(store.read_box(live.key).unwrap(), exact);
         store.expire_boxes(90).unwrap();
-        assert_eq!(store.used_box_bytes().unwrap(), 0);
+        assert_eq!(store.usage().unwrap().body_bytes, 0);
+        assert_eq!(store.box_files().unwrap().count(), 0);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! The full verification chain ends here, before any application content event.
+use crate::contract::WallTime;
 use crate::identity::{Knowledge, WriterRow, cert_digest, verify_device_cert};
 use crate::stream::{Position, encode_inner_secret, erase_value, stream_seal};
 use crate::tenant::{ReadBoxBody, VerifiedBox};
@@ -8,7 +9,7 @@ use airgraph_crypto::sign::verify_strict;
 use airgraph_wire::codec::{Value, decode_padded_one, decode_strict};
 use airgraph_wire::schema::{BoxFrame, DeviceCert, InnerEnvelope, Piece, b, tuple};
 use airgraph_wire::v0::TYPE_ENTRIES;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -161,6 +162,7 @@ struct EntryBranch {
     body: Option<[u8; 32]>,
     installed: bool,
     flagged_receipt: bool,
+    receipt_until: Option<WallTime>,
     evidence: BranchEvidence,
 }
 
@@ -176,6 +178,8 @@ pub(crate) struct ReceiptMember {
 pub struct Reader {
     entries: BTreeMap<EntryPosition, EntryBranches>,
     tips: BTreeMap<[u8; 32], Position>,
+    dirty: BTreeSet<EntryPosition>,
+    installed: BTreeMap<[u8; 32], BTreeSet<EntryPosition>>,
 }
 
 /// Authenticated positions seen by the first-write verifier. Only the actual
@@ -242,6 +246,7 @@ impl OwnObservation {
             body: Some(self.body),
             installed: false,
             flagged_receipt: false,
+            receipt_until: None,
             evidence: BranchEvidence::Ordinary,
         }
     }
@@ -291,6 +296,7 @@ impl Reader {
         }
         if changed {
             mark_fork_branches(branches);
+            self.dirty.insert(position);
         }
         changed
     }
@@ -358,8 +364,9 @@ impl Reader {
         let disputed = branches.len() > 1;
         let install = admission == EntryAdmission::Install;
         if let Some(previous) = branches.get_mut(&entry.signed_content) {
-            if previous.entry_id == entry.entry_id {
-                previous.body = previous.body.or(body);
+            if previous.entry_id == entry.entry_id && previous.body.is_none() && body.is_some() {
+                previous.body = body;
+                self.dirty.insert(entry.stream_position());
             }
             if previous.installed || disputed {
                 return Installation::Duplicate;
@@ -373,6 +380,7 @@ impl Reader {
             }
             previous.installed = true;
         } else {
+            self.dirty.insert(entry.stream_position());
             let fork = !branches.is_empty();
             let evidence = if fork {
                 mark_fork_branches(branches);
@@ -388,6 +396,7 @@ impl Reader {
                     body,
                     installed: install && !fork,
                     flagged_receipt: false,
+                    receipt_until: None,
                     evidence,
                 },
             );
@@ -398,6 +407,12 @@ impl Reader {
                 return Installation::EvidenceOnly;
             }
         }
+        let position = entry.stream_position();
+        self.dirty.insert(position);
+        self.installed
+            .entry(entry.entry_id)
+            .or_default()
+            .insert(position);
         if self
             .tips
             .get(&entry.author_cert)
@@ -450,6 +465,7 @@ impl Reader {
             log_branch_custody(&content, signed.is_some());
             if let Some(signed) = signed {
                 branch.evidence = BranchEvidence::Readable(Box::new(signed));
+                self.dirty.insert(position);
             }
         }
     }
@@ -474,8 +490,40 @@ impl Reader {
             .get_mut(&entry.stream_position())
             .and_then(|branches| branches.get_mut(&entry.signed_content))
             .expect("entry evidence recorded before receipt");
-        branch.flagged_receipt |= flag_now;
+        if flag_now && !branch.flagged_receipt {
+            branch.flagged_receipt = true;
+            self.dirty.insert(entry.stream_position());
+        }
         branch.flagged_receipt
+    }
+
+    pub(crate) fn open_original_receipt(&mut self, entry: &VerifiedEntry, expiry: WallTime) {
+        let key = entry.stream_position();
+        let branch = self
+            .entries
+            .get_mut(&key)
+            .and_then(|branches| branches.get_mut(&entry.signed_content))
+            .expect("installed before offer");
+        debug_assert!(branch.installed && branch.receipt_until.is_none());
+        branch.receipt_until = Some(expiry);
+        self.dirty.insert(key);
+    }
+
+    pub(crate) fn expire_receipts(&mut self, now: WallTime, first_epoch: u64) -> Vec<[u8; 32]> {
+        let mut expired = Vec::new();
+        for (&key, branches) in &mut self.entries {
+            for branch in branches.values_mut() {
+                if branch
+                    .receipt_until
+                    .is_some_and(|expiry| now >= expiry || key.2.epoch < first_epoch)
+                {
+                    branch.receipt_until = None;
+                    expired.push(branch.entry_id);
+                    self.dirty.insert(key);
+                }
+            }
+        }
+        expired
     }
     pub(crate) fn fork_bodies(&self, position: EntryPosition) -> Vec<[u8; 32]> {
         self.entries
@@ -497,6 +545,16 @@ impl Reader {
             .values()
             .filter(|branches| branches.len() > 1)
             .count()
+    }
+
+    /// Conformance readback of exact entry IDs and whether Reader installed them.
+    /// A branch authenticated as evidence alone is not an installation.
+    #[doc(hidden)]
+    pub fn audit_entry_ids(&self) -> impl Iterator<Item = ([u8; 32], bool)> + '_ {
+        self.entries
+            .values()
+            .flat_map(|branches| branches.values())
+            .map(|branch| (branch.entry_id, branch.installed))
     }
 
     /// Conformance audit for a workload expected to leave only ordinary
@@ -529,9 +587,18 @@ impl Reader {
     /// entries can be reopened. Keep per-stream tips even after that window.
     pub(crate) fn erase_before(&mut self, epoch: u64) -> (bool, Vec<[u8; 32]>) {
         let mut erased = Vec::new();
-        self.entries.retain(|(_, _, position), ids| {
+        self.entries.retain(|&key @ (_, _, position), ids| {
             if position.epoch < epoch && ids.len() < 2 {
-                erased.extend(ids.values().map(|branch| branch.entry_id));
+                for branch in ids.values() {
+                    erased.push(branch.entry_id);
+                    if let Some(positions) = self.installed.get_mut(&branch.entry_id) {
+                        positions.remove(&key);
+                        if positions.is_empty() {
+                            self.installed.remove(&branch.entry_id);
+                        }
+                    }
+                }
+                self.dirty.insert(key);
                 false
             } else {
                 true
@@ -540,37 +607,18 @@ impl Reader {
         (!erased.is_empty(), erased)
     }
     pub fn value(&self) -> Value {
-        let entries = Value::Array(
+        self.checkpoint_value(false)
+    }
+
+    pub(crate) fn checkpoint_value(&self, reference_facts: bool) -> Value {
+        let entries = Value::Array(if reference_facts {
+            Vec::new()
+        } else {
             self.entries
                 .iter()
-                .map(|((cert, stream_index, position), branches)| {
-                    Value::Array(vec![
-                        Value::Bytes(cert.to_vec()),
-                        position.value(),
-                        Value::Array(
-                            branches
-                                .iter()
-                                .map(|(content, branch)| {
-                                    Value::Array(vec![
-                                        Value::Bytes(content.to_vec()),
-                                        Value::Bytes(branch.entry_id.to_vec()),
-                                        branch.body.map_or(Value::Null, |hash| {
-                                            Value::Bytes(hash.to_vec())
-                                        }),
-                                        Value::Uint(
-                                            u64::from(branch.installed)
-                                                + u64::from(branch.flagged_receipt),
-                                        ),
-                                        b(stream_index),
-                                        branch.evidence.value(),
-                                    ])
-                                })
-                                .collect(),
-                        ),
-                    ])
-                })
-                .collect(),
-        );
+                .map(|(&key, branches)| Self::position_value(key, branches))
+                .collect()
+        });
         let tips = Value::Array(
             self.tips
                 .iter()
@@ -578,6 +626,81 @@ impl Reader {
                 .collect(),
         );
         Value::Array(vec![entries, tips])
+    }
+
+    fn position_value((cert, stream, position): EntryPosition, branches: &EntryBranches) -> Value {
+        Value::Array(vec![
+            b(&cert),
+            position.value(),
+            Value::Array(
+                branches
+                    .iter()
+                    .map(|(content, branch)| {
+                        Value::Array(vec![
+                            b(content),
+                            b(&branch.entry_id),
+                            branch.body.as_ref().map_or(Value::Null, |hash| b(hash)),
+                            Value::Uint(
+                                u64::from(branch.installed) + u64::from(branch.flagged_receipt),
+                            ),
+                            b(&stream),
+                            branch.evidence.value(),
+                            branch
+                                .receipt_until
+                                .map_or(Value::Null, |expiry| Value::Uint(expiry.0.as_secs())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ])
+    }
+
+    pub(crate) fn fact_positions(&self) -> impl Iterator<Item = EntryPosition> + '_ {
+        self.entries.keys().copied()
+    }
+
+    pub(crate) fn take_dirty(&mut self) -> BTreeSet<EntryPosition> {
+        std::mem::take(&mut self.dirty)
+    }
+
+    pub(crate) fn position_fact(
+        &self,
+        key: EntryPosition,
+        consumed: &BTreeSet<[u8; 32]>,
+    ) -> Option<Value> {
+        let branches = self.entries.get(&key)?;
+        let flags = branches
+            .values()
+            .map(|branch| {
+                Value::Bool(branch.receipt_until.is_some() && consumed.contains(&branch.entry_id))
+            })
+            .collect();
+        Some(Value::Array(vec![
+            Self::position_value(key, branches),
+            Value::Array(flags),
+        ]))
+    }
+
+    /// Match original installed IDs only; a second ciphertext of the same
+    /// signed entry, or an evidence-only branch, never becomes an ACK target.
+    pub(crate) fn has_live_receipt(
+        &self,
+        id: &[u8; 32],
+        epochs: &std::ops::RangeInclusive<u64>,
+        now: WallTime,
+    ) -> bool {
+        self.installed.get(id).into_iter().flatten().any(|key| {
+            epochs.contains(&key.2.epoch)
+                && self.entries[key].values().any(|branch| {
+                    &branch.entry_id == id
+                        && branch.receipt_until.is_some_and(|expiry| now < expiry)
+                })
+        })
+    }
+
+    pub(crate) fn dirty_receipt(&mut self, id: &[u8; 32]) {
+        self.dirty
+            .extend(self.installed.get(id).into_iter().flatten().copied());
     }
     pub fn restore(value: &Value) -> Result<Self, ReceiveError> {
         Self::restore_in(value, None)
@@ -605,7 +728,7 @@ impl Reader {
             let rows = fields[2].array().map_err(|_| ReceiveError::Shape)?;
             let mut stream_index = None;
             for row in rows {
-                let row = tuple(row, 6).map_err(|_| ReceiveError::Shape)?;
+                let row = tuple(row, 7).map_err(|_| ReceiveError::Shape)?;
                 let content = row[0].fixed().map_err(|_| ReceiveError::Shape)?;
                 let entry_id = row[1].fixed().map_err(|_| ReceiveError::Shape)?;
                 let body = if row[2] == Value::Null {
@@ -635,6 +758,13 @@ impl Reader {
                     content,
                     conversation,
                 )?;
+                let receipt_until = match row[6] {
+                    Value::Null => None,
+                    Value::Uint(seconds) if installed => {
+                        Some(WallTime(std::time::Duration::from_secs(seconds)))
+                    }
+                    _ => return Err(ReceiveError::Shape),
+                };
                 if branches
                     .insert(
                         content,
@@ -643,6 +773,7 @@ impl Reader {
                             body,
                             installed,
                             flagged_receipt,
+                            receipt_until,
                             evidence,
                         },
                     )
@@ -656,6 +787,13 @@ impl Reader {
                 && reader.tips.get(&cert).is_none_or(|tip| *tip < position)
             {
                 return Err(ReceiveError::Shape);
+            }
+            for branch in branches.values().filter(|branch| branch.installed) {
+                reader
+                    .installed
+                    .entry(branch.entry_id)
+                    .or_default()
+                    .insert((cert, stream_index, position));
             }
             if reader
                 .entries
@@ -968,9 +1106,17 @@ fn evidence_only_can_prove_a_fork_but_cannot_install_or_be_reoffered() {
     );
     let mut reader = Reader::restore(&reader.value()).unwrap();
     assert!(reader.tips.is_empty());
+    assert_eq!(
+        reader.audit_entry_ids().collect::<Vec<_>>(),
+        [(entry.entry_id, false)]
+    );
     assert!(!reader.is_original_unforked_receipt(&entry));
     // A separately admissible piece may carry the same signed entry later.
     assert_eq!(reader.record_verified(&entry), Installation::New);
+    assert_eq!(
+        reader.audit_entry_ids().collect::<Vec<_>>(),
+        [(entry.entry_id, true)]
+    );
     assert_eq!(
         reader.undisputed_head(entry.author_cert, entry.stream_index, |_| true),
         Some((entry.position, entry.entry_id))
@@ -1099,11 +1245,19 @@ impl EntryScanner {
     }
     /// At most budget actual message-key trials, across the whole piece. All
     /// staged plaintext is zeroizing and caller bounds this scanner by box TTL.
-    pub fn advance(&mut self, budget: u64) -> Result<Option<OpenedPiece>, ReceiveError> {
+    pub fn advance(&mut self, mut budget: u64) -> Result<Option<OpenedPiece>, ReceiveError> {
+        self.advance_with_budget(&mut budget)
+    }
+
+    /// Debit only trials actually attempted, including ones that end in error.
+    pub(crate) fn advance_with_budget(
+        &mut self,
+        remaining: &mut u64,
+    ) -> Result<Option<OpenedPiece>, ReceiveError> {
         if self.finished {
             return Err(ReceiveError::Position);
         }
-        for _ in 0..budget {
+        while *remaining != 0 {
             let count = self.ready.len();
             if self.ready.iter().all(Option::is_some) {
                 break;
@@ -1115,6 +1269,7 @@ impl EntryScanner {
             self.turn = (selected + 1) % count;
             let counter = self.next[selected].ok_or(ReceiveError::Unopenable)?;
             self.next[selected] = counter.checked_add(1);
+            *remaining -= 1;
             if let Some(entry) =
                 open_inner(&self.context, counter, &self.context.encrypted[selected])?
             {

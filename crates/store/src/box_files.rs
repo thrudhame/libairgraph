@@ -1,6 +1,6 @@
 //! Bodies and their expiring holding references share the exclusive store lock.
 
-use crate::{ErrorKind, StoreError, platform};
+use crate::{Boundary, CutPoint, ErrorKind, FaultInjector, Operation, StoreError, platform};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -8,11 +8,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const BOX_FILE_HEADER_BYTES: usize = 184;
+const SEMANTIC_BYTES: usize = 184;
+const ADMISSION_BYTES: usize = SEMANTIC_BYTES + 8;
+const ORDER_TAG_BYTES: usize = 16;
+pub const BOX_FILE_HEADER_BYTES: usize = ADMISSION_BYTES + ORDER_TAG_BYTES;
+const REMOVAL_TAG: u8 = 0x80;
+const REMOVAL_BYTES: usize = ADMISSION_BYTES + 8 + 32;
+const WATERMARK_BYTES: usize = 2 + 8 + 32;
 pub(crate) const BOXES_DIR: &str = "boxes";
-const TEMP: &str = "box.next";
-const VERSION: u8 = 2;
-const HEADER: usize = BOX_FILE_HEADER_BYTES;
+pub(crate) const TEMP: &str = "box.next";
+const VERSION: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -41,8 +46,8 @@ pub struct BoxHeader {
 }
 
 impl BoxHeader {
-    fn encode(self, body: [u8; 32]) -> [u8; HEADER] {
-        let mut bytes = [0; HEADER];
+    fn encode(self, body: [u8; 32]) -> [u8; SEMANTIC_BYTES] {
+        let mut bytes = [0; SEMANTIC_BYTES];
         bytes[0] = VERSION;
         bytes[1] = self.role as u8;
         bytes[2] = u8::from(self.conversation.is_some());
@@ -58,7 +63,7 @@ impl BoxHeader {
         bytes
     }
 
-    fn decode(bytes: &[u8; HEADER]) -> Option<Self> {
+    fn decode(bytes: &[u8]) -> Option<Self> {
         let role = match bytes[1] {
             1 => BoxRole::Own,
             2 => BoxRole::Tenant,
@@ -97,6 +102,178 @@ pub struct BoxFile {
     pub header: BoxHeader,
     pub file_bytes: u64,
     pub body: [u8; 32],
+    pub admission: BoxSequence,
+}
+
+/// Store-local, totally ordered admission and removal ordinals. Zero is the
+/// cut before the first admission, never an installed record's ordinal.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BoxSequence(pub u64);
+
+/// Reference facts, not proof of current body custody or permission to serve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoxReference {
+    pub key: BoxKey,
+    pub header: BoxHeader,
+    pub body: [u8; 32],
+    pub admission: BoxSequence,
+    pub removal: Option<BoxSequence>,
+}
+
+impl From<BoxFile> for BoxReference {
+    fn from(file: BoxFile) -> Self {
+        Self {
+            key: file.key,
+            header: file.header,
+            body: file.body,
+            admission: file.admission,
+            removal: None,
+        }
+    }
+}
+
+enum Record {
+    Reference(Box<BoxReference>),
+    Watermark(BoxSequence),
+    // The admission ordinal survived independently of damaged live metadata.
+    BrokenLive(BoxSequence),
+}
+
+impl Record {
+    fn live_prefix(
+        header: BoxHeader,
+        body: [u8; 32],
+        admission: BoxSequence,
+    ) -> [u8; ADMISSION_BYTES] {
+        let mut bytes = [0; ADMISSION_BYTES];
+        bytes[..SEMANTIC_BYTES].copy_from_slice(&header.encode(body));
+        bytes[SEMANTIC_BYTES..].copy_from_slice(&admission.0.to_be_bytes());
+        bytes
+    }
+
+    fn live_bytes(prefix: &[u8; ADMISSION_BYTES], key: BoxKey) -> [u8; BOX_FILE_HEADER_BYTES] {
+        let mut bytes = [0; BOX_FILE_HEADER_BYTES];
+        bytes[..ADMISSION_BYTES].copy_from_slice(prefix);
+        bytes[ADMISSION_BYTES..]
+            .copy_from_slice(&record_checksum(key, &prefix[SEMANTIC_BYTES..])[..ORDER_TAG_BYTES]);
+        bytes
+    }
+
+    fn removal_bytes(file: BoxFile, removal: BoxSequence) -> [u8; REMOVAL_BYTES] {
+        let mut bytes = [0; REMOVAL_BYTES];
+        bytes[..ADMISSION_BYTES].copy_from_slice(&Self::live_prefix(
+            file.header,
+            file.body,
+            file.admission,
+        ));
+        bytes[1] |= REMOVAL_TAG;
+        bytes[ADMISSION_BYTES..ADMISSION_BYTES + 8].copy_from_slice(&removal.0.to_be_bytes());
+        let digest = record_checksum(file.key, &bytes[..ADMISSION_BYTES + 8]);
+        bytes[ADMISSION_BYTES + 8..].copy_from_slice(&digest);
+        bytes
+    }
+
+    fn watermark_bytes(key: BoxKey, sequence: BoxSequence) -> [u8; WATERMARK_BYTES] {
+        let mut bytes = [0; WATERMARK_BYTES];
+        bytes[0] = VERSION;
+        bytes[2..10].copy_from_slice(&sequence.0.to_be_bytes());
+        let digest = record_checksum(key, &bytes[..10]);
+        bytes[10..].copy_from_slice(&digest);
+        bytes
+    }
+
+    fn decode(bytes: &[u8], key: BoxKey) -> Result<Self, StoreError> {
+        if let Some(&version) = bytes.first()
+            && version != VERSION
+        {
+            return Err(StoreError::new(
+                ErrorKind::UnsupportedVersion,
+                "box reference version",
+            ));
+        }
+        match bytes.get(1) {
+            Some(0) if bytes.len() == WATERMARK_BYTES => {
+                if bytes[10..] != record_checksum(key, &bytes[..10]) {
+                    return Err(corrupt("reference watermark integrity"));
+                }
+                Ok(Self::Watermark(decode_sequence(&bytes[2..10])?))
+            }
+            Some(kind) if kind & REMOVAL_TAG != 0 && bytes.len() == REMOVAL_BYTES => {
+                let (data, checksum) = bytes.split_at(ADMISSION_BYTES + 8);
+                if checksum != record_checksum(key, data) {
+                    return Err(corrupt("reference removal integrity"));
+                }
+                let mut prefix = [0; ADMISSION_BYTES];
+                prefix.copy_from_slice(&data[..ADMISSION_BYTES]);
+                prefix[1] &= !REMOVAL_TAG;
+                let mut reference = Self::decode_prefix(&prefix, key)?;
+                let removal = decode_sequence(&data[ADMISSION_BYTES..])?;
+                if removal <= reference.admission {
+                    return Err(corrupt("reference removal order"));
+                }
+                reference.removal = Some(removal);
+                Ok(Self::Reference(Box::new(reference)))
+            }
+            Some(kind) if kind & REMOVAL_TAG == 0 && bytes.len() == BOX_FILE_HEADER_BYTES => {
+                let (prefix, tag) = bytes.split_at(ADMISSION_BYTES);
+                let expected = record_checksum(key, &prefix[SEMANTIC_BYTES..]);
+                match (
+                    Self::decode_prefix(prefix, key),
+                    tag == &expected[..ORDER_TAG_BYTES],
+                ) {
+                    (Ok(reference), true) => Ok(Self::Reference(Box::new(reference))),
+                    // Ordinary metadata damage must not cause ordinal reuse. If
+                    // neither integrity binding survives, recovery cannot proceed.
+                    (Ok(reference), false) => Ok(Self::BrokenLive(reference.admission)),
+                    (Err(_), true) => Ok(Self::BrokenLive(decode_sequence(
+                        &prefix[SEMANTIC_BYTES..],
+                    )?)),
+                    (Err(error), false) => Err(error),
+                }
+            }
+            _ => Err(corrupt("reference frame")),
+        }
+    }
+
+    fn decode_prefix(bytes: &[u8], key: BoxKey) -> Result<BoxReference, StoreError> {
+        if box_body_hash(bytes) != key.digest {
+            return Err(corrupt("reference path integrity"));
+        }
+        let header = BoxHeader::decode(bytes)
+            .filter(|h| h.expires == key.expires)
+            .ok_or_else(|| corrupt("box header"))?;
+        Ok(BoxReference {
+            key,
+            header,
+            body: bytes[152..SEMANTIC_BYTES]
+                .try_into()
+                .expect("body hash width"),
+            admission: decode_sequence(&bytes[SEMANTIC_BYTES..])?,
+            removal: None,
+        })
+    }
+}
+
+fn decode_sequence(bytes: &[u8]) -> Result<BoxSequence, StoreError> {
+    let n = u64::from_be_bytes(bytes.try_into().expect("sequence width"));
+    if n == 0 {
+        return Err(corrupt("zero reference ordinal"));
+    }
+    Ok(BoxSequence(n))
+}
+
+fn record_checksum(key: BoxKey, bytes: &[u8]) -> [u8; 32] {
+    blake2b_simd::Params::new()
+        .hash_length(32)
+        .personal(b"ag box ref v3")
+        .to_state()
+        .update(&key.expires.to_be_bytes())
+        .update(&key.digest)
+        .update(bytes)
+        .finalize()
+        .as_bytes()
+        .try_into()
+        .expect("32-byte digest")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +286,18 @@ pub(crate) struct BoxFiles {
     bodies: PathBuf,
     body_bytes: u64,
     index: BTreeMap<BoxKey, BoxFile>,
+    semantic: BTreeMap<[u8; 32], BoxKey>,
+    removed: BTreeMap<BoxSequence, BoxReference>,
+    watermarks: BTreeMap<BoxSequence, BoxKey>,
+    high_water: BoxSequence,
     bodies_live: BTreeMap<[u8; 32], BodyUse>,
+}
+
+#[derive(Default)]
+struct ScanCleanup {
+    buckets: Vec<PathBuf>,
+    staging: Vec<PathBuf>,
+    broken: Vec<(BoxKey, BoxSequence)>,
 }
 
 struct BodyUse {
@@ -124,18 +312,20 @@ impl BoxFiles {
         journal_hashes: impl IntoIterator<Item = [u8; 32]>,
     ) -> Result<(Self, Vec<BoxWarning>), StoreError> {
         let root = store.join(BOXES_DIR);
-        ensure_directory(&root, store)?;
         let refs = root.join("refs");
         let bodies = root.join("bodies");
-        ensure_directory(&refs, &root)?;
-        ensure_directory(&bodies, &root)?;
         let mut this = Self {
             refs,
             bodies,
             body_bytes: 0,
             index: BTreeMap::new(),
+            semantic: BTreeMap::new(),
+            removed: BTreeMap::new(),
+            watermarks: BTreeMap::new(),
+            high_water: BoxSequence::default(),
             bodies_live: BTreeMap::new(),
         };
+        inspect_optional_directory(&this.bodies)?;
         // The installed image is authoritative. Validate its live bodies before
         // archive recovery can discard stale references or sweep any body.
         for hash in journal_hashes {
@@ -154,13 +344,23 @@ impl BoxFiles {
                 this.pin_journal(hash);
             }
         }
-        let warnings = this.scan()?;
+        // Validate the installed archive, including its versions, before any
+        // repair can delete evidence or change even a mixed-format directory.
+        let cleanup = this.scan()?;
+        ensure_directory(&root, store)?;
+        ensure_directory(&this.refs, &root)?;
+        ensure_directory(&this.bodies, &root)?;
+        let warnings = this.repair(cleanup)?;
         this.sweep_unused_bodies()?;
         Ok((this, warnings))
     }
 
-    fn scan(&mut self) -> Result<Vec<BoxWarning>, StoreError> {
-        let mut warnings = Vec::new();
+    fn scan(&mut self) -> Result<ScanCleanup, StoreError> {
+        let mut cleanup = ScanCleanup::default();
+        let mut ordinals = BTreeSet::new();
+        if !inspect_optional_directory(&self.refs)? {
+            return Ok(cleanup);
+        }
         for entry in read_directory(&self.refs)? {
             let entry = entry.map_err(|err| io_error("read box bucket", err))?;
             let path = entry.path();
@@ -169,47 +369,102 @@ impl BoxFiles {
                 .to_str()
                 .and_then(|s| s.parse::<u64>().ok().filter(|n| n.to_string() == s))
                 .ok_or_else(|| corrupt("box bucket name"))?;
-            let directory = open_directory(&path)?;
-            let mut has_holdings = false;
+            open_directory(&path)?;
             for item in read_directory(&path)? {
                 let item = item.map_err(|err| io_error("read box entry", err))?;
                 let name = item.file_name();
                 let name = name.to_str().ok_or_else(|| corrupt("box filename"))?;
                 let file = item.path();
                 if name == TEMP {
-                    remove_file(&file)?;
-                    platform::sync_directory(&directory)
-                        .map_err(|err| io_error("sync abandoned box removal", err))?;
+                    cleanup.staging.push(file);
                     continue;
                 }
                 let key = BoxKey {
                     expires,
                     digest: parse_digest(name).ok_or_else(|| corrupt("box filename"))?,
                 };
-                match self.read_reference(&file, key) {
-                    Ok(meta) => {
-                        self.add_reference(meta)?;
-                        has_holdings = true;
+                match Record::decode(&read_reference_data(&file)?, key)? {
+                    Record::Reference(reference) => {
+                        let reference = *reference;
+                        self.observe_ordinal(&mut ordinals, reference.admission)?;
+                        if let Some(removal) = reference.removal {
+                            self.observe_ordinal(&mut ordinals, removal)?;
+                            self.removed.insert(removal, reference);
+                        } else {
+                            match self.live_file(reference) {
+                                Ok(file) => self.add_reference(file)?,
+                                Err(error) if error.kind() == ErrorKind::Corrupt => {
+                                    cleanup.broken.push((key, reference.admission));
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        }
                     }
-                    Err(err) if err.kind() == ErrorKind::Corrupt => {
-                        remove_file(&file)?;
-                        platform::sync_directory(&directory)
-                            .map_err(|err| io_error("sync corrupt box removal", err))?;
-                        warnings.push(BoxWarning::CorruptRemoved(key));
+                    Record::Watermark(sequence) => {
+                        self.observe_ordinal(&mut ordinals, sequence)?;
+                        self.watermarks.insert(sequence, key);
                     }
-                    Err(err) => return Err(err),
+                    Record::BrokenLive(admission) => {
+                        self.observe_ordinal(&mut ordinals, admission)?;
+                        cleanup.broken.push((key, admission));
+                    }
                 }
             }
-            if !has_holdings {
-                drop(directory);
-                remove_bucket(&self.refs, &path)?;
+            cleanup.buckets.push(path);
+        }
+        Ok(cleanup)
+    }
+
+    fn observe_ordinal(
+        &mut self,
+        ordinals: &mut BTreeSet<BoxSequence>,
+        sequence: BoxSequence,
+    ) -> Result<(), StoreError> {
+        if !ordinals.insert(sequence) {
+            return Err(corrupt("duplicate reference ordinal"));
+        }
+        self.high_water = self.high_water.max(sequence);
+        Ok(())
+    }
+
+    fn repair(&mut self, cleanup: ScanCleanup) -> Result<Vec<BoxWarning>, StoreError> {
+        for staging in cleanup.staging {
+            unlink_synced(&staging)?;
+        }
+        let mut warnings = Vec::new();
+        for (key, admission) in cleanup.broken {
+            if admission == self.high_water {
+                self.write_watermark(key, admission, || Ok(()))?;
+            } else {
+                unlink_synced(&self.reference_path(key))?;
             }
+            warnings.push(BoxWarning::CorruptRemoved(key));
+        }
+        for bucket in cleanup.buckets {
+            remove_empty_bucket(&self.refs, &bucket)?;
         }
         Ok(warnings)
     }
 
     fn bucket(&self, expires: u64) -> PathBuf {
         self.refs.join(expires.to_string())
+    }
+
+    fn reference_path(&self, key: BoxKey) -> PathBuf {
+        self.bucket(key.expires).join(hex_digest(key.digest))
+    }
+
+    fn next_sequence(&self) -> Result<BoxSequence, StoreError> {
+        self.high_water
+            .0
+            .checked_add(1)
+            .map(BoxSequence)
+            .ok_or_else(|| {
+                StoreError::new(
+                    ErrorKind::CounterExhausted,
+                    "archive reference high-water mark",
+                )
+            })
     }
 
     fn body_location(&self, hash: [u8; 32]) -> (PathBuf, String) {
@@ -220,16 +475,16 @@ impl BoxFiles {
     fn read_body(&self, hash: [u8; 32]) -> Result<Vec<u8>, StoreError> {
         let (directory, name) = self.body_location(hash);
         platform::open_directory(&directory).map_err(missing_box)?;
-        let contents = read_data(&directory.join(name), None)?;
-        if hash != box_body_hash(&contents) {
-            return Err(corrupt("body hash"));
-        }
-        Ok(contents)
+        read_addressed(&directory.join(name), hash, "body hash")
     }
 
     fn add_reference(&mut self, meta: BoxFile) -> Result<(), StoreError> {
+        let semantic = box_body_hash(&meta.header.encode(meta.body));
+        if self.semantic.insert(semantic, meta.key).is_some() {
+            return Err(corrupt("duplicate live reference identity"));
+        }
         if !self.bodies_live.contains_key(&meta.body) {
-            self.track_body(meta.body, meta.file_bytes - HEADER as u64)?;
+            self.track_body(meta.body, meta.file_bytes - BOX_FILE_HEADER_BYTES as u64)?;
         }
         let body = self.bodies_live.get_mut(&meta.body).expect("tracked body");
         body.refs = body
@@ -283,12 +538,40 @@ impl BoxFiles {
         self.index.values().copied()
     }
 
-    pub(crate) fn counts(&self) -> (u64, u64, u64) {
-        (
+    pub(crate) fn history(&self) -> Vec<BoxReference> {
+        let mut history: Vec<_> = self
+            .files()
+            .map(BoxReference::from)
+            .chain(self.removed.values().copied())
+            .collect();
+        history.sort_unstable_by_key(|reference| reference.admission);
+        history
+    }
+
+    pub(crate) fn high_water(&self) -> BoxSequence {
+        self.high_water
+    }
+
+    pub(crate) fn counts(&self) -> Result<(u64, u64, u64, u64), StoreError> {
+        let live = self.index.len() as u64;
+        let reference_bytes = [
+            (live, BOX_FILE_HEADER_BYTES),
+            (self.removed.len() as u64, REMOVAL_BYTES),
+            (self.watermarks.len() as u64, WATERMARK_BYTES),
+        ]
+        .into_iter()
+        .try_fold(0u64, |bytes, (count, width)| {
+            count
+                .checked_mul(width as u64)
+                .and_then(|n| bytes.checked_add(n))
+        })
+        .ok_or_else(|| corrupt("reference byte count"))?;
+        Ok((
             self.body_bytes,
             self.bodies_live.len() as u64,
-            self.index.len() as u64,
-        )
+            live,
+            reference_bytes,
+        ))
     }
 
     fn track_body(&mut self, hash: [u8; 32], len: u64) -> Result<(), StoreError> {
@@ -348,29 +631,37 @@ impl BoxFiles {
             .get(&body)
             .ok_or_else(|| corrupt("required body not held"))?
             .len;
-        let encoded = header.encode(body);
+        let semantic = box_body_hash(&header.encode(body));
+        if let Some(key) = self.semantic.get(&semantic) {
+            let file = self.index[key];
+            if file.header != header || file.body != body {
+                return Err(corrupt("reference identity collision"));
+            }
+            return Ok(file);
+        }
+        let admission = self.next_sequence()?;
+        let prefix = Record::live_prefix(header, body, admission);
         let key = BoxKey {
             expires: header.expires,
-            digest: box_body_hash(&encoded),
+            digest: box_body_hash(&prefix),
         };
-        if let Some(meta) = self.index.get(&key) {
-            return Ok(*meta);
-        }
         let bucket = self.bucket(header.expires);
         publish_file(
             &self.refs,
             &bucket,
             &hex_digest(key.digest),
-            &encoded,
+            &Record::live_bytes(&prefix, key),
             || Ok(()),
         )?;
         let meta = BoxFile {
             key,
             header,
-            file_bytes: HEADER as u64 + len,
+            file_bytes: BOX_FILE_HEADER_BYTES as u64 + len,
             body,
+            admission,
         };
         self.add_reference(meta)?;
+        self.high_water = admission;
         Ok(meta)
     }
 
@@ -389,48 +680,33 @@ impl BoxFiles {
         self.read_body(hash)
     }
 
-    fn read_reference(&self, path: &Path, key: BoxKey) -> Result<BoxFile, StoreError> {
-        let bytes: [u8; HEADER] = read_data(path, Some(HEADER))?
-            .try_into()
-            .map_err(|_| corrupt("reference length"))?;
-        if box_body_hash(&bytes) != key.digest {
-            return Err(corrupt("reference hash"));
-        }
-        let header = BoxHeader::decode(&bytes)
-            .filter(|h| h.expires == key.expires)
-            .ok_or_else(|| corrupt("box header"))?;
-        let body = bytes[152..].try_into().expect("body hash width");
-        let len = match self.bodies_live.get(&body) {
+    fn live_file(&self, reference: BoxReference) -> Result<BoxFile, StoreError> {
+        let len = match self.bodies_live.get(&reference.body) {
             Some(tracked) => tracked.len,
-            None => self.read_body(body)?.len() as u64,
+            None => self.read_body(reference.body)?.len() as u64,
         };
         Ok(BoxFile {
-            key,
-            header,
-            body,
-            file_bytes: HEADER as u64 + len,
+            key: reference.key,
+            header: reference.header,
+            body: reference.body,
+            file_bytes: BOX_FILE_HEADER_BYTES as u64 + len,
+            admission: reference.admission,
         })
     }
 
-    pub(crate) fn expire(&mut self, now: u64) -> Result<(), StoreError> {
-        while let Some((key, _)) = self.index.first_key_value() {
-            let expires = key.expires;
-            if expires > now {
-                break;
-            }
-            remove_bucket(&self.refs, &self.bucket(expires))?;
-            while self
-                .index
-                .first_key_value()
-                .is_some_and(|(key, _)| key.expires == expires)
-            {
-                let meta = self.index.pop_first().expect("first entry").1;
-                self.bodies_live
-                    .get_mut(&meta.body)
-                    .expect("reference owns body")
-                    .refs -= 1;
-                self.collect_body(meta.body)?;
-            }
+    pub(crate) fn expire(
+        &mut self,
+        now: u64,
+        faults: &mut dyn FaultInjector,
+    ) -> Result<(), StoreError> {
+        while let Some(file) = self
+            .index
+            .values()
+            .next()
+            .copied()
+            .filter(|f| f.key.expires <= now)
+        {
+            self.remove_reference(file, faults)?;
         }
         Ok(())
     }
@@ -441,8 +717,9 @@ impl BoxFiles {
         &mut self,
         forks: &BTreeSet<[u8; 32]>,
         census: &BTreeSet<([u8; 32], u64)>,
+        faults: &mut dyn FaultInjector,
     ) -> Result<(), StoreError> {
-        self.prune_references(|file| match file.header.role {
+        self.prune_references(faults, |file| match file.header.role {
             BoxRole::Fork => !forks.contains(&file.body),
             BoxRole::Census => !census.contains(&(file.body, file.key.expires)),
             _ => false,
@@ -452,8 +729,9 @@ impl BoxFiles {
     pub(crate) fn prune_processing_refs(
         &mut self,
         retained: &BTreeSet<([u8; 32], u64)>,
+        faults: &mut dyn FaultInjector,
     ) -> Result<(), StoreError> {
-        self.prune_references(|file| {
+        self.prune_references(faults, |file| {
             file.header.role == BoxRole::Processing
                 && !retained.contains(&(file.body, file.key.expires))
         })
@@ -461,6 +739,7 @@ impl BoxFiles {
 
     fn prune_references(
         &mut self,
+        faults: &mut dyn FaultInjector,
         mut is_stale: impl FnMut(&BoxFile) -> bool,
     ) -> Result<(), StoreError> {
         let stale: Vec<_> = self
@@ -470,19 +749,102 @@ impl BoxFiles {
             .filter(|file| is_stale(file))
             .collect();
         for file in stale {
-            let bucket = self.bucket(file.key.expires);
-            let directory = open_directory(&bucket)?;
-            remove_file(&bucket.join(hex_digest(file.key.digest)))?;
-            platform::sync_directory(&directory)
-                .map_err(|err| io_error("sync checkpoint reference removal", err))?;
-            self.index.remove(&file.key);
-            self.bodies_live
-                .get_mut(&file.body)
-                .expect("reference owns body")
-                .refs -= 1;
-            self.collect_body(file.body)?;
+            self.remove_reference(file, faults)?;
         }
         Ok(())
+    }
+
+    fn remove_reference(
+        &mut self,
+        file: BoxFile,
+        faults: &mut dyn FaultInjector,
+    ) -> Result<(), StoreError> {
+        let removal = self.next_sequence()?;
+        reach(faults, Operation::BoxRemove, Boundary::Before)?;
+        publish_file(
+            &self.refs,
+            &self.bucket(file.key.expires),
+            &hex_digest(file.key.digest),
+            &Record::removal_bytes(file, removal),
+            || reach(faults, Operation::BoxRemove, Boundary::During),
+        )?;
+        reach(faults, Operation::BoxRemove, Boundary::After)?;
+        self.high_water = removal;
+        self.removed.insert(
+            removal,
+            BoxReference {
+                removal: Some(removal),
+                ..file.into()
+            },
+        );
+        self.index.remove(&file.key);
+        self.semantic
+            .remove(&box_body_hash(&file.header.encode(file.body)));
+        self.bodies_live
+            .get_mut(&file.body)
+            .expect("reference owns body")
+            .refs -= 1;
+        self.collect_body(file.body)
+    }
+
+    pub(crate) fn compact(
+        &mut self,
+        oldest_cut: BoxSequence,
+        faults: &mut dyn FaultInjector,
+    ) -> Result<(), StoreError> {
+        if oldest_cut == self.high_water
+            && let Some(newest) = self.removed.get(&self.high_water)
+        {
+            // Preserve the sequence at the existing path before any unlink.
+            reach(faults, Operation::BoxCompact, Boundary::Before)?;
+            self.write_watermark(newest.key, self.high_water, || {
+                reach(faults, Operation::BoxCompact, Boundary::During)
+            })?;
+            reach(faults, Operation::BoxCompact, Boundary::After)?;
+            self.removed.remove(&self.high_water);
+        }
+
+        let stale_removals: Vec<_> = self
+            .removed
+            .range(..=oldest_cut)
+            .map(|(&sequence, record)| (sequence, record.key))
+            .collect();
+        let stale_watermarks: Vec<_> = self
+            .watermarks
+            .range(..self.high_water)
+            .map(|(&sequence, &key)| (sequence, key))
+            .collect();
+        for (sequence, key) in stale_removals {
+            self.unlink_metadata(key)?;
+            self.removed.remove(&sequence);
+        }
+        for (sequence, key) in stale_watermarks {
+            self.unlink_metadata(key)?;
+            self.watermarks.remove(&sequence);
+        }
+        Ok(())
+    }
+
+    fn write_watermark(
+        &mut self,
+        key: BoxKey,
+        sequence: BoxSequence,
+        during: impl FnOnce() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        publish_file(
+            &self.refs,
+            &self.bucket(key.expires),
+            &hex_digest(key.digest),
+            &Record::watermark_bytes(key, sequence),
+            during,
+        )?;
+        self.watermarks.insert(sequence, key);
+        Ok(())
+    }
+
+    fn unlink_metadata(&self, key: BoxKey) -> Result<(), StoreError> {
+        unlink_synced(&self.reference_path(key))?;
+        remove_empty_bucket(&self.refs, &self.bucket(key.expires))
     }
 
     fn collect_body(&mut self, hash: [u8; 32]) -> Result<(), StoreError> {
@@ -507,7 +869,7 @@ impl BoxFiles {
     }
 }
 
-fn publish_file(
+pub(crate) fn publish_file(
     parent: &Path,
     path: &Path,
     name: &str,
@@ -532,7 +894,23 @@ fn publish_file(
         .map_err(|err| io_error("publish box data", err))
 }
 
-fn read_data(path: &Path, exact_len: Option<usize>) -> Result<Vec<u8>, StoreError> {
+fn read_reference_data(path: &Path) -> Result<Vec<u8>, StoreError> {
+    read_data(path, Some(REMOVAL_BYTES))
+}
+
+pub(crate) fn read_addressed(
+    path: &Path,
+    hash: [u8; 32],
+    operation: &'static str,
+) -> Result<Vec<u8>, StoreError> {
+    let contents = read_data(path, None)?;
+    if hash != box_body_hash(&contents) {
+        return Err(corrupt(operation));
+    }
+    Ok(contents)
+}
+
+fn read_data(path: &Path, max_len: Option<usize>) -> Result<Vec<u8>, StoreError> {
     let mut file = platform::open_file(path, false).map_err(missing_box)?;
     let len = usize::try_from(
         file.metadata()
@@ -540,7 +918,7 @@ fn read_data(path: &Path, exact_len: Option<usize>) -> Result<Vec<u8>, StoreErro
             .len(),
     )
     .ok()
-    .filter(|n| exact_len.is_none_or(|expected| expected == *n))
+    .filter(|n| max_len.is_none_or(|max| *n <= max))
     .ok_or_else(|| corrupt("box data length"))?;
     let mut bytes = Vec::new();
     bytes
@@ -584,7 +962,7 @@ pub fn box_body_hash(bytes: &[u8]) -> [u8; 32] {
         .expect("32-byte digest")
 }
 
-fn hex_digest(digest: [u8; 32]) -> String {
+pub(crate) fn hex_digest(digest: [u8; 32]) -> String {
     use std::fmt::Write;
     let mut name = String::with_capacity(64);
     for byte in digest {
@@ -593,7 +971,7 @@ fn hex_digest(digest: [u8; 32]) -> String {
     name
 }
 
-fn parse_digest(name: &str) -> Option<[u8; 32]> {
+pub(crate) fn parse_digest(name: &str) -> Option<[u8; 32]> {
     let mut bytes = [0; 32];
     if name.len() != 64 {
         return None;
@@ -623,6 +1001,14 @@ fn open_directory(path: &Path) -> Result<File, StoreError> {
     platform::open_directory(path).map_err(|err| io_error("open box directory", err))
 }
 
+pub(crate) fn inspect_optional_directory(path: &Path) -> Result<bool, StoreError> {
+    match platform::open_directory(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error("inspect box directory", error)),
+    }
+}
+
 fn read_directory(path: &Path) -> Result<fs::ReadDir, StoreError> {
     fs::read_dir(path).map_err(|err| io_error("list box directory", err))
 }
@@ -636,24 +1022,39 @@ fn remove_file(path: &Path) -> Result<(), StoreError> {
     fs::remove_file(path).map_err(|err| io_error("unlink box", err))
 }
 
-fn remove_bucket(root: &Path, path: &Path) -> Result<(), StoreError> {
+pub(crate) fn unlink_synced(path: &Path) -> Result<(), StoreError> {
+    let parent = open_directory(path.parent().expect("reference directory"))?;
+    remove_file(path)?;
+    platform::sync_directory(&parent).map_err(|error| io_error("sync reference unlink", error))
+}
+
+fn remove_empty_bucket(root: &Path, path: &Path) -> Result<(), StoreError> {
     let directory = open_directory(path)?;
-    for item in read_directory(path)? {
-        let item = item.map_err(|err| io_error("read expired box entry", err))?;
-        if item
-            .file_name()
-            .to_str()
-            .is_none_or(|name| name != TEMP && parse_digest(name).is_none())
-        {
-            return Err(corrupt("expired box filename"));
-        }
-        remove_file(&item.path())?;
+    if read_directory(path)?
+        .next()
+        .transpose()
+        .map_err(|err| io_error("inspect empty box bucket", err))?
+        .is_some()
+    {
+        return Ok(());
     }
-    platform::sync_directory(&directory).map_err(|err| io_error("sync expired bucket", err))?;
     drop(directory);
-    fs::remove_dir(path).map_err(|err| io_error("remove expired bucket", err))?;
+    fs::remove_dir(path).map_err(|err| io_error("remove empty box bucket", err))?;
     platform::sync_directory(&open_directory(root)?)
-        .map_err(|err| io_error("sync expired bucket removal", err))
+        .map_err(|err| io_error("sync empty box bucket removal", err))
+}
+
+pub(crate) fn reach(
+    faults: &mut dyn FaultInjector,
+    operation: Operation,
+    boundary: Boundary,
+) -> Result<(), StoreError> {
+    faults
+        .reach(CutPoint {
+            operation,
+            boundary,
+        })
+        .map_err(|error| io_error("injected archive cutpoint", error))
 }
 
 fn corrupt(operation: &'static str) -> StoreError {

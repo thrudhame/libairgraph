@@ -240,3 +240,44 @@ original flags, and live authorization and receive keys. An app retry does not
 install reader state or join the reconnect batch. Schema 13 stores are rejected
 without rewriting: `unsupported store schema, re-provision`. Preserve old
 stores separately; there is no migration, outer store format change, or wire change.
+
+## Runtime snapshot schema 15
+
+Store format 3 adds ordered archive reference lifetimes. The holder rebuilds
+the last 16 durable membership cuts for the requested serving view using
+reference admissions and removals. Exact recognition selects only from the
+currently visible verified holdings. A Census custody pin never confers
+serving authority; admission goes through the existing bounded tenant merge.
+A history gap is not proof of a removal or a compaction floor. Schema 14 and
+earlier are rejected before archive repair: `unsupported store schema,
+re-provision`. There is no legacy migration or wire change.
+
+## Runtime snapshot schema 16
+
+The installed image has no per-entry Reader branches, exact PROCESS
+coverage, piece sightings or application ACK ID table. The outer store frame
+carries one fixed-size optional root. Core keys facts by (conversation,
+certificate digest, stream, position), (exact body hash, conversation), or
+verified PieceId (signing key, fragment reference, fragment index), respectively.
+Branches by signed-content digest share their position row; a proved piece
+conflict keeps the evidence map with its PieceId, not with a particular
+conversation or certificate. Ordinary tips, active PROCESS progress, wipe
+cutoffs, author state, posted flags and certificate-wide burns stay in the
+checkpoint. Complete branches retain the approved signed inner evidence only
+for a verified fork; ordinary rows contain no plaintext or receive keys.
+
+An ACK consumes a live original installed receipt on its Reader row. Its
+original receipt deadline is not renewed by replay. An unknown, expired or
+already consumed ID does not create a row or write an ACK checkpoint. A first
+ACK uses its existing image replacement, including the new immutable group when
+changed; there is no separate ACK journal. On open, the single owner hydrates the
+typed facts selected by the installed root before restoring core; the offline
+acceptance audit uses the same typed view. Fact replacements/deletions are
+published before the dependent image. Existing expiry can publish a compact
+base and retire unreachable groups after the authoritative switch. Ordinary
+facts establish neither serving eligibility nor ciphertext/key custody.
+
+Schema 15 and earlier are rejected before archive repair with
+`unsupported store schema, re-provision`. There is no runtime migration or wire
+change. Quiescent fixed-width image size is distinct from reference storage:
+physical fact bytes grow with retained evidence and deltas until reclamation.

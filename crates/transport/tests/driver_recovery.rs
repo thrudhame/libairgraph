@@ -153,7 +153,7 @@ async fn existing_corrupt_store_never_becomes_create_or_a_new_identity() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn old_store_schemas_request_reprovision_without_rewriting() {
-    for version in [6, 7, 8, 9, 10, 11] {
+    for version in [6, 7, 8, 9, 10, 11, 14] {
         assert_old_store_schema_requires_reprovision(version);
     }
 }
@@ -184,7 +184,6 @@ async fn schema_13_actual_open_requires_reprovision_without_mutation() {
     );
     let image = path.join("current.agstore");
     std::fs::write(&image, &fixture).unwrap();
-    assert_eq!(recovered(&path).state.schema(), 13);
     let error = Node::open(options(&path, pointer(), false))
         .err()
         .expect("legacy schema must not be opened");
@@ -194,7 +193,91 @@ async fn schema_13_actual_open_requires_reprovision_without_mutation() {
     ));
     assert_eq!(error.to_string(), "unsupported store schema, re-provision");
     assert_eq!(std::fs::read(image).unwrap(), fixture);
-    assert_eq!(recovered(&path).state.schema(), 13);
+}
+
+#[test]
+fn r1_schema_14_actual_node_open_requires_reprovision_without_mutation() {
+    // Emitted by signed 6279651, including an installed pending intent.
+    let hex = include_str!("fixtures/schema-14.agstore.hex").trim();
+    let fixture = (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+        .collect::<Vec<_>>();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("schema-14");
+    drop(FileStore::open(&path, OpenMode::Create(state_bytes(&Snapshot::default()))).unwrap());
+    let current = path.join("current.agstore");
+    std::fs::write(&current, &fixture).unwrap();
+    let staging = path.join("current.next");
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        file.mode(0o600);
+    }
+    std::io::Write::write_all(&mut file.open(&staging).unwrap(), b"staged legacy scratch").unwrap();
+    let before = std::fs::read_dir(&path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<std::collections::BTreeSet<_>>();
+    let error = Node::open(options(&path, pointer(), false))
+        .err()
+        .expect("legacy open must reject");
+    assert!(matches!(
+        error,
+        airgraph_transport::DriverError::UnsupportedStoreSchema
+    ));
+    assert_eq!(error.to_string(), "unsupported store schema, re-provision");
+    assert_eq!(std::fs::read(current).unwrap(), fixture);
+    assert_eq!(std::fs::read(staging).unwrap(), b"staged legacy scratch");
+    assert_eq!(
+        std::fs::read_dir(&path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>(),
+        before
+    );
+}
+
+#[test]
+fn c15_schema_15_open_rejects_before_removing_staging() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("node");
+    // A throwaway rootless image with the schema-15 tuple shape (empty
+    // Readers, so no branch records to down-convert). No production migration.
+    let state = state_bytes(&Snapshot::default());
+    let Value::Array(mut tuple) = airgraph_wire::codec::decode_strict(state.as_slice()).unwrap()
+    else {
+        panic!("snapshot tuple")
+    };
+    tuple[0] = Value::Uint(15);
+    let fixture = DurableBytes::new(
+        15,
+        airgraph_wire::codec::encode_canonical(&Value::Array(tuple)),
+    );
+    drop(FileStore::open(&path, OpenMode::Create(fixture)).unwrap());
+    let image = path.join("current.agstore");
+    let before = std::fs::read(&image).unwrap();
+    let staging = path.join("current.next");
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        file.mode(0o600);
+    }
+    std::io::Write::write_all(&mut file.open(&staging).unwrap(), b"schema 15 staging").unwrap();
+    let error = Node::open(options(&path, pointer(), false))
+        .err()
+        .expect("legacy open must reject");
+    assert!(matches!(
+        error,
+        airgraph_transport::DriverError::UnsupportedStoreSchema
+    ));
+    assert_eq!(error.to_string(), "unsupported store schema, re-provision");
+    assert_eq!(std::fs::read(image).unwrap(), before);
+    assert_eq!(std::fs::read(staging).unwrap(), b"schema 15 staging");
 }
 
 fn assert_old_store_schema_requires_reprovision(version: u32) {

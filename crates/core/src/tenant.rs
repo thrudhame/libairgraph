@@ -245,6 +245,11 @@ impl Tenant {
     pub fn ids(&self) -> Vec<NodeId> {
         self.boxes.keys().copied().collect()
     }
+    pub(crate) fn holds_exact(&self, boxed: &VerifiedBox) -> bool {
+        self.boxes
+            .get(&boxed.id())
+            .is_some_and(|held| held.box_bytes.body_hash() == boxed.body_hash())
+    }
     pub(crate) fn is_empty(&self) -> bool {
         self.boxes.is_empty()
     }

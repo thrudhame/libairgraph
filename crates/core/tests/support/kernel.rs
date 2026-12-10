@@ -395,9 +395,15 @@ impl Kernel {
                             event.clone(),
                         ));
                     }
-                    if let NodeEvent::Message { entry_id, .. } = &event {
+                    if let NodeEvent::Message {
+                        conv_id, entry_id, ..
+                    } = &event
+                    {
                         assert!(
-                            self.recovered(from).batch.completed.contains(entry_id),
+                            self.recovered(from).conversations[conv_id]
+                                .reader
+                                .audit_entry_ids()
+                                .any(|(id, installed)| installed && id == *entry_id),
                             "plaintext must follow real durable progress for this entry"
                         );
                         self.trace.push(Trace::Message {

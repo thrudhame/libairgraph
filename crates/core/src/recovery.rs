@@ -58,7 +58,7 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(14);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(16);
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,6 +304,7 @@ pub struct SavedRing {
 #[derive(Debug, Default)]
 pub struct ProcessingBatch {
     pub number: u64,
+    /// Redundant entry IDs for active progress only; retired in the marker image.
     pub completed: BTreeSet<[u8; 32]>,
     pub marker_durable: bool,
     pub remaining: Option<BTreeSet<[u8; 32]>>,
@@ -314,11 +315,19 @@ pub struct ProcessingBatch {
 }
 
 impl ProcessingBatch {
-    pub(crate) fn finish_body(&mut self, id: &[u8; 32]) {
-        if let Some(remaining) = &mut self.remaining {
-            remaining.remove(id);
+    pub(crate) fn finish_at_marker(&mut self, wipe_cutoff: Option<WallTime>) -> bool {
+        if self.remaining.take().is_none() {
+            return false;
         }
-        self.processing.remove(id);
+        self.completed.clear();
+        self.marker_durable = true;
+        self.wipe_cutoff = wipe_cutoff;
+        true
+    }
+
+    pub(crate) fn finish_body(&mut self, id: &[u8; 32]) -> bool {
+        let remaining = self.remaining.as_mut().is_some_and(|ids| ids.remove(id));
+        self.processing.remove(id).is_some() || remaining
     }
 
     fn erase_expired(&mut self, now: WallTime, ttl: Duration) -> bool {
@@ -480,14 +489,14 @@ impl Conversation {
         self.publications.remove(&key);
     }
 
-    fn value(&self) -> Value {
+    fn value(&self, reference_facts: bool) -> Value {
         Value::Array(vec![
             self.knowledge.runtime_value(),
             self.author
                 .as_ref()
                 .map(author_value)
                 .unwrap_or(Value::Null),
-            self.reader.value(),
+            self.reader.checkpoint_value(reference_facts),
             Value::Array(
                 self.publications
                     .iter()
@@ -629,14 +638,19 @@ fn burn_roundtrip_keeps_earliest_cut_only_in_the_forked_stream() {
 
 /// Completed, authenticated PROCESS, never a body reference or receipt ACK.
 #[derive(Debug, Default)]
-pub struct ProcessCoverage(BTreeMap<[u8; 32], BTreeMap<[u8; 32], ProcessProof>>);
+pub struct ProcessCoverage(
+    BTreeMap<[u8; 32], BTreeMap<[u8; 32], ProcessProof>>,
+    BTreeSet<CoverageKey>,
+);
+
+type CoverageKey = ([u8; 32], [u8; 32]);
 
 type ReceiveRow = ([u8; 32], [u8; 16]);
 pub(crate) type ExaminedScopes = BTreeMap<[u8; 32], ExaminedScope>;
 
 /// A conclusive seal miss within one verified bundle, for the actual
 /// eligible writer rows and epochs examined. Contains no key material.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExaminedScope {
     generation: u64,
     first: u64,
@@ -736,6 +750,7 @@ impl ProcessCoverage {
 
     pub(crate) fn record(&mut self, body: [u8; 32], conv: [u8; 32], proof: ProcessProof) {
         self.0.entry(body).or_default().insert(conv, proof);
+        self.1.insert((body, conv));
     }
 
     pub(crate) fn covers(
@@ -757,12 +772,20 @@ impl ProcessCoverage {
 
     /// Extend observations for a previously completed body. Never create a
     /// durable record from unsuccessful or unmatched PROCESS alone.
-    pub(crate) fn extend_examined(&mut self, body: &[u8; 32], examined: &ExaminedScopes) {
+    pub(crate) fn extend_examined(&mut self, body: &[u8; 32], examined: &ExaminedScopes) -> bool {
+        let mut changed = false;
         if let Some(proofs) = self.0.get_mut(body) {
-            for proof in proofs.values_mut() {
-                proof.examined.extend(examined.clone());
+            for (&owner, proof) in proofs {
+                for (&conv, scope) in examined {
+                    if proof.examined.get(&conv) != Some(scope) {
+                        proof.examined.insert(conv, scope.clone());
+                        self.1.insert((*body, owner));
+                        changed = true;
+                    }
+                }
             }
         }
+        changed
     }
 
     fn expire(
@@ -778,24 +801,36 @@ impl ProcessCoverage {
                         && proof.epoch >= *state.knowledge.clock.recovery_epochs(now).start()
                 })
         });
-        for proof in self.0.values_mut().flat_map(BTreeMap::values_mut) {
-            let before = proof.examined.len();
-            proof.examined.retain(|conv, scope| {
-                conversations.get(conv).is_some_and(|state| {
-                    scope.generation == state.knowledge.generation
-                        && scope.last >= *state.knowledge.clock.recovery_epochs(now).start()
-                })
-            });
-            changed |= before != proof.examined.len();
+        for (&body, proofs) in &mut self.0 {
+            for (&owner, proof) in proofs {
+                let before = proof.examined.len();
+                proof.examined.retain(|conv, scope| {
+                    conversations.get(conv).is_some_and(|state| {
+                        scope.generation == state.knowledge.generation
+                            && scope.last >= *state.knowledge.clock.recovery_epochs(now).start()
+                    })
+                });
+                if before != proof.examined.len() {
+                    self.1.insert((body, owner));
+                    changed = true;
+                }
+            }
         }
         changed
     }
 
     fn retain(&mut self, mut live: impl FnMut(&[u8; 32], &ProcessProof) -> bool) -> bool {
         let mut changed = false;
-        self.0.retain(|_, contexts| {
+        self.0.retain(|body, contexts| {
             let before = contexts.len();
-            contexts.retain(|conv, proof| live(conv, proof));
+            contexts.retain(|conv, proof| {
+                if live(conv, proof) {
+                    true
+                } else {
+                    self.1.insert((*body, *conv));
+                    false
+                }
+            });
             changed |= contexts.len() != before;
             !contexts.is_empty()
         });
@@ -824,30 +859,34 @@ impl ProcessCoverage {
         Value::Array(
             self.0
                 .iter()
-                .flat_map(|(hash, contexts)| {
-                    contexts.iter().map(move |(conv, proof)| {
-                        Value::Array(vec![
-                            b(hash),
-                            b(conv),
-                            Value::Uint(proof.generation),
-                            Value::Uint(proof.received.0.as_secs()),
-                            Value::Uint(proof.epoch),
-                            proof.piece.value(),
-                            b(&proof.cert),
-                            b(&proof.stream),
-                            Value::Array(proof.counters.iter().copied().map(Value::Uint).collect()),
-                            Value::Array(
-                                proof
-                                    .examined
-                                    .iter()
-                                    .map(|(conv, scope)| scope.value(conv))
-                                    .collect(),
-                            ),
-                        ])
-                    })
+                .flat_map(|(hash, proofs)| {
+                    proofs
+                        .iter()
+                        .map(move |(conv, proof)| Self::proof_value(hash, conv, proof))
                 })
                 .collect(),
         )
+    }
+
+    fn proof_value(hash: &[u8; 32], conv: &[u8; 32], proof: &ProcessProof) -> Value {
+        Value::Array(vec![
+            b(hash),
+            b(conv),
+            Value::Uint(proof.generation),
+            Value::Uint(proof.received.0.as_secs()),
+            Value::Uint(proof.epoch),
+            proof.piece.value(),
+            b(&proof.cert),
+            b(&proof.stream),
+            Value::Array(proof.counters.iter().copied().map(Value::Uint).collect()),
+            Value::Array(
+                proof
+                    .examined
+                    .iter()
+                    .map(|(conv, scope)| scope.value(conv))
+                    .collect(),
+            ),
+        ])
     }
 
     fn restore(value: &Value) -> Result<Self, WireError> {
@@ -911,6 +950,8 @@ pub struct Snapshot {
     pub membership_heals_armed: BTreeSet<[u8; 32]>,
     pub piece_history: PieceHistory,
     pub process_coverage: ProcessCoverage,
+    #[doc(hidden)]
+    pub compact_reference_facts: bool,
 }
 
 impl Default for Snapshot {
@@ -932,11 +973,199 @@ impl Default for Snapshot {
             membership_heals_armed: BTreeSet::new(),
             piece_history: PieceHistory::default(),
             process_coverage: ProcessCoverage::default(),
+            compact_reference_facts: false,
         }
     }
 }
 
+/// A dependency of one core persistence request. Only touched typed records
+/// are encoded. The store chooses and authenticates the linked group root.
+#[derive(Default)]
+pub struct ReferenceFactDelta {
+    rows: BTreeMap<Vec<u8>, (ReferenceFactKind, Option<Value>)>,
+    fork_bodies: BTreeSet<[u8; 32]>,
+    pub compact: bool,
+}
+
+pub type EncodedFactChange<'a> = (&'a [u8], Option<zeroize::Zeroizing<Vec<u8>>>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReferenceFactKind {
+    Reader = 0,
+    Coverage = 1,
+    Piece = 2,
+}
+
+impl ReferenceFactDelta {
+    pub fn fork_bodies(&self) -> &BTreeSet<[u8; 32]> {
+        &self.fork_bodies
+    }
+
+    pub fn encode(&self) -> impl Iterator<Item = EncodedFactChange<'_>> {
+        self.rows.iter().map(|(key, (_, row))| {
+            (
+                key.as_slice(),
+                row.as_ref()
+                    .map(|v| zeroize::Zeroizing::new(encode_canonical(v))),
+            )
+        })
+    }
+
+    /// A failed or missing prior body cannot confer available fork custody.
+    pub fn retain_piece_custody(&mut self, mut pinned: impl FnMut([u8; 32]) -> bool) {
+        for (kind, row) in self.rows.values_mut() {
+            if *kind == ReferenceFactKind::Piece
+                && let Some(Value::Array(fields)) = row
+                && let Value::Array(evidence) = &mut fields[4]
+            {
+                for body in evidence {
+                    if let Value::Array(fields) = body
+                        && fields[1] == Value::Bool(true)
+                    {
+                        fields[1] =
+                            Value::Bool(pinned(fields[0].fixed().expect("typed body hash")));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ReferenceFactDelta {
+    fn drop(&mut self) {
+        for (_, row) in self.rows.values_mut() {
+            if let Some(row) = row {
+                erase_value(row);
+            }
+        }
+    }
+}
+
+fn reader_fact_key(
+    conv: [u8; 32],
+    (cert, stream, position): crate::receiver::EntryPosition,
+) -> Value {
+    Value::Array(vec![
+        Value::Uint(ReferenceFactKind::Reader as u64),
+        b(&conv),
+        b(&cert),
+        b(&stream),
+        position.value(),
+    ])
+}
+
+fn coverage_fact_key(body: [u8; 32], conv: [u8; 32]) -> Value {
+    Value::Array(vec![
+        Value::Uint(ReferenceFactKind::Coverage as u64),
+        b(&body),
+        b(&conv),
+    ])
+}
+
+fn piece_fact_key(piece: crate::piece_history::PieceId) -> Value {
+    Value::Array(vec![
+        Value::Uint(ReferenceFactKind::Piece as u64),
+        piece.value(),
+    ])
+}
+
+impl ReferenceFactDelta {
+    fn reader(
+        &mut self,
+        conv: [u8; 32],
+        reader: &Reader,
+        pos: crate::receiver::EntryPosition,
+        acknowledged: &BTreeSet<[u8; 32]>,
+    ) {
+        self.fork_bodies.extend(reader.fork_bodies(pos));
+        self.rows.insert(
+            encode_canonical(&reader_fact_key(conv, pos)),
+            (
+                ReferenceFactKind::Reader,
+                reader.position_fact(pos, acknowledged),
+            ),
+        );
+    }
+
+    fn coverage(&mut self, coverage: &ProcessCoverage, (body, conv): CoverageKey) {
+        self.rows.insert(
+            encode_canonical(&coverage_fact_key(body, conv)),
+            (
+                ReferenceFactKind::Coverage,
+                coverage
+                    .0
+                    .get(&body)
+                    .and_then(|proofs| proofs.get(&conv))
+                    .map(|proof| ProcessCoverage::proof_value(&body, &conv, proof)),
+            ),
+        );
+    }
+
+    fn piece(&mut self, history: &PieceHistory, piece: crate::piece_history::PieceId) {
+        self.fork_bodies.extend(history.available_evidence(piece));
+        self.rows.insert(
+            encode_canonical(&piece_fact_key(piece)),
+            (ReferenceFactKind::Piece, history.fact(piece)),
+        );
+    }
+}
+
 impl Snapshot {
+    pub(crate) fn take_reference_delta(&mut self) -> ReferenceFactDelta {
+        let mut delta = ReferenceFactDelta::default();
+        delta.compact = std::mem::take(&mut self.compact_reference_facts);
+        for (&id, conv) in &mut self.conversations {
+            for pos in conv.reader.take_dirty() {
+                delta.reader(id, &conv.reader, pos, &self.acknowledged);
+            }
+        }
+        for key in std::mem::take(&mut self.process_coverage.1) {
+            delta.coverage(&self.process_coverage, key);
+        }
+        for piece in self.piece_history.take_dirty() {
+            delta.piece(&self.piece_history, piece);
+        }
+        delta
+    }
+
+    /// Test fixture publication, not a runtime migration path.
+    #[doc(hidden)]
+    pub fn fixture_reference_facts(&self) -> ReferenceFactDelta {
+        let mut delta = ReferenceFactDelta::default();
+        for (&id, conv) in &self.conversations {
+            for pos in conv.reader.fact_positions() {
+                delta.reader(id, &conv.reader, pos, &self.acknowledged);
+            }
+        }
+        for (&body, proofs) in &self.process_coverage.0 {
+            for &conv in proofs.keys() {
+                delta.coverage(&self.process_coverage, (body, conv));
+            }
+        }
+        for id in self.piece_history.fact_ids() {
+            delta.piece(&self.piece_history, id);
+        }
+        delta
+    }
+
+    pub(crate) fn consume_original_receipt(&mut self, id: [u8; 32], now: WallTime) -> bool {
+        if self.acknowledged.contains(&id) || !self.has_live_receipt(&id, now) {
+            return false;
+        }
+        self.acknowledged.insert(id);
+        for conv in self.conversations.values_mut() {
+            conv.reader.dirty_receipt(&id);
+        }
+        true
+    }
+
+    fn has_live_receipt(&self, id: &[u8; 32], now: WallTime) -> bool {
+        self.conversations.values().any(|conv| {
+            conv.reader
+                .has_live_receipt(id, &conv.knowledge.clock.recovery_epochs(now), now)
+        })
+    }
+
     pub fn with_conversation(knowledge: Knowledge, author: Option<Author>) -> Self {
         Self {
             conversations: BTreeMap::from([(
@@ -962,27 +1191,29 @@ impl Snapshot {
     }
 
     pub fn encode(&self, limit: ByteLimit) -> Result<VersionedBytes, StepError> {
-        self.encode_state(limit, false, &self.held)
+        self.encode_state(limit, false, false, &self.held)
     }
 
     /// The adapter uses this form for disk: the archive owns exact pending
     /// bytes. The core checkpoint records only descriptors used to resolve them.
     pub fn encode_reference_state(&self, limit: ByteLimit) -> Result<VersionedBytes, StepError> {
-        self.encode_state(limit, true, &[])
+        self.encode_state(limit, true, true, &[])
     }
 
     pub(crate) fn encode_transaction(
         &self,
         limit: ByteLimit,
         new_boxes: &[HeldBox],
+        reference_facts: bool,
     ) -> Result<VersionedBytes, StepError> {
-        self.encode_state(limit, false, new_boxes)
+        self.encode_state(limit, false, reference_facts, new_boxes)
     }
 
     fn encode_state(
         &self,
         limit: ByteLimit,
         journal_references: bool,
+        reference_facts: bool,
         held: &[HeldBox],
     ) -> Result<VersionedBytes, StepError> {
         let local = self.writer_identity()?;
@@ -1003,7 +1234,7 @@ impl Snapshot {
             if let Some(committed) = conv.author.as_ref().and_then(Author::pending_committed) {
                 outbox.push(committed_value(committed, journal_references));
             }
-            conversations.push(conv.value());
+            conversations.push(conv.value(reference_facts));
         }
         let mut value = Value::Array(vec![
             Value::Uint(u64::from(STATE_SCHEMA.0)),
@@ -1023,7 +1254,11 @@ impl Snapshot {
                     .collect(),
             ),
             Value::Array(outbox),
-            Value::Array(self.acknowledged.iter().map(|id| b(id)).collect()),
+            Value::Array(if reference_facts {
+                Vec::new()
+            } else {
+                self.acknowledged.iter().map(|id| b(id)).collect()
+            }),
             Value::Array(vec![
                 Value::Uint(self.batch.number),
                 Value::Array(self.batch.completed.iter().map(|id| b(id)).collect()),
@@ -1075,8 +1310,16 @@ impl Snapshot {
             ),
             self.certificate_burns.value(),
             Value::Array(self.membership_heals_armed.iter().map(|id| b(id)).collect()),
-            self.piece_history.value(),
-            self.process_coverage.value(),
+            if reference_facts {
+                Value::Array(Vec::new())
+            } else {
+                self.piece_history.value()
+            },
+            if reference_facts {
+                Value::Array(Vec::new())
+            } else {
+                self.process_coverage.value()
+            },
         ]);
         let bytes = encode_canonical(&value);
         erase_value(&mut value);
@@ -1109,6 +1352,127 @@ impl Snapshot {
         Self::decode_state(state, Some(&mut resolve))
     }
 
+    /// Hydrate precisely the fact projection selected by the same installed
+    /// image. Call before any calendar policy, body repair or typed audit.
+    pub fn restore_reference_facts<'a>(
+        &mut self,
+        rows: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    ) -> Result<(), StepError> {
+        self.parse_reference_facts(rows)
+            .map_err(|_| StepError::InvalidInput)
+    }
+
+    fn parse_reference_facts<'a>(
+        &mut self,
+        rows: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    ) -> Result<(), WireError> {
+        const BAD: WireError = WireError::Schema("reference facts");
+        if !self.acknowledged.is_empty()
+            || !self.process_coverage.0.is_empty()
+            || self.piece_history.fact_ids().next().is_some()
+            || self
+                .conversations
+                .values()
+                .any(|c| c.reader.fact_positions().next().is_some())
+        {
+            return Err(BAD);
+        }
+        let mut reader_rows = BTreeMap::<[u8; 32], Vec<Value>>::new();
+        let mut proof_rows = Vec::new();
+        let mut piece_rows = Vec::new();
+        let mut receipt_flags = BTreeMap::new();
+        for (key, row) in rows {
+            let key = decode_strict(key)?;
+            let fields = key.array()?;
+            let mut row = decode_strict(row)?;
+            let parsed = (|| {
+                match fields.first().ok_or(BAD)?.uint()? {
+                    0 => {
+                        let fields = tuple(&key, 5)?;
+                        let conv = fields[1].fixed()?;
+                        if !self.conversations.contains_key(&conv) {
+                            return Err(BAD);
+                        }
+                        let reader = tuple(&row, 2)?;
+                        let position = tuple(&reader[0], 3)?;
+                        if position[0] != fields[2] || position[1] != fields[4] {
+                            return Err(BAD);
+                        }
+                        let branches = position[2].array()?;
+                        let flags = reader[1].array()?;
+                        if branches.len() != flags.len() {
+                            return Err(BAD);
+                        }
+                        for (branch, flag) in branches.iter().zip(flags) {
+                            let branch = tuple(branch, 7)?;
+                            if branch[4] != fields[3] {
+                                return Err(BAD);
+                            }
+                            let Value::Bool(consumed) = *flag else {
+                                return Err(BAD);
+                            };
+                            if branch[3].uint()? != 0 && branch[6] != Value::Null {
+                                let id = branch[1].fixed()?;
+                                if receipt_flags
+                                    .insert(id, consumed)
+                                    .is_some_and(|flag| flag != consumed)
+                                {
+                                    return Err(BAD);
+                                }
+                            } else if consumed {
+                                return Err(BAD);
+                            }
+                        }
+                        reader_rows.entry(conv).or_default().push(reader[0].clone());
+                    }
+                    1 => {
+                        let fields = tuple(&key, 3)?;
+                        let proof = tuple(&row, 10)?;
+                        if proof[..2] != fields[1..]
+                            || !self.conversations.contains_key(&proof[1].fixed()?)
+                        {
+                            return Err(BAD);
+                        }
+                        proof_rows.push(std::mem::replace(&mut row, Value::Null));
+                    }
+                    2 => {
+                        let fields = tuple(&key, 2)?;
+                        let piece = tuple(&row, 5)?;
+                        if tuple(&fields[1], 3)? != &piece[..3] {
+                            return Err(BAD);
+                        }
+                        piece_rows.push(std::mem::replace(&mut row, Value::Null));
+                    }
+                    _ => return Err(BAD),
+                }
+                Ok(())
+            })();
+            erase_value(&mut row);
+            parsed?;
+        }
+        for (id, records) in reader_rows {
+            let conv = self
+                .conversations
+                .get_mut(&id)
+                .expect("validated conversation");
+            let Value::Array(mut parts) = conv.reader.checkpoint_value(true) else {
+                unreachable!()
+            };
+            parts[0] = Value::Array(records);
+            let mut value = Value::Array(parts);
+            let restored = Reader::restore_in(&value, Some(id));
+            erase_value(&mut value);
+            conv.reader = restored.map_err(|_| BAD)?;
+        }
+        self.acknowledged = receipt_flags
+            .into_iter()
+            .filter_map(|(id, flag)| flag.then_some(id))
+            .collect();
+        self.process_coverage = ProcessCoverage::restore(&Value::Array(proof_rows))?;
+        self.piece_history = PieceHistory::restore(&Value::Array(piece_rows))?;
+        Ok(())
+    }
+
     fn decode_state(
         state: VersionedBytes,
         resolve: Option<&mut dyn FnMut([u8; 32]) -> Option<Vec<u8>>>,
@@ -1138,23 +1502,33 @@ impl Snapshot {
             .records
             .retain(|record| now.0 < record.received.0.saturating_add(ttl));
         let mut evidence_changed = false;
+        let mut expired_receipts = Vec::new();
         for conv in self.conversations.values_mut() {
             let first = *conv.knowledge.clock.recovery_epochs(now).start();
+            let expired = conv.reader.expire_receipts(now, first);
+            evidence_changed |= !expired.is_empty();
+            expired_receipts.extend(expired);
             let (changed, erased) = conv.reader.erase_before(first);
             evidence_changed |= changed;
             for id in erased {
-                self.acknowledged.remove(&id);
+                expired_receipts.push(id);
                 self.batch.completed.remove(&id);
             }
         }
-        self.batch.erase_expired(now, ttl)
-            | evidence_changed
+        for id in expired_receipts {
+            if self.acknowledged.contains(&id) && !self.has_live_receipt(&id, now) {
+                self.acknowledged.remove(&id);
+            }
+        }
+        let fact_expiry = evidence_changed
             | self.process_coverage.expire(&self.conversations, now, ttl)
             | self.piece_history.expire(|conv, epoch| {
                 self.conversations.get(&conv).is_some_and(|state| {
                     epoch >= *state.knowledge.clock.recovery_epochs(now).start()
                 })
-            })
+            });
+        self.compact_reference_facts |= fact_expiry;
+        self.batch.erase_expired(now, ttl) | fact_expiry
     }
 
     pub(crate) fn retire_placed(&mut self, placed: &BTreeSet<TransactionId>) {
@@ -1502,6 +1876,7 @@ fn parse_snapshot(
             .collect::<Result<_, _>>()?,
         piece_history: PieceHistory::restore(&fields[16])?,
         process_coverage: ProcessCoverage::restore(&fields[17])?,
+        compact_reference_facts: false,
     })
 }
 
@@ -1556,6 +1931,24 @@ mod tests {
         state.batch.processing.clear();
         state.batch.processing.insert([0; 32], (boxed, received));
         assert!(Snapshot::decode(state.encode(limit).unwrap()).is_err());
+    }
+
+    #[test]
+    fn c15_marker_retires_active_ids_without_changing_marker_authority() {
+        let mut batch = ProcessingBatch {
+            number: 23,
+            completed: BTreeSet::from([[8; 32]]),
+            remaining: Some(BTreeSet::new()),
+            ..ProcessingBatch::default()
+        };
+        let cutoff = WallTime(Duration::from_secs(12345));
+        assert!(batch.finish_at_marker(Some(cutoff)));
+        assert!(batch.completed.is_empty());
+        assert_eq!(batch.number, 23);
+        assert!(batch.remaining.is_none());
+        assert_eq!(resume_after_marker(&batch), ResumePhase::Wipe);
+        assert!(!batch.finish_at_marker(None));
+        assert_eq!(batch.wipe_cutoff, Some(cutoff));
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub mod piece_history;
 pub mod pull;
 mod receive_batch;
 pub mod receiver;
+pub mod recognition_history;
 pub mod recovery;
 pub mod registration;
 pub mod ring;

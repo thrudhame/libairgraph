@@ -7,6 +7,7 @@
 //! This store is not a cold vault, an app inbox, or an encrypted-at-rest store.
 
 mod box_files;
+mod fact_files;
 pub mod file_store;
 pub mod journal;
 pub mod platform;
@@ -15,8 +16,10 @@ use std::{fmt, io};
 use zeroize::Zeroizing;
 
 pub use box_files::{
-    BOX_FILE_HEADER_BYTES, BoxFile, BoxHeader, BoxKey, BoxRole, BoxWarning, box_body_hash,
+    BOX_FILE_HEADER_BYTES, BoxFile, BoxHeader, BoxKey, BoxReference, BoxRole, BoxSequence,
+    BoxWarning, box_body_hash,
 };
+pub use fact_files::{FactChange, FactRoot, FactUpdate};
 pub use file_store::{FileStore, OpenMode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -115,7 +118,10 @@ pub struct StoreUsage {
     pub journal_bytes: u64,
     pub body_bytes: u64,
     pub body_count: u64,
+    /// All reference metadata, including retained removals, watermarks and
+    /// published fact groups (reachable or not yet pruned).
     pub reference_bytes: u64,
+    /// Live references only. Historical metadata is not a body owner.
     pub reference_count: u64,
     /// Sum of the four byte fields, without double counting the journal.
     pub total_bytes: u64,
@@ -196,6 +202,10 @@ pub enum Operation {
     JournalBody,
     BoxBody,
     BoxWrite,
+    BoxRemove,
+    BoxCompact,
+    FactGroup,
+    FactPrune,
     Write,
     FileSync,
     Replace,
@@ -209,7 +219,7 @@ pub enum Operation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Boundary {
     Before,
-    /// For Write and JournalBody: after writing the first half.
+    /// After writing the first half of a staged file.
     During,
     After,
 }

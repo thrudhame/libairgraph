@@ -41,7 +41,7 @@ struct Record {
 }
 
 #[derive(Debug, Default)]
-pub struct PieceHistory(BTreeMap<PieceId, Record>);
+pub struct PieceHistory(BTreeMap<PieceId, Record>, BTreeSet<PieceId>);
 
 /// A verified piece observation, without ciphertext or derived material.
 pub(crate) struct PieceSighting {
@@ -49,6 +49,12 @@ pub(crate) struct PieceSighting {
     version: Digest,
     pub epoch: u64,
     pub body: Digest,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PieceObservation {
+    pub changed: bool,
+    pub new_conflict: bool,
 }
 
 impl PieceSighting {
@@ -85,10 +91,25 @@ impl PieceHistory {
     ) -> Result<bool, WireError> {
         let sighting = PieceSighting::new(signer, epoch, piece, body)?;
         Ok(self
+            .record_sighting(conv, &sighting, available)
+            .new_conflict)
+    }
+
+    pub(crate) fn record_sighting(
+        &mut self,
+        conv: Digest,
+        sighting: &PieceSighting,
+        available: impl FnMut(Digest) -> bool,
+    ) -> PieceObservation {
+        let observed = self
             .0
             .entry(sighting.id)
             .or_default()
-            .observe(conv, &sighting, available))
+            .observe(conv, sighting, available);
+        if observed.changed {
+            self.1.insert(sighting.id);
+        }
+        observed
     }
 
     /// Test own-stream observations against the same node-wide piece rule.
@@ -106,7 +127,7 @@ impl PieceHistory {
         for (&id, group) in groups {
             let mut record = self.0.get(&id).cloned().unwrap_or_default();
             for sighting in group.iter().filter(|sighting| live(sighting)) {
-                if record.observe(conv, sighting, &mut available) {
+                if record.observe(conv, sighting, &mut available).new_conflict {
                     newly_conflicted.insert(id);
                 }
             }
@@ -117,6 +138,7 @@ impl PieceHistory {
             {
                 self.0.insert(id, record);
                 changed.insert(id);
+                self.1.insert(id);
             }
         }
         (changed, newly_conflicted)
@@ -139,7 +161,7 @@ impl Record {
         conv: Digest,
         sighting: &PieceSighting,
         mut available: impl FnMut(Digest) -> bool,
-    ) -> bool {
+    ) -> PieceObservation {
         let PieceSighting {
             version,
             epoch,
@@ -148,19 +170,40 @@ impl Record {
         } = *sighting;
         let new_version = !self.sightings.keys().any(|(_, digest)| *digest == version);
         let conflict = !self.evidence.is_empty() || new_version && !self.sightings.is_empty();
-        self.sightings
-            .entry((conv, version))
-            .and_modify(|old| old.epoch = old.epoch.max(epoch))
-            .or_insert(Sighting { epoch, body });
+        use std::collections::btree_map::Entry;
+
+        let mut changed = match self.sightings.entry((conv, version)) {
+            Entry::Vacant(slot) => {
+                slot.insert(Sighting { epoch, body });
+                true
+            }
+            Entry::Occupied(mut slot) => {
+                let old = slot.get_mut();
+                let changed = epoch > old.epoch;
+                old.epoch = old.epoch.max(epoch);
+                changed
+            }
+        };
         if conflict {
             for hash in self.sightings.values().map(|s| s.body).chain([body]) {
-                self.evidence
-                    .entry(hash)
-                    .and_modify(|present| *present |= available(hash))
-                    .or_insert_with(|| available(hash));
+                let available = available(hash);
+                match self.evidence.entry(hash) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(available);
+                        changed = true;
+                    }
+                    Entry::Occupied(mut slot) => {
+                        let present = slot.get_mut();
+                        changed |= available && !*present;
+                        *present |= available;
+                    }
+                }
             }
         }
-        conflict && new_version
+        PieceObservation {
+            changed,
+            new_conflict: conflict && new_version,
+        }
     }
 }
 
@@ -170,12 +213,15 @@ impl PieceHistory {
     /// winner by erasing only the first variant's watch.
     pub(crate) fn expire(&mut self, mut live: impl FnMut(Digest, u64) -> bool) -> bool {
         let mut changed = false;
-        self.0.retain(|_, record| {
+        self.0.retain(|id, record| {
             let before = record.sightings.len();
             record
                 .sightings
                 .retain(|(conv, _), sighting| live(*conv, sighting.epoch));
-            changed |= record.sightings.len() != before;
+            if record.sightings.len() != before {
+                changed = true;
+                self.1.insert(*id);
+            }
             !record.sightings.is_empty()
         });
         changed
@@ -191,9 +237,12 @@ impl PieceHistory {
     }
 
     pub fn mark_missing(&mut self, present: &BTreeSet<Digest>) {
-        for record in self.0.values_mut() {
+        for (id, record) in &mut self.0 {
             for (hash, available) in &mut record.evidence {
-                *available &= present.contains(hash);
+                if *available && !present.contains(hash) {
+                    *available = false;
+                    self.1.insert(*id);
+                }
             }
         }
     }
@@ -202,38 +251,59 @@ impl PieceHistory {
         Value::Array(
             self.0
                 .iter()
-                .map(|(PieceId(key, reference, index), record)| {
-                    Value::Array(vec![
-                        b(key),
-                        b(reference),
-                        Value::Uint(*index),
-                        Value::Array(
-                            record
-                                .sightings
-                                .iter()
-                                .map(|((conv, version), sighting)| {
-                                    Value::Array(vec![
-                                        b(conv),
-                                        b(version),
-                                        Value::Uint(sighting.epoch),
-                                        b(&sighting.body),
-                                    ])
-                                })
-                                .collect(),
-                        ),
-                        Value::Array(
-                            record
-                                .evidence
-                                .iter()
-                                .map(|(hash, present)| {
-                                    Value::Array(vec![b(hash), Value::Bool(*present)])
-                                })
-                                .collect(),
-                        ),
-                    ])
-                })
+                .map(|(&id, record)| Self::record_value(id, record))
                 .collect(),
         )
+    }
+
+    pub(crate) fn fact_ids(&self) -> impl Iterator<Item = PieceId> + '_ {
+        self.0.keys().copied()
+    }
+
+    pub(crate) fn take_dirty(&mut self) -> BTreeSet<PieceId> {
+        std::mem::take(&mut self.1)
+    }
+
+    pub(crate) fn fact(&self, id: PieceId) -> Option<Value> {
+        self.0.get(&id).map(|record| Self::record_value(id, record))
+    }
+
+    pub(crate) fn available_evidence(&self, id: PieceId) -> impl Iterator<Item = Digest> + '_ {
+        self.0.get(&id).into_iter().flat_map(|record| {
+            record
+                .evidence
+                .iter()
+                .filter_map(|(&hash, &available)| available.then_some(hash))
+        })
+    }
+
+    fn record_value(PieceId(key, reference, index): PieceId, record: &Record) -> Value {
+        Value::Array(vec![
+            b(&key),
+            b(&reference),
+            Value::Uint(index),
+            Value::Array(
+                record
+                    .sightings
+                    .iter()
+                    .map(|((conv, version), sighting)| {
+                        Value::Array(vec![
+                            b(conv),
+                            b(version),
+                            Value::Uint(sighting.epoch),
+                            b(&sighting.body),
+                        ])
+                    })
+                    .collect(),
+            ),
+            Value::Array(
+                record
+                    .evidence
+                    .iter()
+                    .map(|(hash, present)| Value::Array(vec![b(hash), Value::Bool(*present)]))
+                    .collect(),
+            ),
+        ])
     }
 
     pub(crate) fn restore(value: &Value) -> Result<Self, WireError> {
@@ -290,6 +360,62 @@ impl PieceHistory {
 mod tests {
     use super::*;
     use airgraph_wire::schema::FragHeader;
+
+    #[test]
+    fn r1_piece_observation_reports_durable_deltas_not_repeats() {
+        let mut history = PieceHistory::default();
+        let mut piece = Piece {
+            frag: FragHeader {
+                blob_ref: [2; 32],
+                index: 0,
+                count: 1,
+                kind: 0,
+            },
+            payload: vec![1],
+            piece_sig: [0; 64],
+        };
+        let conv = [3; 32];
+        let first = PieceSighting::new([1; 32], 4, &piece, [5; 32]).unwrap();
+        assert_eq!(
+            history.record_sighting(conv, &first, |_| false),
+            PieceObservation {
+                changed: true,
+                new_conflict: false
+            }
+        );
+        assert_eq!(
+            history.record_sighting(conv, &first, |_| false),
+            PieceObservation::default()
+        );
+        let later = PieceSighting::new([1; 32], 5, &piece, [5; 32]).unwrap();
+        assert_eq!(
+            history.record_sighting(conv, &later, |_| false),
+            PieceObservation {
+                changed: true,
+                new_conflict: false
+            }
+        );
+        piece.payload = vec![2];
+        let conflict = PieceSighting::new([1; 32], 5, &piece, [6; 32]).unwrap();
+        assert_eq!(
+            history.record_sighting(conv, &conflict, |_| false),
+            PieceObservation {
+                changed: true,
+                new_conflict: true
+            }
+        );
+        assert_eq!(
+            history.record_sighting(conv, &conflict, |hash| hash == [6; 32]),
+            PieceObservation {
+                changed: true,
+                new_conflict: false
+            }
+        );
+        assert_eq!(
+            history.record_sighting(conv, &conflict, |hash| hash == [6; 32]),
+            PieceObservation::default()
+        );
+    }
 
     #[test]
     fn conflict_keeps_available_and_missing_refs_until_last_watch_expires() {
