@@ -1,0 +1,806 @@
+//! Addendum 3 (b), (c), and workload restart in (e). Only guest-local UDP;
+//! the node, mover, signing, reader and FileStore durability are production.
+#![cfg(target_os = "linux")]
+
+use airgraph_core::author::{Author, LocalIdentity, WriterIdentity};
+use airgraph_core::clock::{FamilyClock, TENANT_TTL};
+use airgraph_core::contract::{
+    AddressFamily, BoundedBytes, ByteLimit, ConnectionId, RingKey, SchemaVersion, VersionedBytes,
+    WallTime,
+};
+use airgraph_core::identity::{Knowledge, WriterRow, cert_digest, mint_device_cert};
+use airgraph_core::recovery::Snapshot;
+use airgraph_core::stream::{Position, Tip};
+use airgraph_core::tenant::{Shelf, VerifiedBox};
+use airgraph_crypto::{Secret, kem::derive_pq_companion, sign::public_key};
+use airgraph_store::{
+    BoxRole, DurableBytes, ErrorKind, FileStore, OpenMode, StoreLimits, StoreUsage,
+};
+use airgraph_transport::driver::{
+    Node, NodeConfig, NodeEvent, OpenOptions, Output, ReaderLevers, RingConfig,
+};
+use airgraph_wire::schema::{decode_placement, tuple};
+use std::fs::{self, File, OpenOptions as FsOpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::net::{SocketAddr, UdpSocket};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::{Duration, Instant};
+
+const LIMIT: ByteLimit = ByteLimit(64 * 1024 * 1024);
+const MEASURING_LINE: u64 = 64 * 1024 * 1024 * 1024;
+const WINDOW: u64 = 128 * 3600;
+const WINDOWS: usize = 2;
+const BUCKETS: usize = 8;
+const FAMILY_HOURS: u64 = WINDOW / (BUCKETS as u64 * 3600);
+// Start just after a family and network epoch boundary, not at a special epoch.
+const START: u64 = WINDOW * 4000 + 60;
+const WAIT: Duration = Duration::from_secs(90);
+type Digest = [u8; 32];
+
+fn root(case: &str) -> PathBuf {
+    let parent = PathBuf::from(
+        std::env::var_os("AIRGRAPH_WORKLOAD_OUTPUT")
+            .expect("set AIRGRAPH_WORKLOAD_OUTPUT to a fresh disk-backed evidence directory"),
+    );
+    let root = parent.join(case);
+    fs::create_dir(&root).expect("workload case requires a fresh output root");
+    root
+}
+
+fn count(key: &str, full: usize, minimum: usize) -> usize {
+    let n = std::env::var(key).map_or(full, |text| text.parse().unwrap());
+    assert!(n >= minimum, "{key} must be at least {minimum}");
+    n
+}
+
+fn identity(n: u8) -> Arc<LocalIdentity> {
+    let persona_seed = Secret::new([n; 32]);
+    let device_seed = Secret::new([n + 1; 32]);
+    let cert = mint_device_cert(&persona_seed, public_key(&device_seed)).unwrap();
+    Arc::new(LocalIdentity {
+        persona_seed,
+        device_seed,
+        cert,
+    })
+}
+
+fn pair(number: u8, a: &Arc<LocalIdentity>, b: &Arc<LocalIdentity>) -> (Snapshot, Snapshot) {
+    let clock = FamilyClock::new(
+        FAMILY_HOURS,
+        airgraph_wire::v0::MIN_EPOCH_HOURS,
+        airgraph_wire::v0::MAX_EPOCH_HOURS,
+    )
+    .unwrap();
+    let epoch = clock.epoch(WallTime(Duration::from_secs(START)));
+    let tip = |side: u8| Tip {
+        epoch,
+        chain: Secret::new([number + 3 + side; 32]),
+    };
+    let row = |side, identity: &LocalIdentity| WriterRow {
+        card: airgraph_wire::schema::Card {
+            persona_pub: identity.cert.persona_pub,
+            h_next: [number + 5 + side; 32],
+            pq_fp: derive_pq_companion(&identity.persona_seed)
+                .unwrap()
+                .fingerprint()
+                .unwrap(),
+        },
+        generation: 1,
+        cert: identity.cert,
+        stream_index: [number + 1 + side; 16],
+        status: 0,
+        tip: Some(tip(side)),
+    };
+    let snapshot = |side, identity: &Arc<LocalIdentity>| {
+        let knowledge = Knowledge::established(
+            [number; 32],
+            Secret::new([number; 32]),
+            clock,
+            [row(0, a), row(1, b)],
+        )
+        .unwrap();
+        let writer = WriterIdentity {
+            local: Arc::clone(identity),
+            stream_index: [number + 1 + side; 16],
+        };
+        writer.validate(&knowledge).unwrap();
+        Snapshot::with_conversation(
+            knowledge,
+            Some(Author::new(writer, tip(side), None, Vec::new())),
+        )
+    };
+    (snapshot(0, a), snapshot(1, b))
+}
+
+fn fixture(path: &Path, state: &Snapshot) {
+    let state = state.encode_reference_state(LIMIT).unwrap();
+    drop(
+        FileStore::open(
+            path,
+            OpenMode::Create(DurableBytes::new(state.version.0, state.bytes.into_vec())),
+        )
+        .unwrap(),
+    );
+}
+
+struct Endpoint {
+    path: PathBuf,
+    pointer: SocketAddr,
+    seeds: Vec<SocketAddr>,
+}
+
+impl Endpoint {
+    fn open(&self, wall: &Arc<AtomicU64>) -> Node {
+        Node::open_with_wall_clock(
+            OpenOptions {
+                path: self.path.clone(),
+                create: false,
+                core: NodeConfig {
+                    rings: vec![RingConfig {
+                        key: RingKey {
+                            connection: ConnectionId(1),
+                            family: AddressFamily::Ipv4,
+                        },
+                        pointer: self.pointer,
+                        seeds: self.seeds.clone(),
+                    }],
+                    levers: ReaderLevers {
+                        ask_while_discovering: true,
+                        withhold: false,
+                    },
+                    read_depth: 0,
+                    minimum_depth: 0,
+                    tenant_capacity: usize::MAX,
+                    deposit_capacity: usize::MAX,
+                    registration_capacity: 1024,
+                    state_limit: LIMIT,
+                    max_derive_ahead_epochs: 128,
+                    max_counter_trials: 1024,
+                },
+                store_limits: StoreLimits {
+                    max_state_bytes: LIMIT.0,
+                },
+            },
+            MEASURING_LINE,
+            Arc::clone(wall),
+        )
+        .unwrap()
+    }
+}
+
+fn sockets<const N: usize>() -> [UdpSocket; N] {
+    std::array::from_fn(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+}
+
+fn hex(bytes: Digest) -> String {
+    bytes.into_iter().map(|n| format!("{n:02x}")).collect()
+}
+
+fn usage(node: &Node) -> StoreUsage {
+    node.store_status().unwrap().usage
+}
+
+fn sample(label: &str, n: usize, from_start: u64, node: usize, value: StoreUsage, start: Instant) {
+    let proc = fs::read_to_string("/proc/self/status").unwrap();
+    let memory = |key: &str| {
+        let line = proc
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .unwrap();
+        line.split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    assert_eq!(
+        value.total_bytes,
+        value.image_bytes + value.body_bytes + value.reference_bytes + value.journal_bytes
+    );
+    assert_eq!(
+        value.journal_bytes, 0,
+        "quiescent sample must have no journal records"
+    );
+    println!(
+        "sample phase={label} node={node} receipts={n} simulated_s={from_start} elapsed_ms={} pid={} image_count=1 journal_records=0 total_bytes={} image_bytes={} journal_bytes={} body_bytes={} body_count={} ref_bytes={} ref_count={} rss_kib={} hwm_kib={}",
+        start.elapsed().as_millis(),
+        std::process::id(),
+        value.total_bytes,
+        value.image_bytes,
+        value.journal_bytes,
+        value.body_bytes,
+        value.body_count,
+        value.reference_bytes,
+        value.reference_count,
+        memory("VmRSS:"),
+        memory("VmHWM:")
+    );
+}
+
+fn placed_journal_empty(node: &Node) {
+    assert_eq!(
+        usage(node).journal_bytes,
+        0,
+        "live journal record at placement receipt"
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Entry {
+    id: Digest,
+    position: Position,
+}
+
+struct Turn {
+    from: usize,
+    to: Option<usize>,
+    conv: Digest,
+    cert: Digest,
+    payload: Vec<u8>,
+    placed: Option<(Entry, Digest)>,
+    received: Option<Entry>,
+}
+
+// Restore scans bodies in archive order, not author order. Position-addressed
+// disk slots distinguish late first self deliveries from repeats without a
+// history-sized resident allocation. Partner receipts are checked separately.
+struct OwnOracle {
+    file: File,
+    stride: u64,
+}
+
+impl OwnOracle {
+    fn new(root: &Path, max_per_epoch: usize) -> Self {
+        let file = FsOpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(root.join("self-delivery-bitmap"))
+            .unwrap();
+        let stride = u64::try_from(max_per_epoch).unwrap();
+        file.set_len(4 * 3 * (WINDOWS * BUCKETS + 1) as u64 * stride)
+            .unwrap();
+        Self { file, stride }
+    }
+
+    fn record(&self, node: usize, pair: usize, entry: Entry) {
+        let epoch = entry
+            .position
+            .epoch
+            .checked_sub(START / (FAMILY_HOURS * 3600))
+            .unwrap();
+        let epochs = (WINDOWS * BUCKETS + 1) as u64;
+        assert!(epoch < epochs && entry.position.counter < self.stride);
+        let offset =
+            (((node * 3 + pair) as u64) * epochs + epoch) * self.stride + entry.position.counter;
+        let mut seen = [0];
+        self.file.read_exact_at(&mut seen, offset).unwrap();
+        assert_eq!(
+            seen,
+            [0],
+            "duplicate self delivery: node={node} pair={pair} {entry:?}"
+        );
+        self.file.write_all_at(&[1], offset).unwrap();
+    }
+}
+
+async fn poll(
+    nodes: &mut [Node],
+    local_certs: &[Digest],
+    own: &OwnOracle,
+    mut turn: Option<&mut Turn>,
+) {
+    for (index, node) in nodes.iter_mut().enumerate() {
+        let Some(output) = node.poll_output(Duration::ZERO).await.unwrap() else {
+            continue;
+        };
+        let event = match output {
+            Output::Event(event) => event.event,
+            // Admissions are an optional mover diagnostic, not an app receipt.
+            Output::TransferAdmission(_) => continue,
+            other => panic!("unexpected driver output from node {index}: {other:?}"),
+        };
+        match event {
+            NodeEvent::ContentPlaced {
+                conv_id,
+                entry_id,
+                blob_id,
+                position,
+            } => {
+                let turn = turn
+                    .as_deref_mut()
+                    .expect("unsolicited or duplicate placement receipt");
+                assert_eq!((index, conv_id), (turn.from, turn.conv));
+                assert!(
+                    turn.placed
+                        .replace((
+                            Entry {
+                                id: entry_id,
+                                position
+                            },
+                            blob_id
+                        ))
+                        .is_none(),
+                    "duplicate placement receipt"
+                );
+                placed_journal_empty(node);
+            }
+            NodeEvent::Message {
+                conv_id,
+                author_cert,
+                entry_id,
+                position,
+                payload,
+            } => {
+                if author_cert == local_certs[index] {
+                    let pair = pair_index(conv_id);
+                    assert!(
+                        index == 0 || index == pair + 1,
+                        "self copy in unrelated conversation"
+                    );
+                    own.record(
+                        index,
+                        pair,
+                        Entry {
+                            id: entry_id,
+                            position,
+                        },
+                    );
+                } else {
+                    let turn = turn
+                        .as_deref_mut()
+                        .expect("unsolicited or duplicate partner delivery");
+                    assert_eq!(
+                        (Some(index), conv_id, author_cert),
+                        (turn.to, turn.conv, turn.cert)
+                    );
+                    assert_eq!(
+                        payload, turn.payload,
+                        "wrong or replayed application payload"
+                    );
+                    assert!(
+                        turn.received
+                            .replace(Entry {
+                                id: entry_id,
+                                position
+                            })
+                            .is_none(),
+                        "duplicate partner delivery"
+                    );
+                }
+                node.acknowledge(entry_id).await.unwrap();
+            }
+            NodeEvent::PublishFull { .. } | NodeEvent::ContentFlagged { .. } => {
+                panic!("node {index}: {event:?}")
+            }
+            _ => (),
+        }
+    }
+    tokio::task::yield_now().await;
+}
+
+fn pair_index(conv: Digest) -> usize {
+    let index = usize::from(conv[0] / 16).checked_sub(1).unwrap();
+    assert!(index < 3 && conv == conversation(index));
+    index
+}
+
+fn conversation(index: usize) -> Digest {
+    [u8::try_from(index + 1).unwrap() * 16; 32]
+}
+
+struct Network {
+    nodes: Vec<Node>,
+    certs: Vec<Digest>,
+    own: OwnOracle,
+    wall: Arc<AtomicU64>,
+}
+
+impl Network {
+    async fn idle(&mut self, duration: Duration) {
+        let until = Instant::now() + duration;
+        while Instant::now() < until {
+            poll(&mut self.nodes, &self.certs, &self.own, None).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    async fn exchange(&mut self, mut turn: Turn) -> (Entry, Digest) {
+        self.nodes[turn.from]
+            .publish(turn.conv, turn.payload.clone())
+            .await
+            .unwrap();
+        let start = Instant::now();
+        let mut pulse = Instant::now();
+        loop {
+            poll(&mut self.nodes, &self.certs, &self.own, Some(&mut turn)).await;
+            if let Some((entry, blob)) = turn.placed
+                && (turn.to.is_none() || turn.received.is_some())
+            {
+                if turn.to.is_some() {
+                    assert_eq!(
+                        turn.received,
+                        Some(entry),
+                        "delivery did not match authenticated placement"
+                    );
+                }
+                return (entry, blob);
+            }
+            assert!(
+                start.elapsed() < WAIT,
+                "no complete exchange: from={} to={:?} conversation={} placed={:?} received={:?}",
+                turn.from,
+                turn.to,
+                turn.conv[0],
+                turn.placed,
+                turn.received
+            );
+            if turn.to.is_some() && pulse.elapsed() >= Duration::from_millis(10) {
+                self.wall.fetch_add(1, Ordering::Relaxed);
+                pulse = Instant::now();
+            }
+        }
+    }
+}
+
+fn turn(from: usize, to: Option<usize>, cert: Digest, conv: Digest, seq: usize) -> Turn {
+    Turn { from, to, cert, conv, placed: None, received: None,
+        payload: format!("Authenticated store growth workload: author {from}, conversation {}, message {seq:06}. This payload is sealed and signed before durable placement.", conv[0]).into_bytes() }
+}
+
+fn check_position(last: &mut Option<Position>, position: Position) {
+    if let Some(last) = *last {
+        let expected = if last.epoch == position.epoch {
+            last.counter + 1
+        } else {
+            assert!(position.epoch > last.epoch);
+            0
+        };
+        assert_eq!(
+            position.counter, expected,
+            "duplicate, missing or wrong stream position"
+        );
+    } else {
+        assert_eq!(position.counter, 0);
+    }
+    *last = Some(position);
+}
+
+fn sorted_ledger(source: &Path, output: &Path, key: &str) {
+    assert!(
+        Command::new("sort")
+            .env("LC_ALL", "C")
+            .arg(key)
+            .arg(source)
+            .arg("-o")
+            .arg(output)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+fn audit_placements(path: &Path, root: &Path, n: usize) {
+    let geometry = airgraph_wire::derive_box_geometry().unwrap();
+    // Independently count the raw archive before opening, since recovery is
+    // allowed to remove orphans and could otherwise hide one from this gate.
+    let bodies = fs::read_dir(path.join("boxes/bodies"))
+        .unwrap()
+        .flat_map(|bucket| fs::read_dir(bucket.unwrap().path()).unwrap())
+        .map(|file| {
+            let file = file.unwrap();
+            let metadata = file.metadata().unwrap();
+            assert!(file.file_type().unwrap().is_file());
+            assert_eq!(metadata.len(), geometry.box_bytes as u64);
+            1
+        })
+        .sum::<usize>();
+    assert_eq!(bodies, n, "extra or missing raw body files before recovery");
+    let mut store = FileStore::open(path, OpenMode::Existing).unwrap();
+    assert!(store.recover_boxes(START).unwrap().is_empty());
+    assert!(store.recover_metadata().unwrap().outbox.is_empty());
+    assert_eq!(store.usage().unwrap().body_count, n as u64);
+    let inventory = root.join("body-inventory.txt");
+    let mut ledger = BufWriter::new(File::create(&inventory).unwrap());
+    for file in store
+        .box_files()
+        .unwrap()
+        .filter(|file| file.header.role == BoxRole::Own)
+    {
+        assert_eq!(file.header.conversation, Some(conversation(0)));
+        let bytes = store.read_box(file.key).unwrap();
+        assert_eq!(bytes.len(), geometry.box_bytes);
+        let shelf = Shelf::from_placement(decode_placement(&file.header.shelf).unwrap());
+        let frame = VerifiedBox::verify(bytes, shelf).unwrap();
+        assert_eq!(frame.id(), file.header.protocol_id);
+        assert_eq!(frame.body_hash(), file.body);
+        writeln!(ledger, "{} {}", hex(frame.id()), hex(file.body)).unwrap();
+    }
+    ledger.flush().unwrap();
+    drop(store);
+    let by_blob = root.join("inventory-by-blob.txt");
+    let by_body = root.join("inventory-by-body.txt");
+    let receipts = root.join("receipts-by-blob.txt");
+    sorted_ledger(&inventory, &by_blob, "-k1,1");
+    sorted_ledger(&inventory, &by_body, "-k2,2");
+    sorted_ledger(&root.join("placement-ids.txt"), &receipts, "-k1,1");
+    let lines = |path| {
+        BufReader::new(File::open(path).unwrap())
+            .lines()
+            .map(Result::unwrap)
+    };
+    let mut bodies = lines(by_body);
+    let mut refs = lines(by_blob);
+    let mut receipts = lines(receipts);
+    let mut previous_body = String::new();
+    for _ in 0..n {
+        let receipt = receipts.next().expect("missing placement receipt");
+        let own_ref = refs.next().expect("missing own reference");
+        assert_eq!(
+            receipt.split_whitespace().next(),
+            own_ref.split_whitespace().next(),
+            "missing or extra held box"
+        );
+        let line = bodies.next().unwrap();
+        let hash = line.split_whitespace().nth(1).unwrap();
+        assert_ne!(previous_body, hash, "reused exact body from distinct boxes");
+        previous_body = hash.to_owned();
+    }
+    assert!(receipts.next().is_none() && bodies.next().is_none() && refs.next().is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "Linux guest Addendum 3 workload; explicitly run with disk-backed output"]
+async fn sequential_placements() {
+    let root = root("placements");
+    let n = count("AIRGRAPH_WORKLOAD_PLACEMENTS", 10_000, 1);
+    let wall = Arc::new(AtomicU64::new(
+        START - airgraph_wire::v0::REJOIN_JITTER_SECS - 1,
+    ));
+    let [socket] = sockets();
+    let endpoint = Endpoint {
+        path: root.join("author"),
+        pointer: socket.local_addr().unwrap(),
+        seeds: vec![],
+    };
+    drop(socket);
+    let writer = identity(1);
+    let (state, _) = pair(16, &writer, &identity(3));
+    fixture(&endpoint.path, &state);
+    let mut network = Network {
+        nodes: vec![endpoint.open(&wall)],
+        certs: vec![cert_digest(&writer.cert).unwrap()],
+        own: OwnOracle::new(&root, n),
+        wall: Arc::clone(&wall),
+    };
+    network.nodes[0].start().await.unwrap();
+    wall.store(START, Ordering::Relaxed);
+    network.idle(Duration::from_millis(50)).await;
+    let mut ledger = BufWriter::new(File::create(root.join("placement-ids.txt")).unwrap());
+    let start = Instant::now();
+    let mut last = None;
+    for i in 1..=n {
+        let (entry, blob) = network
+            .exchange(turn(0, None, network.certs[0], conversation(0), i))
+            .await;
+        check_position(&mut last, entry.position);
+        writeln!(
+            ledger,
+            "{} {} {} {}",
+            hex(blob),
+            hex(entry.id),
+            entry.position.epoch,
+            entry.position.counter
+        )
+        .unwrap();
+        let value = usage(&network.nodes[0]);
+        assert_eq!(
+            value.body_count, i as u64,
+            "one exact body per sequential placement"
+        );
+        if [1, 100, 250, n].contains(&i) || i % (n / 10).max(1) == 0 {
+            ledger.flush().unwrap();
+            sample("placements", i, 0, 0, value, start);
+        }
+    }
+    ledger.flush().unwrap();
+    network.idle(Duration::from_millis(200)).await;
+    drop(network);
+    audit_placements(&endpoint.path, &root, n);
+    println!("PASS placements={n} unique_exact_bodies={n} live_journal_records=0");
+}
+
+fn audit_evidence(path: &Path, expected_conversations: usize) -> usize {
+    let store = FileStore::open(path, OpenMode::Existing).unwrap();
+    let recovered = store.recover_metadata().unwrap();
+    assert!(recovered.outbox.is_empty());
+    assert_eq!(store.usage().unwrap().journal_bytes, 0);
+    let state = Snapshot::decode_reference_state(
+        VersionedBytes {
+            version: SchemaVersion(recovered.state.schema()),
+            bytes: BoundedBytes::new(recovered.state.as_slice().to_vec(), LIMIT).unwrap(),
+        },
+        |_| panic!("quiescent reader checkpoint tried to resolve a journal body"),
+    )
+    .unwrap();
+    assert_eq!(state.conversations.len(), expected_conversations);
+    assert!(state.outbox.is_empty() && state.held.is_empty());
+    assert!(state.fork_body_references().is_empty());
+    let mut evidence = 0;
+    for conv in state.conversations.values() {
+        let value = conv.reader.value();
+        let fields = tuple(&value, 3).unwrap();
+        let entries = fields[0].array().unwrap();
+        assert!(
+            !entries.is_empty(),
+            "fixture did not exercise reader evidence"
+        );
+        evidence += entries.len();
+        for row in entries {
+            let row = tuple(row, 3).unwrap();
+            let branches = row[2].array().unwrap();
+            assert_eq!(branches.len(), 1, "fixture must not fork");
+            let single = tuple(&branches[0], 2).unwrap();
+            let _: Digest = single[0].fixed().unwrap();
+            let _: Digest = single[1].fixed().unwrap();
+        }
+    }
+    evidence
+}
+
+fn bucket_rounds(rounds_per_window: usize, bucket: usize) -> usize {
+    rounds_per_window * (bucket + 1) / BUCKETS - rounds_per_window * bucket / BUCKETS
+}
+
+#[test]
+fn cadence_repeats_the_same_load_in_both_windows() {
+    let rounds = 750;
+    let counts: Vec<_> = (0..BUCKETS).map(|i| bucket_rounds(rounds, i)).collect();
+    assert_eq!(counts.iter().sum::<usize>(), rounds);
+    assert!(counts.iter().all(|&n| n == 93 || n == 94));
+    assert_eq!(WINDOW, TENANT_TTL.as_secs());
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "Linux guest Addendum 3 workload; explicitly run with disk-backed output"]
+async fn three_pairs_across_two_windows() {
+    let root = root("three-pairs");
+    let rounds = count("AIRGRAPH_WORKLOAD_ROUNDS_PER_WINDOW", 750, BUCKETS);
+    let wall = Arc::new(AtomicU64::new(
+        START - airgraph_wire::v0::REJOIN_JITTER_SECS - 1,
+    ));
+    let identities = [identity(1), identity(3), identity(5), identity(7)];
+    let certs = identities
+        .iter()
+        .map(|id| cert_digest(&id.cert).unwrap())
+        .collect();
+    let leased: [UdpSocket; 4] = sockets();
+    let pointers = leased.each_ref().map(|socket| socket.local_addr().unwrap());
+    let endpoints: Vec<_> = pointers
+        .into_iter()
+        .enumerate()
+        .map(|(i, pointer)| Endpoint {
+            path: root.join(format!("peer-{i}")),
+            pointer,
+            seeds: if i == 0 { vec![] } else { vec![pointers[0]] },
+        })
+        .collect();
+    let mut hub = Snapshot::default();
+    for (pair_index, peer) in identities[1..].iter().enumerate() {
+        let (mut left, right) = pair(conversation(pair_index)[0], &identities[0], peer);
+        hub.conversations.append(&mut left.conversations);
+        fixture(&endpoints[pair_index + 1].path, &right);
+    }
+    fixture(&endpoints[0].path, &hub);
+    drop(leased);
+    let nodes = endpoints
+        .iter()
+        .map(|endpoint| endpoint.open(&wall))
+        .collect();
+    let mut network = Network {
+        nodes,
+        certs,
+        own: OwnOracle::new(&root, rounds),
+        wall: Arc::clone(&wall),
+    };
+    for node in &mut network.nodes {
+        node.start().await.unwrap();
+    }
+    wall.store(START, Ordering::Relaxed);
+    network.idle(Duration::from_millis(250)).await;
+    let mut ledger = BufWriter::new(File::create(root.join("paired-deliveries.txt")).unwrap());
+    let start = Instant::now();
+    let mut position = [[None; 2]; 3];
+    let mut completed = 0;
+    let mut before_restart_evidence = 0;
+    for window in 0..WINDOWS {
+        for bucket in 0..BUCKETS {
+            let shift = window as u64 * WINDOW + bucket as u64 * WINDOW / BUCKETS as u64;
+            wall.store(START + shift, Ordering::Relaxed);
+            for _ in 0..bucket_rounds(rounds, bucket) {
+                for (pair, two_writers) in position.iter_mut().enumerate() {
+                    let conv = conversation(pair);
+                    let partner = pair + 1;
+                    for (side, (from, to)) in [(0, partner), (partner, 0)].into_iter().enumerate() {
+                        let cert = network.certs[from];
+                        let (entry, blob) = network
+                            .exchange(turn(from, Some(to), cert, conv, completed))
+                            .await;
+                        assert!(
+                            wall.load(Ordering::Relaxed) < START + shift + WINDOW / BUCKETS as u64,
+                            "exchange crossed its simulated wall bucket"
+                        );
+                        check_position(&mut two_writers[side], entry.position);
+                        completed += 1;
+                        writeln!(
+                            ledger,
+                            "{completed} {shift} {from} {to} {} {} {} {} {} {}",
+                            hex(conv),
+                            hex(cert),
+                            entry.position.epoch,
+                            entry.position.counter,
+                            hex(entry.id),
+                            hex(blob)
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            ledger.flush().unwrap();
+            for (i, node) in network.nodes.iter().enumerate() {
+                sample(
+                    "window-bucket",
+                    completed,
+                    wall.load(Ordering::Relaxed) - START,
+                    i,
+                    usage(node),
+                    start,
+                );
+            }
+        }
+        // Sample the exact end of each complete 128h horizon (START was +60s).
+        let shift = (window as u64 + 1) * WINDOW;
+        wall.store(START + shift, Ordering::Relaxed);
+        network.idle(Duration::from_millis(250)).await;
+        for (i, node) in network.nodes.iter().enumerate() {
+            sample("window-end", completed, shift, i, usage(node), start);
+        }
+        if window == 0 {
+            let before = usage(&network.nodes[0]);
+            let locked = FileStore::open(&endpoints[0].path, OpenMode::Existing)
+                .err()
+                .expect("live node must own exclusive lock");
+            assert_eq!(locked.kind(), ErrorKind::Locked);
+            // No in-memory node snapshot, no copied store; the peers continue.
+            drop(network.nodes.remove(0));
+            before_restart_evidence = audit_evidence(&endpoints[0].path, 3);
+            let mut hub = endpoints[0].open(&wall);
+            assert_eq!(
+                usage(&hub),
+                before,
+                "reopen at the same clock changed durable usage"
+            );
+            sample("reopened", completed, shift, 0, usage(&hub), start);
+            hub.start().await.unwrap();
+            network.nodes.insert(0, hub);
+            network.idle(Duration::from_millis(250)).await;
+        }
+    }
+    let total = WINDOWS * rounds * 6;
+    assert_eq!(completed, total);
+    ledger.flush().unwrap();
+    for node in &network.nodes {
+        placed_journal_empty(node);
+    }
+    drop(network);
+    let final_evidence = audit_evidence(&endpoints[0].path, 3);
+    println!(
+        "PASS workload_receipts={completed} partner_deliveries={completed} duplicates=0 lost=0 completed_windows={WINDOWS} hub_restart=1 before_evidence={before_restart_evidence} final_evidence={final_evidence}"
+    );
+}

@@ -5,6 +5,10 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::error::Error;
 use std::future::poll_fn;
 use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -104,11 +108,13 @@ impl Entropy for OsEntropy {
 #[derive(Debug)]
 pub struct SystemClock {
     origin: Instant,
+    wall_override: Option<Arc<AtomicU64>>,
 }
 impl Default for SystemClock {
     fn default() -> Self {
         Self {
             origin: Instant::now(),
+            wall_override: None,
         }
     }
 }
@@ -119,9 +125,13 @@ impl SystemClock {
 
     pub fn sample(&self) -> Result<ClockSample, DriverError> {
         // Independent sources: wall-clock adjustment never manufactures elapsed time.
-        let wall = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| DriverError::Clock)?;
+        let wall = if let Some(wall) = &self.wall_override {
+            Duration::from_secs(wall.load(Ordering::Relaxed))
+        } else {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| DriverError::Clock)?
+        };
         Ok(ClockSample {
             wall: WallTime(wall),
             monotonic: self.monotonic(),
@@ -753,7 +763,32 @@ impl Node {
     /// Override the production measuring line only in verification harnesses.
     #[doc(hidden)]
     pub fn open_with_measuring_line(options: OpenOptions, line: u64) -> Result<Self, DriverError> {
-        let clock = SystemClock::default();
+        Self::open_with_clock(options, line, SystemClock::default())
+    }
+
+    /// Inject only calendar time for the retention harness. UDP retries and
+    /// elapsed deadlines still use real monotonic time.
+    #[doc(hidden)]
+    pub fn open_with_wall_clock(
+        options: OpenOptions,
+        line: u64,
+        wall: Arc<AtomicU64>,
+    ) -> Result<Self, DriverError> {
+        Self::open_with_clock(
+            options,
+            line,
+            SystemClock {
+                wall_override: Some(wall),
+                ..SystemClock::default()
+            },
+        )
+    }
+
+    fn open_with_clock(
+        options: OpenOptions,
+        line: u64,
+        clock: SystemClock,
+    ) -> Result<Self, DriverError> {
         let sample = clock.sample()?;
         let limit = options.core.state_limit;
         let mode = if options.create {
