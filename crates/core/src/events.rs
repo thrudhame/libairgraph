@@ -9,11 +9,15 @@ use crate::directory::{
 };
 use crate::helper::{Helper, RequesterSession};
 use crate::identity::{IdentityError, verify_import_bundle};
+use crate::piece_history::PieceId;
 use crate::pull::{Ask, AskKind, AskPool, Pull, PullId, ReachProgress, ReaderLevers, Reservation};
 use crate::receive_batch::{BodyWork, ReconnectInventory};
-use crate::receiver::{EntryAdmission, EntryScanner, Installation, OpenedPiece};
+use crate::receiver::{
+    EntryAdmission, EntryScanner, Installation, OpenedPiece, ReceiptMember, reopen_receipts,
+};
 use crate::recovery::{
-    AuthorIntent, PersistAction, PublicationResult, SavedRing, Snapshot, encode_persist,
+    AuthorIntent, ExaminedScope, ExaminedScopes, PersistAction, ProcessProof, PublicationResult,
+    SavedRing, Snapshot, encode_persist,
 };
 use crate::registration::Registrations;
 use crate::ring::{Lookup, Ring, RingPhase};
@@ -31,6 +35,7 @@ use airgraph_wire::schema::{NodeInfo, Response, Verb, b, tuple};
 use airgraph_wire::v0;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -849,6 +854,7 @@ enum Task {
     Refresh(RingKey),
     Registrations(RingKey),
     OpenEntries,
+    RetryReceipt,
     Census(u64),
 }
 #[derive(Debug)]
@@ -913,6 +919,8 @@ struct PendingOpen {
     received: WallTime,
     source: VerifiedBox,
     replay: bool,
+    generation: u64,
+    examined: Arc<ExaminedScopes>,
 }
 
 type RecognitionKey = (RequestToken, Peer, Shelf);
@@ -968,6 +976,7 @@ pub struct Node {
     copy_consumers: HashMap<PullId, CopyKey>,
     calendar_events: Vec<NodeEvent>,
     message_validity: HashMap<[u8; 32], WallTime>,
+    receipt_retries: BTreeSet<[u8; 32]>,
     observations: Option<Vec<PolicyObservation>>,
     ask_wait_trace: Option<HashMap<AskTraceKey, AskDecision>>,
 }
@@ -1037,6 +1046,7 @@ impl Node {
             copy_consumers: HashMap::new(),
             calendar_events: Vec::new(),
             message_validity: HashMap::new(),
+            receipt_retries: BTreeSet::new(),
             observations: None,
             ask_wait_trace: None,
         })
@@ -1659,9 +1669,10 @@ impl Node {
             self.reconnect_inventory = Some(ReconnectInventory::new(self.rings.keys().copied()));
         }
         if initial_phase.is_some() || !self.online && self.state.batch.remaining.is_some() {
-            self.stage_retained_entries(initial_phase.is_some(), read)?;
+            self.stage_retained_entries(initial_phase.is_some(), None, read)?;
         }
         let mut effects = self.schedule_open_entries()?;
+        effects.extend(self.schedule_receipt_retry()?);
         effects.extend(
             std::mem::take(&mut self.calendar_events)
                 .into_iter()
@@ -4151,6 +4162,9 @@ impl Node {
         let wall = self.current_wall();
         let blob = boxed.id();
         let hash = boxed.body_hash();
+        if !self.requires_process(&hash) {
+            return;
+        }
         let held = self
             .state
             .held
@@ -4188,6 +4202,9 @@ impl Node {
         let private_live = self.private_receive_is_live();
         let blob = boxed.id();
         let mut events = Vec::new();
+        let body = source.body_hash();
+        let mut examined = ExaminedScopes::new();
+        let mut staged = Vec::new();
         // A transport shelf is a prefix shared by any number of local
         // streams. Its discovery has one owner but yields all open contexts.
         for (&conv_id, conv) in &mut self.state.conversations {
@@ -4195,27 +4212,37 @@ impl Node {
                 blob,
                 conversation: conv_id,
             };
-            if self.pending_open.contains_key(&key) {
+            let knowledge = &conv.knowledge;
+            let eligible = knowledge.receive_epochs(wall, private_live);
+            if self.pending_open.contains_key(&key)
+                || self
+                    .state
+                    .process_coverage
+                    .covers(&body, knowledge, &eligible)
+            {
                 continue;
             }
-            let knowledge = &conv.knowledge;
             let recovery = knowledge.clock.recovery_epochs(wall);
             // Keep the existing bounded derivation allowance even while the
             // receive base is catching up in calendar slices. Eligible epochs
             // need not include that base.
             let archive_span = recovery.end() - recovery.start();
-            let epochs: Vec<_> = knowledge.receive_epochs(wall, private_live).rev().collect();
-            let Ok(scanner) = EntryScanner::new(
+            let epochs: Vec<_> = eligible.clone().rev().collect();
+            let scanner = match EntryScanner::probe(
                 knowledge,
                 boxed,
                 &epochs,
                 self.config.max_derive_ahead_epochs.max(archive_span),
-            ) else {
-                continue;
+            ) {
+                Ok(Some(scanner)) => scanner,
+                Ok(None) => {
+                    examined.insert(conv_id, ExaminedScope::examined(knowledge, &eligible));
+                    continue;
+                }
+                Err(_) => continue,
             };
             let (cert, piece) = scanner.authenticated_piece();
             let signer = scanner.authenticated_signer();
-            let body = source.body_hash();
             let held = &self.state.held;
             let conflict = self
                 .state
@@ -4225,6 +4252,9 @@ impl Node {
                 })
                 .map_err(|_| StepError::InvalidInput)?;
             if conflict {
+                self.state
+                    .process_coverage
+                    .dispute_piece(PieceId::of(signer, piece));
                 events.push(NodeEvent::PayloadConflict {
                     blob_ref: piece.frag.blob_ref,
                     index: piece.frag.index,
@@ -4245,6 +4275,13 @@ impl Node {
             {
                 self.state.fork_uploads.push(source.clone());
             }
+            staged.push((key, scanner, knowledge.generation));
+        }
+        self.state
+            .process_coverage
+            .extend_examined(&body, &examined);
+        let examined = Arc::new(examined);
+        for (key, scanner, generation) in staged {
             self.pending_open.insert(
                 key,
                 PendingOpen {
@@ -4252,6 +4289,8 @@ impl Node {
                     received,
                     source: source.clone(),
                     replay,
+                    generation,
+                    examined: Arc::clone(&examined),
                 },
             );
         }
@@ -4263,7 +4302,7 @@ impl Node {
         source: &VerifiedBox,
         replay: bool,
         read: &mut ReadBoxBody<'_>,
-    ) -> Result<Vec<NodeEvent>, StepError> {
+    ) -> Result<(Vec<NodeEvent>, Option<BTreeSet<u64>>), StepError> {
         let wall = self.current_wall();
         let private_live = self.private_receive_is_live();
         let conv_id = opened.conv_id;
@@ -4283,6 +4322,8 @@ impl Node {
             .piece_history
             .is_conflicted(opened.signer, &opened.piece);
         let mut pin_source = false;
+        let mut complete = !piece_conflict;
+        let mut counters = BTreeSet::new();
         let hash = source.body_hash();
         let admission = if piece_conflict {
             EntryAdmission::EvidenceOnly
@@ -4293,8 +4334,13 @@ impl Node {
             let installation = conv
                 .reader
                 .record_verified_body(&entry, Some(hash), admission);
+            complete &= !conv.reader.has_dispute(&entry);
+            counters.insert(entry.position.counter);
             match installation {
                 Installation::Fork => {
+                    self.state
+                        .process_coverage
+                        .dispute_position(conv_id, &entry);
                     let archive = conv.knowledge.clock.recovery_epochs(wall);
                     let epochs = conv.knowledge.receive_epochs(wall, private_live);
                     let maximum_derive = self
@@ -4386,28 +4432,232 @@ impl Node {
         if pin_source && self.new_archive_boxes.is_some() && !source.is_archived() {
             self.state.fork_uploads.push(source.clone());
         }
-        Ok(events)
+        Ok((events, complete.then_some(counters)))
+    }
+
+    fn requires_process(&self, hash: &[u8; 32]) -> bool {
+        self.requires_process_in_phase(hash, self.private_receive_is_live())
+    }
+
+    fn requires_process_in_phase(&self, hash: &[u8; 32], private_live: bool) -> bool {
+        self.state.conversations.is_empty()
+            || self.state.conversations.values().any(|conv| {
+                let epochs = conv
+                    .knowledge
+                    .receive_epochs(self.current_wall(), private_live);
+                !self
+                    .state
+                    .process_coverage
+                    .covers(hash, &conv.knowledge, &epochs)
+            })
+    }
+
+    fn context_covered(&self, hash: &[u8; 32], knowledge: &crate::identity::Knowledge) -> bool {
+        let epochs = knowledge.receive_epochs(self.current_wall(), self.private_receive_is_live());
+        self.state.process_coverage.covers(hash, knowledge, &epochs)
+    }
+
+    fn retry_members(
+        &self,
+        hash: [u8; 32],
+        conv: &crate::recovery::Conversation,
+        proof: &ProcessProof,
+    ) -> Vec<ReceiptMember> {
+        let knowledge = &conv.knowledge;
+        if !knowledge
+            .receive_epochs(self.current_wall(), self.private_receive_is_live())
+            .contains(&proof.epoch)
+            || self.state.piece_history.conflicted(proof.piece)
+            || !knowledge
+                .row(&proof.cert)
+                .is_some_and(|row| row.current_writer() && row.stream_index == proof.stream)
+        {
+            return Vec::new();
+        }
+        proof
+            .counters
+            .iter()
+            .filter_map(|&counter| {
+                let member = conv.reader.original_receipt(
+                    hash,
+                    proof.cert,
+                    proof.stream,
+                    Position {
+                        epoch: proof.epoch,
+                        counter,
+                    },
+                )?;
+                (!self.state.acknowledged.contains(&member.entry_id)).then_some(member)
+            })
+            .collect()
+    }
+
+    fn schedule_receipt_retry(&mut self) -> Result<Effects, StepError> {
+        if self.receipt_retries.is_empty()
+            || self
+                .deadlines
+                .values()
+                .any(|task| matches!(task, Task::RetryReceipt))
+        {
+            return Ok(Vec::new());
+        }
+        Ok(vec![self.arm(
+            DeadlineScope::Node,
+            self.current_wall(),
+            Task::RetryReceipt,
+        )?])
+    }
+
+    fn resume_receipt_retry(&mut self, read: &mut ReadBoxBody<'_>) -> Result<Effects, StepError> {
+        let Some(hash) = self.receipt_retries.pop_first() else {
+            return Ok(Vec::new());
+        };
+        let mut effects = self.schedule_receipt_retry()?;
+        let now = self.current_wall();
+        let Some((source, received)) = self
+            .state
+            .held
+            .iter()
+            .map(|(_, boxed, received)| (boxed, *received))
+            .chain(
+                self.state
+                    .outbox
+                    .iter()
+                    .map(|entry| (&entry.boxed, entry.received)),
+            )
+            .find(|(boxed, received)| {
+                boxed.body_hash() == hash
+                    && !crate::clock::receipt_expired(*received, Self::ttl(), now)
+            })
+        else {
+            return Ok(effects);
+        };
+        let mut boxed = None;
+        for (&conv_id, conv) in &self.state.conversations {
+            let Some(proof) = self.state.process_coverage.matching(&hash, &conv.knowledge) else {
+                continue;
+            };
+            let members = self.retry_members(hash, conv, proof);
+            if members.is_empty() {
+                continue;
+            }
+            if boxed.is_none() {
+                boxed = source.materialize(read);
+            }
+            let Some(boxed) = &boxed else { break };
+            let recovery = conv.knowledge.clock.recovery_epochs(now);
+            let maximum_derive = self
+                .config
+                .max_derive_ahead_epochs
+                .max(recovery.end() - recovery.start());
+            let Ok(entries) = reopen_receipts(
+                &conv.knowledge,
+                boxed,
+                proof.cert,
+                proof.stream,
+                proof.epoch,
+                maximum_derive,
+                &members,
+            ) else {
+                continue;
+            };
+            for (entry, flagged) in entries {
+                if flagged {
+                    effects.push(Self::emit(
+                        NodeEvent::ContentFlagged {
+                            conv_id,
+                            author_cert: entry.author_cert,
+                        },
+                        None,
+                    ));
+                }
+                let expires = WallTime(received.0.saturating_add(Self::ttl()));
+                self.message_validity.insert(entry.entry_id, expires);
+                effects.push(Self::emit(
+                    NodeEvent::Message {
+                        conv_id,
+                        author_cert: entry.author_cert,
+                        entry_id: entry.entry_id,
+                        position: entry.position,
+                        payload: entry.payload.to_vec(),
+                    },
+                    None,
+                ));
+            }
+        }
+        Ok(effects)
+    }
+
+    fn stage_receipt_retries(&mut self) {
+        let now = self.current_wall();
+        let retries: BTreeSet<_> = self
+            .state
+            .held
+            .iter()
+            .map(|(_, boxed, received)| (boxed, *received))
+            .chain(
+                self.state
+                    .outbox
+                    .iter()
+                    .map(|entry| (&entry.boxed, entry.received)),
+            )
+            .filter(|(_, received)| !crate::clock::receipt_expired(*received, Self::ttl(), now))
+            .map(|(boxed, _)| boxed.body_hash())
+            .filter(|&hash| {
+                self.state.conversations.values().any(|conv| {
+                    self.state
+                        .process_coverage
+                        .matching(&hash, &conv.knowledge)
+                        .is_some_and(|proof| !self.retry_members(hash, conv, proof).is_empty())
+                })
+            })
+            .collect();
+        self.receipt_retries.extend(retries);
     }
     fn stage_retained_entries(
         &mut self,
         include_replay: bool,
+        imported: Option<[u8; 32]>,
         read: &mut ReadBoxBody<'_>,
     ) -> Result<(), StepError> {
-        let needs_body = |id: &[u8; 32]| {
+        if include_replay {
+            self.stage_receipt_retries();
+        }
+        let needs_body = |boxed: &VerifiedBox| {
+            let id = boxed.id();
+            let hash = boxed.body_hash();
             if self
                 .state
                 .batch
                 .remaining
                 .as_ref()
-                .is_some_and(|ids| ids.contains(id))
+                .is_some_and(|ids| ids.contains(&id))
             {
                 !self
                     .batch_bodies
                     .iter()
-                    .any(|queued| queued.boxed.id() == *id)
-                    && !self.pending_open.keys().any(|key| key.blob == *id)
+                    .any(|queued| queued.boxed.id() == id)
+                    && if let Some(conversation) = imported {
+                        !self.context_covered(
+                            &hash,
+                            &self.state.conversations[&conversation].knowledge,
+                        ) && !self.pending_open.contains_key(&OpenKey {
+                            blob: id,
+                            conversation,
+                        })
+                    } else {
+                        !self.pending_open.keys().any(|key| key.blob == id)
+                    }
             } else {
                 include_replay
+                    && if let Some(conversation) = imported {
+                        !self.context_covered(
+                            &hash,
+                            &self.state.conversations[&conversation].knowledge,
+                        )
+                    } else {
+                        self.requires_process(&hash)
+                    }
             }
         };
         let mut boxes: BTreeMap<_, _> = self
@@ -4415,7 +4665,7 @@ impl Node {
             .batch
             .processing
             .iter()
-            .filter(|(id, _)| needs_body(id))
+            .filter(|(_, (boxed, _))| needs_body(boxed))
             .map(|(&id, (boxed, received))| {
                 (
                     id,
@@ -4428,7 +4678,7 @@ impl Node {
             })
             .collect();
         for (_, boxed, received) in &self.state.held {
-            if !needs_body(&boxed.id()) {
+            if !needs_body(boxed) {
                 continue;
             }
             boxes.entry(boxed.id()).or_insert_with(|| BodyWork {
@@ -4439,7 +4689,7 @@ impl Node {
         }
         for entry in &self.state.outbox {
             let id = entry.boxed.id();
-            if needs_body(&id)
+            if needs_body(&entry.boxed)
                 && let std::collections::btree_map::Entry::Vacant(slot) = boxes.entry(id)
             {
                 // The journal can retire (including on an epoch turn) before
@@ -4557,7 +4807,7 @@ impl Node {
         }
         let closed = self.closed_reconnects.pop_front();
         let reconnect = closed.is_some() || self.reconnect_inventory_ready();
-        self.batch_bodies = if let Some(selection) = closed {
+        let selection = if let Some(selection) = closed {
             selection
         } else if reconnect {
             self.take_reconnect_selection().expect("ready inventory")
@@ -4567,8 +4817,17 @@ impl Node {
             return Ok(false);
         };
         let now = self.current_wall();
-        self.batch_bodies
-            .retain(|body| !crate::clock::receipt_expired(body.received, Self::ttl(), now));
+        // Taking the inventory clears its owner before the new recovery batch
+        // is marked active. Evaluate coverage under the incoming phase, not
+        // under the momentary narrower private live receive scope.
+        let private_live = !reconnect && self.private_receive_is_live();
+        self.batch_bodies = selection
+            .into_iter()
+            .filter(|body| {
+                !crate::clock::receipt_expired(body.received, Self::ttl(), now)
+                    && self.requires_process_in_phase(&body.boxed.body_hash(), private_live)
+            })
+            .collect();
         if self.batch_bodies.is_empty() && !(reconnect && self.private_wipe_needed(now)) {
             return Ok(false);
         }
@@ -4692,12 +4951,16 @@ impl Node {
             let id = work.boxed.id();
             let live =
                 !crate::clock::receipt_expired(work.received, Self::ttl(), self.current_wall());
-            let materialized = if live {
+            let materialized = if live && self.requires_process(&work.boxed.body_hash()) {
                 work.boxed.materialize(read)
             } else {
                 None
             };
-            if live && materialized.is_none() && self.state.batch.processing.contains_key(&id) {
+            if live
+                && self.requires_process(&work.boxed.body_hash())
+                && materialized.is_none()
+                && self.state.batch.processing.contains_key(&id)
+            {
                 // A live Processing reference promises an exact body. An IO
                 // failure is not a durable PROCESS result or calendar expiry.
                 return Err(StepError::InvalidInput);
@@ -4740,6 +5003,8 @@ impl Node {
             received,
             source,
             replay,
+            generation,
+            examined,
         } = self.pending_open.remove(&id).expect("scanner selected");
         if self.current_wall().0 >= received.0.saturating_add(Self::ttl()) {
             self.complete_body_when_idle(id.blob);
@@ -4754,7 +5019,27 @@ impl Node {
                         .and_modify(|until| *until = (*until).max(expires))
                         .or_insert(expires);
                 }
-                let events = self.accept_opened(opened, &source, replay, read)?;
+                let epoch = opened.epoch;
+                let piece = PieceId::of(opened.signer, &opened.piece);
+                let cert = opened.cert;
+                let stream = opened.entries[0].stream_index;
+                let (events, complete) = self.accept_opened(opened, &source, replay, read)?;
+                if let Some(counters) = complete {
+                    self.state.process_coverage.record(
+                        source.body_hash(),
+                        id.conversation,
+                        ProcessProof {
+                            generation,
+                            received,
+                            epoch,
+                            piece,
+                            cert,
+                            stream,
+                            counters,
+                            examined: (*examined).clone(),
+                        },
+                    );
+                }
                 self.complete_body_when_idle(id.blob);
                 let mut effects: Effects = events
                     .into_iter()
@@ -4771,6 +5056,8 @@ impl Node {
                         received,
                         source,
                         replay,
+                        generation,
+                        examined,
                     },
                 );
                 self.schedule_open_entries()
@@ -5387,7 +5674,11 @@ impl Node {
                 effects
             }
             AfterDurable::Imported(conv_id) => {
-                self.stage_retained_entries(true, read)?;
+                let generation = self.state.conversations[&conv_id].knowledge.generation;
+                self.pending_open.retain(|key, work| {
+                    key.conversation != conv_id || work.generation == generation
+                });
+                self.stage_retained_entries(true, Some(conv_id), read)?;
                 let mut effects = vec![Self::emit(NodeEvent::Imported { conv_id }, None)];
                 effects.extend(
                     std::mem::take(&mut self.calendar_events)
@@ -5395,6 +5686,7 @@ impl Node {
                         .map(|event| Self::emit(event, None)),
                 );
                 effects.extend(self.schedule_open_entries()?);
+                effects.extend(self.schedule_receipt_retry()?);
                 let rings: Vec<_> = self.rings.keys().copied().collect();
                 for key in rings {
                     effects.extend(self.begin_pulls(key, entropy)?);
@@ -5759,15 +6051,17 @@ impl Node {
         let Some(task) = self.deadlines.remove(&token) else {
             return Ok(Vec::new());
         };
-        if matches!(task, Task::OpenEntries) {
-            return self.resume_open_entries(read);
+        match task {
+            Task::OpenEntries => return self.resume_open_entries(read),
+            Task::RetryReceipt => return self.resume_receipt_retry(read),
+            _ => {}
         }
         if !self.online || self.state.airplane {
             return Ok(Vec::new());
         }
         match task {
             Task::Join(key) => self.begin_join(key, entropy),
-            Task::OpenEntries => {
+            Task::OpenEntries | Task::RetryReceipt => {
                 unreachable!("local processing was dispatched before the online gate")
             }
             Task::Registrations(key) => self.send_registration_jobs(key, entropy),
@@ -6189,13 +6483,11 @@ mod observation_tests {
         assert!(node.private_receive_is_live());
     }
 
-    #[test]
-    fn private_calendar_retires_pending_plaintext_before_receipt() {
+    fn private_receive_fixture() -> crate::identity::Knowledge {
         use crate::identity::{Knowledge, WriterRow, mint_device_cert};
         use airgraph_crypto::{Secret, sign::public_key};
         use airgraph_wire::schema::Card;
 
-        let (mut node, mut entropy, _, _) = pull_input();
         let rows = [10, 20].map(|n| {
             let cert =
                 mint_device_cert(&Secret::new([n; 32]), public_key(&Secret::new([n + 1; 32])))
@@ -6217,10 +6509,113 @@ mod observation_tests {
             }
         });
         let family = crate::clock::FamilyClock::new(2, 2, 8192).unwrap();
-        let conv_id = [3; 32];
+        Knowledge::established([3; 32], Secret::new([3; 32]), family, rows).unwrap()
+    }
+
+    #[test]
+    fn c14_covered_archive_is_not_staged_or_read_and_proof_expires_at_recovery_floors() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        let knowledge = private_receive_fixture();
+        let conv_id = knowledge.conv_id;
+        let boxed = make_heartbeat(0, 1, &mut entropy).unwrap().into_archive();
+        let hash = boxed.body_hash();
+        let received = node.current_wall();
+        node.state = Snapshot::with_conversation(knowledge, None);
+        let piece = PieceId::restore(&Value::Array(vec![
+            b(&[3; 32]),
+            b(&[4; 32]),
+            Value::Uint(0),
+        ]))
+        .unwrap();
+        let proof = |received| ProcessProof {
+            generation: 0,
+            received,
+            epoch: 0,
+            piece,
+            cert: [5; 32],
+            stream: [6; 16],
+            counters: BTreeSet::from([0]),
+            examined: ExaminedScopes::new(),
+        };
+        node.state
+            .process_coverage
+            .record(hash, conv_id, proof(received));
+        node.state.held.push((boxed.placement(), boxed, received));
+        for imported in [None, Some(conv_id)] {
+            node.stage_retained_entries(true, imported, &mut |_| {
+                panic!("covered body must not be read")
+            })
+            .unwrap();
+            assert!(node.next_batch.is_empty());
+            assert!(node.receipt_retries.is_empty());
+        }
+        let expired = WallTime(received.0 + Node::ttl());
+        assert!(node.state.erase_expired(expired, Node::ttl()));
+        assert!(node.requires_process(&hash));
+        // Independently cross the conversation floor with a still-live body receipt.
+        let after_epoch_zero = WallTime(Node::ttl() + Duration::from_secs(7200));
+        node.state
+            .process_coverage
+            .record(hash, conv_id, proof(after_epoch_zero));
+        assert!(!node.requires_process(&hash));
+        assert!(node.state.erase_expired(after_epoch_zero, Node::ttl()));
+        assert!(node.requires_process(&hash));
+    }
+
+    #[test]
+    fn c14_conclusive_miss_only_covers_subsets_and_needs_a_positive_anchor() {
+        let mut knowledge = private_receive_fixture();
+        let new_row = knowledge.writers.pop().unwrap();
+        let body = [1; 32];
+        let positive = [2; 32];
+        let examined = ExaminedScopes::from([(
+            knowledge.conv_id,
+            ExaminedScope::examined(&knowledge, &(1..=4)),
+        )]);
+        let mut coverage = crate::recovery::ProcessCoverage::default();
+        coverage.extend_examined(&body, &examined);
+        assert!(!coverage.covers(&body, &knowledge, &(2..=3)));
+        let piece = PieceId::restore(&Value::Array(vec![
+            b(&[3; 32]),
+            b(&[4; 32]),
+            Value::Uint(0),
+        ]))
+        .unwrap();
+        coverage.record(
+            body,
+            positive,
+            ProcessProof {
+                generation: 0,
+                received: WallTime(Duration::ZERO),
+                epoch: 0,
+                piece,
+                cert: [5; 32],
+                stream: [6; 16],
+                counters: BTreeSet::from([0]),
+                examined,
+            },
+        );
+        assert!(coverage.covers(&body, &knowledge, &(2..=3)));
+        assert!(
+            coverage.matching(&body, &knowledge).is_none(),
+            "a miss is not a receipt"
+        );
+        assert!(!coverage.covers(&body, &knowledge, &(0..=4)));
+        assert!(!coverage.covers(&body, &knowledge, &(1..=5)));
+        knowledge.writers.push(new_row);
+        assert!(!coverage.covers(&body, &knowledge, &(2..=3)));
+        knowledge.writers.pop();
+        knowledge.generation += 1;
+        assert!(!coverage.covers(&body, &knowledge, &(2..=3)));
+    }
+
+    #[test]
+    fn private_calendar_retires_pending_plaintext_before_receipt() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        let knowledge = private_receive_fixture();
+        let family = knowledge.clock;
+        let conv_id = knowledge.conv_id;
         let entry_id = [4; 32];
-        let knowledge =
-            Knowledge::established(conv_id, Secret::new([3; 32]), family, rows).unwrap();
         node.state = Snapshot::with_conversation(knowledge, None);
         node.online = true;
         node.message_validity
@@ -6384,7 +6779,7 @@ mod observation_tests {
             received,
             expires: WallTime(received.0 + Node::ttl()),
         });
-        node.stage_retained_entries(true, &mut |hash| {
+        node.stage_retained_entries(true, None, &mut |hash| {
             assert_eq!(hash, boxed.body_hash());
             Some(boxed.bytes().to_vec())
         })
@@ -6411,7 +6806,7 @@ mod observation_tests {
         let id = boxed.id();
         node.state.batch.remaining = Some(BTreeSet::from([id]));
         node.state.batch.processing.insert(id, (boxed, received));
-        node.stage_retained_entries(false, &mut |_| panic!("only stage reference"))
+        node.stage_retained_entries(false, None, &mut |_| panic!("only stage reference"))
             .unwrap();
         assert!(!node.batch_bodies[0].replay);
         let at_cutoff = ClockSample {

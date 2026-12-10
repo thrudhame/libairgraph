@@ -32,7 +32,7 @@ pub struct VerifiedEntry {
     pub entry_id: [u8; 32],
     signed_content: [u8; 32],
     pub author_cert: [u8; 32],
-    stream_index: [u8; 16],
+    pub(crate) stream_index: [u8; 16],
     pub position: Position,
     pub parents: Vec<[u8; 32]>,
     pub display_timestamp: u64,
@@ -156,6 +156,14 @@ struct EntryBranch {
     evidence: BranchEvidence,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ReceiptMember {
+    pub position: Position,
+    pub entry_id: [u8; 32],
+    signed_content: [u8; 32],
+    flagged: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Reader {
     entries: BTreeMap<EntryPosition, EntryBranches>,
@@ -172,6 +180,30 @@ pub enum ReferenceOnlyEvidenceError {
 }
 
 impl Reader {
+    pub(crate) fn has_dispute(&self, entry: &VerifiedEntry) -> bool {
+        self.entries
+            .get(&entry.stream_position())
+            .is_some_and(|branches| branches.len() > 1)
+    }
+
+    pub(crate) fn original_receipt(
+        &self,
+        body: [u8; 32],
+        cert: [u8; 32],
+        stream: [u8; 16],
+        position: Position,
+    ) -> Option<ReceiptMember> {
+        let branches = self.entries.get(&(cert, stream, position))?;
+        let (&signed_content, branch) = branches.first_key_value()?;
+        (branches.len() == 1 && branch.installed && branch.body == Some(body)).then_some(
+            ReceiptMember {
+                position,
+                entry_id: branch.entry_id,
+                signed_content,
+                flagged: branch.flagged_receipt,
+            },
+        )
+    }
     pub(crate) fn undisputed_head(
         &self,
         cert: [u8; 32],
@@ -898,15 +930,29 @@ impl EntryScanner {
         epochs: &[u64],
         maximum_derive: u64,
     ) -> Result<Self, ReceiveError> {
-        let context = open_context(knowledge, boxed, epochs, maximum_derive)?;
+        Self::probe(knowledge, boxed, epochs, maximum_derive)?.ok_or(ReceiveError::Seal)
+    }
+
+    /// `None` means every eligible seal was tried and none matched. Errors,
+    /// including a matched seal with unavailable keys or invalid contents,
+    /// cannot stand in for this observation.
+    pub(crate) fn probe(
+        knowledge: &Knowledge,
+        boxed: &VerifiedBox,
+        epochs: &[u64],
+        maximum_derive: u64,
+    ) -> Result<Option<Self>, ReceiveError> {
+        let Some(context) = open_context(knowledge, boxed, epochs, maximum_derive)? else {
+            return Ok(None);
+        };
         let count = context.encrypted.len();
-        Ok(Self {
+        Ok(Some(Self {
             context,
             next: vec![Some(0); count],
             ready: (0..count).map(|_| None).collect(),
             turn: 0,
             finished: false,
-        })
+        }))
     }
     /// At most budget actual message-key trials, across the whole piece. All
     /// staged plaintext is zeroizing and caller bounds this scanner by box TTL.
@@ -963,7 +1009,8 @@ pub fn verify_open_entry(
     counters: Range<u64>,
     maximum_derive: u64,
 ) -> Result<OpenedPiece, ReceiveError> {
-    let context = open_context(knowledge, boxed, epochs, maximum_derive)?;
+    let context =
+        open_context(knowledge, boxed, epochs, maximum_derive)?.ok_or(ReceiveError::Seal)?;
     let mut entries = Vec::new();
     for encrypted in &context.encrypted {
         let mut found = None;
@@ -992,7 +1039,7 @@ fn open_context(
     boxed: &VerifiedBox,
     epochs: &[u64],
     maximum_derive: u64,
-) -> Result<OpenContext, ReceiveError> {
+) -> Result<Option<OpenContext>, ReceiveError> {
     let frame = BoxFrame::decode(boxed.bytes()).map_err(|_| ReceiveError::Outer)?;
     airgraph_crypto::digest::verify_outer_postage(&frame, &boxed.placement().placement())
         .map_err(|_| ReceiveError::Outer)?;
@@ -1003,11 +1050,11 @@ fn open_context(
             if let Some(context) =
                 open_stream_piece(knowledge, row, cert, *epoch, maximum_derive, &frame)?
             {
-                return Ok(context);
+                return Ok(Some(context));
             }
         }
     }
-    Err(ReceiveError::Seal)
+    Ok(None)
 }
 
 fn open_stream_piece(
@@ -1092,19 +1139,63 @@ fn recover_signed_branch(
         &frame,
     )?
     .ok_or(ReceiveError::Seal)?;
-    // The original receipt was an authenticated member of this exact body.
-    // Locate by ciphertext identity and derive only its one known message key.
+    open_receipt_member(&context, position, entry_id, signed_content).map(|entry| entry.signed)
+}
+
+/// Reopen original members at known authenticated positions, not via PROCESS.
+/// The caller has already checked the exact body reference, dispute, ACK and TTL.
+pub(crate) fn reopen_receipts(
+    knowledge: &Knowledge,
+    boxed: &VerifiedBox,
+    cert: [u8; 32],
+    stream: [u8; 16],
+    epoch: u64,
+    maximum_derive: u64,
+    members: &[ReceiptMember],
+) -> Result<Vec<(VerifiedEntry, bool)>, ReceiveError> {
+    let row = knowledge
+        .row(&cert)
+        .filter(|row| row.current_writer() && row.stream_index == stream)
+        .ok_or(ReceiveError::Certificate)?;
+    verify_device_cert(&row.cert).map_err(|_| ReceiveError::Certificate)?;
+    let frame = BoxFrame::decode(boxed.bytes()).map_err(|_| ReceiveError::Outer)?;
+    airgraph_crypto::digest::verify_outer_postage(&frame, &boxed.placement().placement())
+        .map_err(|_| ReceiveError::Outer)?;
+    let context = open_stream_piece(knowledge, row, cert, epoch, maximum_derive, &frame)?
+        .ok_or(ReceiveError::Seal)?;
+    Ok(members
+        .iter()
+        .filter_map(|member| {
+            open_receipt_member(
+                &context,
+                member.position,
+                member.entry_id,
+                member.signed_content,
+            )
+            .ok()
+            .map(|entry| (entry, member.flagged))
+        })
+        .collect())
+}
+
+fn open_receipt_member(
+    context: &OpenContext,
+    position: Position,
+    entry_id: [u8; 32],
+    signed_content: [u8; 32],
+) -> Result<VerifiedEntry, ReceiveError> {
+    // Locate by original ciphertext identity and derive only its known key.
     let encrypted = context
         .encrypted
         .iter()
         .find(|bytes| hash_raw(bytes) == entry_id)
         .ok_or(ReceiveError::Unopenable)?;
     let entry =
-        open_inner(&context, position.counter, encrypted)?.ok_or(ReceiveError::Unopenable)?;
-    if entry.signed_content != signed_content {
+        open_inner(context, position.counter, encrypted)?.ok_or(ReceiveError::Unopenable)?;
+    if entry.position != position || entry.signed_content != signed_content {
         return Err(ReceiveError::InnerSignature);
     }
-    Ok(entry.signed)
+    Ok(entry)
 }
 
 fn verify_inner(

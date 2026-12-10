@@ -23,6 +23,10 @@ enum Work {
 }
 #[derive(Debug)]
 pub enum Trace {
+    BodyRead {
+        node: usize,
+        hash: [u8; 32],
+    },
     Durable {
         node: usize,
         operation: &'static str,
@@ -529,6 +533,23 @@ impl Kernel {
         while self.step_queued() {}
     }
 
+    pub fn drain_current(&mut self) {
+        loop {
+            self.drain();
+            let ready = self.deadlines.iter().find_map(|(&(node, _), &deadline)| {
+                let due = match deadline.at {
+                    DeadlineAt::Calendar(wall) => wall <= self.clock.wall,
+                    DeadlineAt::Monotonic(at) => at <= self.clock.monotonic,
+                };
+                due.then_some((node, deadline))
+            });
+            let Some((node, deadline)) = ready else {
+                return;
+            };
+            self.fire(node, deadline);
+        }
+    }
+
     // Hold a real reply without replacing its body, token or routing metadata.
     #[track_caller]
     pub fn take_reply(
@@ -612,8 +633,10 @@ impl Kernel {
             });
         }
         let KernelNode { core, store, .. } = &mut self.nodes[node];
+        let trace = &mut self.trace;
         let effects = core
             .step_with_archive(input, self.clock, &mut self.entropy, &mut |hash| {
+                trace.push(Trace::BodyRead { node, hash });
                 store.read_box_body(hash).ok()
             })
             .unwrap();

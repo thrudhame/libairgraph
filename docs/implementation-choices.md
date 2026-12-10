@@ -221,3 +221,22 @@ ciphertext pins, piece-conflict handling, and key erasure are unchanged; no new
 branch limit is installed. Schema 12 stores are rejected without rewriting;
 preserve them separately and re-provision. There is no migration, outer store
 format change, or wire change.
+
+## Runtime snapshot schema 14
+
+An exact body hash and authenticated conversation generation record completed
+PROCESS with the same durable write as the reader's progress. A piece sighting,
+one entry receipt or ACK, and the protocol box ID are not proofs. Unfinished,
+disputed, or newly examinable contexts still need PROCESS. Conclusive seal
+misses can cover subsets of the examined epochs and eligible writer rows in
+the same conversation generation, only on a body with successful PROCESS.
+An unmatched body alone gets no durable negative. Proofs expire at the
+ordinary receipt and family evidence floors and do not retain body bytes,
+plaintext, or receive keys. The C16 marker and erase-behind still govern wipe.
+
+An unacknowledged original app receipt can be re-offered separately from PROCESS
+using its available exact ciphertext, authenticated position and entry ID,
+original flags, and live authorization and receive keys. An app retry does not
+install reader state or join the reconnect batch. Schema 13 stores are rejected
+without rewriting: `unsupported store schema, re-provision`. Preserve old
+stores separately; there is no migration, outer store format change, or wire change.

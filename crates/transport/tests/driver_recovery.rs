@@ -163,6 +163,40 @@ async fn schema_12_actual_open_requires_reprovision_without_mutation() {
     assert_old_store_schema_requires_reprovision(12);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn schema_13_actual_open_requires_reprovision_without_mutation() {
+    // Complete current.agstore emitted by signed 5866a07 (schema 13), not
+    // a schema-14 image relabelled with a legacy version number.
+    let hex = include_str!("fixtures/schema-13.agstore.hex").trim();
+    let fixture = (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+        .collect::<Vec<_>>();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("copied-schema-13");
+    drop(
+        FileStore::open_exclusive(
+            &path,
+            OpenMode::Create(state_bytes(&Snapshot::default())),
+            limits(),
+        )
+        .unwrap(),
+    );
+    let image = path.join("current.agstore");
+    std::fs::write(&image, &fixture).unwrap();
+    assert_eq!(recovered(&path).state.schema(), 13);
+    let error = Node::open(options(&path, pointer(), false))
+        .err()
+        .expect("legacy schema must not be opened");
+    assert!(matches!(
+        error,
+        airgraph_transport::DriverError::UnsupportedStoreSchema
+    ));
+    assert_eq!(error.to_string(), "unsupported store schema, re-provision");
+    assert_eq!(std::fs::read(image).unwrap(), fixture);
+    assert_eq!(recovered(&path).state.schema(), 13);
+}
+
 fn assert_old_store_schema_requires_reprovision(version: u32) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("node");
@@ -178,6 +212,7 @@ fn assert_old_store_schema_requires_reprovision(version: u32) {
     else {
         panic!("runtime snapshot array");
     };
+    fields.truncate(17); // Schema 14 added exact PROCESS coverage.
     if version <= 7 {
         fields.truncate(14); // Schema 8 added burn and heal state.
     } else if version == 9 {

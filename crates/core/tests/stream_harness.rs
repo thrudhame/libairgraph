@@ -29,6 +29,10 @@ use std::time::Duration;
 use support::*;
 
 fn snapshot(secret_byte: u8) -> Snapshot {
+    snapshot_for(secret_byte, [6; 32])
+}
+
+fn snapshot_for(secret_byte: u8, conv_id: [u8; 32]) -> Snapshot {
     let persona = Secret::new([1; 32]);
     let device = Secret::new([2; 32]);
     let cert = mint_device_cert(&persona, public_key(&device)).unwrap();
@@ -54,7 +58,7 @@ fn snapshot(secret_byte: u8) -> Snapshot {
     };
     let secret = Secret::new([secret_byte; 32]);
     let bytes = sign_knowledge_bundle(
-        [6; 32],
+        conv_id,
         0,
         &secret,
         FamilyClock::new(2, 2, 8192).unwrap(),
@@ -1890,15 +1894,23 @@ fn node_publish_pull_decrypt_and_restart_follow_actual_store_receipts() {
     );
     let previous = kernel.nodes[1].core.peer_for(context().ring).unwrap();
     let before = kernel.events.len();
-    let reader_start = kernel.trace.len();
+    let pieces = |events: &[(usize, NodeEvent)]| {
+        events
+            .iter()
+            .filter(|(owner, event)| *owner == 1 && matches!(event, NodeEvent::PieceArrived { .. }))
+            .count()
+    };
     // Restart the published listener with an unacknowledged message. The
     // private receive-root wipe is tested separately.
     kernel.restart(1, network_config(2, Vec::new()));
     kernel.command(1, Command::Start);
-    kernel.until_process_marker(1, reader_start);
-    kernel.drain();
-    let replay_batch = kernel.recovered(1).batch.number;
-    assert!(replay_batch > state.batch.number);
+    kernel.until(|kernel| messages(&kernel.events[before..]) == 1);
+    kernel.drain_current();
+    assert_eq!(
+        pieces(&kernel.events[before..]),
+        0,
+        "receipt retry must not repeat PROCESS"
+    );
     assert_eq!(messages(&kernel.events[before..]), 1);
     assert_eq!(
         kernel.nodes[1].core.peer_for(context().ring).unwrap(),
@@ -1907,12 +1919,14 @@ fn node_publish_pull_decrypt_and_restart_follow_actual_store_receipts() {
     kernel.command(1, Command::Acknowledge { entry_id });
     kernel.until(|kernel| kernel.recovered(1).acknowledged.contains(&entry_id));
     let before = kernel.events.len();
-    let reader_start = kernel.trace.len();
     kernel.restart(1, network_config(2, Vec::new()));
     kernel.command(1, Command::Start);
-    kernel.until_process_marker(1, reader_start);
-    kernel.drain();
-    assert!(kernel.recovered(1).batch.number > replay_batch);
+    kernel.drain_current();
+    assert_eq!(
+        pieces(&kernel.events[before..]),
+        0,
+        "an ACKed receipt must not repeat PROCESS"
+    );
     assert_eq!(messages(&kernel.events[before..]), 0);
     assert_eq!(placed(&kernel, 0, None).boxed.bytes(), exact);
     let writer_peer = kernel.nodes[0].core.peer_for(context().ring).unwrap();
@@ -3270,7 +3284,16 @@ fn reconnect_marker_follows_all_objects_in_the_finite_snapshot() {
 }
 
 #[test]
-fn pre_marker_restart_resumes_only_the_remaining_box_in_the_original_batch() {
+fn c14_reopen_skips_durable_process_before_marker_and_reoffers_unacknowledged_message() {
+    c14_reopen_before_marker(false);
+}
+
+#[test]
+fn c14_reopen_skips_process_for_app_acknowledged_box() {
+    c14_reopen_before_marker(true);
+}
+
+fn c14_reopen_before_marker(ack: bool) {
     use kernel::Kernel;
     use std::collections::BTreeSet;
 
@@ -3284,12 +3307,16 @@ fn pre_marker_restart_resumes_only_the_remaining_box_in_the_original_batch() {
         let [entry] = opened.entries.as_slice() else {
             panic!("expected one valid entry in each retained box");
         };
-        let ids = (entry.entry_id, boxed.id());
+        let ids = (entry.entry_id, boxed.id(), opened.piece.frag.blob_ref);
         state.held.push((boxed.placement(), boxed, now));
         ids
     });
     assert_ne!(fixtures[0].0, fixtures[1].0);
     assert_ne!(fixtures[0].1, fixtures[1].1);
+    let config = || NodeConfig {
+        rings: vec![],
+        ..config()
+    };
     let root = tempfile::tempdir().unwrap();
     let mut kernel = Kernel::new(root.path(), vec![config()], vec![state], now);
     let messages = |events: &[(usize, NodeEvent)]| {
@@ -3308,12 +3335,9 @@ fn pre_marker_restart_resumes_only_the_remaining_box_in_the_original_batch() {
         panic!("expected exactly one Message at the crash cut, got {delivered:?}");
     };
     let first = *first;
-    assert!(fixtures.iter().any(|(entry_id, _)| *entry_id == first));
-    let (second, remaining_box) = fixtures
-        .iter()
-        .copied()
-        .find(|(id, _)| *id != first)
-        .unwrap();
+    let (_, _, completed_piece) = fixtures.iter().find(|f| f.0 == first).copied().unwrap();
+    let (second, remaining_box, remaining_piece) =
+        fixtures.iter().copied().find(|f| f.0 != first).unwrap();
 
     let checkpoint = kernel.recovered(0);
     let original = checkpoint.batch.number;
@@ -3326,14 +3350,16 @@ fn pre_marker_restart_resumes_only_the_remaining_box_in_the_original_batch() {
 
     // Model an app that durably stored this entry_id before acknowledging it.
     // Crash after the ACK write itself, without draining toward the marker.
-    kernel.command(0, Command::Acknowledge { entry_id: first });
-    kernel.until(|kernel| kernel.recovered(0).acknowledged.contains(&first));
-    let acknowledged = kernel.recovered(0);
-    assert_eq!(acknowledged.acknowledged, completed);
-    assert_eq!(acknowledged.batch.number, original);
-    assert_eq!(acknowledged.batch.completed, completed);
-    assert_eq!(acknowledged.batch.remaining, remaining);
-    assert!(!acknowledged.batch.marker_durable);
+    if ack {
+        kernel.command(0, Command::Acknowledge { entry_id: first });
+        kernel.until(|kernel| kernel.recovered(0).acknowledged.contains(&first));
+        let acknowledged = kernel.recovered(0);
+        assert_eq!(acknowledged.acknowledged, completed);
+        assert_eq!(acknowledged.batch.number, original);
+        assert_eq!(acknowledged.batch.completed, completed);
+        assert_eq!(acknowledged.batch.remaining, remaining);
+        assert!(!acknowledged.batch.marker_durable);
+    }
     assert!(kernel.first_process_marker(0, 0).is_none());
     assert_eq!(messages(&kernel.events), [first]);
 
@@ -3341,18 +3367,301 @@ fn pre_marker_restart_resumes_only_the_remaining_box_in_the_original_batch() {
     let restart_trace = kernel.trace.len();
     kernel.restart(0, config());
     kernel.command(0, Command::Start);
-    let marker = kernel.until_process_marker(0, restart_trace);
+    kernel.until_process_marker(0, restart_trace);
     let resumed = kernel.recovered(0);
     assert_eq!(resumed.batch.number, original);
     assert_eq!(resumed.batch.completed, BTreeSet::from([first, second]));
-    assert_eq!(messages(&kernel.events[restart_events..]), [second]);
+    kernel.drain_current();
+    let restarted = &kernel.events[restart_events..];
+    let processed: Vec<_> = restarted
+        .iter()
+        .filter_map(|(node, event)| match (node, event) {
+            (0, NodeEvent::PieceArrived { blob_ref, .. }) => Some(*blob_ref),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !processed.contains(&completed_piece),
+        "durable PROCESS was repeated after reopening (ack={ack})"
+    );
+    assert_eq!(processed, [remaining_piece]);
+    let mut required = vec![second];
+    if !ack {
+        required.push(first);
+    }
+    let mut actual = messages(restarted);
+    actual.sort();
+    required.sort();
+    assert_eq!(actual, required);
+}
 
-    // The new reconnect's inventory can process the first box in a later
-    // batch, but its durable ACK must still suppress delivery. Leave the
-    // second entry unacknowledged; re-offer after another open is separate.
-    kernel.until_process_marker(0, marker + 1);
-    assert!(kernel.recovered(0).batch.number > original);
-    assert_eq!(messages(&kernel.events[restart_events..]), [second]);
+#[test]
+fn c14_reopen_finishes_multi_entry_piece_despite_acked_member_and_durable_sighting() {
+    use kernel::Kernel;
+    let now = wall(72000);
+    let writer = snapshot(7);
+    let mut reader = listener(&writer);
+    let boxed = authenticated_batch(&writer, &[inner_case(0, 1), inner_case(1, 2)]);
+    let opened = verify_open_entry(knowledge(&reader), &boxed, &[10], 0..2, 8).unwrap();
+    let [first, second] = opened.entries.as_slice() else {
+        panic!("two members")
+    };
+    reader
+        .sole_conversation_mut()
+        .unwrap()
+        .reader
+        .record_verified(first);
+    reader.acknowledged.insert(first.entry_id);
+    reader.held.push((boxed.placement(), boxed.clone(), now));
+    let config = || NodeConfig {
+        rings: vec![],
+        max_counter_trials: 1,
+        ..config()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = Kernel::new(root.path(), vec![config()], vec![reader], now);
+    kernel.command(0, Command::Start);
+    kernel.until(|k| {
+        k.recovered(0)
+            .piece_history
+            .has_sighting(opened.signer, opened.piece.frag.blob_ref, 0)
+    });
+    kernel.drain();
+    let slice = kernel
+        .deadlines(0)
+        .find(|d| d.at == DeadlineAt::Calendar(now))
+        .unwrap();
+    kernel.fire(0, slice);
+    kernel.drain();
+    let partial = kernel.recovered(0);
+    assert_eq!(partial.batch.remaining, Some([boxed.id()].into()));
+    assert!(partial.batch.completed.is_empty());
+    assert!(
+        !kernel
+            .events
+            .iter()
+            .any(|(_, e)| matches!(e, NodeEvent::Message { .. }))
+    );
+
+    let cut = kernel.events.len();
+    kernel.restart(0, config());
+    kernel.command(0, Command::Start);
+    kernel.drain_current();
+    let messages: Vec<_> = kernel.events[cut..]
+        .iter()
+        .filter_map(|(_, event)| match event {
+            NodeEvent::Message { entry_id, .. } => Some(*entry_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages, [second.entry_id]);
+    let recovered = kernel.recovered(0);
+    assert!(recovered.batch.marker_durable && recovered.batch.remaining.is_none());
+    assert!(recovered.batch.completed.contains(&second.entry_id));
+}
+
+#[test]
+fn c14_import_evaluates_new_conversation_without_reprocessing_covered_context() {
+    use kernel::Kernel;
+    let now = wall(72000);
+    let known = snapshot(7);
+    let unknown = snapshot_for(8, [8; 32]);
+    let first = authenticated_batch_variant(&known, &[inner_case(0, 1)], 71, [71; 32]);
+    let second = authenticated_batch_variant(&unknown, &[inner_case(0, 2)], 72, [72; 32]);
+    let mut state = listener(&known);
+    for boxed in [&first, &second] {
+        state.held.push((boxed.placement(), boxed.clone(), now));
+    }
+    let config = || NodeConfig {
+        rings: vec![],
+        ..config()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = Kernel::new(root.path(), vec![config()], vec![state], now);
+    kernel.command(0, Command::Start);
+    kernel.drain_current();
+    let known_id = kernel
+        .events
+        .iter()
+        .find_map(|(_, event)| match event {
+            NodeEvent::Message {
+                conv_id, entry_id, ..
+            } if *conv_id == [6; 32] => Some(*entry_id),
+            _ => None,
+        })
+        .expect("known conversation completed");
+    assert!(kernel.recovered(0).batch.marker_durable);
+    kernel.command(0, Command::Acknowledge { entry_id: known_id });
+    kernel.drain();
+    assert!(kernel.recovered(0).acknowledged.contains(&known_id));
+
+    let cut = kernel.events.len();
+    kernel.command(
+        0,
+        Command::ImportBundle {
+            bytes: knowledge(&unknown).encoded().unwrap().to_vec(),
+            author_fingerprint: knowledge(&unknown).bundle_fingerprint().unwrap(),
+        },
+    );
+    kernel.drain_current();
+    let pieces: Vec<_> = kernel.events[cut..]
+        .iter()
+        .filter_map(|(_, event)| match event {
+            NodeEvent::PieceArrived { blob_ref, .. } => Some(*blob_ref),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pieces, [[72; 32]]);
+    assert!(kernel.events[cut..].iter().any(
+        |(_, event)| matches!(event, NodeEvent::Message { conv_id, .. } if *conv_id == [8; 32])
+    ));
+}
+
+#[test]
+fn c14_same_protocol_id_with_changed_outer_bytes_still_runs_process() {
+    use kernel::Kernel;
+    let now = wall(72000);
+    let writer = snapshot(7);
+    let mut reader = listener(&writer);
+    let original = authenticated_batch(&writer, &[inner_case(0, 1)]);
+    let mut frame = BoxFrame::decode(original.bytes()).unwrap();
+    let new_outer = Secret::new([121; 32]);
+    frame.outer_key = public_key(&new_outer);
+    frame.outer_sig = sign(&new_outer, &frame.wire_piece);
+    frame.proof = mine_outer_postage(&frame).unwrap();
+    let variant = VerifiedBox::verify(frame.encode(), original.placement()).unwrap();
+    assert_eq!(variant.id(), original.id());
+    assert_ne!(variant.body_hash(), original.body_hash());
+    reader.held.push((original.placement(), original, now));
+    let config = || NodeConfig {
+        rings: vec![],
+        ..config()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = Kernel::new(root.path(), vec![config()], vec![reader], now);
+    kernel.command(0, Command::Start);
+    kernel.drain_current();
+    let mut processed = kernel.recovered(0);
+    let entry_id = *processed.batch.completed.first().unwrap();
+    assert!(processed.batch.marker_durable);
+    processed.acknowledged.insert(entry_id);
+    // Provision a copy of the checkpoint whose holding contains the valid
+    // variant, without modifying the authenticated PROCESS and ACK metadata.
+    processed.held = vec![(variant.placement(), variant, now)];
+    let copied = tempfile::tempdir().unwrap();
+    let mut kernel = Kernel::new(copied.path(), vec![config()], vec![processed], now);
+    kernel.restart(0, config());
+    kernel.command(0, Command::Start);
+    kernel.drain_current();
+    assert!(
+        kernel
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, NodeEvent::PieceArrived { .. }))
+    );
+    assert!(
+        !kernel
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
+    );
+}
+
+#[test]
+fn c14_unchanged_multiple_conversations_skip_process_before_archive_read() {
+    use airgraph_store::{BoxHeader, BoxRole};
+    use kernel::{Kernel, Trace};
+    let now = wall(72000);
+    let writer = snapshot(7);
+    let mut state = listener(&writer);
+    state
+        .conversations
+        .extend(listener(&snapshot_for(8, [8; 32])).conversations);
+    state
+        .conversations
+        .extend(listener(&snapshot_for(9, [9; 32])).conversations);
+    let boxed = authenticated_batch(&writer, &[inner_case(0, 1)]);
+    let hash = boxed.body_hash();
+    let shelf = boxed.placement();
+    state.held.push((shelf, boxed.clone().into_archive(), now));
+    let config = || NodeConfig {
+        rings: vec![],
+        ..config()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = Kernel::new(root.path(), vec![config()], vec![state], now);
+    let mut stored_shelf = [0; 34];
+    stored_shelf[..2].copy_from_slice(&shelf.depth().to_be_bytes());
+    stored_shelf[2..].copy_from_slice(&shelf.key());
+    kernel
+        .store(0)
+        .write_box(
+            BoxHeader {
+                role: BoxRole::Tenant,
+                protocol_id: boxed.id(),
+                shelf: stored_shelf,
+                placement: stored_shelf,
+                expires: (now.0 + airgraph_core::clock::TENANT_TTL).as_secs(),
+                conversation: None,
+                ring: [0; 9],
+            },
+            boxed.bytes(),
+        )
+        .unwrap();
+    kernel.command(0, Command::Start);
+    kernel.drain_current();
+    assert!(
+        kernel
+            .trace
+            .iter()
+            .any(|trace| matches!(trace, Trace::BodyRead { node: 0, hash: read } if *read == hash))
+    );
+    let entry_id = *kernel.recovered(0).batch.completed.first().unwrap();
+    kernel.command(0, Command::Acknowledge { entry_id });
+    kernel.drain();
+    let batch = kernel.recovered(0).batch.number;
+    assert!(kernel.recovered(0).acknowledged.contains(&entry_id));
+
+    let cut = kernel.trace.len();
+    kernel.restart(0, config());
+    kernel.command(0, Command::Start);
+    kernel.drain_current();
+    assert!(
+        !kernel.trace[cut..]
+            .iter()
+            .any(|trace| matches!(trace, Trace::BodyRead { node: 0, hash: read } if *read == hash)),
+        "reconnect reread a completed and ACKed archive body in unchanged receive scopes"
+    );
+    assert_eq!(kernel.recovered(0).batch.number, batch);
+
+    // The other scopes now have an eligible epoch that the original scan
+    // did not try. Their old misses must not suppress this exact read.
+    let cut = kernel.trace.len();
+    let messages = kernel.events.len();
+    kernel.clock.wall = wall(72000 + 7200);
+    kernel.restart(0, config());
+    kernel.command(0, Command::Start);
+    kernel.drain_current();
+    assert!(
+        kernel.trace[cut..]
+            .iter()
+            .any(|trace| matches!(trace, Trace::BodyRead { node: 0, hash: read } if *read == hash)),
+        "newly eligible receive epoch must be examined"
+    );
+    assert!(!kernel.events[messages..].iter().any(|(_, event)| matches!(
+        event,
+        NodeEvent::PieceArrived { .. } | NodeEvent::Message { .. }
+    )));
+    let cut = kernel.trace.len();
+    kernel.restart(0, config());
+    kernel.command(0, Command::Start);
+    kernel.drain_current();
+    assert!(
+        !kernel.trace[cut..]
+            .iter()
+            .any(|trace| matches!(trace, Trace::BodyRead { node: 0, hash: read } if *read == hash)),
+        "verified examination of the expanded scope survives reopen"
+    );
 }
 
 #[test]
@@ -3711,7 +4020,15 @@ fn c18_family_turn(delay_receipt: bool) {
         ..network_config(1, vec![])
     };
     let dir = tempfile::tempdir().unwrap();
-    let mut kernel = Kernel::new(dir.path(), vec![conf()], vec![reader], start);
+    // The retiring piece is not yet readable in the initial recovery. Import
+    // after the calendar advances will give it ordinary PROCESS, rather than
+    // relying on a redundant replay of an already-completed retiring piece.
+    let mut kernel = Kernel::new(
+        dir.path(),
+        vec![conf()],
+        vec![reader],
+        wall(RECOVERY * 7200),
+    );
     kernel.command(0, Command::Start);
     let marker = kernel.until_process_marker(0, 0);
     let marked = kernel.recovered(0);
@@ -3721,6 +4038,9 @@ fn c18_family_turn(delay_receipt: bool) {
         Trace::Message { node: 0, entry_id } if *entry_id == saved.entries[0].entry_id
     )));
     assert!(kernel.receipt_queued(0, marked.transaction));
+    kernel.drain();
+    kernel.clock.wall = start;
+    kernel.input(0, Input::ClockAdvanced);
     kernel.drain();
     assert_eq!(
         knowledge(&kernel.recovered(0)).writers[0]
@@ -3732,8 +4052,8 @@ fn c18_family_turn(delay_receipt: bool) {
     );
     let network_deadlines: Vec<_> = kernel.deadlines(0).map(|d| d.token).collect();
 
-    // Import stages retained entries for an ordinary batch. Re-offers are
-    // deliberately still unacknowledged, so a stale scanner could deliver.
+    // Import stages retained entries for an ordinary batch. Both retiring
+    // members are unacknowledged, so a stale scanner could deliver.
     kernel.command(
         0,
         Command::ImportBundle {
