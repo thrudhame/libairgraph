@@ -2644,6 +2644,209 @@ fn durable_reader_restore_preserves_piece_conflicts_and_burned_entry_branches() 
 }
 
 #[test]
+fn d_c10_both_entry_branches_are_signature_verifiable_after_erase_and_reopen() {
+    d_c10_entry_fork_custody(true);
+}
+
+#[test]
+fn d_c10_missing_first_body_retains_an_explicit_signed_hash_marker() {
+    d_c10_entry_fork_custody(false);
+}
+
+fn d_c10_entry_fork_custody(archive_first: bool) {
+    use kernel::Kernel;
+    let now = wall(10 * 7200);
+    let sender = fixture_identity(10);
+    let observer = fixture_identity(20);
+    let (writer, reader) = established_pair(12, 2, &sender, &observer, now);
+    let cert = cert_digest(&sender.cert).unwrap();
+    let mut branches = [
+        (80, b"D-C10 signed branch one".as_slice()),
+        (81, b"D-C10 signed branch two"),
+    ]
+    .map(|(tag, payload)| {
+        let mut case = inner_case(18, 123);
+        case.payload = payload;
+        let boxed =
+            authenticated_batch_variant(&writer, std::slice::from_ref(&case), tag, [tag; 32]);
+        let opened = verify_open_entry(knowledge(&writer), &boxed, &[10], 18..19, 8).unwrap();
+        let inner = InnerEnvelope {
+            conv_id: [12; 32],
+            position: case.position,
+            parents: Vec::new(),
+            ts: case.timestamp,
+            payload: payload.to_vec(),
+            k_attested: 4,
+            sender_sig: [0; 64],
+        };
+        let content_hash = airgraph_crypto::digest::body_hash(&inner.signed_preimage().unwrap());
+        (boxed, opened.entries[0].entry_id, content_hash, payload)
+    });
+    branches.sort_by_key(|(boxed, _, _, _)| boxed.id());
+    let [
+        (first, first_id, first_hash, first_payload),
+        (second, second_id, second_hash, second_payload),
+    ] = &branches;
+    let shelf = airgraph_core::tenant::Shelf::cut(0, [0; 32]).unwrap();
+    let holder = Snapshot {
+        held: vec![(shelf, first.clone(), now), (shelf, second.clone(), now)],
+        ..Snapshot::default()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let conf = || network_config(2, vec![peer(1).pointer]);
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![network_config(1, vec![]), conf()],
+        vec![holder, reader],
+        now,
+    );
+    if archive_first {
+        // Local ciphertext may already have custody independent of this reader's
+        // tenant. Exercise the production hash-read seam against a real body.
+        kernel
+            .store(1)
+            .write_box(
+                airgraph_store::BoxHeader {
+                    role: airgraph_store::BoxRole::Tenant,
+                    protocol_id: first.id(),
+                    shelf: [0; 34],
+                    placement: [0; 34],
+                    expires: (now.0 + airgraph_core::clock::TENANT_TTL).as_secs(),
+                    conversation: None,
+                    ring: [0; 9],
+                },
+                first.bytes(),
+            )
+            .unwrap();
+    }
+    kernel.command(0, Command::Start);
+    kernel.until(|kernel| ready(kernel, 0));
+    kernel.nodes[1].core.set_store_room(0, 1);
+    kernel.command(1, Command::Start);
+    kernel.until(|kernel| kernel.recovered(1).batch.completed.contains(first_id));
+    let first_snapshot = kernel.store(1).recover_current().unwrap().state;
+    let first_row = kernel.recovered(1);
+    assert_eq!(
+        first_row.sole_conversation().unwrap().reader.entry_forks(),
+        0
+    );
+    assert!(
+        first_row.held.is_empty(),
+        "read-only DATA must not create tenant custody"
+    );
+    assert!(!first_row.batch.processing.contains_key(&first.id()));
+    assert_eq!(
+        kernel.store(1).read_box_body(first.body_hash()).is_ok(),
+        archive_first
+    );
+    assert!(
+        !first_snapshot
+            .as_slice()
+            .windows(first_payload.len())
+            .any(|bytes| bytes == *first_payload),
+        "ordinary ingress must not store signed plaintext between sightings"
+    );
+
+    kernel.until(|kernel| kernel.recovered(1).batch.completed.contains(second_id));
+    kernel.until_process_marker(1, 0);
+    kernel.drain();
+    assert!(kernel.recovered(1).certificate_burns.is_burned(&cert));
+    assert!(!kernel.events.iter().any(|(owner, event)| {
+        *owner == 1 && matches!(event, NodeEvent::PayloadConflict { .. })
+    }));
+    kernel.clock.wall = wall(12 * 7200);
+    kernel.input(1, Input::ClockAdvanced);
+    kernel.drain();
+    kernel.restart(1, conf());
+    let restored = kernel.recovered(1);
+    assert!(
+        knowledge(&restored)
+            .row(&cert)
+            .unwrap()
+            .tip
+            .as_ref()
+            .unwrap()
+            .epoch
+            > 10
+    );
+    for boxed in [first, second] {
+        assert!(matches!(
+            verify_open_entry(knowledge(&restored), boxed, &[10], 18..19, 8),
+            Err(ReceiveError::Unopenable)
+        ));
+    }
+    let reader = &restored.sole_conversation().unwrap().reader;
+    assert_eq!(reader.entry_forks(), 1);
+    let saved = reader.value();
+    let records = saved.array().unwrap()[0].array().unwrap();
+    let [position] = records else {
+        panic!("one fork position")
+    };
+    let rows = position.array().unwrap()[2].array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (digest, payload, available) in [
+        (*first_hash, *first_payload, archive_first),
+        (*second_hash, *second_payload, true),
+    ] {
+        let row = rows
+            .iter()
+            .map(|row| row.array().unwrap())
+            .find(|row| row[0].fixed::<32>().unwrap() == digest)
+            .expect("known signed hash");
+        let evidence = row
+            .get(5)
+            .expect("explicit branch custody in the durable reader");
+        if available {
+            let [certificate, signed_inner] = evidence.array().unwrap() else {
+                panic!("readable signed record")
+            };
+            let certificate = airgraph_wire::schema::DeviceCert::from_value(certificate).unwrap();
+            verify_device_cert(&certificate).unwrap();
+            assert_eq!(cert_digest(&certificate).unwrap(), cert);
+            let bytes = signed_inner.bytes().unwrap();
+            let decoded = InnerEnvelope::decode(bytes).unwrap();
+            assert_eq!(decoded.encode().unwrap(), bytes);
+            let signed = decoded.signed_preimage().unwrap();
+            airgraph_crypto::sign::verify_strict(
+                &certificate.device_pub,
+                &signed,
+                &decoded.sender_sig,
+            )
+            .unwrap();
+            assert_eq!(airgraph_crypto::digest::body_hash(&signed), digest);
+            assert_eq!(decoded.conv_id, [12; 32]);
+            assert_eq!(
+                decoded.position,
+                Position {
+                    epoch: 10,
+                    counter: 18
+                }
+            );
+            assert_eq!(decoded.payload, payload);
+        } else {
+            assert_eq!(
+                evidence,
+                &Value::Bool(false),
+                "known branch was unavailable"
+            );
+        }
+    }
+    let messages: Vec<_> = kernel
+        .events
+        .iter()
+        .filter_map(|(owner, event)| match event {
+            NodeEvent::Message { entry_id, .. } if *owner == 1 => Some(*entry_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        messages,
+        [*first_id],
+        "evidence gathering must not deliver either branch again"
+    );
+}
+
+#[test]
 fn genuine_census_exact_key_cohort_dedup_and_persistent_marker() {
     use airgraph_core::census::*;
     use airgraph_core::tenant::Shelf;

@@ -1,12 +1,12 @@
 //! The full verification chain ends here, before any application content event.
-use crate::identity::{Knowledge, cert_digest, verify_device_cert};
+use crate::identity::{Knowledge, WriterRow, cert_digest, verify_device_cert};
 use crate::stream::{Position, encode_inner_secret, erase_value, stream_seal};
-use crate::tenant::VerifiedBox;
+use crate::tenant::{ReadBoxBody, VerifiedBox};
 use airgraph_crypto::aead::aead_open;
 use airgraph_crypto::digest::hash_raw;
 use airgraph_crypto::sign::verify_strict;
 use airgraph_wire::codec::{Value, decode_padded_one, decode_strict};
-use airgraph_wire::schema::{BoxFrame, InnerEnvelope, Piece, tuple};
+use airgraph_wire::schema::{BoxFrame, DeviceCert, InnerEnvelope, Piece, b, tuple};
 use airgraph_wire::v0::TYPE_ENTRIES;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -38,6 +38,23 @@ pub struct VerifiedEntry {
     pub display_timestamp: u64,
     pub payload: Zeroizing<Vec<u8>>,
     pub encrypted: Vec<u8>,
+    signed: SignedBranch,
+}
+
+// The validated public certificate makes this record independently verifiable
+// even if a later roster no longer names the device. No receive key is stored.
+#[derive(Clone)]
+struct SignedBranch {
+    certificate: DeviceCert,
+    bytes: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for SignedBranch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedBranch")
+            .field("byte_len", &self.bytes.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,15 +73,87 @@ pub(crate) enum EntryAdmission {
 }
 
 type EntryBranches = BTreeMap<[u8; 32], EntryBranch>;
-type EntryPosition = ([u8; 32], Position);
+type EntryPosition = ([u8; 32], [u8; 16], Position);
+
+impl VerifiedEntry {
+    fn stream_position(&self) -> EntryPosition {
+        (self.author_cert, self.stream_index, self.position)
+    }
+}
+
+#[derive(Debug)]
+enum BranchEvidence {
+    Ordinary,
+    Missing,
+    Readable(Box<SignedBranch>),
+}
+
+impl BranchEvidence {
+    fn value(&self) -> Value {
+        match self {
+            Self::Ordinary => Value::Null,
+            Self::Missing => Value::Bool(false),
+            Self::Readable(signed) => {
+                Value::Array(vec![signed.certificate.value(), b(&signed.bytes)])
+            }
+        }
+    }
+
+    fn restore(
+        value: &Value,
+        fork: bool,
+        cert: [u8; 32],
+        position: Position,
+        content: [u8; 32],
+        conversation: Option<[u8; 32]>,
+    ) -> Result<Self, ReceiveError> {
+        match (fork, value) {
+            (false, Value::Null) => Ok(Self::Ordinary),
+            (true, Value::Bool(false)) => Ok(Self::Missing),
+            (true, Value::Array(fields)) if fields.len() == 2 => {
+                let certificate =
+                    DeviceCert::from_value(&fields[0]).map_err(|_| ReceiveError::Shape)?;
+                verify_device_cert(&certificate).map_err(|_| ReceiveError::Certificate)?;
+                if cert_digest(&certificate).map_err(|_| ReceiveError::Certificate)? != cert {
+                    return Err(ReceiveError::Certificate);
+                }
+                let bytes = fields[1].bytes().map_err(|_| ReceiveError::Shape)?;
+                let mut value = decode_strict(bytes).map_err(|_| ReceiveError::Shape)?;
+                let parsed = InnerEnvelope::from_value(&value);
+                erase_value(&mut value);
+                let mut inner = parsed.map_err(|_| ReceiveError::Shape)?;
+                let digest = verify_inner(
+                    &inner,
+                    &certificate,
+                    conversation.unwrap_or(inner.conv_id),
+                    position,
+                );
+                inner.payload.zeroize();
+                if digest? != content {
+                    return Err(ReceiveError::InnerSignature);
+                }
+                Ok(Self::Readable(Box::new(SignedBranch {
+                    certificate,
+                    bytes: Zeroizing::new(bytes.to_vec()),
+                })))
+            }
+            _ => Err(ReceiveError::Shape),
+        }
+    }
+}
+
+fn log_branch_custody(content: &[u8; 32], readable: bool) {
+    let custody = if readable { "readable" } else { "unavailable" };
+    eprintln!("airgraph: verified entry fork branch {content:02x?}: signed record {custody}");
+}
 
 #[derive(Debug)]
 struct EntryBranch {
     entry_id: [u8; 32],
-    stream_index: [u8; 16],
     body: Option<[u8; 32]>,
     installed: bool,
     flagged_receipt: bool,
+    evidence: BranchEvidence,
 }
 
 #[derive(Debug, Default)]
@@ -83,17 +172,17 @@ impl Reader {
             .range(
                 (
                     cert,
+                    stream_index,
                     Position {
                         epoch: 0,
                         counter: 0,
                     },
-                )..=(cert, *self.tips.get(&cert)?),
+                )..=(cert, stream_index, *self.tips.get(&cert)?),
             )
             .rev()
-            .find_map(|(&(_, position), branches)| {
+            .find_map(|(&(_, _, position), branches)| {
                 let branch = branches.values().next()?;
-                (branches.len() == 1 && branch.installed && branch.stream_index == stream_index)
-                    .then_some((position, branch.entry_id))
+                (branches.len() == 1 && branch.installed).then_some((position, branch.entry_id))
             })
     }
 
@@ -107,10 +196,7 @@ impl Reader {
         body: Option<[u8; 32]>,
         admission: EntryAdmission,
     ) -> Installation {
-        let branches = self
-            .entries
-            .entry((entry.author_cert, entry.position))
-            .or_default();
+        let branches = self.entries.entry(entry.stream_position()).or_default();
         let disputed = branches.len() > 1;
         let install = admission == EntryAdmission::Install;
         if let Some(previous) = branches.get_mut(&entry.signed_content) {
@@ -127,18 +213,28 @@ impl Reader {
                 previous.entry_id = entry.entry_id;
                 previous.body = body;
             }
-            previous.stream_index = entry.stream_index;
             previous.installed = true;
         } else {
             let fork = !branches.is_empty();
+            let evidence = if fork {
+                for previous in branches.values_mut() {
+                    if matches!(previous.evidence, BranchEvidence::Ordinary) {
+                        previous.evidence = BranchEvidence::Missing;
+                    }
+                }
+                log_branch_custody(&entry.signed_content, true);
+                BranchEvidence::Readable(Box::new(entry.signed.clone()))
+            } else {
+                BranchEvidence::Ordinary
+            };
             branches.insert(
                 entry.signed_content,
                 EntryBranch {
                     entry_id: entry.entry_id,
-                    stream_index: entry.stream_index,
                     body,
                     installed: install && !fork,
                     flagged_receipt: false,
+                    evidence,
                 },
             );
             if fork {
@@ -158,11 +254,58 @@ impl Reader {
         self.tips.insert(entry.author_cert, entry.position);
         Installation::New
     }
+
+    /// Called only for a newly proved fork; never processes a piece as ingress.
+    pub(crate) fn recover_fork_branches(
+        &mut self,
+        entry: &VerifiedEntry,
+        knowledge: &Knowledge,
+        epochs: &std::ops::RangeInclusive<u64>,
+        maximum_derive: u64,
+        read: &mut ReadBoxBody<'_>,
+    ) {
+        let branches = self
+            .entries
+            .get_mut(&entry.stream_position())
+            .expect("recorded fork");
+        debug_assert!(branches.len() > 1);
+        let row = knowledge.row(&entry.author_cert).filter(|row| {
+            row.current_writer()
+                && row.stream_index == entry.stream_index
+                && epochs.contains(&entry.position.epoch)
+        });
+        for (&content, branch) in branches {
+            if !matches!(branch.evidence, BranchEvidence::Missing) {
+                continue;
+            }
+            let signed = row.and_then(|row| {
+                let hash = branch.body?;
+                let bytes = read(hash)?;
+                if airgraph_crypto::digest::body_hash(&bytes) != hash {
+                    return None;
+                }
+                recover_signed_branch(
+                    knowledge,
+                    row,
+                    entry,
+                    maximum_derive,
+                    &bytes,
+                    branch.entry_id,
+                    content,
+                )
+                .ok()
+            });
+            log_branch_custody(&content, signed.is_some());
+            if let Some(signed) = signed {
+                branch.evidence = BranchEvidence::Readable(Box::new(signed));
+            }
+        }
+    }
     /// Re-offer only the original receipt, never a re-encrypted copy or a
     /// previously disputed position.
     pub(crate) fn is_original_unforked_receipt(&self, entry: &VerifiedEntry) -> bool {
         self.entries
-            .get(&(entry.author_cert, entry.position))
+            .get(&entry.stream_position())
             .is_some_and(|branches| {
                 branches.len() == 1
                     && branches
@@ -176,15 +319,15 @@ impl Reader {
     pub(crate) fn receipt_flag(&mut self, entry: &VerifiedEntry, flag_now: bool) -> bool {
         let branch = self
             .entries
-            .get_mut(&(entry.author_cert, entry.position))
+            .get_mut(&entry.stream_position())
             .and_then(|branches| branches.get_mut(&entry.signed_content))
             .expect("entry evidence recorded before receipt");
         branch.flagged_receipt |= flag_now;
         branch.flagged_receipt
     }
-    pub(crate) fn fork_bodies(&self, cert: [u8; 32], position: Position) -> Vec<[u8; 32]> {
+    pub(crate) fn fork_bodies(&self, entry: &VerifiedEntry) -> Vec<[u8; 32]> {
         self.entries
-            .get(&(cert, position))
+            .get(&entry.stream_position())
             .filter(|entries| entries.len() > 1)
             .map_or_else(Vec::new, |entries| {
                 entries.values().filter_map(|branch| branch.body).collect()
@@ -207,7 +350,7 @@ impl Reader {
     /// entries can be reopened. Keep per-stream tips even after that window.
     pub(crate) fn erase_before(&mut self, epoch: u64) -> (bool, Vec<[u8; 32]>) {
         let mut erased = Vec::new();
-        self.entries.retain(|(_, position), ids| {
+        self.entries.retain(|(_, _, position), ids| {
             if position.epoch < epoch && ids.len() < 2 {
                 erased.extend(ids.values().map(|branch| branch.entry_id));
                 false
@@ -221,7 +364,7 @@ impl Reader {
         let entries = Value::Array(
             self.entries
                 .iter()
-                .map(|((cert, position), branches)| {
+                .map(|((cert, stream_index, position), branches)| {
                     Value::Array(vec![
                         Value::Bytes(cert.to_vec()),
                         position.value(),
@@ -239,7 +382,8 @@ impl Reader {
                                             u64::from(branch.installed)
                                                 + u64::from(branch.flagged_receipt),
                                         ),
-                                        Value::Bytes(branch.stream_index.to_vec()),
+                                        b(stream_index),
+                                        branch.evidence.value(),
                                     ])
                                 })
                                 .collect(),
@@ -257,6 +401,13 @@ impl Reader {
         Value::Array(vec![entries, tips])
     }
     pub fn restore(value: &Value) -> Result<Self, ReceiveError> {
+        Self::restore_in(value, None)
+    }
+
+    pub(crate) fn restore_in(
+        value: &Value,
+        conversation: Option<[u8; 32]>,
+    ) -> Result<Self, ReceiveError> {
         let mut reader = Self::default();
         let sections = tuple(value, 2).map_err(|_| ReceiveError::Shape)?;
         for tip in sections[1].array().map_err(|_| ReceiveError::Shape)? {
@@ -272,8 +423,10 @@ impl Reader {
             let cert = fields[0].fixed().map_err(|_| ReceiveError::Shape)?;
             let position = Position::from_value(&fields[1]).map_err(|_| ReceiveError::Shape)?;
             let mut branches = EntryBranches::new();
-            for row in fields[2].array().map_err(|_| ReceiveError::Shape)? {
-                let row = tuple(row, 5).map_err(|_| ReceiveError::Shape)?;
+            let rows = fields[2].array().map_err(|_| ReceiveError::Shape)?;
+            let mut stream_index = None;
+            for row in rows {
+                let row = tuple(row, 6).map_err(|_| ReceiveError::Shape)?;
                 let content = row[0].fixed().map_err(|_| ReceiveError::Shape)?;
                 let entry_id = row[1].fixed().map_err(|_| ReceiveError::Shape)?;
                 let body = if row[2] == Value::Null {
@@ -288,15 +441,30 @@ impl Reader {
                         2 => (true, true),
                         _ => return Err(ReceiveError::Shape),
                     };
+                let index = row[4].fixed().map_err(|_| ReceiveError::Shape)?;
+                if stream_index
+                    .replace(index)
+                    .is_some_and(|previous| previous != index)
+                {
+                    return Err(ReceiveError::Shape);
+                }
+                let evidence = BranchEvidence::restore(
+                    &row[5],
+                    rows.len() > 1,
+                    cert,
+                    position,
+                    content,
+                    conversation,
+                )?;
                 if branches
                     .insert(
                         content,
                         EntryBranch {
                             entry_id,
-                            stream_index: row[4].fixed().map_err(|_| ReceiveError::Shape)?,
                             body,
                             installed,
                             flagged_receipt,
+                            evidence,
                         },
                     )
                     .is_some()
@@ -304,20 +472,62 @@ impl Reader {
                     return Err(ReceiveError::Shape);
                 }
             }
-            if branches.is_empty() {
-                return Err(ReceiveError::Shape);
-            }
+            let stream_index = stream_index.ok_or(ReceiveError::Shape)?;
             if branches.values().any(|branch| branch.installed)
                 && reader.tips.get(&cert).is_none_or(|tip| *tip < position)
             {
                 return Err(ReceiveError::Shape);
             }
-            if reader.entries.insert((cert, position), branches).is_some() {
+            if reader
+                .entries
+                .insert((cert, stream_index, position), branches)
+                .is_some()
+            {
                 return Err(ReceiveError::Shape);
             }
         }
         Ok(reader)
     }
+}
+
+#[cfg(test)]
+fn unsigned_fixture_branch() -> SignedBranch {
+    SignedBranch {
+        certificate: DeviceCert {
+            persona_pub: [0; 32],
+            device_pub: [0; 32],
+            sig: [0; 64],
+        },
+        bytes: Zeroizing::new(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+fn sign_fixture_branch(entry: &mut VerifiedEntry) {
+    use airgraph_crypto::{
+        Secret,
+        sign::{public_key, sign},
+    };
+    let signer = Secret::new([7; 32]);
+    let certificate =
+        crate::identity::mint_device_cert(&Secret::new([8; 32]), public_key(&signer)).unwrap();
+    let mut inner = InnerEnvelope {
+        conv_id: [9; 32],
+        position: entry.position,
+        parents: entry.parents.clone(),
+        ts: entry.display_timestamp,
+        payload: entry.payload.to_vec(),
+        k_attested: 4,
+        sender_sig: [0; 64],
+    };
+    let preimage = encode_inner_secret(&inner, false).unwrap();
+    inner.sender_sig = sign(&signer, &preimage);
+    entry.author_cert = cert_digest(&certificate).unwrap();
+    entry.signed_content = airgraph_crypto::digest::body_hash(&preimage);
+    entry.signed = SignedBranch {
+        certificate,
+        bytes: encode_inner_secret(&inner, true).unwrap(),
+    };
 }
 
 #[test]
@@ -338,6 +548,7 @@ fn reader_evidence_levels_off_and_never_persists_entry_bodies() {
                 display_timestamp: 0,
                 payload: Zeroizing::new(vec![]),
                 encrypted: body.clone(),
+                signed: unsigned_fixture_branch(),
             };
             assert_eq!(reader.record_verified(&entry), Installation::New);
         }
@@ -370,7 +581,9 @@ fn fork_bodies_are_referenced_beyond_the_ordinary_evidence_window() {
         display_timestamp: 0,
         payload: Zeroizing::new(Vec::new()),
         encrypted: Vec::new(),
+        signed: unsigned_fixture_branch(),
     };
+    sign_fixture_branch(&mut entry);
     assert_eq!(
         reader.record_verified_body(&entry, Some([10; 32]), EntryAdmission::Install),
         Installation::New
@@ -384,7 +597,8 @@ fn fork_bodies_are_referenced_beyond_the_ordinary_evidence_window() {
     assert!(!reader.is_original_unforked_receipt(&entry));
     assert_eq!(reader.all_fork_bodies().count(), 0);
     entry.entry_id = [2; 32];
-    entry.signed_content = [2; 32];
+    entry.display_timestamp = 1;
+    sign_fixture_branch(&mut entry);
     assert_eq!(
         reader.record_verified_body(&entry, Some([20; 32]), EntryAdmission::Install),
         Installation::Fork
@@ -392,10 +606,9 @@ fn fork_bodies_are_referenced_beyond_the_ordinary_evidence_window() {
     let mut restored = Reader::restore(&reader.value()).unwrap();
     assert!(!restored.is_original_unforked_receipt(&entry));
     restored.erase_before(11);
-    assert_eq!(
-        restored.all_fork_bodies().collect::<Vec<_>>(),
-        vec![[10; 32], [20; 32]]
-    );
+    let mut bodies = restored.all_fork_bodies().collect::<Vec<_>>();
+    bodies.sort_unstable();
+    assert_eq!(bodies, vec![[10; 32], [20; 32]]);
 }
 
 #[test]
@@ -414,6 +627,7 @@ fn receipt_flag_survives_restore_without_relabeling_earlier_receipts() {
         display_timestamp: 0,
         payload: Zeroizing::new(vec![]),
         encrypted: vec![],
+        signed: unsigned_fixture_branch(),
     };
     reader.record_verified(&entry);
     assert!(!reader.receipt_flag(&entry, false));
@@ -442,7 +656,9 @@ fn evidence_only_can_prove_a_fork_but_cannot_install_or_be_reoffered() {
         display_timestamp: 0,
         payload: Zeroizing::new(vec![]),
         encrypted: vec![],
+        signed: unsigned_fixture_branch(),
     };
+    sign_fixture_branch(&mut entry);
     assert_eq!(
         reader.record_verified_body(&entry, None, EntryAdmission::EvidenceOnly),
         Installation::EvidenceOnly
@@ -462,7 +678,8 @@ fn evidence_only_can_prove_a_fork_but_cannot_install_or_be_reoffered() {
         reader.record_verified_body(&entry, None, EntryAdmission::EvidenceOnly),
         Installation::EvidenceOnly
     );
-    entry.signed_content = [2; 32];
+    entry.display_timestamp = 1;
+    sign_fixture_branch(&mut entry);
     assert_eq!(
         reader.record_verified_body(&entry, None, EntryAdmission::EvidenceOnly),
         Installation::Fork
@@ -484,7 +701,7 @@ pub struct OpenedPiece {
 struct OpenContext {
     cert: [u8; 32],
     stream_index: [u8; 16],
-    public: [u8; 32],
+    certificate: DeviceCert,
     conv: [u8; 32],
     piece: Piece,
     tip: crate::stream::Tip,
@@ -513,7 +730,7 @@ impl EntryScanner {
         (self.context.cert, &self.context.piece)
     }
     pub(crate) fn authenticated_signer(&self) -> [u8; 32] {
-        self.context.public
+        self.context.certificate.device_pub
     }
     pub fn new(
         knowledge: &Knowledge,
@@ -569,7 +786,7 @@ impl EntryScanner {
         Ok(Some(OpenedPiece {
             conv_id: self.context.conv,
             cert: self.context.cert,
-            signer: self.context.public,
+            signer: self.context.certificate.device_pub,
             piece: self.context.piece.clone(),
             epoch: self.context.tip.epoch,
             entries,
@@ -603,7 +820,7 @@ pub fn verify_open_entry(
     Ok(OpenedPiece {
         conv_id: context.conv,
         cert: context.cert,
-        signer: context.public,
+        signer: context.certificate.device_pub,
         piece: context.piece,
         epoch: context.tip.epoch,
         entries,
@@ -623,58 +840,129 @@ fn open_context(
         verify_device_cert(&row.cert).map_err(|_| ReceiveError::Certificate)?;
         let cert = cert_digest(&row.cert).map_err(|_| ReceiveError::Certificate)?;
         for epoch in epochs {
-            let key = stream_seal(&knowledge.secret, &row.stream_index, *epoch)
-                .map_err(|_| ReceiveError::Seal)?;
-            let Ok(plaintext) = aead_open(&key, &[], &frame.wire_piece) else {
-                continue;
-            };
-            let piece = Piece::decode(plaintext.as_slice()).map_err(|_| ReceiveError::Shape)?;
-            verify_strict(
-                &row.cert.device_pub,
-                &piece.signed_preimage().map_err(|_| ReceiveError::Shape)?,
-                &piece.piece_sig,
-            )
-            .map_err(|_| ReceiveError::PieceSignature)?;
-            if piece.frag.kind != 0 || piece.frag.count != 1 || piece.frag.index != 0 {
-                return Err(ReceiveError::Shape);
+            if let Some(context) =
+                open_stream_piece(knowledge, row, cert, *epoch, maximum_derive, &frame)?
+            {
+                return Ok(context);
             }
-            let payload = decode_strict(&piece.payload).map_err(|_| ReceiveError::Shape)?;
-            let fields = tuple(&payload, 2).map_err(|_| ReceiveError::Shape)?;
-            if fields[0].uint().map_err(|_| ReceiveError::Shape)? != u64::from(TYPE_ENTRIES) {
-                return Err(ReceiveError::Shape);
-            }
-            let tip = row
-                .tip
-                .as_ref()
-                .ok_or(ReceiveError::Unopenable)?
-                .advance(*epoch, maximum_derive)
-                .map_err(|_| ReceiveError::Unopenable)?;
-            let encrypted = fields[1]
-                .array()
-                .map_err(|_| ReceiveError::Shape)?
-                .iter()
-                .map(|entry| {
-                    entry
-                        .bytes()
-                        .map(<[u8]>::to_vec)
-                        .map_err(|_| ReceiveError::Shape)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            if encrypted.is_empty() {
-                return Err(ReceiveError::Shape);
-            }
-            return Ok(OpenContext {
-                cert,
-                stream_index: row.stream_index,
-                public: row.cert.device_pub,
-                conv: knowledge.conv_id,
-                piece,
-                tip,
-                encrypted,
-            });
         }
     }
     Err(ReceiveError::Seal)
+}
+
+fn open_stream_piece(
+    knowledge: &Knowledge,
+    row: &WriterRow,
+    cert: [u8; 32],
+    epoch: u64,
+    maximum_derive: u64,
+    frame: &BoxFrame,
+) -> Result<Option<OpenContext>, ReceiveError> {
+    let key =
+        stream_seal(&knowledge.secret, &row.stream_index, epoch).map_err(|_| ReceiveError::Seal)?;
+    let Ok(plaintext) = aead_open(&key, &[], &frame.wire_piece) else {
+        return Ok(None);
+    };
+    let piece = Piece::decode(plaintext.as_slice()).map_err(|_| ReceiveError::Shape)?;
+    verify_strict(
+        &row.cert.device_pub,
+        &piece.signed_preimage().map_err(|_| ReceiveError::Shape)?,
+        &piece.piece_sig,
+    )
+    .map_err(|_| ReceiveError::PieceSignature)?;
+    if piece.frag.kind != 0 || piece.frag.count != 1 || piece.frag.index != 0 {
+        return Err(ReceiveError::Shape);
+    }
+    let payload = decode_strict(&piece.payload).map_err(|_| ReceiveError::Shape)?;
+    let fields = tuple(&payload, 2).map_err(|_| ReceiveError::Shape)?;
+    if fields[0].uint().map_err(|_| ReceiveError::Shape)? != u64::from(TYPE_ENTRIES) {
+        return Err(ReceiveError::Shape);
+    }
+    let tip = row
+        .tip
+        .as_ref()
+        .ok_or(ReceiveError::Unopenable)?
+        .advance(epoch, maximum_derive)
+        .map_err(|_| ReceiveError::Unopenable)?;
+    let encrypted = fields[1]
+        .array()
+        .map_err(|_| ReceiveError::Shape)?
+        .iter()
+        .map(|entry| {
+            entry
+                .bytes()
+                .map(<[u8]>::to_vec)
+                .map_err(|_| ReceiveError::Shape)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if encrypted.is_empty() {
+        return Err(ReceiveError::Shape);
+    }
+    Ok(Some(OpenContext {
+        cert,
+        stream_index: row.stream_index,
+        certificate: row.cert,
+        conv: knowledge.conv_id,
+        piece,
+        tip,
+        encrypted,
+    }))
+}
+
+fn recover_signed_branch(
+    knowledge: &Knowledge,
+    row: &WriterRow,
+    fork: &VerifiedEntry,
+    maximum_derive: u64,
+    bytes: &[u8],
+    entry_id: [u8; 32],
+    signed_content: [u8; 32],
+) -> Result<SignedBranch, ReceiveError> {
+    verify_device_cert(&row.cert).map_err(|_| ReceiveError::Certificate)?;
+    let frame = BoxFrame::decode(bytes).map_err(|_| ReceiveError::Outer)?;
+    airgraph_crypto::digest::verify_outer_postage(&frame, &frame.placement)
+        .map_err(|_| ReceiveError::Outer)?;
+    let position = fork.position;
+    let context = open_stream_piece(
+        knowledge,
+        row,
+        fork.author_cert,
+        position.epoch,
+        maximum_derive,
+        &frame,
+    )?
+    .ok_or(ReceiveError::Seal)?;
+    // The original receipt was an authenticated member of this exact body.
+    // Locate by ciphertext identity and derive only its one known message key.
+    let encrypted = context
+        .encrypted
+        .iter()
+        .find(|bytes| hash_raw(bytes) == entry_id)
+        .ok_or(ReceiveError::Unopenable)?;
+    let entry =
+        open_inner(&context, position.counter, encrypted)?.ok_or(ReceiveError::Unopenable)?;
+    if entry.signed_content != signed_content {
+        return Err(ReceiveError::InnerSignature);
+    }
+    Ok(entry.signed)
+}
+
+fn verify_inner(
+    inner: &InnerEnvelope,
+    certificate: &DeviceCert,
+    conversation: [u8; 32],
+    position: Position,
+) -> Result<[u8; 32], ReceiveError> {
+    if inner.position != position {
+        return Err(ReceiveError::Position);
+    }
+    if inner.conv_id != conversation {
+        return Err(ReceiveError::ForeignConversation);
+    }
+    let preimage = encode_inner_secret(inner, false).map_err(|_| ReceiveError::Shape)?;
+    verify_strict(&certificate.device_pub, &preimage, &inner.sender_sig)
+        .map_err(|_| ReceiveError::InnerSignature)?;
+    Ok(airgraph_crypto::digest::body_hash(&preimage))
 }
 
 fn open_inner(
@@ -689,39 +977,35 @@ fn open_inner(
     let Ok(inner_bytes) = aead_open(&key, &[], encrypted) else {
         return Ok(None);
     };
-    let (mut value, _) =
+    let (mut value, used) =
         decode_padded_one(inner_bytes.as_slice()).map_err(|_| ReceiveError::Shape)?;
     let parsed = InnerEnvelope::from_value(&value);
     erase_value(&mut value);
     let mut inner = parsed.map_err(|_| ReceiveError::Shape)?;
-    if inner.position
-        != (Position {
+    let signed_content = verify_inner(
+        &inner,
+        &context.certificate,
+        context.conv,
+        Position {
             epoch: context.tip.epoch,
             counter,
-        })
-    {
-        inner.payload.zeroize();
-        return Err(ReceiveError::Position);
-    }
-    if inner.conv_id != context.conv {
-        inner.payload.zeroize();
-        return Err(ReceiveError::ForeignConversation);
-    }
-    let preimage = encode_inner_secret(&inner, false).map_err(|_| ReceiveError::Shape)?;
-    if verify_strict(&context.public, &preimage, &inner.sender_sig).is_err() {
-        inner.payload.zeroize();
-        return Err(ReceiveError::InnerSignature);
-    }
+        },
+    );
+    let payload = Zeroizing::new(std::mem::take(&mut inner.payload));
     Ok(Some(VerifiedEntry {
         entry_id: hash_raw(encrypted),
-        signed_content: airgraph_crypto::digest::body_hash(&preimage),
+        signed_content: signed_content?,
         author_cert: context.cert,
         stream_index: context.stream_index,
         position: inner.position,
         parents: inner.parents,
         display_timestamp: inner.ts,
-        payload: Zeroizing::new(std::mem::take(&mut inner.payload)),
+        payload,
         encrypted: encrypted.to_vec(),
+        signed: SignedBranch {
+            certificate: context.certificate,
+            bytes: Zeroizing::new(inner_bytes.as_slice()[..used].to_vec()),
+        },
     }))
 }
 

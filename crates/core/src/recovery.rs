@@ -58,7 +58,7 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(12);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(13);
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,8 +516,8 @@ impl Conversation {
                 local.ok_or(WireError::Schema("local identity"))?,
             )?)
         };
-        let reader =
-            Reader::restore(&fields[2]).map_err(|_| WireError::Schema("reader progress"))?;
+        let reader = Reader::restore_in(&fields[2], Some(knowledge.conv_id))
+            .map_err(|_| WireError::Schema("reader progress"))?;
         let mut publications = BTreeMap::new();
         for value in fields[3].array()? {
             let row = tuple(value, 3)?;

@@ -208,3 +208,16 @@ has independent keys. Results hold no plaintext or additional box bytes and have
 no separate budget or expiry. Schema 11 is rejected with `unsupported store
 schema, re-provision`; preserve the old state separately. There is no migration,
 outer store format change, or wire change.
+
+## Runtime snapshot schema 13
+
+Only a proved entry fork can retain canonical signed inner bytes. The reader
+saves each readable branch with its public device certificate so verification
+does not depend on a receive key or a later roster. An earlier branch that
+cannot be recovered from the exact local ciphertext and live receive material
+has an explicit missing marker under its signed-content digest. Ordinary
+receipts still save progress metadata, not signed plaintext. Available
+ciphertext pins, piece-conflict handling, and key erasure are unchanged; no new
+branch limit is installed. Schema 12 stores are rejected without rewriting;
+preserve them separately and re-provision. There is no migration, outer store
+format change, or wire change.

@@ -367,7 +367,7 @@ fn retain_fork_bodies(store: &mut FileStore, snapshot: &Snapshot) -> Result<(), 
                 Ok(_) => (),
                 Err(error) if error.kind() == ErrorKind::Corrupt => {
                     eprintln!(
-                        "airgraph: fork body {hash:02x?} unavailable; retaining evidence hash only"
+                        "airgraph: fork ciphertext body {hash:02x?} unavailable; retaining evidence metadata"
                     );
                     continue;
                 }

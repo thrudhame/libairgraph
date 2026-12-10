@@ -4262,7 +4262,10 @@ impl Node {
         opened: OpenedPiece,
         source: &VerifiedBox,
         replay: bool,
+        read: &mut ReadBoxBody<'_>,
     ) -> Result<Vec<NodeEvent>, StepError> {
+        let wall = self.current_wall();
+        let private_live = self.private_receive_is_live();
         let conv_id = opened.conv_id;
         let conv = self
             .state
@@ -4292,15 +4295,57 @@ impl Node {
                 .record_verified_body(&entry, Some(hash), admission);
             match installation {
                 Installation::Fork => {
+                    let archive = conv.knowledge.clock.recovery_epochs(wall);
+                    let epochs = conv.knowledge.receive_epochs(wall, private_live);
+                    let maximum_derive = self
+                        .config
+                        .max_derive_ahead_epochs
+                        .max(archive.end() - archive.start());
+                    conv.reader.recover_fork_branches(
+                        &entry,
+                        &conv.knowledge,
+                        &epochs,
+                        maximum_derive,
+                        &mut |previous| {
+                            read(previous).or_else(|| {
+                                // Standalone core can retain inline ciphertext.
+                                // Production holdings have already reached the archive.
+                                self.new_archive_boxes
+                                    .is_none()
+                                    .then(|| {
+                                        self.state
+                                            .held
+                                            .iter()
+                                            .map(|(_, boxed, _)| boxed)
+                                            .chain(
+                                                self.state
+                                                    .batch
+                                                    .processing
+                                                    .values()
+                                                    .map(|(boxed, _)| boxed),
+                                            )
+                                            .chain(
+                                                self.state
+                                                    .outbox
+                                                    .iter()
+                                                    .map(|journal| &journal.boxed),
+                                            )
+                                            .find(|boxed| {
+                                                !boxed.is_archived()
+                                                    && boxed.body_hash() == previous
+                                            })
+                                            .map(|boxed| boxed.bytes().to_vec())
+                                    })
+                                    .flatten()
+                            })
+                        },
+                    );
                     self.state.certificate_burns.record_fork(
                         entry.author_cert,
                         conv_id,
                         entry.position,
                     );
-                    pin_source |= conv
-                        .reader
-                        .fork_bodies(entry.author_cert, entry.position)
-                        .contains(&hash);
+                    pin_source |= conv.reader.fork_bodies(&entry).contains(&hash);
                     events.push(NodeEvent::ContentFlagged {
                         conv_id,
                         author_cert: entry.author_cert,
@@ -4709,7 +4754,7 @@ impl Node {
                         .and_modify(|until| *until = (*until).max(expires))
                         .or_insert(expires);
                 }
-                let events = self.accept_opened(opened, &source, replay)?;
+                let events = self.accept_opened(opened, &source, replay, read)?;
                 self.complete_body_when_idle(id.blob);
                 let mut effects: Effects = events
                     .into_iter()
