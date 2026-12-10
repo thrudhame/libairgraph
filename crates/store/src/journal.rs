@@ -17,6 +17,7 @@ const FORMAT: u32 = 3;
 // accepted by a pre-fact opener, including when its projection is empty.
 const FACT_FORMAT: u32 = 4;
 const RECEIPT_FORMAT: u32 = 5;
+const ORDINAL_PROOF_FORMAT: u32 = 6;
 const HEADER_LEN: usize = 52;
 // A definite array of four integers and two 32-byte strings.
 const MIN_RECORD_LEN: usize = 1 + 4 + 2 * (2 + 32);
@@ -41,6 +42,7 @@ pub(crate) struct Image {
     pub pending: Option<Pending>,
     pub fact_root: Option<FactRoot>,
     pub receipt_core: Option<u64>,
+    pub ordinal_proof: bool,
 }
 
 impl Image {
@@ -56,13 +58,15 @@ impl Image {
             pending: None,
             fact_root: None,
             receipt_core: None,
+            ordinal_proof: false,
         }
     }
 }
 
 pub(crate) fn validate(image: &Image) -> Result<(), StoreError> {
     let state = &image.current;
-    if state.transaction_high_water.0 == 0
+    if (image.ordinal_proof && image.receipt_core.is_none())
+        || state.transaction_high_water.0 == 0
         || state.position_high_water.0 >= state.transaction_high_water.0
     {
         return Err(corrupt());
@@ -186,7 +190,9 @@ pub(crate) fn encode(image: &Image) -> Result<(Zeroizing<Vec<u8>>, ImageLengths)
         .try_reserve_exact(capacity)
         .map_err(|_| allocation())?;
     frame.extend_from_slice(MAGIC);
-    let version = if image.receipt_core.is_some() {
+    let version = if image.ordinal_proof {
+        ORDINAL_PROOF_FORMAT
+    } else if image.receipt_core.is_some() {
         RECEIPT_FORMAT
     } else if image.fact_root.is_some() {
         FACT_FORMAT
@@ -258,7 +264,7 @@ fn hash(d: &mut Decoder<'_>) -> Result<[u8; 32], StoreError> {
 
 fn decode_body(body: &[u8], version: u32) -> Result<(Image, u64), StoreError> {
     let mut d = Decoder::new(body);
-    let receipts = version == RECEIPT_FORMAT;
+    let receipts = matches!(version, RECEIPT_FORMAT | ORDINAL_PROOF_FORMAT);
     array(
         &mut d,
         if receipts {
@@ -319,7 +325,7 @@ fn decode_body(body: &[u8], version: u32) -> Result<(Image, u64), StoreError> {
     let journal_len = pending_len + (d.position() - records_start);
     let fact_root = match version {
         FACT_FORMAT => Some(FactRoot(hash(&mut d)?)),
-        RECEIPT_FORMAT if !is_null(&mut d)? => Some(FactRoot(hash(&mut d)?)),
+        _ if receipts && !is_null(&mut d)? => Some(FactRoot(hash(&mut d)?)),
         _ => None,
     };
     let receipt_core = if receipts { Some(uint(&mut d)?) } else { None };
@@ -337,6 +343,7 @@ fn decode_body(body: &[u8], version: u32) -> Result<(Image, u64), StoreError> {
         pending,
         fact_root,
         receipt_core,
+        ordinal_proof: version == ORDINAL_PROOF_FORMAT,
     };
     validate(&image)?;
     Ok((image, journal_len as u64))
@@ -347,7 +354,10 @@ pub(crate) fn decode(frame: &[u8]) -> Result<(Image, ImageLengths), StoreError> 
         return Err(corrupt());
     }
     let version = u32::from_be_bytes(frame[8..12].try_into().map_err(|_| corrupt())?);
-    if !matches!(version, FORMAT | FACT_FORMAT | RECEIPT_FORMAT) {
+    if !matches!(
+        version,
+        FORMAT | FACT_FORMAT | RECEIPT_FORMAT | ORDINAL_PROOF_FORMAT
+    ) {
         return Err(StoreError::new(
             ErrorKind::UnsupportedVersion,
             "snapshot version",

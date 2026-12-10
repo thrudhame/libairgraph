@@ -69,7 +69,7 @@ impl RecentSets {
 #[derive(Default)]
 pub(crate) struct ArchiveHistory {
     shared: BTreeMap<NodeId, Vec<ServingLifetime>>,
-    mailbox: HashMap<(RingKey, Shelf), Vec<ServingLifetime>>,
+    mailbox: HashMap<Shelf, HashMap<RingKey, Vec<ServingLifetime>>>,
     usable: bool,
     // One projection memo, not an unbounded cache keyed by network requests.
     last: Option<((RingKey, Shelf), RecentSets)>,
@@ -85,12 +85,33 @@ impl ArchiveHistory {
                     ServingProjection::Shared { paid } => {
                         self.shared.entry(paid.key()).or_default().push(fact)
                     }
-                    ServingProjection::Mailbox { ring, shelf } => {
-                        self.mailbox.entry((ring, shelf)).or_default().push(fact)
-                    }
+                    ServingProjection::Mailbox { ring, shelf } => self
+                        .mailbox
+                        .entry(shelf)
+                        .or_default()
+                        .entry(ring)
+                        .or_default()
+                        .push(fact),
                 }
             }
         }
+    }
+
+    fn shared_range(
+        &self,
+        shelf: Shelf,
+    ) -> std::collections::btree_map::Range<'_, NodeId, Vec<ServingLifetime>> {
+        self.shared.range(shelf.key()..=prefix_end(shelf))
+    }
+
+    fn facts(&self, ring: RingKey, shelf: Shelf) -> impl Iterator<Item = &ServingLifetime> {
+        self.shared_range(shelf).flat_map(|(_, facts)| facts).chain(
+            self.mailbox
+                .get(&shelf)
+                .and_then(|rings| rings.get(&ring))
+                .into_iter()
+                .flatten(),
+        )
     }
 
     pub(crate) fn for_shelf(&mut self, ring: RingKey, shelf: Shelf) -> Option<&RecentSets> {
@@ -99,15 +120,116 @@ impl ArchiveHistory {
         }
         let key = (ring, shelf);
         if self.last.as_ref().is_none_or(|(cached, _)| *cached != key) {
-            let end = prefix_end(shelf);
-            let facts = self
-                .shared
-                .range(shelf.key()..=end)
-                .flat_map(|(_, facts)| facts)
-                .chain(self.mailbox.get(&key).into_iter().flatten());
-            self.last = Some((key, rebuild(facts)));
+            self.last = Some((key, rebuild(self.facts(ring, shelf))));
         }
         self.last.as_ref().map(|(_, history)| history)
+    }
+
+    /// Clear volatile observations only at a real retirement. A temporary
+    /// empty response due to withhold does not appear in these lifetimes.
+    pub(crate) fn retired_since(&self, ring: RingKey, shelf: Shelf, previous: u64) -> bool {
+        if !self.usable {
+            // A removal happened but we cannot attribute its scope exactly.
+            return true;
+        }
+        if !self
+            .facts(ring, shelf)
+            .any(|fact| fact.removed.is_some_and(|at| at > previous))
+        {
+            return false;
+        }
+        let mut walk = MembershipWalk::new(self.facts(ring, shelf));
+        walk.owners.is_empty() || walk.crossed_empty(previous)
+    }
+
+    pub(crate) fn reclaimable_removals(&self) -> Vec<u64> {
+        let mut cutoffs = Cutoffs::default();
+        let mut removals = Vec::new();
+        for (paid, facts) in &self.shared {
+            let mut retired = facts.iter().filter_map(|fact| fact.removed).peekable();
+            if retired.peek().is_some() {
+                // Enumerate prefixes of the full padded key, not just the
+                // prefixes at or above the advertised paid depth.
+                let cutoff = (0..=256)
+                    .map(|depth| {
+                        let shelf = Shelf::cut(depth, *paid).expect("valid query depth");
+                        cutoffs.at_shelf(self, shelf)
+                    })
+                    .min()
+                    .expect("at least one prefix");
+                removals.extend(retired.filter(|&removed| removed <= cutoff));
+            }
+        }
+        for (&shelf, rings) in &self.mailbox {
+            for (&ring, facts) in rings {
+                let mut retired = facts.iter().filter_map(|fact| fact.removed).peekable();
+                if retired.peek().is_some() {
+                    let cutoff = cutoffs.with_mailbox(self, ring, shelf);
+                    removals.extend(retired.filter(|&removed| removed <= cutoff));
+                }
+            }
+        }
+        removals.sort_unstable();
+        removals
+    }
+
+    /// Called only after durable publication of the selected removal proof.
+    pub(crate) fn discard(&mut self, removals: &[u64]) {
+        let keep = |fact: &ServingLifetime| {
+            fact.removed
+                .is_none_or(|at| removals.binary_search(&at).is_err())
+        };
+        self.shared.retain(|_, facts| {
+            facts.retain(keep);
+            !facts.is_empty()
+        });
+        self.mailbox.retain(|_, rings| {
+            rings.retain(|_, facts| {
+                facts.retain(keep);
+                !facts.is_empty()
+            });
+            !rings.is_empty()
+        });
+        self.last = None;
+    }
+}
+
+/// Memoized for one maintenance batch. Shared prefixes selecting the same
+/// nonempty range of paid keys have the same shared-only membership walk.
+#[derive(Default)]
+struct Cutoffs {
+    shared: HashMap<(NodeId, NodeId), u64>,
+    combined: HashMap<(RingKey, Shelf), u64>,
+    shelf: HashMap<Shelf, u64>,
+}
+
+impl Cutoffs {
+    fn with_mailbox(&mut self, archive: &ArchiveHistory, ring: RingKey, shelf: Shelf) -> u64 {
+        *self
+            .combined
+            .entry((ring, shelf))
+            .or_insert_with(|| MembershipWalk::new(archive.facts(ring, shelf)).recent(|_| {}))
+    }
+
+    fn at_shelf(&mut self, archive: &ArchiveHistory, shelf: Shelf) -> u64 {
+        if let Some(&cutoff) = self.shelf.get(&shelf) {
+            return cutoff;
+        }
+        let mut range = archive.shared_range(shelf);
+        let mut cutoff = range.next().map_or(u64::MAX, |(&first, _)| {
+            let last = range.next_back().map_or(first, |(&key, _)| key);
+            *self.shared.entry((first, last)).or_insert_with(|| {
+                MembershipWalk::new(archive.shared_range(shelf).flat_map(|(_, facts)| facts))
+                    .recent(|_| {})
+            })
+        });
+        if let Some(rings) = archive.mailbox.get(&shelf) {
+            for &ring in rings.keys() {
+                cutoff = cutoff.min(self.with_mailbox(archive, ring, shelf));
+            }
+            self.shelf.insert(shelf, cutoff);
+        }
+        cutoff
     }
 }
 
@@ -121,44 +243,87 @@ fn prefix_end(shelf: Shelf) -> NodeId {
     end
 }
 
-fn rebuild<'a>(facts: impl Iterator<Item = &'a ServingLifetime>) -> RecentSets {
-    let mut owners = BTreeMap::<NodeId, usize>::new();
-    let mut events = Vec::new();
-    for fact in facts {
-        events.push((fact.admitted, false, fact.id));
-        if let Some(removed) = fact.removed {
-            events.push((removed, true, fact.id));
-        } else {
-            *owners.entry(fact.id).or_default() += 1;
-        }
-    }
-    events.sort_unstable_by_key(|event| event.0);
-    let mut cuts = Vec::new();
-    cuts.push(owners.keys().copied().collect::<BTreeSet<_>>());
-    for (_, restoring_owner, id) in events.into_iter().rev() {
-        if cuts.len() == SNAPSHOT_HISTORY {
-            break;
-        }
-        let changed = if restoring_owner {
-            let owners = owners.entry(id).or_default();
-            *owners += 1;
-            *owners == 1
-        } else {
-            let count = owners
-                .get_mut(&id)
-                .expect("admission has a live interval at this cut");
-            *count -= 1;
-            if *count == 0 {
-                owners.remove(&id);
-                true
+struct MembershipWalk {
+    owners: BTreeMap<NodeId, usize>,
+    events: Vec<(u64, bool, NodeId)>,
+}
+
+impl MembershipWalk {
+    fn new<'a>(facts: impl Iterator<Item = &'a ServingLifetime>) -> Self {
+        let mut owners = BTreeMap::new();
+        let mut events = Vec::new();
+        for fact in facts {
+            events.push((fact.admitted, false, fact.id));
+            if let Some(removed) = fact.removed {
+                events.push((removed, true, fact.id));
             } else {
-                false
+                *owners.entry(fact.id).or_default() += 1;
             }
-        };
-        if changed {
-            cuts.push(owners.keys().copied().collect());
         }
+        if !owners.is_empty() {
+            events.sort_unstable_by_key(|event| event.0);
+        }
+        Self { owners, events }
     }
+
+    // Return the ordinal of the change just undone, not that of an owner-only
+    // event. Before/after a removal belong to opposite sides of that ordinal.
+    fn undo_change(&mut self, after: u64) -> Option<u64> {
+        while let Some((ordinal, restoring_owner, id)) = self.events.pop() {
+            if ordinal <= after {
+                return None;
+            }
+            if restoring_owner {
+                let owners = self.owners.entry(id).or_default();
+                *owners += 1;
+                if *owners == 1 {
+                    return Some(ordinal);
+                }
+            } else {
+                let count = self.owners.get_mut(&id).expect("live interval at this cut");
+                *count -= 1;
+                if *count == 0 {
+                    self.owners.remove(&id);
+                    return Some(ordinal);
+                }
+            }
+        }
+        None
+    }
+
+    fn crossed_empty(&mut self, after: u64) -> bool {
+        while self.undo_change(after).is_some() {
+            if self.owners.is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Visit at most the retained cuts and return the earliest required cut.
+    // A caller interested only in the cutoff never builds or hashes a set.
+    fn recent(mut self, mut visit: impl FnMut(&BTreeMap<NodeId, usize>)) -> u64 {
+        visit(&self.owners);
+        if self.owners.is_empty() {
+            return u64::MAX; // No lifetime is needed to recover current emptiness.
+        }
+        for _ in 1..SNAPSHOT_HISTORY {
+            let ordinal = self.undo_change(0).expect("nonempty view has an admission");
+            visit(&self.owners);
+            if self.owners.is_empty() {
+                // Immediately before the new activation, already empty.
+                return ordinal - 1;
+            }
+        }
+        self.undo_change(0)
+            .expect("oldest retained nonempty cut has a starting event")
+    }
+}
+
+fn rebuild<'a>(facts: impl Iterator<Item = &'a ServingLifetime>) -> RecentSets {
+    let mut cuts = Vec::new();
+    MembershipWalk::new(facts)
+        .recent(|owners| cuts.push(owners.keys().copied().collect::<BTreeSet<_>>()));
     let mut history = RecentSets::default();
     for ids in cuts.into_iter().rev() {
         let fp = fingerprint_from_digest(
@@ -219,5 +384,55 @@ mod tests {
             live.matching(None, fp).resolve(&fp),
             Some(&BTreeSet::from([[2; 32]]))
         );
+    }
+
+    #[test]
+    fn r1_real_empty_not_an_owner_drop_retires_live_observations() {
+        use crate::contract::{AddressFamily, ConnectionId};
+        let ring = RingKey {
+            connection: ConnectionId(1),
+            family: AddressFamily::Ipv4,
+        };
+        let shelf = Shelf::cut(0, [0; 32]).unwrap();
+        let projection = ServingProjection::Shared { paid: shelf };
+        let mut archive = ArchiveHistory::default();
+        let first = ServingLifetime {
+            id: [1; 32],
+            projection,
+            admitted: 1,
+            removed: Some(3),
+        };
+        let mut second = ServingLifetime {
+            admitted: 2,
+            removed: None,
+            ..first
+        };
+        archive.replace(Some(vec![first, second]));
+        assert!(
+            !archive.retired_since(ring, shelf, 2),
+            "last owner survived, even if temporarily withheld"
+        );
+        second.removed = Some(4);
+        let third = ServingLifetime {
+            id: [2; 32],
+            admitted: 5,
+            removed: None,
+            ..first
+        };
+        archive.replace(Some(vec![first, second, third]));
+        assert!(
+            archive.retired_since(ring, shelf, 3),
+            "removal and re-admission in one batch"
+        );
+        assert!(
+            !archive.retired_since(ring, shelf, 4),
+            "retirement already observed"
+        );
+        assert_eq!(archive.reclaimable_removals(), [3, 4]);
+        archive.discard(&[3, 4]);
+        let history = archive.for_shelf(ring, shelf).unwrap();
+        assert_eq!(history.0.len(), 2);
+        assert!(history.0.front().unwrap().1.is_empty());
+        assert_eq!(history.0.back().unwrap().1, BTreeSet::from([[2; 32]]));
     }
 }

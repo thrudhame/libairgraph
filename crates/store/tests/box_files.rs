@@ -135,6 +135,499 @@ fn r1_store_snapshot(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
     files
 }
 
+const RETIRED_PROOF: &str = "boxes/retired/ordinals";
+const RETIRED_STAGE: &str = "boxes/retired/box.next";
+
+fn r1_proof_mode() -> OpenMode {
+    OpenMode::CreateWithOrdinalProof(DurableBytes::new(15, vec![]))
+}
+
+#[test]
+fn r1_deliberate_interior_gap_differs_from_damage() {
+    let temp = tempfile::tempdir().unwrap();
+    let archives = [true, false].map(|authorized| {
+        let path = temp
+            .path()
+            .join(if authorized { "retired" } else { "damaged" });
+        let mut store = FileStore::open(&path, r1_proof_mode()).unwrap();
+        let retired = store.write_box(header(90), b"shared bytes").unwrap();
+        let live = store.write_box(header(91), b"shared bytes").unwrap();
+        store.expire_boxes(90).unwrap();
+        let removal = store.box_reference_high_water().unwrap();
+        let tip = store.write_box(header(92), b"newest body").unwrap();
+        if authorized {
+            store.compact_retired_box_references(&[removal]).unwrap();
+        }
+        drop(store);
+        if !authorized {
+            std::fs::remove_file(r1_reference_path(&path, retired)).unwrap();
+        }
+        let mut store = FileStore::open(&path, OpenMode::Existing).unwrap();
+        assert_eq!(store.box_reference_high_water().unwrap(), tip.admission);
+        assert_eq!(
+            store.box_reference_history().unwrap(),
+            [live.into(), tip.into()]
+        );
+        assert_eq!(store.read_box(live.key).unwrap(), b"shared bytes");
+        assert_eq!(
+            store.complete_box_reference_history().unwrap(),
+            authorized.then_some((tip.admission, vec![live.into(), tip.into()]))
+        );
+        if !authorized {
+            let before = r1_store_snapshot(&path);
+            assert_eq!(
+                store
+                    .compact_retired_box_references(&[removal])
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidOperation
+            );
+            assert_eq!(r1_store_snapshot(&path), before);
+        }
+        (path, live, tip)
+    });
+    assert!(
+        r1_store_snapshot(&archives[0].0) != r1_store_snapshot(&archives[1].0),
+        "deliberate reclamation and an interior record loss left identical durable evidence"
+    );
+    let (path, live, tip) = &archives[0];
+    std::fs::remove_file(r1_reference_path(path, *live)).unwrap();
+    let store = FileStore::open(path, OpenMode::Existing).unwrap();
+    assert_eq!(store.box_reference_high_water().unwrap(), tip.admission);
+    assert_eq!(store.complete_box_reference_history().unwrap(), None);
+    assert_eq!(store.read_box(tip.key).unwrap(), b"newest body");
+}
+
+fn r1_retired_ranges(root: &Path) -> Vec<(u64, u64)> {
+    let frame = std::fs::read(root.join(RETIRED_PROOF)).unwrap();
+    assert_eq!(&frame[..8], b"AGRETIR1");
+    let ranges = frame[8..frame.len() - 32].chunks_exact(16);
+    assert!(ranges.remainder().is_empty());
+    ranges
+        .map(|range| {
+            (
+                u64::from_be_bytes(range[..8].try_into().unwrap()),
+                u64::from_be_bytes(range[8..].try_into().unwrap()),
+            )
+        })
+        .collect()
+}
+
+fn r1_assert_physical_usage(root: &Path, store: &FileStore) {
+    let snapshot = r1_store_snapshot(root);
+    let usage = store.usage().unwrap();
+    let total = snapshot
+        .iter()
+        .filter(|(file, _)| file != Path::new("store.lock"))
+        .map(|(_, bytes)| bytes.len() as u64)
+        .sum::<u64>();
+    let references = snapshot
+        .iter()
+        .filter(|(file, _)| file.starts_with("boxes") && !file.starts_with("boxes/bodies"))
+        .map(|(_, bytes)| bytes.len() as u64)
+        .sum::<u64>();
+    assert_eq!(usage.total_bytes, total);
+    assert_eq!(usage.reference_bytes, references);
+}
+
+#[test]
+fn r1_selected_ranges_coalesce_without_identities_and_keep_an_empty_archive_ordered() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = FileStore::open(&path, r1_proof_mode()).unwrap();
+    assert_eq!(
+        store.complete_box_reference_history().unwrap(),
+        Some((BoxSequence(0), vec![]))
+    );
+    assert!(r1_retired_ranges(&path).is_empty());
+    let initial = r1_store_snapshot(&path);
+    r1_assert_physical_usage(&path, &store);
+    let a = store.write_box(header(10), b"retired A").unwrap();
+    let b = store.write_box(header(20), b"retired B").unwrap();
+    let c = store.write_box(header(90), b"retained C").unwrap();
+    let admissions = r1_store_snapshot(&path);
+    assert_eq!(admissions.iter().filter(|(file, _)| !file.starts_with("boxes/refs") && !file.starts_with("boxes/bodies")).cloned().collect::<Vec<_>>(), initial);
+    store.expire_boxes(10).unwrap();
+    store.expire_boxes(20).unwrap();
+    let before = r1_store_snapshot(&path);
+    let before_usage = store.usage().unwrap();
+    store.compact_retired_box_references(&[]).unwrap();
+    for invalid in [
+        &[BoxSequence(4), BoxSequence(4)][..],
+        &[BoxSequence(4), c.admission],
+        &[BoxSequence(0)],
+        &[BoxSequence(6)],
+    ] {
+        assert_eq!(
+            store
+                .compact_retired_box_references(invalid)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidOperation
+        );
+    }
+    assert_eq!(
+        store
+            .compact_box_references(BoxSequence(5))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidOperation
+    );
+    assert_eq!(r1_store_snapshot(&path), before);
+    store
+        .compact_retired_box_references(&[BoxSequence(5)])
+        .unwrap();
+    assert_eq!(r1_retired_ranges(&path), [(2, 2), (5, 5)]);
+    assert!(r1_reference_path(&path, a).exists());
+    assert!(!r1_reference_path(&path, b).exists());
+    assert!(store.usage().unwrap().reference_bytes < before_usage.reference_bytes);
+    assert_eq!(
+        store.complete_box_reference_history().unwrap(),
+        Some((
+            BoxSequence(5),
+            vec![
+                BoxReference {
+                    removal: Some(BoxSequence(4)),
+                    ..a.into()
+                },
+                c.into(),
+            ]
+        ))
+    );
+    r1_assert_physical_usage(&path, &store);
+    store
+        .compact_retired_box_references(&[BoxSequence(4)])
+        .unwrap();
+    assert_eq!(r1_retired_ranges(&path), [(1, 2), (4, 5)]);
+    assert_eq!(store.read_box(c.key).unwrap(), b"retained C");
+    store.expire_boxes(90).unwrap();
+    store
+        .compact_retired_box_references(&[BoxSequence(6)])
+        .unwrap();
+    assert_eq!(r1_retired_ranges(&path), [(1, 6)]);
+    assert!(
+        r1_store_snapshot(&path)
+            .iter()
+            .all(|(file, _)| !file.starts_with("boxes/refs") && !file.starts_with("boxes/bodies"))
+    );
+    r1_assert_physical_usage(&path, &store);
+    drop(store);
+    let mut store = FileStore::open(&path, OpenMode::Existing).unwrap();
+    assert_eq!(
+        store.complete_box_reference_history().unwrap(),
+        Some((BoxSequence(6), vec![]))
+    );
+    let next = store.write_box(header(90), b"retired A").unwrap();
+    assert_eq!(next.admission, BoxSequence(7));
+    assert_eq!(
+        store.complete_box_reference_history().unwrap(),
+        Some((BoxSequence(7), vec![next.into()]))
+    );
+}
+
+#[test]
+fn r1_exact_compaction_checks_selected_records_before_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = FileStore::open(&path, r1_proof_mode()).unwrap();
+    let retired = store.write_box(header(90), b"retired body").unwrap();
+    store.expire_boxes(90).unwrap();
+    // Damage only this disposable test fixture, after the handle saw the tombstone.
+    std::fs::remove_file(r1_reference_path(&path, retired)).unwrap();
+    let before = r1_store_snapshot(&path);
+    let error = store
+        .compact_retired_box_references(&[BoxSequence(2)])
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Corrupt);
+    assert_eq!(r1_store_snapshot(&path), before);
+}
+
+#[test]
+fn r1_proof_compaction_child() {
+    let Some(path) = std::env::var_os("AIRGRAPH_R1_PROOF_ROOT") else {
+        return;
+    };
+    let cut = std::env::var("AIRGRAPH_R1_PROOF_CUT").unwrap();
+    let mut store = FileStore::open_with_faults(
+        path,
+        OpenMode::Existing,
+        Box::new(move |point: CutPoint| {
+            if cut == format!("{:?}/{:?}", point.operation, point.boundary) {
+                std::process::exit(86);
+            }
+            Ok(())
+        }),
+    )
+    .unwrap();
+    store
+        .compact_retired_box_references(&[BoxSequence(7), BoxSequence(5)])
+        .unwrap();
+    panic!("cutpoint not reached");
+}
+
+#[test]
+fn r1_proof_publication_and_existing_tombstone_unlink_process_exits() {
+    for (cut, installed, first_unlinked, damage) in [
+        ("BoxCompact/Before", false, false, false),
+        ("BoxCompact/During", false, false, false),
+        ("BoxCompactReplace/After", true, false, false),
+        ("BoxCompact/After", true, false, false),
+        ("BoxCompactUnlink/Before", true, false, false),
+        ("BoxCompactUnlink/During", true, true, false),
+        ("BoxCompactUnlink/After", true, true, false),
+        ("BoxCompact/After", true, false, true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("store");
+        let mut store = FileStore::open(&path, r1_proof_mode()).unwrap();
+        let state = || DurableBytes::new(15, vec![]);
+        let reservation = store.reserve_intent(state()).unwrap();
+        let journal = b"journal pin independent of retired reference";
+        let exact = store
+            .commit_exact(
+                reservation,
+                DurableBytes::new(15, journal.to_vec()),
+                state(),
+            )
+            .unwrap();
+        let first = store.write_box(header(10), b"shared live body").unwrap();
+        let middle = store
+            .write_box(header(20), b"unselected retired body")
+            .unwrap();
+        let last = store
+            .write_box_reference(header(30), box_body_hash(journal))
+            .unwrap();
+        let live = store.write_box(header(100), b"shared live body").unwrap();
+        let live_path = r1_reference_path(&path, live);
+        let live_bytes = std::fs::read(&live_path).unwrap();
+        store.expire_boxes(10).unwrap();
+        store.expire_boxes(20).unwrap();
+        store.expire_boxes(30).unwrap();
+        let history = store.box_reference_history().unwrap();
+        let first_path = r1_reference_path(&path, first);
+        let first_bytes = std::fs::read(&first_path).unwrap();
+        let middle_path = r1_reference_path(&path, middle);
+        let middle_bytes = std::fs::read(&middle_path).unwrap();
+        let last_path = r1_reference_path(&path, last);
+        let last_bytes = std::fs::read(&last_path).unwrap();
+        drop(store);
+        let exit = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "r1_proof_compaction_child"])
+            .env("AIRGRAPH_R1_PROOF_ROOT", &path)
+            .env("AIRGRAPH_R1_PROOF_CUT", cut)
+            .status()
+            .unwrap();
+        assert_eq!(exit.code(), Some(86), "{cut}");
+        assert_eq!(!first_path.exists(), first_unlinked, "{cut}");
+        if !first_unlinked {
+            assert_eq!(std::fs::read(&first_path).unwrap(), first_bytes);
+        }
+        assert_eq!(std::fs::read(&middle_path).unwrap(), middle_bytes);
+        assert_eq!(std::fs::read(&last_path).unwrap(), last_bytes);
+        assert_eq!(!r1_retired_ranges(&path).is_empty(), installed, "{cut}");
+        assert_eq!(
+            path.join(RETIRED_STAGE).exists(),
+            cut == "BoxCompact/During",
+            "{cut}"
+        );
+        assert_eq!(body_count(&path), 2);
+        if damage {
+            std::fs::remove_file(&middle_path).unwrap();
+        }
+        let mut store = FileStore::open(&path, OpenMode::Existing).unwrap();
+        let surviving = if damage {
+            vec![history[3]]
+        } else if installed {
+            vec![history[1], history[3]]
+        } else {
+            history
+        };
+        assert_eq!(store.box_reference_history().unwrap(), surviving, "{cut}");
+        assert_eq!(
+            store.complete_box_reference_history().unwrap(),
+            (!damage).then_some((BoxSequence(7), surviving)),
+            "{cut}"
+        );
+        assert_eq!(first_path.exists(), damage || !installed, "{cut}");
+        assert_eq!(last_path.exists(), damage || !installed, "{cut}");
+        assert_eq!(middle_path.exists(), !damage, "{cut}");
+        assert!(!path.join(RETIRED_STAGE).exists());
+        assert_eq!(std::fs::read(&live_path).unwrap(), live_bytes);
+        assert_eq!(store.read_box(live.key).unwrap(), b"shared live body");
+        assert_eq!(
+            store.placement_bytes(exact.transaction).unwrap().as_slice(),
+            journal
+        );
+        assert_eq!(store.box_files().unwrap().collect::<Vec<_>>(), [live]);
+        assert_eq!(body_count(&path), 2);
+        r1_assert_physical_usage(&path, &store);
+        eprintln!(
+            "cut={cut} installed={installed} first_unlinked={first_unlinked} unrelated_damage={damage}: exit 86, exact journal/live bytes preserved"
+        );
+    }
+}
+
+fn r1_write_proof_fixture(path: &Path, ranges: &[(u64, u64)]) {
+    let mut frame = b"AGRETIR1".to_vec();
+    for &(start, end) in ranges {
+        frame.extend_from_slice(&start.to_be_bytes());
+        frame.extend_from_slice(&end.to_be_bytes());
+    }
+    let digest = blake2b_simd::Params::new()
+        .hash_length(32)
+        .personal(b"ag retired v1")
+        .hash(&frame);
+    frame.extend_from_slice(digest.as_bytes());
+    std::fs::write(path.join(RETIRED_PROOF), frame).unwrap();
+}
+
+#[test]
+fn r1_invalid_proof_rejected_before_recovery_mutates_private_fixture() {
+    for fault in [
+        "missing",
+        "checksum",
+        "partly covered",
+        "live",
+        "broken live",
+        "damage watermark",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("store");
+        let mut store = FileStore::open(&path, r1_proof_mode()).unwrap();
+        let a = store.write_box(header(90), b"original body").unwrap();
+        if fault == "partly covered" {
+            store.write_box(header(91), b"interleaved").unwrap();
+            store.expire_boxes(90).unwrap(); // Lifetime (1, 3).
+        }
+        drop(store);
+        let reference = r1_reference_path(&path, a);
+        if matches!(fault, "broken live" | "damage watermark") {
+            let mut bytes = std::fs::read(&reference).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            std::fs::write(&reference, bytes).unwrap();
+        }
+        if fault == "damage watermark" {
+            let mut store = FileStore::open(&path, OpenMode::Existing).unwrap();
+            assert_eq!(
+                store.recover_boxes(0).unwrap(),
+                [BoxWarning::CorruptRemoved(a.key)]
+            );
+            assert_eq!(store.box_reference_high_water().unwrap(), a.admission);
+            assert_eq!(store.complete_box_reference_history().unwrap(), None);
+            drop(store);
+            let store = FileStore::open(&path, OpenMode::Existing).unwrap();
+            assert_eq!(store.complete_box_reference_history().unwrap(), None);
+        }
+        match fault {
+            "missing" => std::fs::remove_file(path.join(RETIRED_PROOF)).unwrap(),
+            "checksum" => {
+                let mut proof = std::fs::read(path.join(RETIRED_PROOF)).unwrap();
+                *proof.last_mut().unwrap() ^= 1;
+                std::fs::write(path.join(RETIRED_PROOF), proof).unwrap();
+            }
+            "partly covered" => r1_write_proof_fixture(&path, &[(1, 1), (4, 4)]),
+            _ => r1_write_proof_fixture(&path, &[(1, 2)]),
+        }
+        // Cleanup bait only in this disposable, newly created fixture.
+        std::fs::copy(path.join("current.agstore"), path.join("current.next")).unwrap();
+        std::fs::copy(path.join("current.agstore"), path.join(RETIRED_STAGE)).unwrap();
+        std::fs::copy(
+            path.join("current.agstore"),
+            reference.with_file_name("box.next"),
+        )
+        .unwrap();
+        let before = r1_store_snapshot(&path);
+        assert_eq!(
+            FileStore::open(&path, OpenMode::Existing)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::Corrupt,
+            "{fault}"
+        );
+        assert_eq!(r1_store_snapshot(&path), before, "{fault}");
+    }
+}
+
+#[test]
+fn r1_missing_ordinary_body_still_recovers_but_history_is_incomplete() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = FileStore::open(&path, r1_proof_mode()).unwrap();
+    let broken = store.write_box(header(90), b"ordinary body lost").unwrap();
+    let live = store
+        .write_box(header(91), b"another ordinary body")
+        .unwrap();
+    drop(store);
+    let name = broken.body.map(|byte| format!("{byte:02x}")).concat();
+    std::fs::remove_file(path.join("boxes/bodies").join(&name[..2]).join(name)).unwrap();
+    let mut store = FileStore::open(&path, OpenMode::Existing).unwrap();
+    assert_eq!(
+        store.recover_boxes(0).unwrap(),
+        [BoxWarning::CorruptRemoved(broken.key)]
+    );
+    assert_eq!(store.complete_box_reference_history().unwrap(), None);
+    assert_eq!(store.box_reference_history().unwrap(), [live.into()]);
+    assert_eq!(store.read_box(live.key).unwrap(), b"another ordinary body");
+    assert!(!r1_reference_path(&path, broken).exists());
+}
+
+#[test]
+fn r1_legacy_formats_never_gain_an_ordinal_proof() {
+    use airgraph_store::{FactChange, FactUpdate};
+    let tmp = tempfile::tempdir().unwrap();
+    for version in [3u32, 4, 5] {
+        let root = tmp.path().join(version.to_string());
+        let state = || DurableBytes::new(15, vec![]);
+        let mut store = FileStore::open(
+            &root,
+            if version == 5 {
+                OpenMode::CreateWithReceipts(state())
+            } else {
+                OpenMode::Create(state())
+            },
+        )
+        .unwrap();
+        if version == 4 {
+            store
+                .replace_with_facts(
+                    state(),
+                    FactUpdate::Compact(&[FactChange {
+                        key: b"opaque",
+                        value: Some(b"fact"),
+                    }]),
+                )
+                .unwrap();
+        }
+        let file = store.write_box(header(90), b"legacy order").unwrap();
+        store.expire_boxes(90).unwrap();
+        drop(store);
+        let mut store = FileStore::open(&root, OpenMode::Existing).unwrap();
+        let before = r1_store_snapshot(&root);
+        assert_eq!(store.complete_box_reference_history().unwrap(), None);
+        assert_eq!(
+            store
+                .compact_retired_box_references(&[BoxSequence(2)])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::UnsupportedVersion
+        );
+        assert_eq!(r1_store_snapshot(&root), before);
+        assert_eq!(
+            store.box_reference_history().unwrap(),
+            [BoxReference {
+                removal: Some(BoxSequence(2)),
+                ..file.into()
+            }]
+        );
+        assert_eq!(
+            &std::fs::read(root.join("current.agstore")).unwrap()[8..12],
+            &version.to_be_bytes()
+        );
+        assert!(!root.join(RETIRED_PROOF).exists());
+    }
+}
+
 #[test]
 fn r1_expiring_final_holdings_preserves_durable_order_without_a_body() {
     let temp = tempfile::tempdir().unwrap();

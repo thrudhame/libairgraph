@@ -225,6 +225,7 @@ struct Durability {
     // Known Processing owners, possibly including references already expired
     // by the store. No catalog scan on writes that leave this set unchanged.
     processing: ProcessingReferences,
+    removed_boxes: bool,
 }
 
 fn archive_retained_boxes(store: &mut FileStore, snapshot: &Snapshot) -> Result<(), DriverError> {
@@ -573,32 +574,51 @@ fn load_retained_boxes(
     Ok(verified)
 }
 
+struct OrderedRecognition {
+    serving: Vec<ServingLifetime>,
+    nonserving_removals: Vec<u64>,
+}
+
 fn ordered_recognition(
     store: &FileStore,
     high_water: BoxSequence,
-) -> Result<Option<Vec<ServingLifetime>>, DriverError> {
+    proof: bool,
+    maintenance: bool,
+) -> Result<Option<OrderedRecognition>, DriverError> {
     use airgraph_core::tenant::Shelf;
     use airgraph_wire::schema::decode_placement;
-    let facts = store.box_reference_history()?;
-    let ordinals: BTreeSet<_> = facts
-        .iter()
-        .flat_map(|fact| [Some(fact.admission), fact.removal].into_iter().flatten())
-        .collect();
-    // This interface supplies neither a durable compaction floor nor a
-    // temporal boundary for repaired-away facts. A hole is not a removal.
-    if u64::try_from(ordinals.len()) != Ok(high_water.0)
-        || ordinals.last().is_some_and(|last| *last != high_water)
-    {
-        return Ok(None);
-    }
+    let facts = if proof {
+        let Some((_, facts)) = store.complete_box_reference_history()? else {
+            return Ok(None);
+        };
+        facts
+    } else {
+        let facts = store.box_reference_history()?;
+        let ordinals: BTreeSet<_> = facts
+            .iter()
+            .flat_map(|fact| [Some(fact.admission), fact.removal].into_iter().flatten())
+            .collect();
+        // Earlier formats have no discard proof, so only a gap-free timeline
+        // is authoritative. Do not run this path for a damaged format 6.
+        if u64::try_from(ordinals.len()) != Ok(high_water.0)
+            || ordinals.last().is_some_and(|last| *last != high_water)
+        {
+            return Ok(None);
+        }
+        facts
+    };
     let placement = |bytes: &[u8]| decode_placement(bytes).ok().map(Shelf::from_placement);
     let mut serving = Vec::new();
+    let mut nonserving_removals = Vec::new();
     for fact in facts {
         if !matches!(
             fact.header.role,
             BoxRole::Own | BoxRole::Tenant | BoxRole::Indexer
         ) {
             // In particular, a Census custody pin never starts tenancy.
+            if maintenance && let Some(removed) = fact.removal {
+                nonserving_removals.push(removed.0);
+            }
             continue;
         }
         let Some(shelf) = placement(&fact.header.shelf) else {
@@ -635,7 +655,40 @@ fn ordered_recognition(
             removed: fact.removal.map(|ordinal| ordinal.0),
         });
     }
-    Ok(Some(serving))
+    Ok(Some(OrderedRecognition {
+        serving,
+        nonserving_removals,
+    }))
+}
+
+fn refresh_archive_recognition(
+    core: &mut CoreNode,
+    store: &mut FileStore,
+    high_water: BoxSequence,
+    maintenance: bool,
+    removals_since: Option<u64>,
+) -> Result<(), DriverError> {
+    let proof = store.requires_ordinal_proof()?;
+    let maintenance = maintenance && proof;
+    let Some(history) = ordered_recognition(store, high_water, proof, maintenance)? else {
+        core.set_archive_recognition(None, removals_since);
+        return Ok(());
+    };
+    core.set_archive_recognition(Some(history.serving), removals_since);
+    if maintenance {
+        let removals = core.reclaimable_archive_removals();
+        let ordinals: Vec<_> = removals
+            .iter()
+            .chain(&history.nonserving_removals)
+            .copied()
+            .map(BoxSequence)
+            .collect();
+        if !ordinals.is_empty() {
+            store.compact_retired_box_references(&ordinals)?;
+            core.discard_archive_removals(&removals);
+        }
+    }
+    Ok(())
 }
 
 fn to_store(state: VersionedBytes) -> DurableBytes {
@@ -722,6 +775,7 @@ impl Durability {
             archive: false,
             measuring_line: (0, 0),
             processing: BTreeSet::new(),
+            removed_boxes: false,
         })
     }
 
@@ -749,9 +803,21 @@ impl Durability {
 
     fn retire_processing(&mut self, retained: ProcessingReferences) -> Result<(), DriverError> {
         if self.processing != retained {
-            self.store.prune_processing_references(&retained)?;
+            self.remove_archive_boxes(|store| Ok(store.prune_processing_references(&retained)?))?;
             self.processing = retained;
         }
+        Ok(())
+    }
+
+    /// Bracket only a removal-only operation, so a high-water advance here
+    /// cannot be mistaken for maintenance after an ordinary admission.
+    fn remove_archive_boxes(
+        &mut self,
+        remove: impl FnOnce(&mut FileStore) -> Result<(), DriverError>,
+    ) -> Result<(), DriverError> {
+        let before = self.store.box_reference_high_water()?;
+        remove(&mut self.store)?;
+        self.removed_boxes |= self.store.box_reference_high_water()? != before;
         Ok(())
     }
 
@@ -994,7 +1060,9 @@ impl Durability {
                     .erase_expired_with_facts(checkpoint, &records, update)?;
                 if self.archive {
                     let checkpoint = recover_reference_snapshot(&self.store, limit)?;
-                    prune_evidence_references(&mut self.store, &checkpoint)?;
+                    self.remove_archive_boxes(|store| {
+                        prune_evidence_references(store, &checkpoint)
+                    })?;
                 }
                 self.committed.retain(|token, _| retain.contains(token));
                 self.reservations.clear();
@@ -1186,7 +1254,7 @@ impl Node {
         let sample = clock.sample()?;
         let limit = options.core.state_limit;
         let mode = if options.create {
-            OpenMode::CreateWithReceipts(to_store(
+            OpenMode::CreateWithOrdinalProof(to_store(
                 Snapshot::default().encode_reference_state(limit)?,
             ))
         } else {
@@ -1230,7 +1298,9 @@ impl Node {
         core.restore_archive(snapshot, sample)?;
         let recognition_source = if verified {
             let high_water = durable.store.box_reference_high_water()?;
-            core.set_archive_recognition(ordered_recognition(&durable.store, high_water)?);
+            // Existing after-expiry archive maintenance also finishes eligible
+            // tombstones left by an interrupted prior removal.
+            refresh_archive_recognition(&mut core, &mut durable.store, high_water, true, None)?;
             Some(high_water)
         } else {
             None
@@ -1288,16 +1358,23 @@ impl Node {
         clock: ClockSample,
     ) -> Result<ProducedEffects, DriverError> {
         if self.durable.archive {
-            self.durable.store.expire_boxes(clock.wall.0.as_secs())?;
+            self.durable
+                .remove_archive_boxes(|store| Ok(store.expire_boxes(clock.wall.0.as_secs())?))?;
+            let removed = std::mem::take(&mut self.durable.removed_boxes);
             if let Some(previous) = self.recognition_source {
                 let high_water = self.durable.store.box_reference_high_water()?;
                 if previous != high_water {
-                    self.core.set_archive_recognition(ordered_recognition(
-                        &self.durable.store,
+                    refresh_archive_recognition(
+                        &mut self.core,
+                        &mut self.durable.store,
                         high_water,
-                    )?);
+                        removed,
+                        removed.then_some(previous.0),
+                    )?;
                     self.recognition_source = Some(high_water);
                 }
+            } else if removed {
+                self.core.set_archive_recognition(None, Some(0));
             }
             let (line, cost) = self.durable.measuring_line;
             self.core.set_store_room(

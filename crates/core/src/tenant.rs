@@ -205,12 +205,38 @@ struct HeldBox {
 }
 
 #[derive(Debug)]
+struct HeldOwners {
+    first: HeldBox,
+    // Additional verified durable references are not duplicate arrivals.
+    // Each can outlive the first or match a different paid-key prefix.
+    additional: Vec<HeldBox>,
+}
+
+impl HeldOwners {
+    fn iter(&self) -> impl Iterator<Item = &HeldBox> {
+        std::iter::once(&self.first).chain(&self.additional)
+    }
+
+    fn expire(&mut self, now: WallTime, ttl: Duration) -> bool {
+        self.additional
+            .retain(|owner| !receipt_expired(owner.received, ttl, now));
+        if receipt_expired(self.first.received, ttl, now) {
+            if self.additional.is_empty() {
+                return false;
+            }
+            self.first = self.additional.remove(0);
+        }
+        true
+    }
+}
+
+#[derive(Debug)]
 pub struct Tenant {
     shelf: Shelf,
     ttl: Duration,
     capacity: usize,
     used: usize,
-    boxes: BTreeMap<NodeId, HeldBox>,
+    boxes: BTreeMap<NodeId, HeldOwners>,
     pulling: bool,
     dirty: bool,
     one_more: bool,
@@ -246,21 +272,28 @@ impl Tenant {
         self.boxes.keys().copied().collect()
     }
     pub(crate) fn holds_exact(&self, boxed: &VerifiedBox) -> bool {
-        self.boxes
-            .get(&boxed.id())
-            .is_some_and(|held| held.box_bytes.body_hash() == boxed.body_hash())
+        self.boxes.get(&boxed.id()).is_some_and(|held| {
+            held.iter()
+                .any(|owner| owner.box_bytes.body_hash() == boxed.body_hash())
+        })
     }
     pub(crate) fn is_empty(&self) -> bool {
         self.boxes.is_empty()
     }
     pub fn boxes(&self) -> Vec<&VerifiedBox> {
-        self.boxes.values().map(|held| &held.box_bytes).collect()
+        self.boxes
+            .values()
+            .map(|held| &held.first.box_bytes)
+            .collect()
     }
     pub fn serve_prefix(&self, shelf: Shelf) -> Vec<&VerifiedBox> {
         self.boxes
             .values()
-            .filter(|held| shelf.covers(held.box_bytes.placement))
-            .map(|held| &held.box_bytes)
+            .filter_map(|held| {
+                held.iter()
+                    .find(|owner| shelf.covers(owner.box_bytes.placement))
+            })
+            .map(|owner| &owner.box_bytes)
             .collect()
     }
     pub fn visible_prefix(&self, shelf: Shelf) -> Vec<&VerifiedBox> {
@@ -281,6 +314,19 @@ impl Tenant {
     pub fn release_withheld(&mut self) {
         self.withheld.clear();
     }
+    pub(crate) fn restore_owner(&mut self, box_bytes: VerifiedBox, received: WallTime) {
+        if let Some(held) = self.boxes.get_mut(&box_bytes.id()) {
+            if self.shelf.covers(box_bytes.placement) {
+                held.additional.push(HeldBox {
+                    box_bytes,
+                    received,
+                });
+            }
+        } else {
+            self.merge_verified(vec![box_bytes], received);
+        }
+    }
+
     pub fn merge_verified(&mut self, boxes: Vec<VerifiedBox>, now: WallTime) -> MergeResult {
         let mut result = MergeResult {
             new_boxes: 0,
@@ -301,9 +347,12 @@ impl Tenant {
             self.used += box_bytes.byte_len();
             self.boxes.insert(
                 box_bytes.id,
-                HeldBox {
-                    box_bytes,
-                    received: now,
+                HeldOwners {
+                    first: HeldBox {
+                        box_bytes,
+                        received: now,
+                    },
+                    additional: Vec::new(),
                 },
             );
             result.new_boxes += 1;
@@ -311,13 +360,12 @@ impl Tenant {
         result
     }
     pub fn expire(&mut self, now: WallTime) {
-        self.boxes
-            .retain(|_, held| !receipt_expired(held.received, self.ttl, now));
+        self.boxes.retain(|_, held| held.expire(now, self.ttl));
         self.withheld.retain(|id| self.boxes.contains_key(id));
         self.used = self
             .boxes
             .values()
-            .map(|held| held.box_bytes.byte_len())
+            .map(|held| held.first.box_bytes.byte_len())
             .sum();
     }
     pub fn offer_wake(&mut self, shelf: Shelf, fingerprint: [u8; 16]) -> bool {

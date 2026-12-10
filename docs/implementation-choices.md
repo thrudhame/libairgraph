@@ -284,7 +284,7 @@ physical fact bytes grow with retained evidence and deltas until reclamation.
 
 ## Private store format 5: compact application receipts
 
-Fresh runtime stores use outer format 5 with runtime snapshot schema 16.
+Outer format 5 introduced compact application ACKs with runtime snapshot schema 16.
 An ACK that only consumes one existing, still-live original receipt updates
 that row through an ordered, checksummed record selected by the durable
 receipt head. The record is bound to the exact installed image. Success still
@@ -297,3 +297,18 @@ the effective facts before retiring the obsolete records. No extra write is
 added to bare box admission. Older binaries reject format 5 with `unsupported
 store schema, re-provision` before repair. Old fixtures can be preserved and
 re-provisioned without a migration; there is no wire or package version change.
+
+## Private store format 6: scoped archive history reclamation
+
+Fresh Nodes use outer format 6 with the same runtime snapshot schema 16
+and compact ACK semantics. Verified archive references retain the last 16
+membership cuts in each active GET view, no earlier than its first empty cut
+when walking backwards. Shared paid-key prefixes and same-shelf ring mailboxes
+can share owners, so removal is not retirement until the last member leaves.
+
+On archive removal or reopen maintenance, the store publishes a coalesced
+ordinal discard proof before unlinking a retired reference no serving view
+still needs. The proof carries no old object IDs, does not keep a body alive,
+and closes only deliberate gaps; damage still disables exact archive history.
+Supported older frames read gap-free history without compaction or migration.
+Older Nodes refuse format 6 before repair. No admission write or wire change.

@@ -16,6 +16,7 @@ use crate::{
     box_files::{BOXES_DIR, BoxFiles},
     fact_files::{FactFiles, PreparedFacts},
     journal::{self, Image, ImageLengths, Pending},
+    ordinal_proof::OrdinalProof,
     platform,
     receipt_files::{Patch, ReceiptFiles},
 };
@@ -29,8 +30,10 @@ const LOCK: &str = "store.lock";
 pub enum OpenMode {
     Existing,
     Create(DurableBytes),
-    /// Fresh private format with a required receipt authority. No migration.
+    /// Fresh format-5 store with a required receipt authority. No migration.
     CreateWithReceipts(DurableBytes),
+    /// Fresh runtime format with both receipt and ordinal proof authorities.
+    CreateWithOrdinalProof(DurableBytes),
 }
 
 pub struct FileStore {
@@ -106,12 +109,16 @@ impl FileStore {
             Ok(())
         }
         let root = path.to_path_buf();
-        let with_receipts = matches!(&mode, OpenMode::CreateWithReceipts(_));
+        let with_proof = matches!(&mode, OpenMode::CreateWithOrdinalProof(_));
+        let with_receipts = with_proof || matches!(&mode, OpenMode::CreateWithReceipts(_));
         let initial = match mode {
-            OpenMode::Create(state) | OpenMode::CreateWithReceipts(state) => {
+            OpenMode::Create(state)
+            | OpenMode::CreateWithReceipts(state)
+            | OpenMode::CreateWithOrdinalProof(state) => {
                 check_schema(&state, schema)?;
                 let mut image = Image::initial(state);
                 image.receipt_core = with_receipts.then_some(0);
+                image.ordinal_proof = with_proof;
                 journal::validate(&image)?;
                 platform::create_directory(&root).map_err(|e| path_error("create directory", e))?;
                 Some(image)
@@ -134,6 +141,16 @@ impl FileStore {
             None => read_image(&root)?,
         };
         check_schema(&image.current.state, schema)?;
+        // Validate the required authority before recovery can mutate anything.
+        let proof = if image.ordinal_proof {
+            Some(if creating {
+                OrdinalProof::create(&root)?
+            } else {
+                OrdinalProof::open(&root)?
+            })
+        } else {
+            None
+        };
         let mut facts = FactFiles::open(&root, image.fact_root)?;
         let receipts = if let Some(core) = image.receipt_core {
             let base = ReceiptCheckpoint {
@@ -170,6 +187,7 @@ impl FileStore {
         }
         let (boxes, warnings) = BoxFiles::open(
             &store.root,
+            proof,
             store
                 .active()?
                 .current
@@ -225,15 +243,47 @@ impl FileStore {
         Ok(self.boxes()?.high_water())
     }
 
-    /// Reclaim removals at or before the caller's oldest retained cut. The
+    /// Whether this local format requires proof-backed history, even if
+    /// damage prevents the store from returning a complete timeline.
+    pub fn requires_ordinal_proof(&self) -> Result<bool, StoreError> {
+        Ok(self.boxes()?.has_proof())
+    }
+
+    /// Legacy formats only. Reclaim removals at or before the caller's oldest retained cut. The
     /// caller proves that no earlier cut is still needed. A cut at the removal
     /// already excludes that reference. Compaction cannot lower high-water.
     pub fn compact_box_references(&mut self, oldest_cut: BoxSequence) -> Result<(), StoreError> {
+        if self.boxes()?.has_proof() {
+            return Err(invalid("ordinal proof requires exact removal selection"));
+        }
         if oldest_cut > self.box_reference_high_water()? {
             return Err(invalid("reference compaction cut beyond high-water"));
         }
         let boxes = self.boxes.as_mut().expect("open boxes");
         let result = boxes.compact(oldest_cut, self.faults.as_mut());
+        self.retire_on_error(result)
+    }
+
+    /// Verified high-water and surviving lifetimes, ordered by admission.
+    /// `None` means the format has no proof, or observed damage makes an exact
+    /// timeline unavailable. This makes no claim about an unobserved lost suffix.
+    pub fn complete_box_reference_history(
+        &self,
+    ) -> Result<Option<(BoxSequence, Vec<BoxReference>)>, StoreError> {
+        Ok(self.boxes()?.complete_history())
+    }
+
+    /// Publish the discard proof before reclaiming these complete lifetimes.
+    /// The caller selects distinct, currently retained removal ordinals and
+    /// proves their eligibility. Legacy formats and incomplete timelines cannot
+    /// compact. Neither live references nor bodies are changed by this call.
+    pub fn compact_retired_box_references(
+        &mut self,
+        removals: &[BoxSequence],
+    ) -> Result<(), StoreError> {
+        let selected = self.boxes()?.select_retired(removals)?;
+        let boxes = self.boxes.as_mut().expect("open boxes");
+        let result = boxes.compact_selected(&selected, self.faults.as_mut());
         self.retire_on_error(result)
     }
 

@@ -8,6 +8,7 @@ use airgraph_wire::{
     schema::{Response, Verb, encode_placement},
     v0,
 };
+use std::path::Path;
 
 fn fingerprint(boxes: &[&VerifiedBox]) -> Fingerprint {
     fingerprint_from_digest(
@@ -15,30 +16,40 @@ fn fingerprint(boxes: &[&VerifiedBox]) -> Fingerprint {
     )
 }
 
-fn ask(node: &mut Node, ring: RingKey, shelf: Shelf, fp: Fingerprint, serial: u8) -> Response {
+fn request(node: &Node, ring: RingKey, verb: Verb, serial: u8) -> NetworkEnvelope {
     let request = RequestToken {
         context: node.core.context_for(ring).unwrap(),
         id: RequestId([serial; 32]),
     };
-    let verb = Verb::Get {
-        shelf: shelf.placement(),
-        recognition: Recognition::Fingerprint(fp),
-    };
-    let reply = node
-        .step(Input::Network(NetworkEnvelope {
-            metadata: NetworkMetadata {
-                request,
-                origin: Peer {
-                    id: node.core.peer_for(ring).unwrap().id,
-                    pointer: "127.0.0.2:1703".parse().unwrap(),
-                },
-                recipient: node.core.peer_for(ring).unwrap(),
-                path: NetworkPath::Direct,
-                origin_validation: OriginValidation::ReturnRoutable,
-                reverse_path: Some(ReversePathToken([serial; 32])),
+    NetworkEnvelope {
+        metadata: NetworkMetadata {
+            request,
+            origin: Peer {
+                id: node.core.peer_for(ring).unwrap().id,
+                pointer: "127.0.0.2:1703".parse().unwrap(),
             },
-            body: BoundedBytes::new(verb.encode().unwrap(), ByteLimit(1024)).unwrap(),
-        }))
+            recipient: node.core.peer_for(ring).unwrap(),
+            path: NetworkPath::Direct,
+            origin_validation: OriginValidation::ReturnRoutable,
+            reverse_path: Some(ReversePathToken([serial; 32])),
+        },
+        body: BoundedBytes::new(verb.encode().unwrap(), ByteLimit(65536)).unwrap(),
+    }
+}
+
+fn ask(node: &mut Node, ring: RingKey, shelf: Shelf, fp: Fingerprint, serial: u8) -> Response {
+    let envelope = request(
+        node,
+        ring,
+        Verb::Get {
+            shelf: shelf.placement(),
+            recognition: Recognition::Fingerprint(fp),
+        },
+        serial,
+    );
+    let request = envelope.metadata.request;
+    let reply = node
+        .step(Input::Network(envelope))
         .unwrap()
         .effects
         .into_iter()
@@ -49,6 +60,428 @@ fn ask(node: &mut Node, ring: RingKey, shelf: Shelf, fp: Fingerprint, serial: u8
             _ => None,
         });
     reply.expect("reopened holder must answer GET")
+}
+
+fn history_options(path: &Path, rings: &[RingKey]) -> OpenOptions {
+    OpenOptions {
+        path: path.to_path_buf(),
+        create: false,
+        store_limits: limits(),
+        core: NodeConfig {
+            rings: rings
+                .iter()
+                .map(|&key| RingConfig {
+                    key,
+                    pointer: std::net::UdpSocket::bind("127.0.0.1:0")
+                        .unwrap()
+                        .local_addr()
+                        .unwrap(),
+                    seeds: Vec::new(),
+                })
+                .collect(),
+            levers: ReaderLevers {
+                ask_while_discovering: true,
+                withhold: false,
+            },
+            read_depth: 4,
+            minimum_depth: 4,
+            tenant_capacity: 1024 * 1024,
+            deposit_capacity: 1024 * 1024,
+            registration_capacity: 64,
+            state_limit: ByteLimit(1024 * 1024),
+            max_derive_ahead_epochs: 128,
+            max_counter_trials: 128,
+        },
+    }
+}
+
+async fn start_history_node(node: &mut Node, rings: &[RingKey]) {
+    node.start().await.unwrap();
+    for &ring in rings {
+        make_join_due(node, ring);
+        assert!(
+            matches!(node.poll_event(Duration::ZERO).await.unwrap().unwrap().event,
+            NodeEvent::LocalReady { ring: key, .. } if key == ring)
+        );
+    }
+}
+
+fn assert_delta(response: Response, current: &[&VerifiedBox], new: &[&VerifiedBox]) {
+    let Response::Data(Verb::Data {
+        boxes, snapshot, ..
+    }) = response
+    else {
+        panic!("expected exact DATA, got {response:?}");
+    };
+    assert_eq!(snapshot, fingerprint(current));
+    assert_eq!(boxes.len(), new.len());
+    assert_eq!(
+        boxes.into_iter().collect::<BTreeSet<_>>(),
+        new.iter().map(|boxed| boxed.bytes().to_vec()).collect()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r1_real_empty_between_gets_retires_observed_membership() {
+    let epoch = 2000;
+    let now = epoch * v0::NETWORK_EPOCH_HOURS * 3600 + 30;
+    let shelf = Shelf::cut(0, [0; 32]).unwrap();
+    let a = make_heartbeat(epoch, 1, &mut OsEntropy).unwrap();
+    let b = make_heartbeat(epoch, 1, &mut OsEntropy).unwrap();
+    let ring = context(0).ring;
+    for proof in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("holder");
+        let mode = if proof {
+            OpenMode::CreateWithOrdinalProof(to_store(state(0)))
+        } else {
+            OpenMode::CreateWithReceipts(to_store(state(0)))
+        };
+        let mut store = FileStore::open(&path, mode).unwrap();
+        put(&mut store, BoxRole::Tenant, shelf, &a, now + 1, None);
+        drop(store);
+        let wall = Arc::new(AtomicU64::new(now));
+        let open = || {
+            Node::open_with_wall_clock(
+                history_options(&path, &[ring]),
+                STORE_MEASURING_LINE,
+                wall.clone(),
+            )
+            .unwrap()
+        };
+        let mut node = open();
+        start_history_node(&mut node, &[ring]).await;
+        let old = fingerprint(&[&a]);
+        assert_delta(ask(&mut node, ring, shelf, old, 1), &[&a], &[]);
+        wall.store(now + 1, Ordering::Relaxed);
+        node.input(Input::ClockAdvanced).unwrap();
+        assert!(node.durable.store.read_box_body(a.body_hash()).is_err());
+        let proof_path = path.join("boxes/retired/ordinals");
+        let before_admission = proof.then(|| std::fs::read(&proof_path).unwrap());
+        let deposit = request(
+            &node,
+            ring,
+            Verb::Deposit {
+                shelf: shelf.placement(),
+                snapshot: fingerprint(&[&b]),
+                epoch,
+                boxes: vec![b.bytes().to_vec()],
+            },
+            2,
+        );
+        // Like ask(), use the validated ingress boundary without a synthetic
+        // mover reply reservation. Run the real persistence and completion.
+        let effects = node.step(Input::Network(deposit)).unwrap().effects;
+        let persist = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Persist(persist) => Some(persist),
+                _ => None,
+            })
+            .expect("new deposit must enter the ordinary durability path");
+        let facts = node
+            .core
+            .take_archive_fact_delta(persist.transaction)
+            .unwrap();
+        let completion = node.durable.execute(&persist, facts, node.fence).unwrap();
+        let effects = node.finish_durable(completion).unwrap().unwrap().effects;
+        assert!(
+            effects
+                .into_iter()
+                .any(|effect| matches!(effect, Effect::Send(envelope)
+            if Response::decode(envelope.body.as_slice()) == Ok(Response::Accepted)))
+        );
+        assert_eq!(
+            node.durable.store.box_reference_high_water().unwrap(),
+            BoxSequence(3)
+        );
+        assert_eq!(
+            before_admission,
+            proof.then(|| std::fs::read(&proof_path).unwrap())
+        );
+        assert!(
+            matches!(
+                ask(&mut node, ring, shelf, old, 3),
+                Response::RecognitionChallenge { .. }
+            ),
+            "pre-empty observation must not survive a live re-admission"
+        );
+        assert_delta(
+            ask(&mut node, ring, shelf, fingerprint(&[&b]), 4),
+            &[&b],
+            &[],
+        );
+        drop(node);
+        let mut node = open();
+        start_history_node(&mut node, &[ring]).await;
+        assert!(
+            matches!(
+                ask(&mut node, ring, shelf, old, 5),
+                Response::RecognitionChallenge { .. }
+            ),
+            "pre-empty membership must not survive reopen"
+        );
+        let store = &node.durable.store;
+        let retained = store.box_reference_history().unwrap();
+        assert_eq!(retained.len(), if proof { 1 } else { 2 });
+        assert_eq!(retained.last().unwrap().admission, BoxSequence(3));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r1_get_distinguishes_compaction_from_an_additional_missing_ordinal() {
+    let epoch = 2000;
+    let now = epoch * v0::NETWORK_EPOCH_HOURS * 3600 + 30;
+    let shelf = Shelf::cut(0, [0; 32]).unwrap();
+    let [a, b, x, y] = std::array::from_fn(|_| make_heartbeat(epoch, 1, &mut OsEntropy).unwrap());
+    let ring = context(0).ring;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("holder");
+    let mut store =
+        FileStore::open(&path, OpenMode::CreateWithOrdinalProof(to_store(state(0)))).unwrap();
+    put(&mut store, BoxRole::Tenant, shelf, &a, now + 20, None); // 1
+    put(&mut store, BoxRole::Processing, shelf, &x, now - 2, None); // 2
+    put(&mut store, BoxRole::Tenant, shelf, &y, now - 1, None); // 3
+    put(&mut store, BoxRole::Tenant, shelf, &b, now + 20, None); // 4
+    store.expire_boxes(now - 2).unwrap(); // 5, nonserving
+    store
+        .compact_retired_box_references(&[BoxSequence(5)])
+        .unwrap();
+    drop(store);
+    let open = || {
+        Node::open_with_wall_clock(
+            history_options(&path, &[ring]),
+            STORE_MEASURING_LINE,
+            Arc::new(AtomicU64::new(now)),
+        )
+        .unwrap()
+    };
+    let mut node = open(); // 6, serving (Y)
+    start_history_node(&mut node, &[ring]).await;
+    assert_delta(
+        ask(&mut node, ring, shelf, fingerprint(&[&a, &y]), 1),
+        &[&a, &b],
+        &[&b],
+    );
+    assert_eq!(
+        node.durable.store.box_reference_high_water().unwrap(),
+        BoxSequence(6)
+    );
+    assert_eq!(node.durable.store.box_reference_history().unwrap().len(), 3);
+    drop(node);
+    // Lose a live interior ordinal after a real compaction. Y's tombstone
+    // remains, so maximum/count alone cannot turn this into an exact A cut.
+    let hex: String = b
+        .body_hash()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    std::fs::remove_file(path.join("boxes/bodies").join(&hex[..2]).join(&hex)).unwrap();
+    let mut node = open();
+    start_history_node(&mut node, &[ring]).await;
+    assert!(matches!(
+        ask(&mut node, ring, shelf, fingerprint(&[&a, &y]), 2),
+        Response::RecognitionChallenge { .. }
+    ));
+    assert_delta(
+        ask(&mut node, ring, shelf, fingerprint(&[&a]), 3),
+        &[&a],
+        &[],
+    );
+    assert!(
+        node.durable
+            .store
+            .complete_box_reference_history()
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r1_reopen_reclaims_only_ordinals_outside_all_affected_get_cuts() {
+    let epoch = 2000;
+    let span = v0::NETWORK_EPOCH_HOURS * 3600;
+    let now = epoch * span + 30;
+    let first = context(0).ring;
+    let second = RingKey {
+        connection: ConnectionId(2),
+        ..first
+    };
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("holder");
+    let opts = || history_options(&path, &[first, second]);
+    let mut snapshot = Snapshot::default();
+    for ring in &opts().core.rings {
+        snapshot.indexers.push((
+            ring.key,
+            Directory::new(
+                epoch,
+                Peer {
+                    id: [40; 32],
+                    pointer: ring.pointer,
+                },
+                v0::N_IDX,
+                64,
+                1024 * 1024,
+            )
+            .snapshot(),
+        ));
+    }
+    let prefix = |key| Shelf::cut(2, [key; 32]).unwrap();
+    let boxed_at = |key| loop {
+        let boxed = make_heartbeat(epoch, 2, &mut OsEntropy).unwrap();
+        if boxed.placement() == prefix(key) {
+            break boxed;
+        }
+    };
+    let a = boxed_at(0x80);
+    let inactive = boxed_at(0x00);
+    let protected = boxed_at(0x40);
+    let mailbox = boxed_at(0x40);
+    let other_mailbox = boxed_at(0x40);
+    let [ancestor, deep] =
+        [2, 11].map(|depth| Shelf::cut(depth, protected.placement().key()).unwrap());
+    let shared = Shelf::cut(0, [0; 32]).unwrap();
+    let create = OpenMode::CreateWithOrdinalProof(to_store(
+        snapshot
+            .encode_reference_state(opts().core.state_limit)
+            .unwrap(),
+    ));
+    let mut store = FileStore::open(&path, create).unwrap();
+    put(&mut store, BoxRole::Own, shared, &a, now + 100, None);
+    put(
+        &mut store,
+        BoxRole::Tenant,
+        shared,
+        &inactive,
+        now - 2,
+        None,
+    );
+    put(
+        &mut store,
+        BoxRole::Indexer,
+        deep,
+        &mailbox,
+        (epoch + 1) * span,
+        Some(first),
+    );
+    put(
+        &mut store,
+        BoxRole::Tenant,
+        shared,
+        &protected,
+        now - 1,
+        None,
+    );
+    // Capture an actual ordered retirement, not timestamp-derived membership.
+    store.expire_boxes(now - 1).unwrap();
+    put(
+        &mut store,
+        BoxRole::Indexer,
+        deep,
+        &other_mailbox,
+        (epoch + 1) * span,
+        Some(second),
+    );
+    put(&mut store, BoxRole::Tenant, shared, &a, now + 1, None);
+    let added: Vec<_> = (0..16).map(|_| boxed_at(0xc0)).collect();
+    for boxed in &added {
+        put(&mut store, BoxRole::Tenant, shared, boxed, now + 100, None);
+    }
+    let processing = boxed_at(0x00);
+    put(
+        &mut store,
+        BoxRole::Processing,
+        shared,
+        &processing,
+        now,
+        None,
+    );
+    let wall = Arc::new(AtomicU64::new(now));
+    let open = || Node::open_with_wall_clock(opts(), STORE_MEASURING_LINE, wall.clone()).unwrap();
+    drop(store);
+    for pass in 0..2 {
+        let mut node = open(); // existing reopen expiry performs selected compaction
+        let store = &node.durable.store;
+        let (high, facts) = store.complete_box_reference_history().unwrap().unwrap();
+        assert_eq!(high, BoxSequence(26 + pass));
+        let retained = if pass == 0 {
+            vec![BoxSequence(6)]
+        } else {
+            vec![BoxSequence(27), BoxSequence(6)]
+        };
+        assert_eq!(
+            facts
+                .iter()
+                .filter_map(|fact| fact.removal)
+                .collect::<BTreeSet<_>>(),
+            retained.into_iter().collect(),
+            "reclaim dormant branch and nonserving pin; preserve the first ring's possible GET cut"
+        );
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|fact| fact.header.protocol_id == a.id())
+                .count(),
+            2
+        );
+        assert!(store.read_box_body(inactive.body_hash()).is_err());
+        assert!(store.read_box_body(processing.body_hash()).is_err());
+        start_history_node(&mut node, &[first, second]).await;
+        let current: Vec<_> = std::iter::once(&a).chain(&added).collect();
+        assert_delta(
+            ask(&mut node, first, shared, fingerprint(&current[..2]), 1),
+            &current,
+            &current[2..],
+        );
+        assert!(matches!(
+            ask(&mut node, first, shared, fingerprint(&[&a]), 2),
+            Response::RecognitionChallenge { .. }
+        ));
+        assert_delta(
+            ask(&mut node, first, prefix(0x80), fingerprint(&[&a]), 3),
+            &[&a],
+            &[],
+        );
+        assert_delta(
+            ask(
+                &mut node,
+                first,
+                deep,
+                fingerprint(&[&mailbox, &protected]),
+                4,
+            ),
+            &[&mailbox],
+            &[],
+        );
+        assert_delta(
+            ask(&mut node, second, deep, fingerprint(&[&other_mailbox]), 5),
+            &[&other_mailbox],
+            &[],
+        );
+        assert!(matches!(
+            ask(&mut node, second, deep, fingerprint(&[&protected]), 6),
+            Response::RecognitionChallenge { .. }
+        ));
+        assert!(matches!(
+            ask(&mut node, first, ancestor, fingerprint(&[&protected]), 7),
+            Response::RecognitionChallenge { .. }
+        ));
+        if pass == 0 {
+            wall.store(now + 1, Ordering::Relaxed);
+            node.input(Input::ClockAdvanced).unwrap();
+            assert_delta(
+                ask(&mut node, first, prefix(0x80), fingerprint(&[]), 8),
+                &[&a],
+                &[&a],
+            );
+            assert_delta(
+                ask(&mut node, first, shared, fingerprint(&current[..2]), 9),
+                &current,
+                &current[2..],
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -487,7 +920,9 @@ fn r1_compacted_and_damaged_gaps_have_identical_exposed_ordinals() {
         let high = store.box_reference_high_water().unwrap();
         assert_eq!(high, BoxSequence(3));
         assert!(
-            ordered_recognition(&store, high).unwrap().is_none(),
+            ordered_recognition(&store, high, false, false)
+                .unwrap()
+                .is_none(),
             "a gap is not a proven floor"
         );
         observations.push(store.box_reference_history().unwrap());
