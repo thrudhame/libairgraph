@@ -2888,10 +2888,21 @@ mod tests {
             },
         );
         node.start().await.unwrap();
+        // Make the join event deterministic instead of racing startup jitter.
+        make_join_due(&mut node, ring);
         node.injected_datagram = Some((ring, io::ErrorKind::ConnectionRefused.into()));
+        let ready = node.poll_output(Duration::ZERO).await.unwrap().unwrap();
+        assert!(matches!(
+            ready,
+            Output::Event(OwnedEvent {
+                event: NodeEvent::LocalReady { ring: key, .. },
+                ..
+            }) if key == ring
+        ));
         let warning = node.poll_output(Duration::ZERO).await.unwrap().unwrap();
         assert!(matches!(warning, Output::PollWarning(warning)
-            if warning.error.kind() == io::ErrorKind::ConnectionRefused));
+            if warning.operation == crate::udp::SocketOperation::Receive
+                && warning.error.kind() == io::ErrorKind::ConnectionRefused));
 
         // A real Hello reaches the same bound socket, and the ensuing real
         // Challenge comes back on it without enabling trace or restarting.
