@@ -163,3 +163,10 @@ Heals do not execute in M2a. Other conversations flag newly processed
 content after burn observation; already processed content is not relabeled.
 Re-offered receipts retain their original flag status.
 Re-provision schema 7 test stores; no migration or wire changes.
+
+## Runtime snapshot schema 9
+
+Reader evidence distinguishes an observed branch without an installed
+receipt from installed and installed-flagged receipts. A rejected piece can
+prove a fork but cannot advance the installed tip or become a re-offer.
+Re-provision schema 8 test stores; no migration or wire changes.

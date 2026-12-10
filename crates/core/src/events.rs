@@ -10,7 +10,7 @@ use crate::directory::{
 use crate::helper::{Helper, RequesterSession};
 use crate::identity::{IdentityError, verify_import_bundle};
 use crate::pull::{Ask, AskKind, AskPool, Pull, PullId, ReachProgress, ReaderLevers, Reservation};
-use crate::receiver::{EntryScanner, Installation, OpenedPiece};
+use crate::receiver::{EntryAdmission, EntryScanner, Installation, OpenedPiece};
 use crate::recovery::{AuthorIntent, PersistAction, SavedRing, Snapshot, encode_persist};
 use crate::registration::Registrations;
 use crate::ring::{Lookup, Ring, RingPhase};
@@ -4022,8 +4022,15 @@ impl Node {
             .is_err();
         let mut pin_source = false;
         let hash = source.body_hash();
+        let admission = if piece_conflict {
+            EntryAdmission::EvidenceOnly
+        } else {
+            EntryAdmission::Install
+        };
         for entry in opened.entries {
-            let installation = conv.reader.record_verified_body(&entry, Some(hash));
+            let installation = conv
+                .reader
+                .record_verified_body(&entry, Some(hash), admission);
             match installation {
                 Installation::Fork => {
                     self.state.certificate_burns.record_fork(
@@ -4040,10 +4047,11 @@ impl Node {
                         author_cert: entry.author_cert,
                     });
                 }
-                _ if !piece_conflict
-                    && !self.state.acknowledged.contains(&entry.entry_id)
-                    && (installation != Installation::Duplicate
-                        || replay && conv.reader.is_original_unforked_receipt(&entry)) =>
+                Installation::New | Installation::Older | Installation::Duplicate
+                    if !piece_conflict
+                        && !self.state.acknowledged.contains(&entry.entry_id)
+                        && (installation != Installation::Duplicate
+                            || replay && conv.reader.is_original_unforked_receipt(&entry)) =>
                 {
                     let flag_now = installation != Installation::Duplicate
                         && self.state.certificate_burns.flags_new_content(
