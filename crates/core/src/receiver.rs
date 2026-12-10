@@ -32,6 +32,7 @@ pub struct VerifiedEntry {
     pub entry_id: [u8; 32],
     signed_content: [u8; 32],
     pub author_cert: [u8; 32],
+    stream_index: [u8; 16],
     pub position: Position,
     pub parents: Vec<[u8; 32]>,
     pub display_timestamp: u64,
@@ -60,6 +61,7 @@ type EntryPosition = ([u8; 32], Position);
 #[derive(Debug)]
 struct EntryBranch {
     entry_id: [u8; 32],
+    stream_index: [u8; 16],
     body: Option<[u8; 32]>,
     installed: bool,
     flagged_receipt: bool,
@@ -72,6 +74,29 @@ pub struct Reader {
 }
 
 impl Reader {
+    pub(crate) fn undisputed_head(
+        &self,
+        cert: [u8; 32],
+        stream_index: [u8; 16],
+    ) -> Option<(Position, [u8; 32])> {
+        self.entries
+            .range(
+                (
+                    cert,
+                    Position {
+                        epoch: 0,
+                        counter: 0,
+                    },
+                )..=(cert, *self.tips.get(&cert)?),
+            )
+            .rev()
+            .find_map(|(&(_, position), branches)| {
+                let branch = branches.values().next()?;
+                (branches.len() == 1 && branch.installed && branch.stream_index == stream_index)
+                    .then_some((position, branch.entry_id))
+            })
+    }
+
     pub fn record_verified(&mut self, entry: &VerifiedEntry) -> Installation {
         self.record_verified_body(entry, None, EntryAdmission::Install)
     }
@@ -102,6 +127,7 @@ impl Reader {
                 previous.entry_id = entry.entry_id;
                 previous.body = body;
             }
+            previous.stream_index = entry.stream_index;
             previous.installed = true;
         } else {
             let fork = !branches.is_empty();
@@ -109,6 +135,7 @@ impl Reader {
                 entry.signed_content,
                 EntryBranch {
                     entry_id: entry.entry_id,
+                    stream_index: entry.stream_index,
                     body,
                     installed: install && !fork,
                     flagged_receipt: false,
@@ -212,6 +239,7 @@ impl Reader {
                                             u64::from(branch.installed)
                                                 + u64::from(branch.flagged_receipt),
                                         ),
+                                        Value::Bytes(branch.stream_index.to_vec()),
                                     ])
                                 })
                                 .collect(),
@@ -245,7 +273,7 @@ impl Reader {
             let position = Position::from_value(&fields[1]).map_err(|_| ReceiveError::Shape)?;
             let mut branches = EntryBranches::new();
             for row in fields[2].array().map_err(|_| ReceiveError::Shape)? {
-                let row = tuple(row, 4).map_err(|_| ReceiveError::Shape)?;
+                let row = tuple(row, 5).map_err(|_| ReceiveError::Shape)?;
                 let content = row[0].fixed().map_err(|_| ReceiveError::Shape)?;
                 let entry_id = row[1].fixed().map_err(|_| ReceiveError::Shape)?;
                 let body = if row[2] == Value::Null {
@@ -265,6 +293,7 @@ impl Reader {
                         content,
                         EntryBranch {
                             entry_id,
+                            stream_index: row[4].fixed().map_err(|_| ReceiveError::Shape)?,
                             body,
                             installed,
                             flagged_receipt,
@@ -303,6 +332,7 @@ fn reader_evidence_levels_off_and_never_persists_entry_bodies() {
                 entry_id: id,
                 signed_content: [42; 32],
                 author_cert: [1; 32],
+                stream_index: [4; 16],
                 position: Position { epoch, counter },
                 parents: vec![],
                 display_timestamp: 0,
@@ -331,6 +361,7 @@ fn fork_bodies_are_referenced_beyond_the_ordinary_evidence_window() {
         entry_id: [1; 32],
         signed_content: [1; 32],
         author_cert: [9; 32],
+        stream_index: [4; 16],
         position: Position {
             epoch: 10,
             counter: 0,
@@ -374,6 +405,7 @@ fn receipt_flag_survives_restore_without_relabeling_earlier_receipts() {
         entry_id: [1; 32],
         signed_content: [1; 32],
         author_cert: [9; 32],
+        stream_index: [4; 16],
         position: Position {
             epoch: 10,
             counter: 0,
@@ -401,6 +433,7 @@ fn evidence_only_can_prove_a_fork_but_cannot_install_or_be_reoffered() {
         entry_id: [1; 32],
         signed_content: [1; 32],
         author_cert: [9; 32],
+        stream_index: [4; 16],
         position: Position {
             epoch: 10,
             counter: 3,
@@ -419,6 +452,11 @@ fn evidence_only_can_prove_a_fork_but_cannot_install_or_be_reoffered() {
     assert!(!reader.is_original_unforked_receipt(&entry));
     // A separately admissible piece may carry the same signed entry later.
     assert_eq!(reader.record_verified(&entry), Installation::New);
+    assert_eq!(
+        reader.undisputed_head(entry.author_cert, entry.stream_index),
+        Some((entry.position, entry.entry_id))
+    );
+    assert_eq!(reader.undisputed_head(entry.author_cert, [5; 16]), None);
     entry.position.counter += 1;
     assert_eq!(
         reader.record_verified_body(&entry, None, EntryAdmission::EvidenceOnly),
@@ -445,6 +483,7 @@ pub struct OpenedPiece {
 
 struct OpenContext {
     cert: [u8; 32],
+    stream_index: [u8; 16],
     public: [u8; 32],
     conv: [u8; 32],
     piece: Piece,
@@ -626,6 +665,7 @@ fn open_context(
             }
             return Ok(OpenContext {
                 cert,
+                stream_index: row.stream_index,
                 public: row.cert.device_pub,
                 conv: knowledge.conv_id,
                 piece,
@@ -676,6 +716,7 @@ fn open_inner(
         entry_id: hash_raw(encrypted),
         signed_content: airgraph_crypto::digest::body_hash(&preimage),
         author_cert: context.cert,
+        stream_index: context.stream_index,
         position: inner.position,
         parents: inner.parents,
         display_timestamp: inner.ts,

@@ -37,6 +37,13 @@ queue. Callers service poll for network and calendar progress. Dropping the
 facade joins the owner and releases its resources; callers use explicit
 `stop` for orderly shutdown. This adds no wire, store or core contract.
 
+The async keyed publish API submits and returns the command ID without waiting
+for restore to finish. The blocking keyed call services the same mover and
+calendar until the original command's terminal event, with no caller deadline.
+It removes only that event; ordinary events and diagnostics stay queued in order.
+The Rust-only FFI helper gives the CLI this exact result without a separate
+publication journal. No keyed operation or result is added to the C ABI.
+
 The driver reports recoverable UDP send and receive faults on `poll_output`
 as owned poll warnings, independent of opt-in trace. They do not complete
 requests or replace fatal IO errors. A send warning applies only to that

@@ -48,10 +48,6 @@ impl Inbox {
         Ok(Self { directory })
     }
 
-    pub(crate) fn directory(&self) -> &Path {
-        &self.directory
-    }
-
     pub fn show(&self) -> io::Result<Vec<Item>> {
         let mut items = Vec::new();
         for file in fs::read_dir(&self.directory)? {

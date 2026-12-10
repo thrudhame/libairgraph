@@ -1,10 +1,9 @@
-//! Headless app. Node calls go through the exported C ABI.
+//! Headless app. Node calls use the FFI handle, including Rust-only keyed publish.
 
 use airgraph::*;
 use commands::{Command, Line, NodeArgs, parse_command, parse_line};
 use inbox::{Inbox, Item, save_inbox_once};
 use profiles::{Recipe, load_recipe};
-use publications::{Head, Publications, Writer};
 use serde_json::{Value, json};
 use std::ffi::CStr;
 use std::io::{self, BufRead, Write};
@@ -17,7 +16,6 @@ use std::{fs, ptr, thread};
 pub mod commands;
 pub mod inbox;
 pub mod profiles;
-mod publications;
 
 fn main() {
     let command = parse_command(std::env::args_os()).unwrap_or_else(|err| err.exit());
@@ -96,16 +94,22 @@ fn bytes(value: &[u8]) -> io::Result<AgBytes> {
     })
 }
 
-impl Writer for Node {
-    fn head(&mut self, conv_id: [u8; 32]) -> io::Result<Head> {
-        unsafe { writer_commit_head(self.0, conv_id) }
-            .map_err(|code| io::Error::other(format!("writer commit head: result {code}")))
-    }
-
+impl Node {
     fn publish(&mut self, conv_id: [u8; 32], text: &str) -> io::Result<()> {
         match unsafe { publish_with_capacity(self.0, conv_id, text.as_bytes().to_vec()) } {
             Ok(true) => Ok(()),
             Ok(false) => Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "box archive full",
+            )),
+            Err(code) => self.checked("publish", code),
+        }
+    }
+
+    fn publish_once(&mut self, conv_id: [u8; 32], key: u64, text: String) -> io::Result<()> {
+        match unsafe { publish_keyed(self.0, conv_id, key, text.into_bytes()) } {
+            Ok(PublishOutcome::Committed(_)) => Ok(()),
+            Ok(PublishOutcome::Full) => Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 "box archive full",
             )),
@@ -560,16 +564,10 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
         &recipe,
     )?;
     let inbox = Inbox::open(&args.state)?;
-    let mut publications = Publications::open(inbox.directory())?;
     if args.trace {
         node.checked("enable trace", unsafe { ag_enable_trace(node.0) })?;
     }
     node.checked("start", unsafe { ag_node_start(node.0) })?;
-    if let Err(err) = publications.recover(&mut node)
-        && err.kind() != io::ErrorKind::StorageFull
-    {
-        return Err(err);
-    }
     output.emit(json!({"event":"started", "profile":args.profile, "ask_while_discovering":recipe.ask_while_discovering,
         "withhold":recipe.withhold, "bind":args.bind.to_string(), "trace":args.trace}))?;
     eprintln!("airgraph> status | airplane on|off | list | publish CONV_ID TEXT | show | quit");
@@ -625,7 +623,7 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
                 Err(err) => return Err(err),
             },
             Ok(Some(Line::PublishOnce(conv_id, id, text))) => {
-                match publications.publish_once(&mut node, conv_id, id, text) {
+                match node.publish_once(conv_id, id, text) {
                     Ok(()) => output.emit(json!({"event":"publish_committed", "conv_id":hex(&conv_id), "key":id}))?,
                     Err(err) if err.kind() == io::ErrorKind::StorageFull => output.emit(json!({"event":"publish_error", "reason":"store_full", "conv_id":hex(&conv_id), "key":id}))?,
                     Err(err) => return Err(err),

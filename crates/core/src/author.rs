@@ -103,6 +103,7 @@ pub struct Author {
     pub identity: WriterIdentity,
     pub tip: Tip,
     high_water: Option<Position>,
+    head_position: Option<Position>,
     parents: Vec<[u8; 32]>,
     pending: Option<Intent>,
 }
@@ -114,10 +115,22 @@ impl Author {
         high_water: Option<Position>,
         parents: Vec<[u8; 32]>,
     ) -> Self {
+        let head_position = if parents.is_empty() { None } else { high_water };
+        Self::restore(identity, tip, high_water, head_position, parents)
+    }
+
+    pub(crate) fn restore(
+        identity: WriterIdentity,
+        tip: Tip,
+        high_water: Option<Position>,
+        head_position: Option<Position>,
+        parents: Vec<[u8; 32]>,
+    ) -> Self {
         Self {
             identity,
             tip,
             high_water,
+            head_position,
             parents,
             pending: None,
         }
@@ -127,6 +140,25 @@ impl Author {
     }
     pub fn parents(&self) -> &[[u8; 32]] {
         &self.parents
+    }
+    pub(crate) fn head_position(&self) -> Option<Position> {
+        self.head_position
+    }
+
+    /// The reader supplies its original, installed and undisputed receipt
+    /// for this writer. A durable reservation need not have a signed head.
+    pub(crate) fn reconcile_verified_head(
+        &mut self,
+        position: Position,
+        entry_id: [u8; 32],
+    ) -> bool {
+        if self.pending.is_some() || self.head_position.is_some_and(|head| head >= position) {
+            return false;
+        }
+        self.high_water = self.high_water.max(Some(position));
+        self.head_position = Some(position);
+        self.parents = vec![entry_id];
+        true
     }
     pub fn pending_digest(&self) -> Option<[u8; 32]> {
         self.pending.as_ref().map(|intent| intent.digest)
@@ -149,6 +181,7 @@ impl Author {
         epoch: u64,
         transaction: TransactionId,
     ) -> Result<Position, AuthorError> {
+        let payload = Zeroizing::new(payload);
         if self.pending.is_some() {
             return Err(AuthorError::Busy);
         }
@@ -158,7 +191,7 @@ impl Author {
             transaction,
             position,
             digest: hash_raw(&payload),
-            payload: Zeroizing::new(payload),
+            payload,
             commit: None,
         });
         Ok(position)
@@ -209,6 +242,7 @@ impl Author {
         }
         let intent = self.pending.take()?;
         let (_, entry) = intent.commit?;
+        self.head_position = Some(entry.position);
         self.parents = vec![entry.entry_id];
         Some(entry)
     }

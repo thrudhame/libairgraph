@@ -1,5 +1,6 @@
-"""Guest-only real CLI gate for the two keyed publication interruption cuts."""
+"""Guest-only process test: a keyed publish survives reopen without an app WAL."""
 
+import hashlib
 import json
 from pathlib import Path
 import socket
@@ -14,9 +15,10 @@ def run_writer(cli, workspace, commands):
         port = probe.getsockname()[1]
     run = subprocess.run(
         [cli, "node", "--state", "writer", "--bind", f"127.0.0.1:{port}",
-         "--seeds", "seeds.txt", "--profile", "relaxed", "--trace"],
-        cwd=workspace, input=commands, text=True, capture_output=True, check=True,
+         "--seeds", "seeds.txt", "--profile", "relaxed"],
+        cwd=workspace, input=commands, text=True, capture_output=True,
     )
+    assert run.returncode == 0, (run.stdout, run.stderr)
     return [json.loads(line) for line in run.stdout.splitlines()]
 
 
@@ -25,41 +27,40 @@ def make_writer(fixture, workspace):
                     "--bundle", str(workspace / "reader.cbor"),
                     "--author-fingerprint", str(workspace / "author.txt")], cwd=workspace, check=True)
     (workspace / "seeds.txt").touch()
-    inbox = workspace / "writer.cli-inbox"
-    inbox.mkdir(mode=0o700)
-    return inbox / "publications.journal"
 
 
-def exact_entries(rows):
-    return {row["entry_id"] for row in rows if row["event"] == "durable_exact"}
+def exact_bodies(workspace):
+    bodies = workspace / "writer" / "boxes" / "bodies"
+    return {hashlib.sha256(path.read_bytes()).digest() for path in bodies.glob("*/*")}
 
 
-def check_cut(cli, fixture, workspace, already_committed):
-    journal = make_writer(fixture, workspace)
-    # The freshly provisioned fixture has no author parents. Inject the CLI
-    # image that would survive an interruption before its completion write.
-    before = set()
-    if already_committed:
-        rows = run_writer(cli, workspace, 'publish-once 52 "keyed text"\nstatus\nquit\n')
-        before = exact_entries(rows)
-        assert len(before) == 1, rows
-    journal.write_text(json.dumps({"committed": [], "pending": {
-        "id": 52, "text": "keyed text", "before": [],
-    }}))
-    rows = run_writer(cli, workspace, 'publish-once 52 "keyed text"\nstatus\nquit\n')
-    assert [row["key"] for row in rows if row["event"] == "publish_committed"] == [52]
-    assert json.loads(journal.read_text()) == {"committed": [52], "pending": None}
-    after = exact_entries(rows)
-    assert len(after) == 1, rows
-    if already_committed:
-        assert after == before, (before, after)
-    print(f"keyed writer: {'after' if already_committed else 'before'} exact commit -> one durable entry")
+def check_reopen(cli, fixture, workspace):
+    make_writer(fixture, workspace)
+    rows = run_writer(cli, workspace, "list\nquit\n")
+    [conversations] = [row["conversations"] for row in rows if row["event"] == "conversations"]
+    [writer] = conversations
+    conv = writer["conv_id"]
+    assert writer["local_author"], rows
+
+    first = run_writer(cli, workspace, f'airplane on\npublish-once {conv} 52 "keyed text"\nquit\n')
+    original = exact_bodies(workspace)
+    assert len(original) == 1, first
+    # Pass different text for the same key: replay must not author it.
+    second = run_writer(cli, workspace, f'publish-once {conv} 52 "not authored"\nquit\n')
+    assert first[0]["process"] != second[0]["process"]
+    for rows in (first, second):
+        receipts = [(row["conv_id"], row["key"]) for row in rows if row["event"] == "publish_committed"]
+        assert receipts == [(conv, 52)], rows
+        assert rows[-1]["event"] == "stopped", rows
+    assert exact_bodies(workspace) == original, (first, second)
+    # Nothing was received, so the separate app inbox must contain no files.
+    assert not list((workspace / "writer.cli-inbox").iterdir()), "unexpected app WAL or inbox data"
+    print("keyed writer: two processes, same exact ciphertext, no app WAL")
 
 
 def main(cli, fixture):
-    for committed in (False, True):
-        with tempfile.TemporaryDirectory() as directory:
-            check_cut(cli, fixture, Path(directory), committed)
+    with tempfile.TemporaryDirectory() as directory:
+        check_reopen(str(Path(cli).resolve()), str(Path(fixture).resolve()), Path(directory))
 
 
 if __name__ == "__main__":

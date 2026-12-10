@@ -8,6 +8,7 @@ use crate::{
     session_slots::SessionSlotsAllocation,
     thread_diagnostic,
 };
+pub use airgraph_transport::blocking::PublishOutcome;
 use airgraph_transport::blocking::{
     BlockingError, BlockingNode, BlockingOptions, BlockingRing, ReaderLevers,
 };
@@ -482,8 +483,8 @@ pub unsafe extern "C" fn ag_publish(
     }
 }
 
-/// Rust-only synchronous admission result for the CLI's keyed journal. The
-/// owned PublishFull event remains queued for normal delivery.
+/// Rust-only immediate admission for unkeyed CLI submission. The owned
+/// PublishFull event remains queued for normal delivery.
 ///
 /// # Safety
 /// Pass a live node handle and serialize access to it.
@@ -544,27 +545,25 @@ pub unsafe fn outbound_transfers(handle: *mut AgNode) -> Result<usize, AgResult>
     }
 }
 
-/// Rust-only CLI recovery witness; not part of the public C ABI.
+/// Rust-only keyed publication for the CLI. Returns an exact durable result
+/// or full, leaving unrelated outputs queued for normal delivery.
 ///
 /// # Safety
 /// Pass a live node handle and serialize access to it.
-pub unsafe fn writer_commit_head(
+pub unsafe fn publish_keyed(
     handle: *mut AgNode,
     conv_id: [u8; 32],
-) -> Result<Vec<[u8; 32]>, AgResult> {
-    let mut head = Vec::new();
+    key: u64,
+    bytes: Vec<u8>,
+) -> Result<PublishOutcome, AgResult> {
+    let mut outcome = None;
     let code = unsafe {
-        node_boundary("writer_commit_head", handle, |live| {
-            let (node, _) = require_node(live)?;
-            head = node.writer_commit_head(conv_id)?;
+        node_boundary("publish_keyed", handle, |live| {
+            outcome = Some(require_node(live)?.0.publish_keyed(conv_id, key, bytes)?);
             Ok(())
         })
     };
-    if code == crate::AG_OK {
-        Ok(head)
-    } else {
-        Err(code)
-    }
+    outcome.ok_or(code)
 }
 
 /// Persist airplane mode (0 or 1). On entry to airplane, close all UDP sockets.

@@ -366,6 +366,7 @@ pub enum CommandRejection {
     MissingAuthor,
     WriterIdentity(crate::author::AuthorError),
     ReservePosition(crate::author::AuthorError),
+    CommitPublication(crate::author::AuthorError),
     TransactionExhausted,
 }
 
@@ -381,6 +382,7 @@ impl fmt::Display for CommandRejection {
             Self::ReservePosition(error) => {
                 write!(f, "cannot reserve publication position: {error:?}")
             }
+            Self::CommitPublication(error) => write!(f, "cannot commit publication: {error:?}"),
             Self::TransactionExhausted => f.write_str("publication transaction counter exhausted"),
         }
     }

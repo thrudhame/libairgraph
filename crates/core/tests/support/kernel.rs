@@ -69,6 +69,7 @@ pub struct KernelNode {
 pub struct Kernel {
     pub nodes: Vec<KernelNode>,
     pub events: Vec<(usize, NodeEvent)>,
+    pub publication_outcomes: Vec<(usize, CommandId, NodeEvent)>,
     queue: VecDeque<Work>,
     deadlines: HashMap<(usize, DeadlineToken), Deadline>,
     owners: HashMap<(usize, RequestId), (usize, RequestToken)>,
@@ -136,6 +137,7 @@ impl Kernel {
         Self {
             nodes,
             events: Vec::new(),
+            publication_outcomes: Vec::new(),
             queue: VecDeque::new(),
             deadlines: HashMap::new(),
             owners: HashMap::new(),
@@ -317,6 +319,7 @@ impl Kernel {
                     .map(|core| *owned.commits.get(core).expect("core/store commit map"))
                     .collect();
                 owned.store.erase_expired(durable(state), &retain).unwrap();
+                owned.intents.clear();
             }
             PersistOperation::ProcessMarker { marker, state } => {
                 owned
@@ -359,7 +362,20 @@ impl Kernel {
                     self.deadlines.remove(&(from, token));
                 }
                 Effect::Emit(event) => {
+                    let command = event.command;
                     let event = decode_event(&event).unwrap();
+                    if matches!(
+                        &event,
+                        NodeEvent::PublishCommitted { .. }
+                            | NodeEvent::PublishRejected { .. }
+                            | NodeEvent::PublishFull { .. }
+                    ) {
+                        self.publication_outcomes.push((
+                            from,
+                            command.expect("publish command correlation"),
+                            event.clone(),
+                        ));
+                    }
                     if let NodeEvent::Message { entry_id, .. } = &event {
                         assert!(
                             self.recovered(from).batch.completed.contains(entry_id),

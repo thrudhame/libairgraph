@@ -58,7 +58,7 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(11);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(12);
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -449,6 +449,13 @@ pub struct Conversation {
     pub knowledge: Knowledge,
     pub author: Option<Author>,
     pub reader: Reader,
+    publications: BTreeMap<u64, PublicationResult>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicationResult {
+    pub entry_id: [u8; 32],
+    pub position: Position,
 }
 
 impl Conversation {
@@ -457,7 +464,20 @@ impl Conversation {
             knowledge,
             author,
             reader: Reader::default(),
+            publications: BTreeMap::new(),
         }
+    }
+
+    pub fn publication_result(&self, key: u64) -> Option<PublicationResult> {
+        self.publications.get(&key).copied()
+    }
+
+    pub(crate) fn record_publication(&mut self, key: u64, entry: PublicationResult) {
+        assert!(self.publications.insert(key, entry).is_none());
+    }
+
+    pub(crate) fn undo_publication(&mut self, key: u64) {
+        self.publications.remove(&key);
     }
 
     fn value(&self) -> Value {
@@ -468,11 +488,23 @@ impl Conversation {
                 .map(author_value)
                 .unwrap_or(Value::Null),
             self.reader.value(),
+            Value::Array(
+                self.publications
+                    .iter()
+                    .map(|(&key, result)| {
+                        Value::Array(vec![
+                            Value::Uint(key),
+                            b(&result.entry_id),
+                            result.position.value(),
+                        ])
+                    })
+                    .collect(),
+            ),
         ])
     }
 
     fn restore(value: &Value, local: Option<&Arc<LocalIdentity>>) -> Result<Self, WireError> {
-        let fields = tuple(value, 3)?;
+        let fields = tuple(value, 4)?;
         let knowledge =
             Knowledge::restore_runtime(&fields[0]).map_err(|_| WireError::Schema("knowledge"))?;
         let author = if fields[1] == Value::Null {
@@ -486,10 +518,27 @@ impl Conversation {
         };
         let reader =
             Reader::restore(&fields[2]).map_err(|_| WireError::Schema("reader progress"))?;
+        let mut publications = BTreeMap::new();
+        for value in fields[3].array()? {
+            let row = tuple(value, 3)?;
+            let result = PublicationResult {
+                entry_id: row[1].fixed()?,
+                position: Position::from_value(&row[2])?,
+            };
+            if author
+                .as_ref()
+                .and_then(Author::head_position)
+                .is_none_or(|head| head < result.position)
+                || publications.insert(row[0].uint()?, result).is_some()
+            {
+                return Err(WireError::Schema("keyed publication"));
+            }
+        }
         Ok(Self {
             knowledge,
             author,
             reader,
+            publications,
         })
     }
 }
@@ -919,6 +968,11 @@ fn author_value(author: &Author) -> Value {
             .map(Position::value)
             .unwrap_or(Value::Null),
         Value::Array(parents.iter().map(|id| b(id)).collect()),
+        author
+            .pending_committed()
+            .map(|entry| entry.position)
+            .or_else(|| author.head_position())
+            .map_or(Value::Null, Position::value),
     ])
 }
 fn local_identity_value(identity: &LocalIdentity) -> Value {
@@ -947,7 +1001,7 @@ fn parse_author(
     knowledge: &Knowledge,
     local: &Arc<LocalIdentity>,
 ) -> Result<Author, WireError> {
-    let a = tuple(value, 4)?;
+    let a = tuple(value, 5)?;
     let identity = WriterIdentity {
         local: Arc::clone(local),
         stream_index: a[0].fixed()?,
@@ -955,18 +1009,27 @@ fn parse_author(
     identity
         .validate(knowledge)
         .map_err(|_| WireError::Schema("writer authority"))?;
-    Ok(Author::new(
+    let position = |value: &Value| {
+        (value != &Value::Null)
+            .then(|| Position::from_value(value))
+            .transpose()
+    };
+    let high_water = position(&a[2])?;
+    let head_position = position(&a[4])?;
+    let parents: Vec<_> = a[3]
+        .array()?
+        .iter()
+        .map(Value::fixed)
+        .collect::<Result<_, _>>()?;
+    if head_position > high_water || head_position.is_none() != parents.is_empty() {
+        return Err(WireError::Schema("writer head position"));
+    }
+    Ok(Author::restore(
         identity,
         Tip::from_value(&a[1])?,
-        if a[2] == Value::Null {
-            None
-        } else {
-            Some(Position::from_value(&a[2])?)
-        },
-        a[3].array()?
-            .iter()
-            .map(Value::fixed)
-            .collect::<Result<_, _>>()?,
+        high_water,
+        head_position,
+        parents,
     ))
 }
 fn committed_value(entry: &CommittedEntry, journal_reference: bool) -> Value {

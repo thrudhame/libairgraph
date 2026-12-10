@@ -66,6 +66,12 @@ fn command_rejections_keep_bundle_and_no_writer_causes() {
         );
         assert!(error(node).unwrap().contains("no writer is configured"));
         assert_eq!(
+            publish_keyed(node, [0; 32], 7, b"fixture".to_vec()),
+            Err(AG_INVALID_INPUT)
+        );
+        assert!(error(node).unwrap().starts_with("publish_keyed:"));
+        assert!(error(node).unwrap().contains("no writer is configured"));
+        assert_eq!(
             ag_import_bundle(node, bytes(&[0]), bytes(&fingerprint)),
             AG_INVALID_INPUT
         );

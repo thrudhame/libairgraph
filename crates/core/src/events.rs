@@ -1,6 +1,6 @@
 //! Single-owner production orchestration. All IO stays in the driver; every
 //! durability-dependent transition waits for its exact later acknowledgement.
-use crate::author::CommitContext;
+use crate::author::{AuthorError, CommitContext};
 use crate::book::{Contact, Observation};
 use crate::census::{HeartbeatRecord, heartbeat_moment, make_heartbeat};
 use crate::contract::*;
@@ -12,7 +12,9 @@ use crate::identity::{IdentityError, verify_import_bundle};
 use crate::pull::{Ask, AskKind, AskPool, Pull, PullId, ReachProgress, ReaderLevers, Reservation};
 use crate::receive_batch::{BodyWork, ReconnectInventory};
 use crate::receiver::{EntryAdmission, EntryScanner, Installation, OpenedPiece};
-use crate::recovery::{AuthorIntent, PersistAction, SavedRing, Snapshot, encode_persist};
+use crate::recovery::{
+    AuthorIntent, PersistAction, PublicationResult, SavedRing, Snapshot, encode_persist,
+};
 use crate::registration::Registrations;
 use crate::ring::{Lookup, Ring, RingPhase};
 use crate::seats::{NodeId, class_of, seat_members};
@@ -30,7 +32,7 @@ use airgraph_wire::v0;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::Duration;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const COMMAND_SCHEMA: SchemaVersion = SchemaVersion(4);
 pub const EVENT_SCHEMA: SchemaVersion = SchemaVersion(3);
@@ -129,6 +131,12 @@ pub enum Command {
         conv_id: [u8; 32],
         payload: Vec<u8>,
     },
+    /// Submit or replay an exact publication in this conversation.
+    PublishKeyed {
+        conv_id: [u8; 32],
+        key: u64,
+        payload: Vec<u8>,
+    },
     Acknowledge {
         entry_id: [u8; 32],
     },
@@ -153,6 +161,16 @@ impl Command {
             Self::PublishTo { conv_id, payload } => {
                 Value::Array(vec![Value::Uint(5), b(&conv_id), Value::Bytes(payload)])
             }
+            Self::PublishKeyed {
+                conv_id,
+                key,
+                payload,
+            } => Value::Array(vec![
+                Value::Uint(8),
+                b(&conv_id),
+                Value::Uint(key),
+                Value::Bytes(payload),
+            ]),
             Self::Acknowledge { entry_id } => Value::Array(vec![Value::Uint(6), b(&entry_id)]),
         };
         let bytes = encode_canonical(&value);
@@ -207,6 +225,11 @@ fn decode_command_value(value: &Value) -> Result<Command, StepError> {
             conv_id: fields[1].fixed().map_err(bad)?,
             payload: fields[2].bytes().map_err(bad)?.to_vec(),
         }),
+        (8, 4) => Ok(Command::PublishKeyed {
+            conv_id: fields[1].fixed().map_err(bad)?,
+            key: fields[2].uint().map_err(bad)?,
+            payload: fields[3].bytes().map_err(bad)?.to_vec(),
+        }),
         (6, 2) => Ok(Command::Acknowledge {
             entry_id: fields[1].fixed().map_err(bad)?,
         }),
@@ -243,6 +266,18 @@ pub enum NodeEvent {
     },
     PublishFull {
         conv_id: [u8; 32],
+    },
+    /// Exact local durability, not placement. Replay returns the same result.
+    PublishCommitted {
+        conv_id: [u8; 32],
+        key: u64,
+        entry_id: [u8; 32],
+        position: Position,
+    },
+    /// A keyed or deferred publication failed without consuming a key.
+    PublishRejected {
+        conv_id: [u8; 32],
+        rejection: CommandRejection,
     },
     Message {
         conv_id: [u8; 32],
@@ -386,6 +421,23 @@ fn event_value(event: &NodeEvent) -> Value {
         ]),
         NodeEvent::Imported { conv_id } => Value::Array(vec![Value::Uint(2), b(conv_id)]),
         NodeEvent::PublishFull { conv_id } => Value::Array(vec![Value::Uint(11), b(conv_id)]),
+        NodeEvent::PublishCommitted {
+            conv_id,
+            key,
+            entry_id,
+            position,
+        } => Value::Array(vec![
+            Value::Uint(13),
+            b(conv_id),
+            Value::Uint(*key),
+            b(entry_id),
+            position.value(),
+        ]),
+        NodeEvent::PublishRejected { conv_id, rejection } => Value::Array(vec![
+            Value::Uint(14),
+            b(conv_id),
+            publish_rejection_value(*rejection),
+        ]),
         NodeEvent::ContentPlaced {
             conv_id,
             entry_id,
@@ -545,6 +597,16 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
             blob_ref: fields[1].fixed().map_err(bad)?,
             index: fields[2].uint().map_err(bad)?,
         }),
+        (13, 5) => Ok(NodeEvent::PublishCommitted {
+            conv_id: fields[1].fixed().map_err(bad)?,
+            key: fields[2].uint().map_err(bad)?,
+            entry_id: fields[3].fixed().map_err(bad)?,
+            position: Position::from_value(&fields[4]).map_err(bad)?,
+        }),
+        (14, 3) => Ok(NodeEvent::PublishRejected {
+            conv_id: fields[1].fixed().map_err(bad)?,
+            rejection: parse_publish_rejection(&fields[2])?,
+        }),
         (10, 2) => Ok(NodeEvent::Conversations(
             fields[1]
                 .array()
@@ -569,6 +631,62 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
             shelf_keys: usize::try_from(fields[3].uint().map_err(bad)?)
                 .map_err(|_| StepError::InvalidInput)?,
         }),
+        _ => Err(StepError::InvalidInput),
+    }
+}
+
+const AUTHOR_ERRORS: [AuthorError; 7] = [
+    AuthorError::Busy,
+    AuthorError::Authority,
+    AuthorError::Position,
+    AuthorError::Entropy,
+    AuthorError::Crypto,
+    AuthorError::Size,
+    AuthorError::WrongReceipt,
+];
+
+fn publish_rejection_value(rejection: CommandRejection) -> Value {
+    let (code, author) = match rejection {
+        CommandRejection::MissingKnowledge => (0, None),
+        CommandRejection::MissingAuthor => (1, None),
+        CommandRejection::TransactionExhausted => (2, None),
+        CommandRejection::WriterIdentity(error) => (3, Some(error)),
+        CommandRejection::ReservePosition(error) => (4, Some(error)),
+        CommandRejection::CommitPublication(error) => (5, Some(error)),
+        CommandRejection::Import(_) => unreachable!("publish does not import"),
+    };
+    Value::Array(vec![
+        Value::Uint(code),
+        author.map_or(Value::Null, |error| {
+            Value::Uint(
+                AUTHOR_ERRORS
+                    .iter()
+                    .position(|&item| item == error)
+                    .expect("author error") as u64,
+            )
+        }),
+    ])
+}
+
+fn parse_publish_rejection(value: &Value) -> Result<CommandRejection, StepError> {
+    let bad = |_| StepError::InvalidInput;
+    let row = tuple(value, 2).map_err(bad)?;
+    let code = row[0].uint().map_err(bad)?;
+    if row[1] == Value::Null {
+        return match code {
+            0 => Ok(CommandRejection::MissingKnowledge),
+            1 => Ok(CommandRejection::MissingAuthor),
+            2 => Ok(CommandRejection::TransactionExhausted),
+            _ => Err(StepError::InvalidInput),
+        };
+    }
+    let index =
+        usize::try_from(row[1].uint().map_err(bad)?).map_err(|_| StepError::InvalidInput)?;
+    let error = *AUTHOR_ERRORS.get(index).ok_or(StepError::InvalidInput)?;
+    match code {
+        3 => Ok(CommandRejection::WriterIdentity(error)),
+        4 => Ok(CommandRejection::ReservePosition(error)),
+        5 => Ok(CommandRejection::CommitPublication(error)),
         _ => Err(StepError::InvalidInput),
     }
 }
@@ -738,14 +856,50 @@ enum AfterDurable {
     Start,
     Offline { sealed: bool },
     Imported([u8; 32]),
-    Intent([u8; 32]),
-    Commit([u8; 32]),
+    Intent(Publication),
+    Commit(Publication),
     CensusCommitted,
     Events(Vec<NodeEvent>),
     Effects(Effects),
     BatchSealed(Effects),
     BatchMarker,
     Scrub(Effects),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Publication {
+    conv_id: [u8; 32],
+    command: CommandId,
+    key: Option<u64>,
+    deferred: bool,
+}
+
+impl Publication {
+    fn committed(self, key: u64, result: PublicationResult) -> Effect {
+        Node::emit(
+            NodeEvent::PublishCommitted {
+                conv_id: self.conv_id,
+                key,
+                entry_id: result.entry_id,
+                position: result.position,
+            },
+            Some(self.command),
+        )
+    }
+
+    fn rejected(self, rejection: CommandRejection) -> Result<Effects, StepError> {
+        if self.deferred || self.key.is_some() {
+            Ok(vec![Node::emit(
+                NodeEvent::PublishRejected {
+                    conv_id: self.conv_id,
+                    rejection,
+                },
+                Some(self.command),
+            )])
+        } else {
+            Err(StepError::CommandRejected(rejection))
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -784,6 +938,8 @@ pub struct Node {
     known_holders: BTreeMap<(u64, u8, Shelf), Vec<[u8; 32]>>,
     pending: Option<(TransactionId, AfterDurable)>,
     queued: VecDeque<Input>,
+    restored_writers: BTreeSet<[u8; 32]>,
+    waiting_publications: VecDeque<(Publication, Zeroizing<Vec<u8>>)>,
     online: bool,
     poisoned: bool,
     next_deadline: u64,
@@ -848,6 +1004,8 @@ impl Node {
             known_holders: BTreeMap::new(),
             pending: None,
             queued: VecDeque::new(),
+            restored_writers: BTreeSet::new(),
+            waiting_publications: VecDeque::new(),
             online: false,
             poisoned: false,
             next_deadline: 0,
@@ -1054,21 +1212,21 @@ impl Node {
             None => self.state.encode(self.config.state_limit)?,
         };
         let action = match &after {
-            AfterDurable::Intent(conv_id) => {
-                let (intent, scope) = self.pending_author_intent(*conv_id)?;
+            AfterDurable::Intent(publication) => {
+                let (intent, scope) = self.pending_author_intent(publication.conv_id)?;
                 if intent != transaction {
                     return Err(StepError::InvalidInput);
                 }
                 PersistAction::ReserveIntent(scope)
             }
-            AfterDurable::Commit(conv_id) => {
+            AfterDurable::Commit(publication) => {
                 let author = self
                     .state
                     .conversations
-                    .get(conv_id)
+                    .get(&publication.conv_id)
                     .and_then(|conv| conv.author.as_ref())
                     .ok_or(StepError::InvalidInput)?;
-                let (intent, scope) = self.pending_author_intent(*conv_id)?;
+                let (intent, scope) = self.pending_author_intent(publication.conv_id)?;
                 PersistAction::CommitExact {
                     scope,
                     intent,
@@ -1157,6 +1315,11 @@ impl Node {
     fn install_restored(&mut self, state: Snapshot) {
         self.recovery_batch = state.batch.remaining.is_some();
         self.marker_wipe = state.batch.wipe_cutoff;
+        self.restored_writers = state
+            .conversations
+            .iter()
+            .filter_map(|(&id, conv)| conv.author.is_some().then_some(id))
+            .collect();
         self.state = state;
         self.restore_tenants();
     }
@@ -4796,6 +4959,7 @@ impl Node {
         envelope: CommandEnvelope,
         clock: ClockSample,
         entropy: &mut dyn Entropy,
+        deferred: bool,
     ) -> Result<Effects, StepError> {
         if envelope.body.version == LOCAL_ADAPTER_SCHEMA {
             return self.local_adapter_input(envelope, clock, entropy);
@@ -4849,15 +5013,28 @@ impl Node {
                 }
             }
             Command::ListConversations => self.conversation_output(envelope.id),
-            Command::PublishTo { conv_id, payload } => {
-                if self.store_room.is_some_and(|(remaining, _)| remaining == 0) {
-                    return Ok(vec![Self::emit(
-                        NodeEvent::PublishFull { conv_id },
-                        Some(envelope.id),
-                    )]);
-                }
-                self.publish_to(conv_id, payload, clock.wall)
-            }
+            Command::PublishTo { conv_id, payload } => self.submit_publication(
+                Publication {
+                    conv_id,
+                    command: envelope.id,
+                    key: None,
+                    deferred,
+                },
+                Zeroizing::new(payload),
+            ),
+            Command::PublishKeyed {
+                conv_id,
+                key,
+                payload,
+            } => self.submit_publication(
+                Publication {
+                    conv_id,
+                    command: envelope.id,
+                    key: Some(key),
+                    deferred,
+                },
+                Zeroizing::new(payload),
+            ),
             Command::Acknowledge { entry_id } => {
                 self.state.acknowledged.insert(entry_id);
                 self.persist(AfterDurable::Events(Vec::new()))
@@ -4885,46 +5062,99 @@ impl Node {
         Ok(vec![Self::emit(NodeEvent::Conversations(rows), Some(id))])
     }
 
-    fn publish_to(
+    // The ordinary reconnect inventory can contain retained and shared-shelf
+    // entries for any local writer. C16 processes its selected bodies only
+    // after contributors close; never replace that barrier with mover progress.
+    fn finish_restore_writes(&mut self) -> Result<Effects, StepError> {
+        if !self.online
+            || self.restored_writers.is_empty()
+            || self.reconnect_inventory.is_some()
+            || !self.closed_reconnects.is_empty()
+            || self.recovery_batch
+        {
+            return Ok(Vec::new());
+        }
+        let mut changed = false;
+        for conv_id in std::mem::take(&mut self.restored_writers) {
+            let conv = self
+                .state
+                .conversations
+                .get_mut(&conv_id)
+                .expect("restored conversation");
+            let author = conv.author.as_mut().expect("restored writer");
+            let cert = crate::identity::cert_digest(&author.identity.local.cert)
+                .map_err(|_| StepError::InvalidInput)?;
+            if !self.state.certificate_burns.is_burned(&cert)
+                && conv
+                    .knowledge
+                    .row(&cert)
+                    .is_some_and(|row| row.stream_index == author.identity.stream_index)
+                && let Some((position, entry_id)) = conv
+                    .reader
+                    .undisputed_head(cert, author.identity.stream_index)
+            {
+                changed |= author.reconcile_verified_head(position, entry_id);
+            }
+        }
+        if changed {
+            self.persist(AfterDurable::Events(Vec::new()))
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn publication_waits(&self, conv_id: &[u8; 32]) -> bool {
+        self.online && !self.rings.is_empty() && self.restored_writers.contains(conv_id)
+    }
+
+    fn submit_publication(
         &mut self,
-        conv_id: [u8; 32],
-        payload: Vec<u8>,
-        now: WallTime,
+        mut publication: Publication,
+        mut payload: Zeroizing<Vec<u8>>,
     ) -> Result<Effects, StepError> {
-        let reject = StepError::CommandRejected;
-        let transaction = TransactionId(
-            self.state
-                .transaction
-                .0
-                .checked_add(1)
-                .ok_or(reject(CommandRejection::TransactionExhausted))?,
-        );
+        let conv_id = publication.conv_id;
+        if let Some(key) = publication.key
+            && let Some(result) = self
+                .state
+                .conversations
+                .get(&conv_id)
+                .and_then(|conv| conv.publication_result(key))
+        {
+            return Ok(vec![publication.committed(key, result)]);
+        }
+        if self.store_room.is_some_and(|(remaining, _)| remaining == 0) {
+            return Ok(vec![Self::emit(
+                NodeEvent::PublishFull { conv_id },
+                Some(publication.command),
+            )]);
+        }
+        if let Err(rejection) = self.validate_publication(conv_id) {
+            return publication.rejected(rejection);
+        }
+        if self.publication_waits(&conv_id) {
+            publication.deferred = true;
+            self.waiting_publications.push_back((publication, payload));
+            return Ok(Vec::new());
+        }
+
+        let now = self.current_wall();
+        let Some(next) = self.state.transaction.0.checked_add(1) else {
+            return publication.rejected(CommandRejection::TransactionExhausted);
+        };
         let conv = self
             .state
             .conversations
             .get_mut(&conv_id)
-            .ok_or(reject(CommandRejection::MissingKnowledge))?;
-        let author = conv
-            .author
-            .as_mut()
-            .ok_or(reject(CommandRejection::MissingAuthor))?;
-        author
-            .identity
-            .validate(&conv.knowledge)
-            .map_err(|error| reject(CommandRejection::WriterIdentity(error)))?;
-        let cert = crate::identity::cert_digest(&author.identity.local.cert).map_err(|_| {
-            reject(CommandRejection::WriterIdentity(
-                crate::author::AuthorError::Authority,
-            ))
-        })?;
-        if self.state.certificate_burns.is_burned(&cert) {
-            return Err(reject(CommandRejection::WriterIdentity(
-                crate::author::AuthorError::Authority,
-            )));
+            .expect("validated conversation");
+        let author = conv.author.as_mut().expect("validated author");
+        let transaction = TransactionId(next);
+        if let Err(error) = author.reserve_position(
+            std::mem::take(&mut *payload),
+            conv.knowledge.clock.epoch(now),
+            transaction,
+        ) {
+            return publication.rejected(CommandRejection::ReservePosition(error));
         }
-        author
-            .reserve_position(payload, conv.knowledge.clock.epoch(now), transaction)
-            .map_err(|error| reject(CommandRejection::ReservePosition(error)))?;
         if self
             .state
             .certificate_burns
@@ -4932,7 +5162,42 @@ impl Node {
         {
             self.state.membership_heals_armed.insert(conv_id);
         }
-        self.persist(AfterDurable::Intent(conv_id))
+        let result = self.persist(AfterDurable::Intent(publication));
+        if result.is_ok() {
+            self.restored_writers.remove(&conv_id);
+        } else {
+            self.state
+                .conversations
+                .get_mut(&conv_id)
+                .unwrap()
+                .author
+                .as_mut()
+                .unwrap()
+                .abandon_uncommitted();
+        }
+        result
+    }
+
+    fn validate_publication(&self, conv_id: [u8; 32]) -> Result<(), CommandRejection> {
+        let conv = self
+            .state
+            .conversations
+            .get(&conv_id)
+            .ok_or(CommandRejection::MissingKnowledge)?;
+        let author = conv
+            .author
+            .as_ref()
+            .ok_or(CommandRejection::MissingAuthor)?;
+        author
+            .identity
+            .validate(&conv.knowledge)
+            .map_err(CommandRejection::WriterIdentity)?;
+        let cert = crate::identity::cert_digest(&author.identity.local.cert)
+            .map_err(|_| CommandRejection::WriterIdentity(AuthorError::Authority))?;
+        if self.state.certificate_burns.is_burned(&cert) {
+            return Err(CommandRejection::WriterIdentity(AuthorError::Authority));
+        }
+        Ok(())
     }
     fn local_adapter_input(
         &mut self,
@@ -5096,7 +5361,7 @@ impl Node {
                 }
                 self.persist(AfterDurable::Effects(effects))?
             }
-            AfterDurable::Intent(conv_id) => {
+            AfterDurable::Intent(publication) => {
                 let commit = TransactionId(
                     self.state
                         .transaction
@@ -5107,41 +5372,54 @@ impl Node {
                 let conv = self
                     .state
                     .conversations
-                    .get_mut(&conv_id)
+                    .get_mut(&publication.conv_id)
                     .ok_or(StepError::InvalidInput)?;
-                conv.author
-                    .as_mut()
-                    .ok_or(StepError::InvalidInput)?
-                    .commit_entry(
-                        transaction,
-                        commit,
-                        &conv.knowledge,
-                        CommitContext {
-                            read_depth: self.config.read_depth,
-                            timestamp: clock.wall.0.as_secs(),
-                            now: clock.wall,
-                            ttl: Self::ttl(),
-                            maximum_derive: self.config.max_derive_ahead_epochs,
-                        },
-                        entropy,
-                    )
-                    .map_err(|_| StepError::InvalidInput)?;
-                self.persist(AfterDurable::Commit(conv_id))?
+                let author = conv.author.as_mut().ok_or(StepError::InvalidInput)?;
+                if let Err(error) = author.commit_entry(
+                    transaction,
+                    commit,
+                    &conv.knowledge,
+                    CommitContext {
+                        read_depth: self.config.read_depth,
+                        timestamp: clock.wall.0.as_secs(),
+                        now: clock.wall,
+                        ttl: Self::ttl(),
+                        maximum_derive: self.config.max_derive_ahead_epochs,
+                    },
+                    entropy,
+                ) {
+                    if publication.key.is_none() && !publication.deferred {
+                        return Err(StepError::InvalidInput);
+                    }
+                    author.abandon_uncommitted();
+                    // Erase already cancels the store's pending reservation
+                    // without returning either high-water mark to the pool.
+                    let effects =
+                        publication.rejected(CommandRejection::CommitPublication(error))?;
+                    return self.persist_scrub(effects);
+                }
+                self.persist_exact_publication(publication)?
             }
-            AfterDurable::Commit(conv_id) => {
+            AfterDurable::Commit(publication) => {
                 let mut entry = self
                     .state
                     .conversations
-                    .get_mut(&conv_id)
+                    .get_mut(&publication.conv_id)
                     .and_then(|conv| conv.author.as_mut())
                     .and_then(|author| author.place_committed(transaction))
                     .ok_or(StepError::InvalidInput)?;
                 if self.new_archive_boxes.is_some() {
                     entry.boxed = entry.boxed.into_archive();
                 }
+                let mut effects = Vec::new();
+                if let Some(key) = publication.key {
+                    let result = self.state.conversations[&publication.conv_id]
+                        .publication_result(key)
+                        .expect("keyed exact commit owns a result");
+                    effects.push(publication.committed(key, result));
+                }
                 self.state.outbox.push(entry);
                 let rings: Vec<_> = self.rings.keys().copied().collect();
-                let mut effects = Vec::new();
                 for key in rings {
                     effects.extend(self.begin_pulls(key, entropy)?);
                 }
@@ -5176,7 +5454,8 @@ impl Node {
             return self.persist_scrub(effects);
         }
         if self.rejoin_pending && self.pending.is_none() {
-            return self.persist(AfterDurable::Start);
+            effects.extend(self.persist(AfterDurable::Start)?);
+            return Ok(effects);
         }
         if batch_finished {
             effects.extend(self.schedule_open_entries()?);
@@ -5188,6 +5467,47 @@ impl Node {
             return self.persist_scrub(effects);
         }
         Ok(effects)
+    }
+
+    fn persist_exact_publication(
+        &mut self,
+        publication: Publication,
+    ) -> Result<Effects, StepError> {
+        let conv = self
+            .state
+            .conversations
+            .get_mut(&publication.conv_id)
+            .expect("validated writer");
+        if let Some(key) = publication.key {
+            let exact = conv
+                .author
+                .as_ref()
+                .and_then(|author| author.pending_committed())
+                .ok_or(StepError::InvalidInput)?;
+            conv.record_publication(
+                key,
+                PublicationResult {
+                    entry_id: exact.entry_id,
+                    position: exact.position,
+                },
+            );
+        }
+        // No command reads this map until the single owner receives the exact
+        // checkpoint's receipt. If constructing the write fails, do not leave
+        // proof in memory for a later Replace to accidentally persist.
+        let effects = self.persist(AfterDurable::Commit(publication));
+        if effects.is_err() {
+            let conv = self
+                .state
+                .conversations
+                .get_mut(&publication.conv_id)
+                .unwrap();
+            if let Some(key) = publication.key {
+                conv.undo_publication(key);
+            }
+            conv.author.as_mut().unwrap().abandon_uncommitted();
+        }
+        effects
     }
     fn checkpoint_placement(&mut self, effects: Effects) -> Result<Effects, StepError> {
         self.state
@@ -5466,6 +5786,17 @@ impl Node {
         entropy: &mut dyn Entropy,
         read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
+        self.step_owned(input, clock, entropy, read, false)
+    }
+
+    fn step_owned(
+        &mut self,
+        input: Input,
+        clock: ClockSample,
+        entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
+        deferred: bool,
+    ) -> Result<Effects, StepError> {
         if self.poisoned {
             return Err(StepError::InvalidInput);
         }
@@ -5517,7 +5848,7 @@ impl Node {
                 self.install_restored(state);
                 Vec::new()
             }
-            Input::Command(envelope) => self.handle_command(envelope, clock, entropy)?,
+            Input::Command(envelope) => self.handle_command(envelope, clock, entropy, deferred)?,
             Input::Network(envelope) => self.network_input(envelope, entropy, read)?,
             Input::NetworkCompletion(completion) => self.completion(completion, entropy)?,
             Input::Deadline(token) => self.deadline(token, entropy, read)?,
@@ -5532,6 +5863,7 @@ impl Node {
                     .is_some_and(|(pending, _)| *pending == transaction)
                 {
                     self.pending = None;
+                    self.waiting_publications.clear();
                     self.online = false;
                     self.poisoned = true;
                     self.cancel_network()
@@ -5545,10 +5877,24 @@ impl Node {
         }
         effects = self.loopback_effects(effects);
         while self.pending.is_none() && !self.poisoned {
+            effects.extend(self.finish_restore_writes()?);
+            if self.pending.is_some() {
+                break;
+            }
+            if let Some((publication, _)) = self.waiting_publications.front()
+                && !self.publication_waits(&publication.conv_id)
+            {
+                let (publication, payload) = self
+                    .waiting_publications
+                    .pop_front()
+                    .expect("ready publication");
+                effects.extend(self.submit_publication(publication, payload)?);
+                continue;
+            }
             let Some(queued) = self.queued.pop_front() else {
                 break;
             };
-            effects.extend(self.step_with_archive(queued, clock, entropy, read)?);
+            effects.extend(self.step_owned(queued, clock, entropy, read, true)?);
         }
         Ok(self.filter_current_effects(effects))
     }

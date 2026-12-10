@@ -72,10 +72,12 @@ stop the wrapper. An absent terminal does not stop Delta Chat mode.
 Delta Chat IDs are ordered by room history, not by their numbers. The bridge
 persists processed IDs in `state/delta-chat.sqlite3` and revisits history,
 including late arrivals before previously processed messages. It records an
-Architect ID only after the CLI's `publish_committed` receipt. The CLI's
-`state/writer.cli-inbox/publications.journal` reconciles interruptions against
-the last durably authored entry; deleting it or reverting writer state
-independently makes recovery unsafe. Airgraph-to-Delta Chat replays saved
+Architect ID only after the CLI's `publish_committed` receipt. The library
+stores the exact keyed result in writer state, so repeating the same key in
+the same conversation after interruption does not author another entry. Keep
+that writer state with the bridge's processed IDs. Preserve any legacy test
+state and journal separately and re-provision; they are not migrated or
+removed by the CLI. Airgraph-to-Delta Chat replays saved
 bot messages when necessary; an interrupted MCP send can duplicate a bot
 message if its acceptance was not recorded locally.
 

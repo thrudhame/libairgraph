@@ -12,6 +12,7 @@ use airgraph_core::stream::Tip;
 use airgraph_crypto::digest::{derive32, hash_canonical};
 use airgraph_crypto::{Secret, kem::derive_pq_companion, sign::public_key};
 use airgraph_store::{DurableBytes, FileStore, OpenMode, StoreLimits};
+use airgraph_transport::blocking::{BlockingNode, BlockingOptions, BlockingRing, PublishOutcome};
 use airgraph_transport::driver::{
     Node, NodeConfig, NodeEvent, OpenOptions, ReaderLevers, RingConfig, restart_node,
 };
@@ -63,6 +64,23 @@ fn options(path: &Path, pointer: std::net::SocketAddr, create: bool) -> OpenOpti
         core: config(pointer),
         store_limits: limits(),
     }
+}
+fn blocking_writer(path: &Path) -> BlockingNode {
+    BlockingNode::open(BlockingOptions {
+        path: path.to_owned(),
+        create: false,
+        ring: Some(BlockingRing {
+            bind: pointer(),
+            seeds: vec![],
+        }),
+        levers: ReaderLevers {
+            ask_while_discovering: true,
+            withhold: false,
+        },
+        read_depth: 4,
+        minimum_depth: 4,
+    })
+    .unwrap()
 }
 fn state_bytes(snapshot: &Snapshot) -> DurableBytes {
     let state = snapshot.encode(ByteLimit(8 * 1024 * 1024)).unwrap();
@@ -135,7 +153,7 @@ async fn existing_corrupt_store_never_becomes_create_or_a_new_identity() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn old_store_schemas_request_reprovision_without_rewriting() {
-    for version in [6, 7, 8, 9, 10] {
+    for version in [6, 7, 8, 9, 10, 11] {
         assert_old_store_schema_requires_reprovision(version);
     }
 }
@@ -143,7 +161,13 @@ async fn old_store_schemas_request_reprovision_without_rewriting() {
 fn assert_old_store_schema_requires_reprovision(version: u32) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("node");
-    let snapshot = state_bytes(&Snapshot::default());
+    let snapshot = if version == 11 {
+        let source = directory.path().join("current-writer");
+        writer_fixture(&source);
+        recovered(&source).state
+    } else {
+        state_bytes(&Snapshot::default())
+    };
     let Value::Array(mut fields) =
         airgraph_wire::codec::decode_strict(snapshot.as_slice()).unwrap()
     else {
@@ -154,10 +178,21 @@ fn assert_old_store_schema_requires_reprovision(version: u32) {
     } else if version == 9 {
         fields.truncate(16); // Schema 10 moved piece evidence to the node.
     }
-    let Value::Array(batch) = &mut fields[8] else {
-        panic!("processing batch array");
-    };
-    batch.truncate(3); // Schema 11 adds the remaining box inventory.
+    if version < 11 {
+        let Value::Array(batch) = &mut fields[8] else {
+            panic!("processing batch array");
+        };
+        batch.truncate(3); // Schema 11 adds the remaining box inventory.
+    } else {
+        let Value::Array(conversations) = &mut fields[3] else {
+            panic!("conversations array");
+        };
+        let [Value::Array(writer)] = conversations.as_mut_slice() else {
+            panic!("one writer conversation");
+        };
+        assert_eq!(writer.len(), 4);
+        writer.pop(); // Schema 11 conversation has no keyed publish results.
+    }
     fields[0] = Value::Uint(u64::from(version));
     let legacy = DurableBytes::new(
         version,
@@ -169,11 +204,11 @@ fn assert_old_store_schema_requires_reprovision(version: u32) {
     let error = Node::open(options(&path, pointer(), false))
         .err()
         .expect("an old schema must not be opened");
-    assert!(
-        error
-            .to_string()
-            .contains("unsupported store schema, re-provision")
-    );
+    assert!(matches!(
+        error,
+        airgraph_transport::DriverError::UnsupportedStoreSchema
+    ));
+    assert_eq!(error.to_string(), "unsupported store schema, re-provision");
     assert_eq!(std::fs::read(image).unwrap(), before);
 }
 
@@ -339,6 +374,106 @@ fn writer_fixture(path: &Path) {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn keyed_submit_does_not_service_restore_and_reports_each_command() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("writer");
+    writer_fixture(&path);
+    let mut node = Node::open(options(&path, pointer(), false)).unwrap();
+    node.start().await.unwrap();
+    let conv_id = node.list_conversations().await.unwrap()[0].conv_id;
+    let first = node
+        .publish_keyed(conv_id, 1, b"first".to_vec())
+        .await
+        .unwrap();
+    let second = node
+        .publish_keyed(conv_id, 2, b"second".to_vec())
+        .await
+        .unwrap();
+    let rejected = node
+        .publish_keyed([0; 32], 1, b"no writer".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(node.store_status().unwrap().usage.body_count, 0);
+    assert_ne!(first, second);
+    assert_ne!(first, rejected);
+    assert_ne!(second, rejected);
+    let (mut commits, mut rejection) = (Vec::new(), None);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while commits.len() < 2 || rejection.is_none() {
+            let Some(output) = node.poll_event(Duration::from_secs(1)).await.unwrap() else {
+                continue;
+            };
+            match output.event {
+                NodeEvent::PublishCommitted {
+                    conv_id: actual,
+                    key,
+                    position,
+                    ..
+                } => {
+                    assert_eq!(actual, conv_id);
+                    commits.push((output.command.unwrap(), key, position));
+                }
+                NodeEvent::PublishRejected {
+                    conv_id,
+                    rejection: why,
+                } => {
+                    assert_eq!(conv_id, [0; 32]);
+                    assert_eq!(why, CommandRejection::MissingKnowledge);
+                    rejection = output.command;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(rejection, Some(rejected));
+    assert_eq!((commits[0].0, commits[0].1), (first, 1));
+    assert_eq!((commits[1].0, commits[1].1), (second, 2));
+    assert!(commits[0].2 < commits[1].2);
+}
+
+#[test]
+fn blocking_keyed_wait_keeps_unrelated_outputs_and_returns_exact_replay() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("writer");
+    writer_fixture(&path);
+    let mut node = blocking_writer(&path);
+    node.enable_observations().unwrap();
+    node.set_airplane(true).unwrap();
+    node.set_airplane(false).unwrap();
+    let conv_id = node.list_conversations().unwrap()[0].conv_id;
+    let original = node.publish_keyed(conv_id, 7, b"first".to_vec()).unwrap();
+    assert!(matches!(original, PublishOutcome::Committed(_)));
+    assert!(matches!(
+        node.poll_output(Duration::ZERO).unwrap(),
+        Some(airgraph_transport::driver::Output::Event(event))
+            if matches!(event.event, NodeEvent::Offline { airplane: true })
+    ));
+    let (mut ready, mut observed) = (false, false);
+    while let Some(output) = node.poll_output(Duration::ZERO).unwrap() {
+        match output {
+            airgraph_transport::driver::Output::Event(event) => match event.event {
+                NodeEvent::LocalReady { .. } => ready = true,
+                NodeEvent::PublishCommitted { .. } => panic!("leaked keyed receipt"),
+                _ => {}
+            },
+            airgraph_transport::driver::Output::Observation(_) => observed = true,
+            _ => {}
+        }
+    }
+    assert!(ready && observed);
+    drop(node);
+    let mut node = blocking_writer(&path);
+    assert_eq!(
+        node.publish_keyed(conv_id, 7, b"different".to_vec())
+            .unwrap(),
+        original
+    );
+    assert_eq!(node.store_status().unwrap().usage.body_count, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn actual_author_reserve_commit_and_restart_preserve_exact_ciphertext() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("writer");
@@ -464,6 +599,22 @@ async fn whole_store_line_reports_publish_failure_without_stopping_node() {
     assert!(node.store_status().unwrap().usage.total_bytes > line);
     assert_eq!(node.list_conversations().await.unwrap()[0].conv_id, conv_id);
     node.stop().await.unwrap();
+    drop(node);
+    assert!(recovered(&path).outbox.is_empty());
+    let mut node = blocking_writer(&path);
+    node.set_airplane(true).unwrap();
+    let other = node.publish(conv_id, b"unkeyed and full".to_vec()).unwrap();
+    assert_eq!(
+        node.publish_keyed(conv_id, 5, b"still full".to_vec())
+            .unwrap(),
+        PublishOutcome::Full
+    );
+    let event = node.poll_event(Duration::ZERO).unwrap().unwrap();
+    assert_eq!(event.event, NodeEvent::Offline { airplane: true });
+    let event = node.poll_event(Duration::ZERO).unwrap().unwrap();
+    assert_eq!(event.command, Some(CommandId(other)));
+    assert_eq!(event.event, NodeEvent::PublishFull { conv_id });
+    assert!(node.poll_event(Duration::ZERO).unwrap().is_none());
     drop(node);
     assert!(recovered(&path).outbox.is_empty());
 }
