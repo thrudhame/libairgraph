@@ -1228,21 +1228,36 @@ impl Node {
         }
     }
 
+    async fn service_turn(&mut self, awakened: Option<ReadyDatagram>) -> Result<(), DriverError> {
+        let mut receive_warnings = Vec::new();
+        let result = async {
+            let mut next = awakened.or_else(|| self.ready_datagram());
+            while let Some((ring, received)) = next {
+                match received {
+                    Ok(DatagramRead::Warning(warning)) => {
+                        receive_warnings.push(Output::PollWarning(warning));
+                    }
+                    received => self.ingest_received(ring, received).await?,
+                }
+                next = self.ready_datagram();
+            }
+            self.advance_calendar()?;
+            self.flush_movers().await
+        }
+        .await;
+        // Keep fresh socket advisories behind outputs from scheduled work,
+        // and keep them available even if the turn hit a later fatal error.
+        self.events.extend(receive_warnings);
+        result
+    }
+
     async fn drive_poll(&mut self, wait: Duration) -> Result<Option<Output>, DriverError> {
         let until = Instant::now().checked_add(wait).ok_or(DriverError::Clock)?;
-        // Drain already queued warnings before performing more fallible work.
-        if (self.observe || self.events.iter().any(Output::is_poll_diagnostic))
-            && let Some(output) = self.events.pop_front()
-        {
-            return Ok(Some(output));
-        }
+        let mut awakened = None;
         loop {
-            self.advance_calendar()?;
-            self.flush_movers().await?;
-            // A zero-wait poll still advances already-ready network traffic.
-            if let Some((ring, received)) = self.ready_datagram() {
-                self.ingest_received(ring, received).await?;
-            }
+            // Entry, timer and socket wake all drain before assembly expiry,
+            // even when the caller asks for zero wait or output is queued.
+            self.service_turn(awakened.take()).await?;
             if let Some(event) = self.events.pop_front() {
                 return Ok(Some(event));
             }
@@ -1265,26 +1280,24 @@ impl Node {
                 received=receive_any(&self.movers,self.socket_cursor)=>Some(received),
                 _=tokio::time::sleep(sleep)=>None,
             };
-            if let Some((ring, received)) = received {
-                self.socket_cursor = self.socket_cursor.wrapping_add(1);
-                self.ingest_received(ring, received).await?;
-                if let Some(event) = self.events.pop_front() {
-                    return Ok(Some(event));
-                }
+            if let Some((cursor, datagram)) = received {
+                self.socket_cursor = cursor;
+                awakened = Some(datagram);
             }
         }
     }
 }
 
-async fn receive_any(movers: &HashMap<RingKey, UdpMover>, start: usize) -> ReadyDatagram {
+async fn receive_any(movers: &HashMap<RingKey, UdpMover>, start: usize) -> (usize, ReadyDatagram) {
     poll_fn(|cx| {
         let count = movers.len();
         if count == 0 {
             return Poll::Pending;
         }
-        for (ring, mover) in movers.iter().cycle().skip(start % count).take(count) {
+        let start = start % count;
+        for (offset, (ring, mover)) in movers.iter().cycle().skip(start).take(count).enumerate() {
             if let Poll::Ready(result) = mover.poll_datagram(cx) {
-                return Poll::Ready((*ring, result));
+                return Poll::Ready(((start + offset + 1) % count, (*ring, result)));
             }
         }
         Poll::Pending
@@ -1366,6 +1379,8 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    mod receive_order;
 
     fn limits() -> StoreLimits {
         StoreLimits {
