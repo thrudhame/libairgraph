@@ -330,5 +330,8 @@ Current-only directory editions are not current/previous family shelves.
 Preserve tenant-blind, door-only deposit admission, no eviction/early
 handoff, class masks for seats only, and both owned risks: aimed/silent
 seats plus routing eclipse, and fill-first lockout of later card deposits.
+Each ring owns its orphan mailbox and GET snapshot history. A GET draws
+from that ring's mailbox and the node's visible tenant holdings; the
+reader's local fingerprint and census input do not include orphan holdings.
 Historical simulations price those risks but do not establish M1 delivery
 guarantees. S0 implements no mitigation or behavior for them.
