@@ -94,6 +94,21 @@ impl Reader {
         self.tips.insert(entry.author_cert, entry.position);
         Installation::New
     }
+    pub(crate) fn fork_bodies(&self, cert: [u8; 32], position: Position) -> Vec<[u8; 32]> {
+        self.entries
+            .get(&(cert, position))
+            .filter(|entries| entries.len() > 1)
+            .map_or_else(Vec::new, |entries| {
+                entries.values().filter_map(|hash| *hash).collect()
+            })
+    }
+
+    pub(crate) fn all_fork_bodies(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.entries
+            .values()
+            .filter(|entries| entries.len() > 1)
+            .flat_map(|entries| entries.values().filter_map(|hash| *hash))
+    }
     pub fn record_piece(
         &mut self,
         cert: [u8; 32],
@@ -122,6 +137,23 @@ impl Reader {
     }
     /// The caller's recovery window is also the window in which ordinary
     /// entries can be reopened. Keep per-stream tips even after that window.
+    pub(crate) fn erase_before(&mut self, epoch: u64) -> (bool, Vec<[u8; 32]>) {
+        let mut erased = Vec::new();
+        self.entries.retain(|(_, position), ids| {
+            if position.epoch < epoch && ids.len() < 2 {
+                erased.extend(ids.keys().copied());
+                false
+            } else {
+                true
+            }
+        });
+        let old_pieces = self.pieces.len();
+        self.pieces.retain(|_, (seen, _)| *seen >= epoch);
+        (
+            !erased.is_empty() || old_pieces != self.pieces.len(),
+            erased,
+        )
+    }
     pub fn value(&self) -> Value {
         let entries = Value::Array(
             self.entries
@@ -246,6 +278,87 @@ fn restore_versions(value: &Value) -> Result<EvidenceBranches, ReceiveError> {
         return Err(ReceiveError::Shape);
     }
     Ok(versions)
+}
+
+#[test]
+fn reader_evidence_levels_off_and_never_persists_entry_bodies() {
+    use airgraph_wire::schema::FragHeader;
+
+    let mut reader = Reader::default();
+    let mut steady = Vec::new();
+    let body = vec![0xff; 1024];
+    for epoch in 100..200u64 {
+        for counter in 0..100u64 {
+            let id = hash_raw(&[epoch.to_be_bytes(), counter.to_be_bytes()].concat());
+            let piece = Piece {
+                frag: FragHeader {
+                    blob_ref: id,
+                    index: 0,
+                    count: 1,
+                    kind: 0,
+                },
+                payload: body.clone(),
+                piece_sig: [0; 64],
+            };
+            let entry = VerifiedEntry {
+                entry_id: id,
+                author_cert: [1; 32],
+                position: Position { epoch, counter },
+                parents: vec![],
+                display_timestamp: 0,
+                payload: Zeroizing::new(vec![]),
+                encrypted: body.clone(),
+            };
+            reader
+                .record_piece(entry.author_cert, epoch, &piece)
+                .unwrap();
+            assert_eq!(reader.record_verified(&entry), Installation::New);
+        }
+        reader.erase_before(epoch - 3);
+        let value = reader.value();
+        let encoded = airgraph_wire::codec::encode_canonical(&value);
+        assert!(!encoded.windows(body.len()).any(|w| w == body));
+        if epoch > 105 {
+            assert_eq!(reader.entries.len(), 400);
+            assert_eq!(reader.pieces.len(), 400);
+            steady.push(encoded.len());
+        }
+        reader = Reader::restore(&value).unwrap();
+    }
+    assert!(steady.iter().all(|n| *n == steady[0]));
+}
+
+#[test]
+fn fork_bodies_are_referenced_beyond_the_ordinary_evidence_window() {
+    let mut reader = Reader::default();
+    let mut entry = VerifiedEntry {
+        entry_id: [1; 32],
+        author_cert: [9; 32],
+        position: Position {
+            epoch: 10,
+            counter: 0,
+        },
+        parents: Vec::new(),
+        display_timestamp: 0,
+        payload: Zeroizing::new(Vec::new()),
+        encrypted: Vec::new(),
+    };
+    assert_eq!(
+        reader.record_verified_body(&entry, Some([10; 32])),
+        Installation::New
+    );
+    assert_eq!(reader.all_fork_bodies().count(), 0);
+    entry.entry_id = [2; 32];
+    assert_eq!(
+        reader.record_verified_body(&entry, Some([20; 32])),
+        Installation::Fork
+    );
+    let mut restored = Reader::restore(&reader.value()).unwrap();
+    restored.erase_before(11);
+    assert_eq!(
+        restored.all_fork_bodies().collect::<Vec<_>>(),
+        vec![[10; 32], [20; 32]]
+    );
 }
 
 pub struct OpenedPiece {

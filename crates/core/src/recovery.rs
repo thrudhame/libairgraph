@@ -404,6 +404,7 @@ pub struct Snapshot {
     pub indexers: Vec<(RingKey, Value)>,
     pub census: crate::census::CensusState,
     pub deposit_uploads: Vec<ArchivedDeposit>,
+    pub fork_uploads: Vec<VerifiedBox>,
 }
 
 impl Default for Snapshot {
@@ -420,6 +421,7 @@ impl Default for Snapshot {
             indexers: Vec::new(),
             census: crate::census::CensusState::default(),
             deposit_uploads: Vec::new(),
+            fork_uploads: Vec::new(),
         }
     }
 }
@@ -533,7 +535,7 @@ impl Snapshot {
                     })
                     .collect(),
             ),
-            self.census.value(),
+            self.census.checkpoint(journal_references),
             local.map(local_identity_value).unwrap_or(Value::Null),
             Value::Array(
                 self.deposit_uploads
@@ -542,7 +544,15 @@ impl Snapshot {
                     .map(ArchivedDeposit::value)
                     .collect(),
             ),
-            Value::Array(Vec::new()),
+            Value::Array(
+                self.fork_uploads
+                    .iter()
+                    .filter(|_| !journal_references)
+                    .map(|boxed| {
+                        Value::Array(vec![boxed.placement().value(), boxed.transfer_value()])
+                    })
+                    .collect(),
+            ),
         ]);
         let bytes = encode_canonical(&value);
         erase_value(&mut value);
@@ -590,7 +600,7 @@ impl Snapshot {
     }
     /// Erase policy runs before ordinary networking. Restored pending reservations
     /// are already absent but their high-water mark was encoded and survives.
-    pub fn erase_expired(&mut self, now: WallTime, ttl: Duration) {
+    pub fn erase_expired(&mut self, now: WallTime, ttl: Duration) -> bool {
         self.held
             .retain(|(_, _, received)| now.0 < received.0.saturating_add(ttl));
         self.outbox.retain(|entry| {
@@ -603,11 +613,29 @@ impl Snapshot {
         self.census
             .records
             .retain(|record| now.0 < record.received.0.saturating_add(ttl));
+        let mut evidence_changed = false;
+        for conv in self.conversations.values_mut() {
+            let first = *conv.knowledge.clock.recovery_epochs(now).start();
+            let (changed, erased) = conv.reader.erase_before(first);
+            evidence_changed |= changed;
+            for id in erased {
+                self.acknowledged.remove(&id);
+                self.batch.completed.remove(&id);
+            }
+        }
+        evidence_changed
     }
 
     pub(crate) fn retire_placed(&mut self, placed: &BTreeSet<TransactionId>) {
         self.outbox
             .retain(|entry| !placed.contains(&entry.transaction));
+    }
+
+    pub fn fork_body_references(&self) -> BTreeSet<[u8; 32]> {
+        self.conversations
+            .values()
+            .flat_map(|conv| conv.reader.all_fork_bodies())
+            .collect()
     }
 
     pub fn restore_archive_deposits(
@@ -920,6 +948,14 @@ fn parse_snapshot(
             .map(ArchivedDeposit::parse)
             .collect::<Result<_, _>>()?,
         census: crate::census::CensusState::restore(&fields[10])?,
+        fork_uploads: fields[13]
+            .array()?
+            .iter()
+            .map(|item| {
+                let fields = tuple(item, 2)?;
+                VerifiedBox::transfer_restore(&fields[1], Shelf::from_value(&fields[0])?)
+            })
+            .collect::<Result<_, _>>()?,
     })
 }
 

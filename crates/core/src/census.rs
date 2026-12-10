@@ -225,6 +225,7 @@ pub struct CensusState {
     pub memory: HeartbeatMemory,
     pub samples: Vec<Census>,
     pub records: Vec<HeartbeatRecord>,
+    references: Vec<([u8; 32], u64, WallTime, bool)>,
 }
 
 impl CensusState {
@@ -247,6 +248,9 @@ impl CensusState {
             .observe_shelf(network_epoch, read.depth(), read.key())
     }
     pub fn value(&self) -> Value {
+        self.checkpoint(false)
+    }
+    pub(crate) fn checkpoint(&self, archive: bool) -> Value {
         Value::Array(vec![
             self.memory.value(),
             Value::Array(self.samples.iter().map(Census::value).collect()),
@@ -256,11 +260,27 @@ impl CensusState {
                     .map(|record| {
                         Value::Array(vec![
                             Value::Uint(record.cohort),
-                            b(record.boxed.bytes()),
+                            if archive || record.boxed.is_archived() {
+                                b(&record.boxed.body_hash())
+                            } else {
+                                b(record.boxed.bytes())
+                            },
                             Value::Uint(record.received.0.as_secs()),
                             Value::Bool(record.released),
                         ])
                     })
+                    .chain(
+                        self.references
+                            .iter()
+                            .map(|(hash, cohort, receipt, released)| {
+                                Value::Array(vec![
+                                    Value::Uint(*cohort),
+                                    b(hash),
+                                    Value::Uint(receipt.0.as_secs()),
+                                    Value::Bool(*released),
+                                ])
+                            }),
+                    )
                     .collect(),
             ),
         ])
@@ -274,11 +294,20 @@ impl CensusState {
             .map(Census::restore)
             .collect::<Result<_, _>>()?;
         let mut records = Vec::new();
+        let mut references = Vec::new();
         for value in fields[2].array()? {
             let record = tuple(value, 4)?;
             let cohort = record[0].uint()?;
             if !memory.posted(cohort) {
                 return Err(WireError::Schema("heartbeat marker"));
+            }
+            let received = WallTime(Duration::from_secs(record[2].uint()?));
+            let Value::Bool(released) = record[3] else {
+                return Err(WireError::Schema("heartbeat released"));
+            };
+            if let Ok(hash) = record[1].fixed() {
+                references.push((hash, cohort, received, released));
+                continue;
             }
             let bytes = record[1].bytes()?.to_vec();
             let frame = BoxFrame::decode(&bytes)?;
@@ -286,13 +315,10 @@ impl CensusState {
                 .map_err(|_| WireError::Schema("heartbeat outer"))?;
             open_heartbeat(&boxed, cohort, *frame.placement.key())
                 .map_err(|_| WireError::Schema("heartbeat body"))?;
-            let Value::Bool(released) = record[3] else {
-                return Err(WireError::Schema("heartbeat released"));
-            };
             records.push(HeartbeatRecord {
                 cohort,
                 boxed,
-                received: WallTime(Duration::from_secs(record[2].uint()?)),
+                received,
                 released,
             });
         }
@@ -300,7 +326,61 @@ impl CensusState {
             memory,
             samples,
             records,
+            references,
         })
+    }
+
+    pub fn restore_box_references(
+        &mut self,
+        now: WallTime,
+        mut resolve: impl FnMut([u8; 32], WallTime) -> Option<VerifiedBox>,
+    ) {
+        for (hash, cohort, received, released) in std::mem::take(&mut self.references) {
+            if crate::clock::receipt_expired(received, crate::clock::TENANT_TTL, now) {
+                continue;
+            }
+            if let Some(boxed) = resolve(hash, received)
+                && boxed.body_hash() == hash
+                && open_heartbeat(&boxed, cohort, boxed.placement().key()).is_ok()
+            {
+                self.records.push(HeartbeatRecord {
+                    cohort,
+                    boxed: boxed.into_archive(),
+                    received,
+                    released,
+                });
+            } else {
+                eprintln!(
+                    "airgraph: skipping missing or invalid archived census body for cohort {cohort}"
+                );
+            }
+        }
+    }
+
+    pub(crate) fn archive_committed_bodies(&mut self) {
+        for record in &mut self.records {
+            if !record.boxed.is_archived() {
+                record.boxed = record.boxed.clone().into_archive();
+            }
+        }
+    }
+
+    pub fn body_references(&self) -> BTreeSet<([u8; 32], u64)> {
+        let expiry = |received: WallTime| {
+            received
+                .0
+                .as_secs()
+                .saturating_add(crate::clock::TENANT_TTL.as_secs())
+        };
+        self.records
+            .iter()
+            .map(|record| (record.boxed.body_hash(), expiry(record.received)))
+            .chain(
+                self.references
+                    .iter()
+                    .map(|(hash, _, received, _)| (*hash, expiry(*received))),
+            )
+            .collect()
     }
     pub fn observe_box(
         &mut self,
