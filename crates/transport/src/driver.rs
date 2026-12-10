@@ -900,6 +900,7 @@ pub struct Node {
     fence: u64,
     socket_cursor: usize,
     poll_state: PollState,
+    service_turn_owed: bool,
     #[cfg(test)]
     injected_datagram: Option<(RingKey, std::io::Error)>,
 }
@@ -1000,6 +1001,7 @@ impl Node {
             fence: 0,
             socket_cursor: 0,
             poll_state: PollState::Running,
+            service_turn_owed: false,
             #[cfg(test)]
             injected_datagram: None,
         };
@@ -1801,6 +1803,8 @@ impl Node {
         }
     }
 
+    /// Return the FIFO head. A ready head can return before unrelated service;
+    /// before another such return, a normal poll service turn must complete.
     pub async fn poll_output(&mut self, wait: Duration) -> Result<Option<Output>, DriverError> {
         self.poll_with(wait, Self::drive_poll).await
     }
@@ -1862,11 +1866,20 @@ impl Node {
         // Keep fresh socket advisories behind outputs from scheduled work,
         // and keep them available even if the turn hit a later fatal error.
         self.events.extend(receive_warnings);
-        result
+        result?;
+        // Shared with the keyed wait: only a completed turn pays the debt.
+        self.service_turn_owed = false;
+        Ok(())
     }
 
     async fn drive_poll(&mut self, wait: Duration) -> Result<Option<Output>, DriverError> {
         let until = Instant::now().checked_add(wait).ok_or(DriverError::Clock)?;
+        if !self.service_turn_owed
+            && let Some(head) = self.events.pop_front()
+        {
+            self.service_turn_owed = true;
+            return Ok(Some(head));
+        }
         self.drive_output(Some(until), VecDeque::pop_front).await
     }
 
@@ -1879,8 +1892,8 @@ impl Node {
     ) -> Result<Option<Output>, DriverError> {
         let mut awakened = None;
         loop {
-            // Entry, timer and socket wake all drain before assembly expiry,
-            // even when the caller asks for zero wait or output is queued.
+            // Every service turn drains before assembly expiry, even on a
+            // zero-wait poll or a timer wake. Service precedes any wait.
             self.service_turn(awakened.take()).await?;
             if let Some(event) = take(&mut self.events) {
                 return Ok(Some(event));
@@ -2011,6 +2024,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
+    mod fifo_poll;
     mod processing_custody;
     mod receive_order;
     mod session_retirement;

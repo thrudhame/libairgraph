@@ -128,6 +128,10 @@ async fn sealed_processing_uses_one_unserved_body_at_zero_room_until_durable_pro
     assert_eq!(node.store_status().unwrap().usage.reference_count, 1);
     node.start().await.unwrap();
     assert_eq!(node.store_status().unwrap().usage.reference_count, 1);
+    let before = node.durable.store.recover_metadata().unwrap();
+    let offline = node.poll_event(Duration::ZERO).await.unwrap().unwrap();
+    assert_eq!(offline.event, NodeEvent::Offline { airplane: true });
+    assert!(node.durable.store.recover_metadata().unwrap() == before);
     node.poll_event(Duration::ZERO).await.unwrap();
     let checkpoint = recovered(&node);
     assert_eq!(checkpoint.batch.remaining, Some(Default::default()));
@@ -157,6 +161,9 @@ async fn reopened_processing_expires_at_original_receipt_deadline() {
     let checkpoint = recovered(&node);
     assert!(checkpoint.batch.processing.is_empty());
     assert_eq!(checkpoint.batch.remaining, Some(Default::default()));
+    let offline = node.poll_event(Duration::ZERO).await.unwrap().unwrap();
+    assert_eq!(offline.event, NodeEvent::Offline { airplane: true });
+    assert!(!recovered(&node).batch.marker_durable);
     node.poll_event(Duration::ZERO).await.unwrap();
     assert!(recovered(&node).batch.marker_durable);
 }

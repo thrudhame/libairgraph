@@ -37,10 +37,19 @@ queue. Callers service poll for network and calendar progress. Dropping the
 facade joins the owner and releases its resources; callers use explicit
 `stop` for orderly shutdown. This adds no wire, store or core contract.
 
+Ordinary polls may return an already queued FIFO head before unrelated
+driver work. Before another such return, one normal service turn must
+complete, even if output remains queued. An empty FIFO still gets service
+before waiting or reporting no output. Within a turn, ready datagrams are
+drained before calendar and mover work; the existing fatal and warning
+drain still applies. A Message enters the FIFO only through its original
+durability boundary, not through polling.
+
 The async keyed publish API submits and returns the command ID without waiting
 for restore to finish. The blocking keyed call services the same mover and
 calendar until the original command's terminal event, with no caller deadline.
 It removes only that event; ordinary events and diagnostics stay queued in order.
+A completed service turn in that wait also pays any ordinary poll debt.
 The Rust-only FFI helper gives the CLI this exact result without a separate
 publication journal. No keyed operation or result is added to the C ABI.
 

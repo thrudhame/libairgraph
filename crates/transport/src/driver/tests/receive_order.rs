@@ -164,6 +164,7 @@ async fn ordinary_request_at_expiry(case: Case) {
     );
     wait_for_expiry(&seed, deadline).await;
 
+    let mut queued_status = None;
     if case == Case::QueuedOutputAndBurst {
         // A normal retransmission joins the first readable datagram before
         // the receiver runs. Retain an earlier, real observation in its lane.
@@ -172,6 +173,13 @@ async fn ordinary_request_at_expiry(case: Case) {
             && fact.reason == "first_part"
             && matches_transfer(fact, key)));
         seed.events.push_back(request_fact(open));
+        queued_status = Some(seed.command(Command::Status).unwrap());
+        let first = seed.poll_output(Duration::ZERO).await.unwrap();
+        assert!(matches!(first, Some(Output::Observation(Trace::Request(fact))) if fact == open));
+        assert_eq!(
+            seed.movers[&ring].assembly_deadline_for_test(&key),
+            Some(deadline)
+        );
     }
 
     eprintln!(
@@ -179,13 +187,13 @@ async fn ordinary_request_at_expiry(case: Case) {
         seed.clock.monotonic().0
     );
     let output = turn(&mut seed, Duration::ZERO).await;
-    if case == Case::QueuedOutputAndBurst {
+    if let Some(status) = queued_status {
         assert!(
-            matches!(output.first(), Some(Output::Observation(Trace::Request(fact))) if *fact == open)
+            matches!(output.first(), Some(Output::Event(OwnedEvent { command: Some(id), .. })) if *id == status)
         );
         assert!(
             seed.movers[&ring].try_datagram().unwrap().is_none(),
-            "zero-wait call left queued UDP unread"
+            "owed turn left queued UDP unread"
         );
     }
     let reply_key = MessageKey { reply: true, ..key };
