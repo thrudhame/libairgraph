@@ -600,6 +600,7 @@ struct RingWork {
     join: Lookup,
     seed_pending: usize,
     directory: Directory,
+    histories: BTreeMap<Shelf, SnapshotHistory>,
     helper: Helper,
 }
 #[derive(Debug)]
@@ -757,7 +758,6 @@ pub struct Node {
     pulls: HashMap<PullId, Discovery>,
     holder_resolutions: HashMap<(GenerationContext, NodeId), HolderResolution>,
     registrations: Registrations,
-    histories: BTreeMap<Shelf, SnapshotHistory>,
     recognition: HashMap<RecognitionKey, LiveRecognition>,
     cascades: BTreeMap<(u64, u8, Shelf), Cascade>,
     known_holders: BTreeMap<(u64, u8, Shelf), Vec<[u8; 32]>>,
@@ -817,7 +817,6 @@ impl Node {
             pulls: HashMap::new(),
             holder_resolutions: HashMap::new(),
             registrations: Registrations::default(),
-            histories: BTreeMap::new(),
             recognition: HashMap::new(),
             cascades: BTreeMap::new(),
             known_holders: BTreeMap::new(),
@@ -1397,6 +1396,7 @@ impl Node {
                     seed_pending: 0,
                     ring,
                     directory,
+                    histories: BTreeMap::new(),
                     helper,
                 },
             );
@@ -1766,7 +1766,7 @@ impl Node {
     fn current_wall(&self) -> WallTime {
         self.last_clock.wall
     }
-    fn fingerprint(&mut self, shelf: Shelf) -> Result<Fingerprint, StepError> {
+    fn fingerprint(&mut self, ring: RingKey, shelf: Shelf) -> Result<Fingerprint, StepError> {
         let ids: Vec<_> = self
             .shelf_boxes(shelf)
             .into_iter()
@@ -1776,7 +1776,10 @@ impl Node {
             hash_canonical(&set_fingerprint_preimage(ids.clone()))
                 .map_err(|_| StepError::InvalidInput)?,
         );
-        self.histories
+        self.rings
+            .get_mut(&ring)
+            .expect("reader ring")
+            .histories
             .entry(shelf)
             .or_default()
             .remember(fingerprint, ids);
@@ -1844,7 +1847,7 @@ impl Node {
                     });
                 }
             }
-            let fingerprint = self.fingerprint(target)?;
+            let fingerprint = self.fingerprint(key, target)?;
             loop {
                 let asks = self.pulls[&id].pull.resume_pull(fingerprint);
                 let mut missed = false;
@@ -2393,6 +2396,8 @@ fn shuffle<T>(values: &mut [T], entropy: &mut dyn Entropy) -> Result<(), StepErr
 }
 
 impl Node {
+    /// Held tenant boxes are shared across rings. The reader and census do
+    /// not borrow content from an indexer's separate mailbox.
     fn shelf_boxes(&self, shelf: Shelf) -> Vec<VerifiedBox> {
         let mut boxes = BTreeMap::new();
         for tenant in self.tenants.values() {
@@ -2400,25 +2405,18 @@ impl Node {
                 boxes.entry(boxed.id()).or_insert_with(|| boxed.clone());
             }
         }
-        for work in self.rings.values() {
-            for boxed in work.directory.held_deposits(shelf) {
-                boxes.entry(boxed.id()).or_insert_with(|| boxed.clone());
-            }
-        }
         boxes.into_values().collect()
     }
-    fn visible_boxes(&self, shelf: Shelf) -> Vec<VerifiedBox> {
+    fn visible_boxes(&self, ring: RingKey, shelf: Shelf) -> Vec<VerifiedBox> {
         let mut boxes = BTreeMap::new();
         for tenant in self.tenants.values() {
             for boxed in tenant.visible_prefix(shelf) {
                 boxes.entry(boxed.id()).or_insert_with(|| boxed.clone());
             }
         }
-        // Indexer storage never participates in tenant withholding.
-        for work in self.rings.values() {
-            for boxed in work.directory.held_deposits(shelf) {
-                boxes.entry(boxed.id()).or_insert_with(|| boxed.clone());
-            }
+        // Only the receiving ring's mailbox participates in this answer.
+        for boxed in self.rings[&ring].directory.held_deposits(shelf) {
+            boxes.entry(boxed.id()).or_insert_with(|| boxed.clone());
         }
         boxes.into_values().collect()
     }
@@ -2740,7 +2738,7 @@ impl Node {
         };
         let targets = cascade.schedule_wake_batch();
         let pending = cascade.pending();
-        let fingerprint = self.fingerprint(shelf)?;
+        let fingerprint = self.fingerprint(key, shelf)?;
         let mut effects = Vec::new();
         let Some(context) = self
             .context_for(key)
@@ -2793,20 +2791,24 @@ impl Node {
         entropy: &mut dyn Entropy,
         read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
-        let mut boxes = self.visible_boxes(shelf);
+        let ring = metadata.request.context.ring;
+        let mut boxes = self.visible_boxes(ring, shelf);
         shuffle(&mut boxes, entropy)?;
         let snapshot = fingerprint_from_digest(
             hash_canonical(&set_fingerprint_preimage(boxes.iter().map(VerifiedBox::id)))
                 .map_err(|_| StepError::InvalidInput)?,
         );
-        self.histories
+        let history = self
+            .rings
+            .get_mut(&ring)
+            .expect("request ring")
+            .histories
             .entry(shelf)
-            .or_default()
-            .remember(snapshot, boxes.iter().map(VerifiedBox::id));
+            .or_default();
+        history.remember(snapshot, boxes.iter().map(VerifiedBox::id));
         let ids: Vec<_> = boxes.iter().map(VerifiedBox::id).collect();
         let mut salt = [0; 16];
         entropy.fill(&mut salt).map_err(StepError::Entropy)?;
-        let history = &self.histories[&shelf];
         let key = (metadata.request, metadata.origin, shelf);
         let now = self.last_clock.monotonic;
         let mut live = self
@@ -3543,7 +3545,7 @@ impl Node {
                     &new.iter().map(VerifiedBox::id).collect::<Vec<_>>(),
                     entropy,
                 )?;
-                let equal = self.fingerprint(ask.shelf)? == snapshot;
+                let equal = self.fingerprint(key, ask.shelf)? == snapshot;
                 let mut released = false;
                 for consumer in consumers {
                     if let Some(discovery) = self.pulls.get_mut(&consumer) {
@@ -3817,7 +3819,7 @@ impl Node {
                     fingerprint: if self.copy_consumers.contains_key(&wait.consumer) {
                         empty_fingerprint()?
                     } else {
-                        self.fingerprint(ask.shelf)?
+                        self.fingerprint(ask.context.ring, ask.shelf)?
                     },
                 };
             }
@@ -3866,7 +3868,7 @@ impl Node {
         let fingerprint = if copy_only {
             empty_fingerprint()?
         } else {
-            self.fingerprint(ask.shelf)?
+            self.fingerprint(ask.context.ring, ask.shelf)?
         };
         let mut bloom = Bloom::empty(salt);
         if !copy_only {
@@ -5031,6 +5033,96 @@ mod observation_tests {
     use super::*;
 
     #[test]
+    fn get_serves_only_its_rings_deposits_and_shares_tenant_boxes() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        let first = node.config.rings[0].key;
+        let second = RingKey {
+            connection: ConnectionId(2),
+            ..first
+        };
+        node.config.rings.push(RingConfig {
+            key: second,
+            pointer: "192.0.2.2:1700".parse().unwrap(),
+            seeds: vec![],
+        });
+        node.config.deposit_capacity = usize::MAX;
+        node.initialize_rings(node.last_clock, &mut entropy)
+            .unwrap();
+
+        let shelf = Shelf::cut(0, [0; 32]).unwrap();
+        let orphan = make_heartbeat(0, 1, &mut entropy).unwrap();
+        let ordinary = make_heartbeat(0, 1, &mut entropy).unwrap();
+        let mut tenant = Tenant::new(shelf, Node::ttl(), usize::MAX);
+        tenant.merge_verified(vec![ordinary.clone()], node.current_wall());
+        node.tenants.insert(shelf, tenant);
+        assert_eq!(
+            node.admit_deposit_batch(first, [3; 32], shelf, 0, vec![orphan.bytes().to_vec()]),
+            Ok((Some(Response::Accepted), true)),
+        );
+
+        let mut snapshots = Vec::new();
+        for (i, ring) in [first, second].into_iter().enumerate() {
+            let metadata = NetworkMetadata {
+                request: RequestToken {
+                    context: node.context_for(ring).unwrap(),
+                    id: RequestId([i as u8; 32]),
+                },
+                origin: holder_peer(90),
+                recipient: node.peer_for(ring).unwrap(),
+                path: NetworkPath::Direct,
+                origin_validation: OriginValidation::ReturnRoutable,
+                reverse_path: Some(ReversePathToken([i as u8; 32])),
+            };
+            let fingerprint = empty_fingerprint().unwrap();
+            let mut ask = |recognition| {
+                let effects = node
+                    .serve_get(metadata, shelf, recognition, &mut entropy, &mut |_| None)
+                    .unwrap();
+                Response::decode(only_send(&effects).body.as_slice()).unwrap()
+            };
+            let Response::RecognitionChallenge { salt } =
+                ask(Recognition::Fingerprint(fingerprint))
+            else {
+                panic!("the empty set is not in recognition history");
+            };
+            let Response::Data(Verb::Data {
+                boxes, snapshot, ..
+            }) = ask(Recognition::Bloom {
+                fingerprint,
+                bloom: Box::new(Bloom::empty(salt)),
+            })
+            else {
+                panic!("a valid same-ask Bloom must return DATA");
+            };
+            let received: BTreeSet<_> = boxes
+                .into_iter()
+                .map(|bytes| VerifiedBox::verify(bytes, shelf).unwrap().id())
+                .collect();
+            let mut expected = BTreeSet::from([ordinary.id()]);
+            if ring == first {
+                expected.insert(orphan.id());
+            }
+            assert_eq!(received, expected, "the deposit belongs only to {first:?}");
+            assert_eq!(
+                snapshot,
+                fingerprint_from_digest(
+                    hash_canonical(&set_fingerprint_preimage(expected)).unwrap()
+                ),
+            );
+            snapshots.push(snapshot);
+        }
+        assert_ne!(snapshots[0], snapshots[1]);
+        assert_eq!(
+            node.shelf_boxes(shelf)
+                .iter()
+                .map(VerifiedBox::id)
+                .collect::<Vec<_>>(),
+            vec![ordinary.id()],
+            "a tenant's local view never includes indexer holdings",
+        );
+    }
+
+    #[test]
     fn full_tenant_still_serves_using_the_current_file_read() {
         let (mut node, mut entropy, _, shelf) = pull_input();
         let inline = make_heartbeat(0, shelf.depth() + 1, &mut entropy).unwrap();
@@ -5056,7 +5148,10 @@ mod observation_tests {
         tenant.merge_verified(vec![inline.into_archive()], received);
         node.tenants.insert(shelf, tenant);
         let absent = empty_fingerprint().unwrap();
-        node.histories
+        node.rings
+            .get_mut(&ring)
+            .unwrap()
+            .histories
             .entry(shelf)
             .or_default()
             .remember(absent, []);
@@ -5540,7 +5635,7 @@ mod observation_tests {
         let mut pull = Pull::new(id, context, shelf, 0, levers, vec![peer.id]);
         pull.discover_members(&[peer.id], true);
         node.pulls.get_mut(&id).unwrap().pull = pull;
-        let before = node.fingerprint(shelf).unwrap();
+        let before = node.fingerprint(ring, shelf).unwrap();
         let asks = node.pulls[&id].pull.resume_pull(before);
         assert!(matches!(
             asks.as_slice(),
@@ -5570,7 +5665,7 @@ mod observation_tests {
             );
             node.tenants.insert(shelf, tenant);
         }
-        let current = node.fingerprint(shelf).unwrap();
+        let current = node.fingerprint(ring, shelf).unwrap();
         assert_eq!(current != before, fingerprint_changes);
         let asks = node.pulls[&id].pull.resume_pull(current);
         let [get] = asks.as_slice() else {
@@ -5699,7 +5794,7 @@ mod observation_tests {
             );
             node.tenants.insert(shelf, tenant);
             let empty = empty_fingerprint().unwrap();
-            assert_ne!(node.fingerprint(shelf).unwrap(), empty);
+            assert_ne!(node.fingerprint(context.ring, shelf).unwrap(), empty);
             let index = Ask {
                 context,
                 shelf,
