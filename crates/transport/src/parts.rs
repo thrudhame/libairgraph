@@ -74,6 +74,10 @@ impl Reassembler {
     pub(crate) fn pending(&self, key: &MessageKey) -> bool {
         self.pending.contains_key(key)
     }
+    #[cfg(test)]
+    pub(crate) fn deadline_for_test(&self, key: &MessageKey) -> Option<Duration> {
+        self.pending.get(key).map(|partial| partial.deadline)
+    }
     pub fn admit(
         &mut self,
         key: MessageKey,
@@ -141,7 +145,7 @@ impl Reassembler {
     pub fn receive(
         &mut self,
         authenticated: &AuthenticatedFrame,
-        now: Duration,
+        _now: Duration,
     ) -> Result<Assembly, MoverError> {
         let frame = authenticated.frame();
         let reply = match frame.kind {
@@ -167,9 +171,8 @@ impl Reassembler {
         if partial.path != authenticated.path() {
             return Err(MoverError::WrongPeer);
         }
-        if now >= partial.deadline {
-            return Err(MoverError::Expired);
-        }
+        // The owning receive turn applies parts to retained state; only
+        // expire reclaims an incomplete assembly at its deadline.
         check_part(frame, partial.length)?;
         let slot = &mut partial.chunks[usize::from(frame.part_index)];
         if let Some(previous) = slot {

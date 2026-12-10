@@ -22,7 +22,7 @@ use airgraph_wire::schema::{Digest, Response, Verb, b, decode_verb, tuple};
 use airgraph_wire::v0::*;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use std::{fmt, io};
@@ -144,6 +144,10 @@ fn datagram_fault(operation: SocketOperation, error: io::Error) -> Result<Socket
 }
 
 pub fn bind_family(address: SocketAddr) -> Result<UdpSocket, MoverError> {
+    register_socket(bind_std_family(address)?)
+}
+
+fn bind_std_family(address: SocketAddr) -> Result<StdUdpSocket, MoverError> {
     let domain = if address.is_ipv4() {
         Domain::IPV4
     } else {
@@ -162,8 +166,11 @@ pub fn bind_family(address: SocketAddr) -> Result<UdpSocket, MoverError> {
     socket
         .bind(&address.into())
         .map_err(|error| socket_failure(SocketOperation::Bind, error))?;
-    UdpSocket::from_std(socket.into())
-        .map_err(|error| socket_failure(SocketOperation::Register, error))
+    Ok(socket.into())
+}
+
+fn register_socket(socket: StdUdpSocket) -> Result<UdpSocket, MoverError> {
+    UdpSocket::from_std(socket).map_err(|error| socket_failure(SocketOperation::Register, error))
 }
 
 #[derive(Debug)]
@@ -745,8 +752,16 @@ struct ResponderSessions {
 }
 
 #[derive(Debug)]
+struct BoundSocket {
+    // Same socket/receive queue; the direct handle does not depend on whether
+    // Tokio has processed a readiness notification yet.
+    direct: StdUdpSocket,
+    registered: UdpSocket,
+}
+
+#[derive(Debug)]
 pub struct UdpMover {
-    socket: Option<UdpSocket>,
+    socket: Option<BoundSocket>,
     bind: SocketAddr,
     cookies: CookieJar,
     owner: Option<(GenerationContext, Digest)>,
@@ -822,12 +837,20 @@ impl UdpMover {
         if self.socket.is_some() {
             return Err(MoverError::InvalidState);
         }
-        let socket = bind_family(self.bind)?;
+        let direct = bind_std_family(self.bind)?;
+        let socket = register_socket(
+            direct
+                .try_clone()
+                .map_err(|error| socket_failure(SocketOperation::Register, error))?,
+        )?;
         let address = socket
             .local_addr()
             .map_err(|error| socket_failure(SocketOperation::LocalAddr, error))?;
         self.bind = address;
-        self.socket = Some(socket);
+        self.socket = Some(BoundSocket {
+            direct,
+            registered: socket,
+        });
         Ok(address)
     }
     pub fn activate(
@@ -848,7 +871,7 @@ impl UdpMover {
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.socket
             .as_ref()
-            .and_then(|socket| socket.local_addr().ok())
+            .and_then(|socket| socket.registered.local_addr().ok())
     }
     pub fn active_context(&self) -> Option<GenerationContext> {
         self.owner.map(|(context, _)| context)
@@ -917,6 +940,25 @@ impl UdpMover {
     }
     pub fn reassembly_bytes(&self) -> usize {
         self.assembly.reserved_bytes()
+    }
+    #[cfg(test)]
+    pub(crate) fn assembly_deadline_for_test(&self, key: &MessageKey) -> Option<Duration> {
+        self.assembly.deadline_for_test(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn peek_datagram_for_test(&self) -> (Vec<u8>, SocketAddr) {
+        let mut bytes = vec![0; MAX_DATAGRAM_BYTES + 1];
+        let (length, peer) = self
+            .socket
+            .as_ref()
+            .unwrap()
+            .registered
+            .peek_from(&mut bytes)
+            .await
+            .unwrap();
+        bytes.truncate(length);
+        (bytes, peer)
     }
     #[cfg(test)]
     pub(crate) fn fill_queue_byte_budget_for_test(&mut self) {
@@ -1518,6 +1560,7 @@ impl UdpMover {
         // a valid prefix of a truncated oversized packet.
         let mut bytes = vec![0; MAX_DATAGRAM_BYTES + 1];
         let (length, observed) = socket
+            .registered
             .recv_from(&mut bytes)
             .await
             .map_err(|error| socket_failure(SocketOperation::Receive, error))?;
@@ -1536,7 +1579,7 @@ impl UdpMover {
         };
         let mut bytes = [0; MAX_DATAGRAM_BYTES + 1];
         let mut buffer = ReadBuf::new(&mut bytes);
-        match socket.poll_recv_from(cx, &mut buffer) {
+        match socket.registered.poll_recv_from(cx, &mut buffer) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => match DatagramRead::from_error(error) {
                 Ok(Some(received)) => Poll::Ready(Ok(received)),
@@ -1558,7 +1601,7 @@ impl UdpMover {
             return Ok(None);
         };
         let mut bytes = vec![0; MAX_DATAGRAM_BYTES + 1];
-        match socket.try_recv_from(&mut bytes) {
+        match socket.direct.recv_from(&mut bytes) {
             Ok((length, observed)) => {
                 if length > MAX_DATAGRAM_BYTES {
                     return Err(MoverError::Limit);
@@ -1576,6 +1619,7 @@ impl UdpMover {
         for datagram in datagrams {
             validate_datagram(datagram, self.bind.is_ipv4())?;
             let sent = socket
+                .registered
                 .send_to(&datagram.bytes, datagram.to)
                 .await
                 .map_err(|error| socket_failure(SocketOperation::Send, error))?;
@@ -1593,7 +1637,12 @@ impl UdpMover {
         dispatch_datagrams(
             datagrams,
             self.bind.is_ipv4(),
-            async |datagram| socket.send_to(&datagram.bytes, datagram.to).await,
+            async |datagram| {
+                socket
+                    .registered
+                    .send_to(&datagram.bytes, datagram.to)
+                    .await
+            },
             record,
         )
         .await
@@ -1751,7 +1800,7 @@ impl UdpMover {
                 self.sessions.insert(id, session);
                 self.confirm_session_use(observed, id, false, now);
                 self.retire_displaced_sessions(observed, now);
-                output.append(self.tick(now)?);
+                output.append(self.progress_sends(now)?);
                 return Ok(output);
             }
             _ => {}
@@ -1791,7 +1840,7 @@ impl UdpMover {
                 {
                     events.push(outgoing.observe(key, "remote_admitted", "message_admitted"));
                 }
-                self.tick(now)
+                self.progress_sends(now)
             }
             FrameKind::RequestPart | FrameKind::ReplyPart => self.receive_part(&authenticated, now),
             FrameKind::SelectiveAck => {
@@ -1821,7 +1870,7 @@ impl UdpMover {
                         .ok_or(MoverError::Unvalidated)?
                         .record_rtt(sample);
                 }
-                self.tick(now)
+                self.progress_sends(now)
             }
             FrameKind::OriginChallenge => {
                 let value = decode_strict(&frame.payload)?;
@@ -2059,7 +2108,7 @@ impl UdpMover {
                     attempts: 0,
                 },
             );
-            return self.tick(now);
+            return self.progress_sends(now);
         }
         let session = self
             .sessions
@@ -2552,7 +2601,18 @@ impl UdpMover {
         true
     }
 
+    /// Explicit maintenance, after a driver drain or by a standalone caller.
     pub fn tick(&mut self, now: Duration) -> Result<MoverOutput, MoverError> {
+        let output = self.progress_sends(now)?;
+        for expired in self.assembly.expire(now) {
+            self.incoming.remove(&expired);
+        }
+        Ok(output)
+    }
+
+    // Also called by ingest to respond promptly; it must never reclaim an
+    // assembly before the rest of the driver's readable burst is applied.
+    fn progress_sends(&mut self, now: Duration) -> Result<MoverOutput, MoverError> {
         if self.socket.is_none() {
             return Err(MoverError::Offline);
         }
@@ -2965,9 +3025,6 @@ impl UdpMover {
             output.packet(pointer, frame)?;
             pending.last = Some(now);
             pending.attempts += 1;
-        }
-        for expired in self.assembly.expire(now) {
-            self.incoming.remove(&expired);
         }
         Ok(output)
     }
