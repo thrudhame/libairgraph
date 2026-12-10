@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
-use std::future::poll_fn;
+use std::future::{pending, poll_fn};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -28,7 +28,7 @@ use airgraph_core::contract::*;
 use airgraph_core::events::{
     Command, Node as CoreNode, decode_event, observed_pointer_input, validated_session_input,
 };
-use airgraph_core::recovery::{PersistOperation, Snapshot, decode_persist};
+use airgraph_core::recovery::{PersistOperation, PublicationResult, Snapshot, decode_persist};
 use airgraph_core::tenant::VerifiedBox;
 use airgraph_crypto::fill_random;
 use airgraph_store::{
@@ -836,6 +836,12 @@ pub enum Output {
     TransferAdmission(Box<TransferAdmission>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishOutcome {
+    Committed(PublicationResult),
+    Full,
+}
+
 impl Output {
     fn is_poll_diagnostic(&self) -> bool {
         matches!(self, Self::PollWarning(_) | Self::TransferAdmission(_))
@@ -1384,6 +1390,95 @@ impl Node {
     ) -> Result<CommandId, DriverError> {
         self.command(Command::PublishTo { conv_id, payload })
     }
+
+    /// Submit without waiting for the restore pull or the exact commit. Poll
+    /// for the terminal result carrying the returned command ID.
+    pub async fn publish_keyed(
+        &mut self,
+        conv_id: [u8; 32],
+        key: u64,
+        payload: Vec<u8>,
+    ) -> Result<CommandId, DriverError> {
+        self.command(Command::PublishKeyed {
+            conv_id,
+            key,
+            payload,
+        })
+    }
+
+    pub(crate) async fn wait_for_publish(
+        &mut self,
+        command: CommandId,
+        conv_id: [u8; 32],
+        key: u64,
+    ) -> Result<PublishOutcome, DriverError> {
+        let mut searched = 0;
+        let mut take = |events: &mut VecDeque<Output>| {
+            let found = events.range(searched..).position(|output| {
+                matches!(output, Output::Event(OwnedEvent {
+                    command: Some(id),
+                    event: NodeEvent::PublishCommitted { .. }
+                        | NodeEvent::PublishRejected { .. }
+                        | NodeEvent::PublishFull { .. },
+                }) if *id == command)
+            });
+            if let Some(index) = found {
+                events.remove(searched + index)
+            } else {
+                searched = events.len();
+                None
+            }
+        };
+        let output = match take(&mut self.events) {
+            Some(output) => Some(output),
+            None if !matches!(self.poll_state, PollState::Running) => {
+                return Err(DriverError::PollStopped);
+            }
+            None => match self.drive_output(None, take).await {
+                Ok(output) => output,
+                Err(error) => {
+                    // This call gets the fault. Normal polling can still drain
+                    // every unrelated output, but cannot drive the failed node.
+                    self.poll_state = PollState::Draining(DriverError::PollStopped);
+                    return Err(error);
+                }
+            },
+        };
+        match output {
+            Some(Output::Event(OwnedEvent {
+                event:
+                    NodeEvent::PublishCommitted {
+                        conv_id: conversation,
+                        key: committed_key,
+                        entry_id,
+                        position,
+                    },
+                ..
+            })) if conversation == conv_id && committed_key == key => {
+                Ok(PublishOutcome::Committed(PublicationResult {
+                    entry_id,
+                    position,
+                }))
+            }
+            Some(Output::Event(OwnedEvent {
+                event:
+                    NodeEvent::PublishRejected {
+                        conv_id: conversation,
+                        rejection,
+                    },
+                ..
+            })) if conversation == conv_id => Err(StepError::CommandRejected(rejection).into()),
+            Some(Output::Event(OwnedEvent {
+                event:
+                    NodeEvent::PublishFull {
+                        conv_id: conversation,
+                    },
+                ..
+            })) if conversation == conv_id => Ok(PublishOutcome::Full),
+            _ => Err(DriverError::PersistenceProtocol),
+        }
+    }
+
     pub async fn list_conversations(&mut self) -> Result<Vec<ConversationInfo>, DriverError> {
         let id = self.command(Command::ListConversations)?;
         let index = self.events.iter().position(|event| matches!(event, Output::Event(OwnedEvent { command: Some(command), event: NodeEvent::Conversations(_) }) if *command == id)).ok_or(DriverError::PersistenceProtocol)?;
@@ -1394,21 +1489,6 @@ impl Node {
             })) => Ok(rows),
             _ => Err(DriverError::PersistenceProtocol),
         }
-    }
-    /// The exact author commit image advances this head before placement. An
-    /// abandoned intent and calendar/outbox maintenance leave it unchanged.
-    pub(crate) fn writer_commit_head(
-        &self,
-        conv_id: [u8; 32],
-    ) -> Result<Vec<[u8; 32]>, DriverError> {
-        let state = self.durable.store.recover_metadata()?.state;
-        let snapshot = Snapshot::decode(to_core(&state, ByteLimit(state.as_slice().len()))?)?;
-        let author = snapshot
-            .conversations
-            .get(&conv_id)
-            .and_then(|conv| conv.author.as_ref())
-            .ok_or(StepError::InvalidInput)?;
-        Ok(author.parents().to_vec())
     }
     pub async fn acknowledge(&mut self, entry_id: [u8; 32]) -> Result<CommandId, DriverError> {
         self.command(Command::Acknowledge { entry_id })
@@ -1787,38 +1867,54 @@ impl Node {
 
     async fn drive_poll(&mut self, wait: Duration) -> Result<Option<Output>, DriverError> {
         let until = Instant::now().checked_add(wait).ok_or(DriverError::Clock)?;
+        self.drive_output(Some(until), VecDeque::pop_front).await
+    }
+
+    // Without a caller deadline, only the mover/calendar and socket readiness
+    // wake the service. Unselected outputs stay in their original order.
+    async fn drive_output(
+        &mut self,
+        until: Option<Instant>,
+        mut take: impl FnMut(&mut VecDeque<Output>) -> Option<Output>,
+    ) -> Result<Option<Output>, DriverError> {
         let mut awakened = None;
         loop {
             // Entry, timer and socket wake all drain before assembly expiry,
             // even when the caller asks for zero wait or output is queued.
             self.service_turn(awakened.take()).await?;
-            if let Some(event) = self.events.pop_front() {
+            if let Some(event) = take(&mut self.events) {
                 return Ok(Some(event));
             }
-            let remaining = until.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            let remaining = until.map(|until| until.saturating_duration_since(Instant::now()));
+            if remaining == Some(Duration::ZERO) {
                 return Ok(None);
             }
             let clock = self.clock.sample()?;
-            let mut sleep = self
-                .deadlines
-                .next_wait(clock)
-                .unwrap_or(remaining)
-                .min(remaining);
-            for mover in self.movers.values() {
-                if let Some(at) = mover.next_deadline(clock.monotonic.0) {
-                    sleep = sleep.min(at.saturating_sub(clock.monotonic.0));
-                }
-            }
+            let sleep = remaining
+                .into_iter()
+                .chain(self.deadlines.next_wait(clock))
+                .chain(self.movers.values().filter_map(|mover| {
+                    mover
+                        .next_deadline(clock.monotonic.0)
+                        .map(|at| at.saturating_sub(clock.monotonic.0))
+                }))
+                .min();
             let received = tokio::select! {
                 received=receive_any(&self.movers,self.socket_cursor)=>Some(received),
-                _=tokio::time::sleep(sleep)=>None,
+                _=wait_for_deadline(sleep)=>None,
             };
             if let Some((cursor, datagram)) = received {
                 self.socket_cursor = cursor;
                 awakened = Some(datagram);
             }
         }
+    }
+}
+
+async fn wait_for_deadline(wait: Option<Duration>) {
+    match wait {
+        Some(wait) => tokio::time::sleep(wait).await,
+        None => pending().await,
     }
 }
 

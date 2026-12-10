@@ -10,6 +10,10 @@ console's `list` shows their IDs; use `publish CONV_ID TEXT` or
 requires the conversation ID on `ag_publish`, with `ag_list_conversations`
 to enumerate IDs and local writer availability.
 
+`publish-once` emits `publish_committed` only for the exact durable result of
+that key. Reusing a key in the same conversation returns the original result,
+including after reopen. The CLI writes no publication journal.
+
 Use fresh M2a state and its app inbox; the earlier formats are not migrated.
 Fixtures create development state only, not first contact or a card import.
 

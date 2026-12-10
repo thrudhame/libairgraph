@@ -189,3 +189,22 @@ erase-behind. Unheld ciphertext needed for resume has a `Processing` reference
 in the shared body store. The reference header has a new role value; its
 layout, outer image framing and the wire are unchanged. Re-provision
 schema 10 test stores; no migration.
+
+## Runtime snapshot schema 12
+
+After an online restore, the first write of a restored author uses the ordinary
+reconnect inventory and its authenticated, durably processed receipts (SPEC
+3.6). A verified and undisputed head for the same conversation, local certificate
+and stream can advance the author's signed head independently of the reservation
+high-water mark. This update is durable before a new reservation. Explicitly
+offline publication and a completed pull with no usable history still commit
+locally as best effort. There is no additional pull or deadline.
+
+A keyed publication's exact ciphertext commit records its result (entry ID and
+position) under the caller's `u64` key within that conversation. Reconciliation,
+reservation and placement do not create a result. Replaying the key returns the
+original result even after the outbox entry retires; a different conversation
+has independent keys. Results hold no plaintext or additional box bytes and have
+no separate budget or expiry. Schema 11 is rejected with `unsupported store
+schema, re-provision`; preserve the old state separately. There is no migration,
+outer store format change, or wire change.

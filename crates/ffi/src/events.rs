@@ -94,7 +94,7 @@ struct EventAllocation {
     session_slots: Option<Box<SessionSlotsAllocation>>,
 }
 
-fn encode_event(event: OwnedEvent, ring_family: u8) -> (AgEvent, Vec<u8>) {
+fn encode_event(event: OwnedEvent, ring_family: u8) -> Result<(AgEvent, Vec<u8>), Failure> {
     let mut view = AgEvent {
         command_id: event.command.map_or(u64::MAX, |id| id.0),
         ..AgEvent::default()
@@ -124,6 +124,21 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> (AgEvent, Vec<u8>) {
         NodeEvent::PublishFull { conv_id } => {
             view.kind = AG_PUBLISH_FULL;
             view.conv_id = conv_id;
+        }
+        NodeEvent::PublishCommitted { .. } => {
+            return Err(Failure::new(
+                AG_INTERNAL_ERROR,
+                "keyed publish result escaped the Rust-only call",
+            ));
+        }
+        NodeEvent::PublishRejected { rejection, .. } => {
+            // The existing C publish never requests a keyed reply, but a
+            // deferred unkeyed submission can fail during a poll. Keep the
+            // existing invalid-input code and report the original command.
+            return Err(Failure::invalid(format!(
+                "publish command {}: {rejection}",
+                view.command_id,
+            )));
         }
         NodeEvent::ContentPlaced {
             conv_id,
@@ -204,7 +219,7 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> (AgEvent, Vec<u8>) {
             data = weighted_sum;
         }
     }
-    (view, data)
+    Ok((view, data))
 }
 
 fn allocate_event(view: AgEvent, data: Vec<u8>) -> Result<*const AgEvent, Failure> {
@@ -236,7 +251,7 @@ fn allocate_event_with_slots(
 }
 
 pub(crate) fn own_event(event: OwnedEvent, ring_family: u8) -> Result<*const AgEvent, Failure> {
-    let (view, data) = encode_event(event, ring_family);
+    let (view, data) = encode_event(event, ring_family)?;
     allocate_event(view, data)
 }
 

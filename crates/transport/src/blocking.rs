@@ -16,6 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
 
+pub use crate::driver::PublishOutcome;
 pub use crate::driver::ReaderLevers;
 
 #[derive(Debug)]
@@ -263,16 +264,24 @@ impl BlockingNode {
         self.call(move |rt, node| rt.block_on(node.publish(conv_id, bytes)).map(|id| id.0))
     }
 
-    pub fn list_conversations(&mut self) -> Result<Vec<crate::ConversationInfo>, BlockingError> {
-        self.call(|rt, node| rt.block_on(node.list_conversations()))
-    }
-
-    /// Query the exclusive writer's durable author head, not its reservations.
-    pub fn writer_commit_head(
+    /// Wait for this command's exact durable result, not network placement.
+    /// The worker services the existing timers and mover while waiting.
+    pub fn publish_keyed(
         &mut self,
         conv_id: [u8; 32],
-    ) -> Result<Vec<[u8; 32]>, BlockingError> {
-        self.call(move |_, node| node.writer_commit_head(conv_id))
+        key: u64,
+        bytes: Vec<u8>,
+    ) -> Result<PublishOutcome, BlockingError> {
+        self.call(move |rt, node| {
+            rt.block_on(async {
+                let command = node.publish_keyed(conv_id, key, bytes).await?;
+                node.wait_for_publish(command, conv_id, key).await
+            })
+        })
+    }
+
+    pub fn list_conversations(&mut self) -> Result<Vec<crate::ConversationInfo>, BlockingError> {
+        self.call(|rt, node| rt.block_on(node.list_conversations()))
     }
 
     pub fn acknowledge(&mut self, entry_id: [u8; 32]) -> Result<u64, BlockingError> {
