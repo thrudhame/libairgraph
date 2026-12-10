@@ -16,6 +16,7 @@ use crate::{
         read_addressed, unlink_synced,
     },
     platform,
+    receipt_files::Patch,
 };
 
 const MAGIC: &[u8; 8] = b"AGFACT1\0";
@@ -64,6 +65,7 @@ pub(crate) struct FactFiles {
     physical: BTreeMap<FactRoot, u64>,
     reachable: BTreeSet<FactRoot>,
     projection: BTreeMap<Vec<u8>, Vec<u8>>,
+    receipt_dirty: BTreeSet<Vec<u8>>,
     pub bytes: u64,
 }
 
@@ -79,6 +81,7 @@ impl FactFiles {
             physical: BTreeMap::new(),
             reachable: BTreeSet::new(),
             projection: BTreeMap::new(),
+            receipt_dirty: BTreeSet::new(),
             bytes: 0,
         };
         if !inspect_optional_directory(&files.archive)?
@@ -167,13 +170,30 @@ impl FactFiles {
             .map(|(key, value)| (key.as_slice(), value.as_slice()))
     }
 
+    pub(crate) fn row(&self, key: &[u8]) -> Option<&[u8]> {
+        self.projection.get(key).map(Vec::as_slice)
+    }
+
+    pub(crate) fn apply_receipt(&mut self, patch: &Patch<'_>) -> Result<(), StoreError> {
+        let row = self
+            .projection
+            .get_mut(patch.key)
+            .ok_or_else(|| corrupt("receipt row missing"))?;
+        if row.get(patch.offset) != Some(&patch.old) || box_body_hash(row) != patch.row {
+            return Err(corrupt("receipt previous row"));
+        }
+        row[patch.offset] = patch.new;
+        self.receipt_dirty.insert(patch.key.to_vec());
+        Ok(())
+    }
+
     pub(crate) fn prepare<'a>(
         &self,
         previous: Option<FactRoot>,
         update: FactUpdate<'a>,
     ) -> Result<Option<PreparedFacts<'a>>, StoreError> {
         let (compact, changes) = match update {
-            FactUpdate::Unchanged | FactUpdate::Delta([]) => return Ok(None),
+            FactUpdate::Unchanged => (false, &[][..]),
             FactUpdate::Delta(changes) => (false, changes),
             FactUpdate::Compact(changes) => (true, changes),
         };
@@ -186,8 +206,8 @@ impl FactFiles {
                 ));
             }
         }
-        rows.retain(|key, value| self.projection.get(*key).map(Vec::as_slice) != *value);
-        if !compact && rows.is_empty() {
+        rows.retain(|key, value| self.receipt_dirty.contains(*key) || self.row(key) != *value);
+        if !compact && rows.is_empty() && self.receipt_dirty.is_empty() {
             return Ok(None);
         }
         let frame = if compact {
@@ -203,7 +223,11 @@ impl FactFiles {
         } else {
             // A first delta has no parent; with an empty projection only
             // replacements survived the no-op filtering above.
-            encode(previous, &rows)
+            let mut folded = rows.clone();
+            for key in &self.receipt_dirty {
+                folded.entry(key).or_insert_with(|| self.row(key));
+            }
+            encode(previous, &folded)
         };
         Ok(Some(PreparedFacts {
             root: FactRoot(box_body_hash(&frame)),
@@ -261,6 +285,7 @@ impl FactFiles {
     }
 
     pub(crate) fn install(&mut self, prepared: PreparedFacts<'_>) {
+        self.receipt_dirty.clear();
         if prepared.compact {
             self.reachable.clear();
         }

@@ -304,8 +304,9 @@ async fn c15_reopen_retries_only_unconsumed_original_and_compacts_at_expiry() {
     let root_before = node.durable.store.reference_fact_root().unwrap();
     node.acknowledge(consumed).await.unwrap();
     let root_after = node.durable.store.reference_fact_root().unwrap();
-    assert_ne!(root_before, root_after);
+    assert_eq!(root_before, root_after);
     let counters_before = node.durable.store.recover_metadata().unwrap();
+    let receipts_before = receipt_files(&path);
     node.acknowledge(consumed).await.unwrap();
     node.acknowledge([255; 32]).await.unwrap();
     assert_eq!(
@@ -313,12 +314,18 @@ async fn c15_reopen_retries_only_unconsumed_original_and_compacts_at_expiry() {
         root_after
     );
     assert!(node.durable.store.recover_metadata().unwrap() == counters_before);
+    assert_eq!(receipt_files(&path), receipts_before);
     drop(node);
 
     let mut node = open(path.clone(), false, RECEIVED + 10).unwrap();
     assert_eq!(recovered(&node).acknowledged, [consumed].into());
     node.set_airplane(false).await.unwrap();
     let before_retry = node.durable.store.recover_metadata().unwrap();
+    let folded_root = node.durable.store.reference_fact_root().unwrap();
+    assert_ne!(folded_root, root_after);
+    assert_eq!(receipt_files(&path).len(), 1);
+    assert_eq!(recovered(&node).acknowledged, [consumed].into());
+    let second_id = retry.1;
     let input = next_processing_input(&mut node);
     node.input(input).unwrap();
     assert_eq!(message_rows(&mut node), [retry]);
@@ -328,11 +335,76 @@ async fn c15_reopen_retries_only_unconsumed_original_and_compacts_at_expiry() {
     );
     assert_eq!(
         node.durable.store.reference_fact_root().unwrap(),
-        root_after
+        folded_root
     );
-    node.acknowledge(offered.iter().find(|row| row.1 != consumed).unwrap().1)
-        .await
+    let ring = context(0).ring;
+    let own = node.core.peer_for(ring).unwrap();
+    let mut remote_id = own.id;
+    remote_id[0] ^= 1;
+    let seed = "127.0.0.2:1703".parse().unwrap();
+    assert!(!recovered(&node).rings[0].seeds.contains(&seed));
+    // A normally authenticated first-hand contact changes the saved ring's
+    // seed candidates at the next persistence. PING itself does not write.
+    let ping = airgraph_wire::schema::Verb::Ping.encode().unwrap();
+    let turn = node
+        .step(Input::Network(NetworkEnvelope {
+            metadata: NetworkMetadata {
+                request: RequestToken {
+                    context: node.core.context_for(ring).unwrap(),
+                    id: RequestId([85; 32]),
+                },
+                origin: Peer {
+                    id: remote_id,
+                    pointer: seed,
+                },
+                recipient: own,
+                path: NetworkPath::Direct,
+                origin_validation: OriginValidation::ReturnRoutable,
+                reverse_path: Some(ReversePathToken([85; 32])),
+            },
+            body: BoundedBytes::new(ping, ByteLimit(1024)).unwrap(),
+        }))
         .unwrap();
+    assert!(turn.effects.iter().any(|effect| matches!(effect, Effect::Send(envelope) if airgraph_wire::schema::Response::decode(envelope.body.as_slice()) == Ok(airgraph_wire::schema::Response::Pong))));
+    assert!(
+        !turn
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Persist(_)))
+    );
+    assert!(node.durable.store.recover_metadata().unwrap() == before_retry);
+    let before_mixed = std::fs::read(path.join("current.agstore")).unwrap();
+    let before_mixed_files = receipt_files(&path);
+    node.acknowledge(second_id).await.unwrap();
+    assert_ne!(
+        std::fs::read(path.join("current.agstore")).unwrap(),
+        before_mixed
+    );
+    assert_eq!(receipt_files(&path), before_mixed_files);
+    let mixed = recovered(&node);
+    assert!(mixed.rings[0].seeds.contains(&seed));
+    assert_eq!(mixed.acknowledged, [consumed, second_id].into());
+    assert_eq!(
+        node.durable
+            .store
+            .recover_metadata()
+            .unwrap()
+            .transaction_high_water
+            .0,
+        before_retry.transaction_high_water.0 + 1,
+    );
+    let mixed_cut = tempfile::tempdir_in(root.path()).unwrap();
+    let mixed_path = mixed_cut.path().join("node");
+    copy_store(&path, &mixed_path);
+    let reopened = open(mixed_path, false, RECEIVED + 10).unwrap();
+    let reopened = recovered(&reopened);
+    assert_eq!(reopened.acknowledged, mixed.acknowledged);
+    assert_eq!(reopened.rings[0].seeds, mixed.rings[0].seeds);
+    assert_eq!(reopened.transaction, mixed.transaction);
+    eprintln!(
+        "Mixed ACK + first-hand ring seed: one ordinary store transaction at core {}, both ACK flags and the seed reopened",
+        mixed.transaction.0
+    );
     let before_expiry = node.durable.store.usage().unwrap().reference_bytes;
     node.set_airplane(true).await.unwrap();
     drop(node);
@@ -350,8 +422,10 @@ async fn c15_reopen_retries_only_unconsumed_original_and_compacts_at_expiry() {
     );
     assert!(node.durable.store.usage().unwrap().reference_bytes < before_expiry);
     let after_expiry = node.durable.store.recover_metadata().unwrap();
+    let receipts_at_expiry = receipt_files(&path);
     node.acknowledge(consumed).await.unwrap();
     assert!(node.durable.store.recover_metadata().unwrap() == after_expiry);
+    assert_eq!(receipt_files(&path), receipts_at_expiry);
 }
 
 fn install_test_batch(node: &mut Node, snapshot: Snapshot) {
@@ -368,6 +442,39 @@ fn install_test_batch(node: &mut Node, snapshot: Snapshot) {
     assert!(node.durable.finish_durable(&completion));
 }
 
+fn receipt_files(path: &std::path::Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
+    std::fs::read_dir(path.join("boxes/receipts"))
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), std::fs::read(entry.path()).unwrap())
+        })
+        .collect()
+}
+
+fn copy_store(source: &std::path::Path, dest: &std::path::Path) {
+    std::fs::create_dir(dest).unwrap();
+    std::fs::set_permissions(dest, std::fs::metadata(source).unwrap().permissions()).unwrap();
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let dest = dest.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_store(&entry.path(), &dest);
+        } else {
+            std::fs::copy(entry.path(), dest).unwrap();
+        }
+    }
+}
+
+fn fact_rows(node: &Node) -> Vec<(Vec<u8>, Vec<u8>)> {
+    node.durable
+        .store
+        .reference_facts()
+        .unwrap()
+        .map(|(key, row)| (key.to_vec(), row.to_vec()))
+        .collect()
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
     let root = tempfile::tempdir().unwrap();
@@ -382,7 +489,8 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
     let mut sizes = Vec::new();
     let mut physical_facts = Vec::new();
     let mut all_ids = BTreeSet::new();
-    let mut ack_writes = 0;
+    let mut ack_count = 0;
+    let mut compact_bytes = 0;
     for round in 0..3 {
         snapshot.batch = Default::default();
         snapshot.batch.number = 101 + round;
@@ -421,21 +529,68 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
                         .audit_entry_ids()
                         .any(|seen| seen == (row.1, true))
                 );
-                let before = node
-                    .durable
-                    .store
-                    .recover_metadata()
-                    .unwrap()
-                    .transaction_high_water;
+                let before = node.durable.store.recover_metadata().unwrap();
+                let image = path.join("current.agstore");
+                #[cfg(unix)]
+                let installed = std::fs::File::open(&image).unwrap();
+                let bytes = std::fs::read(&image).unwrap();
+                let prior_receipts = receipt_files(&path);
                 node.acknowledge(row.1).await.unwrap();
-                let after = node
-                    .durable
-                    .store
-                    .recover_metadata()
-                    .unwrap()
-                    .transaction_high_water;
-                ack_writes += after.0 - before.0;
+                let after = node.durable.store.recover_metadata().unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let prior = installed.metadata().unwrap();
+                    let current = std::fs::metadata(&image).unwrap();
+                    assert_eq!((prior.dev(), prior.ino()), (current.dev(), current.ino()));
+                }
+                assert_eq!(std::fs::read(&image).unwrap(), bytes);
+                assert_eq!(
+                    after.transaction_high_water.0,
+                    before.transaction_high_water.0 + 1
+                );
+                assert!(
+                    after.process_marker == before.process_marker && after.outbox == before.outbox
+                );
+                let effective = recovered(&node);
+                assert_eq!(effective.transaction.0, checkpoint.transaction.0 + 1);
+                let compact = receipt_files(&path);
+                assert_eq!(compact.len(), prior_receipts.len() + 1, "one new record");
+                assert_eq!(compact[std::ffi::OsStr::new("head")].len(), 112);
+                let record_bytes = compact
+                    .iter()
+                    .filter(|(name, _)| !prior_receipts.contains_key(*name))
+                    .map(|(_, bytes)| bytes.len())
+                    .sum::<usize>();
+                compact_bytes += record_bytes;
+                ack_count += 1;
                 assert!(all_ids.insert(row.1));
+                assert_eq!(effective.acknowledged, all_ids);
+                // Copy a quiescent filesystem cut while the live driver is
+                // paused. Reopen the exact cut (not a re-encoded snapshot),
+                // without consuming the original driver's in-flight deadlines.
+                let cut = tempfile::tempdir_in(root.path()).unwrap();
+                let restored_path = cut.path().join("node");
+                copy_store(&path, &restored_path);
+                let mut restored = open(restored_path.clone(), false, RECEIVED + 10).unwrap();
+                assert_eq!(
+                    std::fs::read(restored_path.join("current.agstore")).unwrap(),
+                    bytes
+                );
+                assert_eq!(fact_rows(&node), fact_rows(&restored));
+                let replayed = recovered(&restored);
+                assert_eq!(replayed.acknowledged, all_ids);
+                assert_eq!(replayed.transaction, effective.transaction);
+                assert!(restored.durable.store.recover_metadata().unwrap() == after);
+                assert!(message_rows(&mut restored).is_empty());
+                eprintln!(
+                    "ACK #{ack_count}: store {} -> {}, core {} -> {}, unchanged image {} bytes, record {record_bytes} bytes",
+                    before.transaction_high_water.0,
+                    after.transaction_high_water.0,
+                    checkpoint.transaction.0,
+                    effective.transaction.0,
+                    bytes.len()
+                );
                 assert!(offered.insert(row));
             }
             if recovered(&node).batch.marker_durable {
@@ -490,7 +645,12 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
                 .sum();
             assert_eq!(
                 node.durable.store.usage().unwrap().reference_bytes,
-                bytes + box_reference_bytes
+                bytes + box_reference_bytes + 112
+            );
+            assert_eq!(
+                receipt_files(&path).len(),
+                1,
+                "marker folds/prunes the last ACK in the batch"
             );
             physical_facts.push(bytes);
         }
@@ -498,10 +658,10 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
         snapshot.transaction.0 += 1;
     }
     eprintln!(
-        "C15 FileStore exact quiescent image bytes (32/64/96 Messages and ACKs): {sizes:?}; ACK image transactions: {ack_writes}"
+        "R1 FileStore exact quiescent image bytes (32/64/96 Messages and ACKs): {sizes:?}; {ack_count} compact ACK transactions and byte-exact reopens, {compact_bytes} total record bytes"
     );
     eprintln!("C15 quiescent physical fact bytes (32/64/96): {physical_facts:?}");
-    assert_eq!(ack_writes, 96);
+    assert_eq!(ack_count, 96);
     assert_eq!(
         sizes, [sizes[0]; 3],
         "quiescent installed image grew with retained receive/ACK history"

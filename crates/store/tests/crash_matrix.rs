@@ -221,6 +221,10 @@ fn reached_replace(action: &str, point: CutPoint) -> bool {
         | Operation::BoxCompact
         | Operation::FactGroup
         | Operation::FactPrune
+        | Operation::ReceiptRecord
+        | Operation::ReceiptHead
+        | Operation::ReceiptHeadReplace
+        | Operation::ReceiptPrune
         | Operation::Write
         | Operation::FileSync => false,
         Operation::Replace => point.boundary == Boundary::After,

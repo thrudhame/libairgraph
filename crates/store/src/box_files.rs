@@ -876,6 +876,22 @@ pub(crate) fn publish_file(
     bytes: &[u8],
     during: impl FnOnce() -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
+    let mut during = Some(during);
+    publish_file_with_cut(parent, path, name, bytes, |boundary| {
+        if boundary == Boundary::During {
+            during.take().expect("one partial write cut")()?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn publish_file_with_cut(
+    parent: &Path,
+    path: &Path,
+    name: &str,
+    bytes: &[u8],
+    mut cut: impl FnMut(Boundary) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
     let directory = ensure_directory(path, parent)?;
     let stage = path.join(TEMP);
     let final_path = path.join(name);
@@ -884,12 +900,13 @@ pub(crate) fn publish_file(
     let (first, second) = bytes.split_at(bytes.len() / 2);
     file.write_all(first)
         .map_err(|err| io_error("write first half of box data", err))?;
-    during()?;
+    cut(Boundary::During)?;
     file.write_all(second)
         .map_err(|err| io_error("write box data", err))?;
     platform::sync_file(&file).map_err(|err| io_error("sync box data", err))?;
     drop(file);
     platform::replace(&stage, &final_path).map_err(|err| io_error("install box data", err))?;
+    cut(Boundary::After)?;
     platform::sync_publication(&directory, &final_path)
         .map_err(|err| io_error("publish box data", err))
 }
@@ -910,7 +927,7 @@ pub(crate) fn read_addressed(
     Ok(contents)
 }
 
-fn read_data(path: &Path, max_len: Option<usize>) -> Result<Vec<u8>, StoreError> {
+pub(crate) fn read_data(path: &Path, max_len: Option<usize>) -> Result<Vec<u8>, StoreError> {
     let mut file = platform::open_file(path, false).map_err(missing_box)?;
     let len = usize::try_from(
         file.metadata()
@@ -987,7 +1004,7 @@ pub(crate) fn parse_digest(name: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
-fn ensure_directory(path: &Path, parent: &Path) -> Result<File, StoreError> {
+pub(crate) fn ensure_directory(path: &Path, parent: &Path) -> Result<File, StoreError> {
     match platform::create_directory(path) {
         Ok(()) => platform::sync_directory(&open_directory(parent)?)
             .map_err(|err| io_error("publish new box directory", err))?,
@@ -1013,7 +1030,7 @@ fn read_directory(path: &Path) -> Result<fs::ReadDir, StoreError> {
     fs::read_dir(path).map_err(|err| io_error("list box directory", err))
 }
 
-fn remove_file(path: &Path) -> Result<(), StoreError> {
+pub(crate) fn remove_file(path: &Path) -> Result<(), StoreError> {
     // Do not delete links or paths the store could not have created.
     drop(
         platform::open_file(path, false)

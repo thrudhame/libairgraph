@@ -675,6 +675,9 @@ fn recover_snapshot(
 ) -> Result<Snapshot, DriverError> {
     let mut snapshot = Snapshot::decode(to_core(&recovery.state, limit)?)?;
     snapshot.restore_reference_facts(store.reference_facts()?)?;
+    if let Some(floor) = store.receipt_core_high_water()? {
+        snapshot.transaction = snapshot.transaction.max(TransactionId(floor));
+    }
     Ok(snapshot)
 }
 
@@ -766,6 +769,67 @@ impl Durability {
         let checkpoint = decoded.encode_reference_state(ByteLimit(state.bytes.len()))?;
         Ok((to_store(checkpoint), decoded, retained))
     }
+
+    fn try_app_ack(
+        &mut self,
+        core: TransactionId,
+        decoded: &Snapshot,
+        facts: &ReferenceFactDelta,
+    ) -> Result<Option<DurableReceipt>, DriverError> {
+        let Some((key, before)) = facts.original_receipt_change() else {
+            return Ok(None);
+        };
+        if !self.archive
+            || !self.reservations.is_empty()
+            || !decoded.held.is_empty()
+            || !decoded.deposit_uploads.is_empty()
+            || !decoded.fork_uploads.is_empty()
+            || decoded
+                .census
+                .records
+                .iter()
+                .any(|r| !r.boxed.is_archived())
+            || decoded
+                .batch
+                .processing
+                .values()
+                .any(|(boxed, _)| !boxed.is_archived())
+        {
+            return Ok(None);
+        }
+        let processing = decoded
+            .batch
+            .processing
+            .values()
+            .map(|(boxed, received)| {
+                (
+                    boxed.body_hash(),
+                    processing_header(boxed, *received).expires,
+                )
+            })
+            .collect::<ProcessingReferences>();
+        if processing != self.processing || self.store.reference_fact(key)? != Some(before) {
+            return Ok(None);
+        }
+        let Some(anchor) = self.store.receipt_checkpoint()? else {
+            return Ok(None);
+        };
+        let recovery = self.store.recover_metadata()?;
+        if recovery.transaction_high_water != self.last_store
+            || decoded.transaction != core
+            || !decoded.same_receipt_inline(to_core(&recovery.state, ByteLimit(usize::MAX))?)?
+        {
+            return Ok(None);
+        }
+        let (_, after) = facts.encode().next().expect("one typed receipt row");
+        Ok(self.store.try_consume_receipt(
+            anchor,
+            core.0,
+            key,
+            after.as_deref().expect("receipt replacement"),
+        )?)
+    }
+
     fn execute(
         &mut self,
         persist: &Persist,
@@ -832,6 +896,14 @@ impl Durability {
             | PersistOperation::Erase { state, .. }
             | PersistOperation::ProcessMarker { state, .. } => state,
         };
+        if matches!(operation, PersistOperation::Replace { .. })
+            && facts.original_receipt_change().is_some()
+        {
+            let decoded = snapshot_copy(state)?;
+            if let Some(receipt) = self.try_app_ack(core, &decoded, &facts)? {
+                return self.complete(core, receipt, decoded.airplane, fence);
+            }
+        }
         let (checkpoint, decoded, processing) = self.journal_checkpoint(state)?;
         if self.archive && !facts.fork_bodies().is_empty() {
             let present = retain_fork_bodies(&mut self.store, &decoded, facts.fork_bodies())?;
@@ -938,6 +1010,16 @@ impl Durability {
         if let Some(retained) = retained {
             self.retire_processing(retained)?;
         }
+        self.complete(core, receipt, airplane, fence)
+    }
+
+    fn complete(
+        &mut self,
+        core: TransactionId,
+        receipt: DurableReceipt,
+        airplane: bool,
+        fence: u64,
+    ) -> Result<DurableCompletion, DriverError> {
         if receipt.transaction <= self.last_store {
             return Err(DriverError::PersistenceProtocol);
         }
@@ -1104,7 +1186,9 @@ impl Node {
         let sample = clock.sample()?;
         let limit = options.core.state_limit;
         let mode = if options.create {
-            OpenMode::Create(to_store(Snapshot::default().encode_reference_state(limit)?))
+            OpenMode::CreateWithReceipts(to_store(
+                Snapshot::default().encode_reference_state(limit)?,
+            ))
         } else {
             OpenMode::Existing
         };

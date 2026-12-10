@@ -149,6 +149,51 @@ Processing references missing from the retained `(body hash, expiry)` pairs.
 Calendar expiry can retire them independently. Other live references or a
 journal pin keep the body available.
 
+## Compact receipt authority
+
+`OpenMode::CreateWithReceipts` selects private image format 5 on a fresh store.
+It keeps the prior journal fields and adds `[nullable FactRoot, compact receipt
+core transaction high-water]` as the two trailing fields. Formats 3 and 4
+are unchanged, cannot publish receipts, and are not migrated. Pre-receipt
+code rejects format 5 before archive/staging repair, even with no receipts.
+
+`boxes/receipts/head` is required and checksummed, initially the empty sentinel.
+It is 112 bytes: `AGRHEAD1`, the exact installed image header checksum (32), last
+store transaction (8, big endian), record digest (32), and a BLAKE2b-256
+checksum over those preceding bytes. All fields between magic and checksum
+are zero for the empty sentinel. Only an exact image checksum selects its
+chain; an intact head from a strictly older transaction is stale, and its
+records are not replayed. A missing or malformed required head is corruption.
+
+Records are named by their lowercase BLAKE2b-256 address. The frame is
+`AGRACK01`, image checksum (32), previous record digest (32, zero for the
+first), store transaction (8), core transaction (8), previous row digest
+(32), opaque byte offset (8), old and new byte (1 each), then the nonempty
+opaque fact key. Integers are big endian. Recovery follows only the selected
+links, verifies continuous store transactions above the image, strictly
+increasing core transactions, and the exact live row and previous byte before
+applying each change in order. No record contains the fact row, a box, or a
+payload. The caller alone proves original receipt eligibility/expiry,
+that exactly one typed fact and no other durable fields changed (besides its
+transaction), and that the transaction advances its decoded core snapshot.
+
+Record publication precedes head publication, both using `box.next`, data
+sync, same-directory replacement, then publication sync under the store lock.
+The head is the ACK commit point. A cut during either staged write never
+promotes scratch; a completed record without the new head is an orphan. An
+indeterminate write poisons the handle. If the namespace changed before an
+exit, reopen resolves the installed authority before returning progress.
+
+Every ordinary image mutation incorporates the effective receipt rows and
+core floor in its FactRoot/image first. A newer caller-owned fact update
+applies to that effective projection (including intentional expiry/deletion).
+The image is durably installed before record reclamation. A cut before image
+replacement keeps the old head/chain live; a cut after replacement selects
+only the new image and its already published fact group. Reopened handles
+reassert the installed image's publication before pruning or overwriting a
+stale head. The stale head itself is retained as the required checked sentinel
+until the next successful ACK. No extra sync is added to ordinary box admission.
+
 ## Platform scope
 
 Unix creates owner-only 0700 directories / 0600 regular files and rejects

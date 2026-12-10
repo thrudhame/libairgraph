@@ -268,9 +268,9 @@ for a verified fork; ordinary rows contain no plaintext or receive keys.
 
 An ACK consumes a live original installed receipt on its Reader row. Its
 original receipt deadline is not renewed by replay. An unknown, expired or
-already consumed ID does not create a row or write an ACK checkpoint. A first
-ACK uses its existing image replacement, including the new immutable group when
-changed; there is no separate ACK journal. On open, the single owner hydrates the
+already consumed ID does not create a row or write an ACK checkpoint. Before
+outer format 5, a first ACK used the existing image replacement with a new
+immutable group. On open, the single owner hydrates the
 typed facts selected by the installed root before restoring core; the offline
 acceptance audit uses the same typed view. Fact replacements/deletions are
 published before the dependent image. Existing expiry can publish a compact
@@ -281,3 +281,19 @@ Schema 15 and earlier are rejected before archive repair with
 `unsupported store schema, re-provision`. There is no runtime migration or wire
 change. Quiescent fixed-width image size is distinct from reference storage:
 physical fact bytes grow with retained evidence and deltas until reclamation.
+
+## Private store format 5: compact application receipts
+
+Fresh runtime stores use outer format 5 with runtime snapshot schema 16.
+An ACK that only consumes one existing, still-live original receipt updates
+that row through an ordered, checksummed record selected by the durable
+receipt head. The record is bound to the exact installed image. Success still
+requires the matching durable store completion. Normal app order and the
+ordinary path for an ACK with other pending changes are unchanged.
+
+Reopen applies the selected records before restoring the runtime, including
+the effective store and core transaction floors. An ordinary checkpoint folds
+the effective facts before retiring the obsolete records. No extra write is
+added to bare box admission. Older binaries reject format 5 with `unsupported
+store schema, re-provision` before repair. Old fixtures can be preserved and
+re-provisioned without a migration; there is no wire or package version change.

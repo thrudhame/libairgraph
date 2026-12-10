@@ -882,7 +882,7 @@ enum AfterDurable {
     Intent(Publication),
     Commit(Publication),
     CensusCommitted,
-    Events(Vec<NodeEvent>),
+    AppAck([u8; 32]),
     Effects(Effects),
     BatchSealed(Effects),
     BatchMarker,
@@ -1377,7 +1377,19 @@ impl Node {
         }
         let persist = encode_persist(transaction, state, action, self.config.state_limit)?;
         if self.reference_fact_mode {
-            self.archive_fact_delta = Some((transaction, self.state.take_reference_delta()));
+            let receipt = match after {
+                AfterDurable::AppAck(id)
+                    if !self.scrub_pending
+                        && !self.rejoin_pending
+                        && self.marker_wipe.is_none()
+                        && self.placed_outbox.is_empty()
+                        && self.calendar_events.is_empty() =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            };
+            self.archive_fact_delta = Some((transaction, self.state.take_reference_delta(receipt)));
         }
         if self.new_archive_boxes.is_some()
             && matches!(
@@ -5714,7 +5726,7 @@ impl Node {
                     .state
                     .consume_original_receipt(entry_id, self.last_clock.wall)
                 {
-                    self.persist(AfterDurable::Events(Vec::new()))
+                    self.persist(AfterDurable::AppAck(entry_id))
                 } else {
                     Ok(Vec::new())
                 }
@@ -6484,10 +6496,7 @@ impl Node {
                 }
                 effects
             }
-            AfterDurable::Events(events) => events
-                .into_iter()
-                .map(|event| Self::emit(event, None))
-                .collect(),
+            AfterDurable::AppAck(_) => Vec::new(),
             AfterDurable::Effects(effects) | AfterDurable::BatchSealed(effects) => effects,
             AfterDurable::BatchMarker => {
                 self.recovery_batch = false;
