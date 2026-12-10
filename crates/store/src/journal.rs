@@ -1,4 +1,4 @@
-//! Private M1 snapshot format, independent of signed protocol CBOR and wire v0.
+//! Private snapshot format, independent of signed protocol CBOR and wire v0.
 //! SHA-256 detects damage, not malicious disk rollback. No backup image exists.
 
 use minicbor::{Decoder, Encoder, data::Type};
@@ -6,13 +6,22 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
-    Committed, DurableBytes, ErrorKind, Position, Recovery, Reservation, StoreError, StoreLimits,
+    CommittedRef, DurableBytes, ErrorKind, Position, RecoveryMetadata, Reservation, StoreError,
     Transaction,
 };
 
 const MAGIC: &[u8; 8] = b"AGSTORE\0";
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const HEADER_LEN: usize = 52;
+// A definite array of four integers and two 32-byte strings.
+const MIN_RECORD_LEN: usize = 1 + 4 + 2 * (2 + 32);
+const MAX_RECORD_LEN: usize = 1 + 3 * 9 + 5 + 2 * (2 + 32);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ImageLengths {
+    pub frame: u64,
+    pub journal: u64,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pending {
@@ -22,14 +31,14 @@ pub(crate) struct Pending {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Image {
-    pub current: Recovery,
+    pub current: RecoveryMetadata,
     pub pending: Option<Pending>,
 }
 
 impl Image {
     pub fn initial(state: DurableBytes) -> Self {
         Self {
-            current: Recovery {
+            current: RecoveryMetadata {
                 transaction_high_water: Transaction(1),
                 position_high_water: Position(0),
                 state,
@@ -41,41 +50,15 @@ impl Image {
     }
 }
 
-/// Bound the entire frame BEFORE reading or allocating declared lengths.
-pub(crate) fn frame_limit(limits: StoreLimits) -> Result<usize, StoreError> {
-    limits
-        .max_outbox_entries
-        .checked_mul(64)
-        .and_then(|n| n.checked_add(256))
-        .and_then(|n| n.checked_add(limits.max_state_bytes))
-        .and_then(|n| n.checked_add(limits.max_intent_bytes))
-        .and_then(|n| n.checked_add(limits.max_outbox_bytes))
-        .filter(|n| u64::try_from(*n).is_ok() && *n < isize::MAX as usize)
-        .ok_or_else(|| StoreError::new(ErrorKind::LimitExceeded, "frame budget"))
-}
-
-pub(crate) fn validate(image: &Image, limits: StoreLimits) -> Result<(), StoreError> {
-    frame_limit(limits)?;
+pub(crate) fn validate(image: &Image) -> Result<(), StoreError> {
     let state = &image.current;
-    if state.state.as_slice().len() > limits.max_state_bytes
-        || state.outbox.len() > limits.max_outbox_entries
-        || image
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.intent.as_slice().len() > limits.max_intent_bytes)
-    {
-        return Err(StoreError::new(ErrorKind::LimitExceeded, "image budget"));
-    }
     if state.transaction_high_water.0 == 0
         || state.position_high_water.0 >= state.transaction_high_water.0
     {
         return Err(corrupt());
     }
-    let (mut total, mut last_transaction, mut last_position) = (0usize, 0, 0);
+    let (mut last_transaction, mut last_position) = (0, 0);
     for entry in &state.outbox {
-        total = total
-            .checked_add(entry.exact.as_slice().len())
-            .ok_or_else(|| StoreError::new(ErrorKind::LimitExceeded, "outbox budget"))?;
         if entry.transaction.0 <= last_transaction
             || entry.transaction > state.transaction_high_water
             || entry.reservation.transaction.0 <= last_transaction
@@ -88,9 +71,6 @@ pub(crate) fn validate(image: &Image, limits: StoreLimits) -> Result<(), StoreEr
         }
         last_transaction = entry.transaction.0;
         last_position = entry.reservation.position.0;
-    }
-    if total > limits.max_outbox_bytes {
-        return Err(StoreError::new(ErrorKind::LimitExceeded, "outbox budget"));
     }
     if let Some(pending) = &image.pending {
         let r = pending.reservation;
@@ -114,34 +94,40 @@ fn encode_bytes(e: &mut Encoder<&mut Vec<u8>>, bytes: &DurableBytes) -> Result<(
     Ok(())
 }
 
-fn encode_body(image: &Image, body: &mut Vec<u8>) -> Result<(), EncodeError> {
+fn encode_body(image: &Image, body: &mut Vec<u8>) -> Result<usize, EncodeError> {
     let mut e = Encoder::new(body);
     e.array(6)?
         .u64(image.current.transaction_high_water.0)?
         .u64(image.current.position_high_water.0)?;
     encode_bytes(&mut e, &image.current.state)?;
-    if let Some(p) = &image.pending {
+    let pending_start = e.writer().len();
+    let pending_len = if let Some(p) = &image.pending {
         e.array(3)?
             .u64(p.reservation.transaction.0)?
             .u64(p.reservation.position.0)?;
         encode_bytes(&mut e, &p.intent)?;
+        e.writer().len() - pending_start
     } else {
         e.null()?;
-    }
+        0
+    };
     if let Some(marker) = image.current.process_marker {
         e.u64(marker)?;
     } else {
         e.null()?;
     }
     e.array(image.current.outbox.len() as u64)?;
+    let records_start = e.writer().len();
     for entry in &image.current.outbox {
-        e.array(4)?
+        e.array(6)?
             .u64(entry.transaction.0)?
             .u64(entry.reservation.transaction.0)?
-            .u64(entry.reservation.position.0)?;
-        encode_bytes(&mut e, &entry.exact)?;
+            .u64(entry.reservation.position.0)?
+            .u32(entry.schema)?
+            .bytes(&entry.digest)?
+            .bytes(&entry.body)?;
     }
-    Ok(())
+    Ok(pending_len + (e.writer().len() - records_start))
 }
 
 fn checksum(prefix: &[u8], body: &[u8]) -> [u8; 32] {
@@ -151,23 +137,49 @@ fn checksum(prefix: &[u8], body: &[u8]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-pub(crate) fn encode(image: &Image, limits: StoreLimits) -> Result<Zeroizing<Vec<u8>>, StoreError> {
-    validate(image, limits)?;
+pub(crate) fn encode(image: &Image) -> Result<(Zeroizing<Vec<u8>>, ImageLengths), StoreError> {
+    validate(image)?;
     // Reserve once so secret-bearing CBOR never leaves superseded allocator
-    // buffers behind during Vec growth. The bound includes all encoding heads.
-    let mut body = Zeroizing::new(Vec::with_capacity(frame_limit(limits)?));
-    encode_body(image, &mut body).map_err(|_| corrupt())?;
-    let mut frame = Zeroizing::new(Vec::with_capacity(HEADER_LEN + body.len()));
+    // buffers behind during Vec growth. Bound heads from the actual data sizes.
+    let capacity = image
+        .current
+        .outbox
+        .len()
+        .checked_mul(MAX_RECORD_LEN)
+        .and_then(|n| n.checked_add(HEADER_LEN + 128))
+        .and_then(|n| n.checked_add(image.current.state.as_slice().len()))
+        .and_then(|n| {
+            n.checked_add(
+                image
+                    .pending
+                    .as_ref()
+                    .map_or(0, |p| p.intent.as_slice().len()),
+            )
+        })
+        .ok_or_else(corrupt)?;
+    let mut frame = Zeroizing::new(Vec::new());
+    frame
+        .try_reserve_exact(capacity)
+        .map_err(|_| allocation())?;
     frame.extend_from_slice(MAGIC);
     frame.extend_from_slice(&FORMAT.to_be_bytes());
-    frame.extend_from_slice(&(body.len() as u64).to_be_bytes());
-    let digest = checksum(&frame, &body);
-    frame.extend_from_slice(&digest);
-    frame.extend_from_slice(&body);
-    if frame.len() > frame_limit(limits)? {
-        return Err(StoreError::new(ErrorKind::LimitExceeded, "encoded frame"));
-    }
-    Ok(frame)
+    frame.resize(HEADER_LEN, 0);
+    let journal = encode_body(image, &mut frame).map_err(|_| corrupt())? as u64;
+    let frame_len = frame.len() as u64;
+    frame[12..20].copy_from_slice(&(frame_len - HEADER_LEN as u64).to_be_bytes());
+    let digest = checksum(&frame[..20], &frame[HEADER_LEN..]);
+    frame[20..HEADER_LEN].copy_from_slice(&digest);
+    Ok((
+        frame,
+        ImageLengths {
+            frame: frame_len,
+            journal,
+        },
+    ))
+}
+
+pub(crate) fn allocation() -> StoreError {
+    StoreError::new(ErrorKind::Io, "allocate snapshot bytes")
 }
 
 fn corrupt() -> StoreError {
@@ -193,22 +205,32 @@ fn is_null(d: &mut Decoder<'_>) -> Result<bool, StoreError> {
     Ok(false)
 }
 
-fn decode_bytes(d: &mut Decoder<'_>, limit: usize) -> Result<DurableBytes, StoreError> {
+fn decode_bytes(d: &mut Decoder<'_>) -> Result<DurableBytes, StoreError> {
     array(d, 2)?;
     let schema = d.u32().map_err(|_| corrupt())?;
     let bytes = d.bytes().map_err(|_| corrupt())?;
-    if bytes.len() > limit {
-        return Err(StoreError::new(ErrorKind::LimitExceeded, "decoded bytes"));
-    }
-    Ok(DurableBytes::new(schema, bytes.to_vec()))
+    let mut owned = Vec::new();
+    owned
+        .try_reserve_exact(bytes.len())
+        .map_err(|_| allocation())?;
+    owned.extend_from_slice(bytes);
+    Ok(DurableBytes::new(schema, owned))
 }
 
-fn decode_body(body: &[u8], limits: StoreLimits) -> Result<Image, StoreError> {
+fn hash(d: &mut Decoder<'_>) -> Result<[u8; 32], StoreError> {
+    d.bytes()
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(corrupt)
+}
+
+fn decode_body(body: &[u8]) -> Result<(Image, u64), StoreError> {
     let mut d = Decoder::new(body);
     array(&mut d, 6)?;
     let transaction_high_water = Transaction(uint(&mut d)?);
     let position_high_water = Position(uint(&mut d)?);
-    let state = decode_bytes(&mut d, limits.max_state_bytes)?;
+    let state = decode_bytes(&mut d)?;
+    let pending_start = d.position();
     let pending = if is_null(&mut d)? {
         None
     } else {
@@ -218,8 +240,13 @@ fn decode_body(body: &[u8], limits: StoreLimits) -> Result<Image, StoreError> {
                 transaction: Transaction(uint(&mut d)?),
                 position: Position(uint(&mut d)?),
             },
-            intent: decode_bytes(&mut d, limits.max_intent_bytes)?,
+            intent: decode_bytes(&mut d)?,
         })
+    };
+    let pending_len = if pending.is_some() {
+        d.position() - pending_start
+    } else {
+        0
     };
     let process_marker = if is_null(&mut d)? {
         None
@@ -227,31 +254,33 @@ fn decode_body(body: &[u8], limits: StoreLimits) -> Result<Image, StoreError> {
         Some(uint(&mut d)?)
     };
     let count = d.array().map_err(|_| corrupt())?.ok_or_else(corrupt)?;
-    if count > limits.max_outbox_entries as u64 {
-        return Err(StoreError::new(ErrorKind::LimitExceeded, "decoded outbox"));
-    }
+    let records_start = d.position();
+    let count = usize::try_from(count)
+        .ok()
+        .filter(|n| *n <= (body.len() - records_start) / MIN_RECORD_LEN)
+        .ok_or_else(corrupt)?;
     let mut outbox = Vec::new();
-    let mut remaining = limits.max_outbox_bytes;
+    outbox.try_reserve_exact(count).map_err(|_| allocation())?;
     for _ in 0..count {
-        array(&mut d, 4)?;
+        array(&mut d, 6)?;
         let transaction = Transaction(uint(&mut d)?);
         let reservation = Reservation {
             transaction: Transaction(uint(&mut d)?),
             position: Position(uint(&mut d)?),
         };
-        let exact = decode_bytes(&mut d, remaining)?;
-        remaining -= exact.as_slice().len();
-        outbox.push(Committed {
+        outbox.push(CommittedRef {
             transaction,
             reservation,
-            exact,
+            schema: d.u32().map_err(|_| corrupt())?,
+            digest: hash(&mut d)?,
+            body: hash(&mut d)?,
         });
     }
     if d.position() != body.len() {
         return Err(corrupt());
     }
     let image = Image {
-        current: Recovery {
+        current: RecoveryMetadata {
             transaction_high_water,
             position_high_water,
             state,
@@ -260,12 +289,12 @@ fn decode_body(body: &[u8], limits: StoreLimits) -> Result<Image, StoreError> {
         },
         pending,
     };
-    validate(&image, limits)?;
-    Ok(image)
+    validate(&image)?;
+    Ok((image, (pending_len + (body.len() - records_start)) as u64))
 }
 
-pub(crate) fn decode(frame: &[u8], limits: StoreLimits) -> Result<Image, StoreError> {
-    if frame.len() < HEADER_LEN || frame.len() > frame_limit(limits)? || &frame[..8] != MAGIC {
+pub(crate) fn decode(frame: &[u8]) -> Result<(Image, ImageLengths), StoreError> {
+    if frame.len() < HEADER_LEN || &frame[..8] != MAGIC {
         return Err(corrupt());
     }
     let version = u32::from_be_bytes(frame[8..12].try_into().map_err(|_| corrupt())?);
@@ -283,34 +312,34 @@ pub(crate) fn decode(frame: &[u8], limits: StoreLimits) -> Result<Image, StoreEr
     if digest.as_slice() != &frame[20..HEADER_LEN] {
         return Err(corrupt());
     }
-    decode_body(&frame[HEADER_LEN..], limits)
+    let (image, journal) = decode_body(&frame[HEADER_LEN..])?;
+    Ok((
+        image,
+        ImageLengths {
+            frame: frame.len() as u64,
+            journal,
+        },
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn limits() -> StoreLimits {
-        StoreLimits {
-            max_state_bytes: 128,
-            max_intent_bytes: 128,
-            max_outbox_bytes: 128,
-            max_outbox_entries: 4,
-        }
-    }
-
     fn sample() -> Image {
         let mut image = Image::initial(DurableBytes::new(9, b"runtime".to_vec()));
         image.current.transaction_high_water = Transaction(5);
         image.current.position_high_water = Position(2);
         image.current.process_marker = Some(42);
-        image.current.outbox.push(Committed {
+        image.current.outbox.push(CommittedRef {
             transaction: Transaction(3),
             reservation: Reservation {
                 transaction: Transaction(2),
                 position: Position(1),
             },
-            exact: DurableBytes::new(8, b"fixed-box".to_vec()),
+            schema: 8,
+            digest: [11; 32],
+            body: [12; 32],
         });
         image.pending = Some(Pending {
             reservation: Reservation {
@@ -323,88 +352,64 @@ mod tests {
     }
 
     #[test]
-    fn framed_roundtrip_preserves_state_pending_marker_and_exact_bytes() {
+    fn framed_roundtrip_preserves_state_pending_marker_and_body_reference() {
         for image in [Image::initial(DurableBytes::new(1, Vec::new())), sample()] {
-            assert_eq!(
-                decode(&encode(&image, limits()).unwrap(), limits()).unwrap(),
-                image
-            );
+            let (frame, lengths) = encode(&image).unwrap();
+            assert_eq!(lengths.frame, frame.len() as u64);
+            assert_eq!(decode(&frame).unwrap(), (image, lengths));
         }
     }
 
     #[test]
     fn partial_corrupt_trailing_and_future_images_fail_closed() {
-        let frame = encode(&sample(), limits()).unwrap();
+        let (frame, _) = encode(&sample()).unwrap();
         for end in 0..frame.len() {
-            assert!(decode(&frame[..end], limits()).is_err());
+            assert!(decode(&frame[..end]).is_err());
         }
         for index in 0..frame.len() {
             let mut bad = frame.to_vec();
             bad[index] ^= 1;
-            assert!(decode(&bad, limits()).is_err());
+            assert!(decode(&bad).is_err());
         }
         let mut future = frame.to_vec();
         future[11] = 99;
         assert_eq!(
-            decode(&future, limits()).unwrap_err().kind(),
+            decode(&future).unwrap_err().kind(),
             ErrorKind::UnsupportedVersion
         );
         let mut trailing = frame.to_vec();
         trailing.push(0);
-        assert!(decode(&trailing, limits()).is_err());
+        assert!(decode(&trailing).is_err());
     }
 
     #[test]
-    fn budgets_and_counter_invariants_are_checked() {
+    fn counters_and_record_order_are_checked() {
         let image = sample();
-        let frame = encode(&image, limits()).unwrap();
-        let small = StoreLimits {
-            max_outbox_bytes: 1,
-            ..limits()
-        };
-        assert_eq!(
-            decode(&frame, small).unwrap_err().kind(),
-            ErrorKind::LimitExceeded
-        );
         let mut bad = image.clone();
-        bad.current.outbox.push(bad.current.outbox[0].clone());
-        assert_eq!(
-            validate(&bad, limits()).unwrap_err().kind(),
-            ErrorKind::Corrupt
-        );
+        bad.current.outbox.push(bad.current.outbox[0]);
+        assert_eq!(validate(&bad).unwrap_err().kind(), ErrorKind::Corrupt);
         let mut bad = image;
         bad.pending.as_mut().unwrap().reservation.position = Position(1);
-        assert_eq!(
-            validate(&bad, limits()).unwrap_err().kind(),
-            ErrorKind::Corrupt
-        );
+        assert_eq!(validate(&bad).unwrap_err().kind(), ErrorKind::Corrupt);
         let mut bad = sample();
         bad.current.outbox[0].reservation.transaction = Transaction(1);
-        assert_eq!(
-            validate(&bad, limits()).unwrap_err().kind(),
-            ErrorKind::Corrupt
-        );
-        assert!(
-            frame_limit(StoreLimits {
-                max_state_bytes: usize::MAX,
-                ..limits()
-            })
-            .is_err()
-        );
+        assert_eq!(validate(&bad).unwrap_err().kind(), ErrorKind::Corrupt);
     }
 
     #[test]
     fn fixed_shapes_reject_indefinite_arrays_and_unbounded_counts() {
-        assert!(decode_body(&[0x9f, 0xff], limits()).is_err());
-        assert!(decode_body(&[0x80], limits()).is_err());
+        assert!(decode_body(&[0x9f, 0xff]).is_err());
+        assert!(decode_body(&[0x80]).is_err());
         // [1, 0, [1, h''], null, null, array(2^64-1)]
         let bad = [
             0x86, 1, 0, 0x82, 1, 0x40, 0xf6, 0xf6, 0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
             0xff,
         ];
-        assert_eq!(
-            decode_body(&bad, limits()).unwrap_err().kind(),
-            ErrorKind::LimitExceeded
-        );
+        assert_eq!(decode_body(&bad).unwrap_err().kind(), ErrorKind::Corrupt);
+        // A declared state byte string larger than the remaining slice.
+        let bad = [
+            0x86, 1, 0, 0x82, 1, 0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ];
+        assert_eq!(decode_body(&bad).unwrap_err().kind(), ErrorKind::Corrupt);
     }
 }

@@ -1,6 +1,7 @@
 //! Exclusive file-store ownership and fail-closed recovery.
 
 use std::{
+    collections::BTreeSet,
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -8,9 +9,12 @@ use std::{
 use zeroize::Zeroizing;
 
 use crate::{
-    Boundary, Committed, CutPoint, DurableBytes, DurableReceipt, ErrorKind, FaultInjector,
-    Operation, Position, Recovery, Reservation, StoreError, StoreLimits, Transaction,
-    journal::{self, Image, Pending},
+    BOX_FILE_HEADER_BYTES, Boundary, BoxFile, BoxHeader, BoxKey, BoxWarning, Committed,
+    CommittedRef, CutPoint, DurableBytes, DurableReceipt, ErrorKind, FaultInjector, Operation,
+    Position, Recovery, RecoveryMetadata, Reservation, StoreError, StoreLimits, StoreUsage,
+    Transaction, box_body_hash,
+    box_files::{BOXES_DIR, BoxFiles},
+    journal::{self, Image, ImageLengths, Pending},
     platform,
 };
 
@@ -29,7 +33,10 @@ pub struct FileStore {
     root: PathBuf,
     directory: File,
     image: Option<Image>,
+    lengths: ImageLengths,
     limits: StoreLimits,
+    boxes: Option<BoxFiles>,
+    box_warnings: Vec<BoxWarning>,
     faults: Box<dyn FaultInjector>,
     _lock: platform::StoreLock,
 }
@@ -50,12 +57,13 @@ impl FileStore {
         limits: StoreLimits,
         faults: Box<dyn FaultInjector>,
     ) -> Result<Self, StoreError> {
-        journal::frame_limit(limits)?;
+        let max_frame_bytes = frame_limit(limits)?;
         let root = path.as_ref().to_path_buf();
         let initial = match mode {
             OpenMode::Create(state) => {
                 let image = Image::initial(state);
-                journal::validate(&image, limits)?;
+                journal::validate(&image)?;
+                validate_limits(&image, limits)?;
                 platform::create_directory(&root).map_err(|e| path_error("create directory", e))?;
                 Some(image)
             }
@@ -71,20 +79,21 @@ impl FileStore {
         if initial.is_some() {
             lock.sync()?;
         }
-        let image = match initial {
-            Some(image) => image,
-            None => read_image(&root, limits)?,
+        let creating = initial.is_some();
+        let (image, lengths) = match initial {
+            Some(image) => (image, ImageLengths::default()),
+            None => read_image(&root, max_frame_bytes)?,
         };
-        let creating = !root
-            .join(CURRENT)
-            .try_exists()
-            .map_err(|e| StoreError::io("current presence", e))?;
+        validate_limits(&image, limits)?;
         let mut store = Self {
             root,
             directory,
             _lock: lock,
             image: Some(image),
+            lengths,
             limits,
+            boxes: None,
+            box_warnings: Vec::new(),
             faults,
         };
         if creating {
@@ -97,11 +106,149 @@ impl FileStore {
             // A staged image is NEVER read or promoted, including a valid newer
             // one. Validate current first, then unlink stale secret-bearing scratch.
             store.remove_staging()?;
-            if let Some(pending) = store.active()?.pending.clone() {
-                store.cancel_reserved(pending.reservation)?;
-            }
+        }
+        let (boxes, warnings) = BoxFiles::open(
+            &store.root,
+            store
+                .active()?
+                .current
+                .outbox
+                .iter()
+                .map(|record| record.body),
+        )?;
+        validate_committed_bytes(
+            &store.active()?.current.outbox,
+            &boxes,
+            limits.max_outbox_bytes,
+            None,
+        )?;
+        store.boxes = Some(boxes);
+        store.box_warnings = warnings;
+        if let Some(pending) = &store.active()?.pending {
+            store.cancel_reserved(pending.reservation)?;
         }
         Ok(store)
+    }
+
+    /// Compatibility entry point; legacy limits are not applied.
+    pub fn open_boxes(
+        &mut self,
+        _disk_cap: u64,
+        _max_box_bytes: usize,
+        now: u64,
+    ) -> Result<Vec<BoxWarning>, StoreError> {
+        self.recover_boxes(now)
+    }
+
+    /// Expire ordinary holdings at the caller's time and drain archive
+    /// recovery warnings. Live journal hashes are protected independently.
+    pub fn recover_boxes(&mut self, now: u64) -> Result<Vec<BoxWarning>, StoreError> {
+        self.expire_boxes(now)?;
+        Ok(std::mem::take(&mut self.box_warnings))
+    }
+
+    pub fn box_files(&self) -> Result<impl Iterator<Item = BoxFile> + '_, StoreError> {
+        Ok(self.boxes()?.files())
+    }
+
+    pub fn used_box_bytes(&self) -> Result<u64, StoreError> {
+        let usage = self.usage()?;
+        Ok(usage.body_bytes + usage.reference_bytes)
+    }
+
+    pub fn usage(&self) -> Result<StoreUsage, StoreError> {
+        let (body_bytes, body_count, reference_count) = self.boxes()?.counts();
+        let reference_bytes = reference_count
+            .checked_mul(BOX_FILE_HEADER_BYTES as u64)
+            .ok_or_else(usage_overflow)?;
+        let total_bytes = self
+            .lengths
+            .frame
+            .checked_add(body_bytes)
+            .and_then(|n| n.checked_add(reference_bytes))
+            .ok_or_else(usage_overflow)?;
+        Ok(StoreUsage {
+            image_bytes: self.lengths.frame - self.lengths.journal,
+            journal_bytes: self.lengths.journal,
+            body_bytes,
+            body_count,
+            reference_bytes,
+            reference_count,
+            total_bytes,
+        })
+    }
+
+    pub fn read_box(&self, key: BoxKey) -> Result<Vec<u8>, StoreError> {
+        self.boxes()?.get(key)
+    }
+
+    /// Read one live, hash-verified journal or archive body without retaining it.
+    pub fn read_box_body(&self, hash: [u8; 32]) -> Result<Vec<u8>, StoreError> {
+        self.boxes()?.get_body(hash)
+    }
+
+    pub fn expire_boxes(&mut self, now: u64) -> Result<(), StoreError> {
+        self.active()?;
+        let result = self.boxes_mut().expire(now);
+        self.retire_on_error(result)
+    }
+
+    pub fn prune_checkpoint_references(
+        &mut self,
+        forks: &std::collections::BTreeSet<[u8; 32]>,
+        census: &std::collections::BTreeSet<([u8; 32], u64)>,
+    ) -> Result<(), StoreError> {
+        self.active()?;
+        let result = self.boxes_mut().prune_checkpoint_refs(forks, census);
+        self.retire_on_error(result)
+    }
+
+    pub fn write_box(&mut self, header: BoxHeader, bytes: &[u8]) -> Result<BoxFile, StoreError> {
+        let body = box_body_hash(bytes);
+        self.active()?;
+        self.reach(Operation::BoxWrite, Boundary::Before)?;
+        let result = self.boxes_mut().put_body(body, bytes, || Ok(()));
+        self.retire_on_error(result)?;
+        self.publish_reference(header, body)
+    }
+
+    /// Publish a holding of an already-durable body without rewriting the body.
+    pub fn write_box_reference(
+        &mut self,
+        header: BoxHeader,
+        body: [u8; 32],
+    ) -> Result<BoxFile, StoreError> {
+        self.read_box_body(body)?;
+        self.reach(Operation::BoxWrite, Boundary::Before)?;
+        self.publish_reference(header, body)
+    }
+
+    fn publish_reference(
+        &mut self,
+        header: BoxHeader,
+        body: [u8; 32],
+    ) -> Result<BoxFile, StoreError> {
+        self.reach(Operation::BoxBody, Boundary::After)?;
+        let result = self.boxes_mut().put_reference(header, body);
+        let file = self.retire_on_error(result)?;
+        self.reach(Operation::BoxWrite, Boundary::After)?;
+        Ok(file)
+    }
+
+    fn retire_on_error<T>(&mut self, result: Result<T, StoreError>) -> Result<T, StoreError> {
+        if result.is_err() {
+            self.image = None;
+        }
+        result
+    }
+
+    fn boxes(&self) -> Result<&BoxFiles, StoreError> {
+        self.active()?;
+        self.boxes.as_ref().ok_or_else(|| invalid("boxes not open"))
+    }
+
+    fn boxes_mut(&mut self) -> &mut BoxFiles {
+        self.boxes.as_mut().expect("open boxes")
     }
 
     /// Return only after the reserved position/high-water mark is durable. The
@@ -125,24 +272,78 @@ impl FileStore {
         Ok(reservation)
     }
 
-    /// Commit exact bytes and ALL dependent runtime state in the same image.
-    /// A different/new transaction identifies the outbox record and completion.
+    /// Compatibility path: use the content address as the opaque digest.
     pub fn commit_exact(
         &mut self,
         reservation: Reservation,
         exact: DurableBytes,
         state: DurableBytes,
     ) -> Result<DurableReceipt, StoreError> {
+        let hash = box_body_hash(exact.as_slice());
+        self.commit_body(reservation, exact, hash, hash, state)
+    }
+
+    /// Install the exact body before publishing the journal record and dependent
+    /// state in the authoritative image. The caller supplies its opaque digest.
+    pub fn commit_exact_with_digest(
+        &mut self,
+        reservation: Reservation,
+        exact: DurableBytes,
+        digest: [u8; 32],
+        state: DurableBytes,
+    ) -> Result<DurableReceipt, StoreError> {
+        let hash = box_body_hash(exact.as_slice());
+        self.commit_body(reservation, exact, digest, hash, state)
+    }
+
+    fn commit_body(
+        &mut self,
+        reservation: Reservation,
+        exact: DurableBytes,
+        digest: [u8; 32],
+        body: [u8; 32],
+        state: DurableBytes,
+    ) -> Result<DurableReceipt, StoreError> {
         self.require_reservation(reservation)?;
         let mut next = self.next_image()?;
         next.pending = None;
         next.current.state = state;
-        next.current.outbox.push(Committed {
+        next.current.outbox.push(CommittedRef {
             transaction: next.current.transaction_high_water,
             reservation,
-            exact,
+            schema: exact.schema(),
+            digest,
+            body,
         });
-        self.persist(next, Some(reservation.position), None)
+        // Perform fallible image preparation before writing a body. Any error
+        // after the body operation begins requires a reopen to resolve authority.
+        validate_limits(&next, self.limits)?;
+        validate_committed_bytes(
+            &next.current.outbox,
+            self.boxes()?,
+            self.limits.max_outbox_bytes,
+            Some(exact.as_slice().len() as u64),
+        )?;
+        let (frame, lengths) = journal::encode(&next)?;
+        self.reach(Operation::JournalBody, Boundary::Before)?;
+        let faults = &mut self.faults;
+        let result =
+            self.boxes
+                .as_mut()
+                .expect("open boxes")
+                .put_body(body, exact.as_slice(), || {
+                    faults
+                        .reach(CutPoint {
+                            operation: Operation::JournalBody,
+                            boundary: Boundary::During,
+                        })
+                        .map_err(|error| StoreError::io("injected journal body cutpoint", error))
+                });
+        self.retire_on_error(result)?;
+        self.reach(Operation::JournalBody, Boundary::After)?;
+        let receipt = self.install(next, &frame, lengths, Some(reservation.position), None)?;
+        self.boxes_mut().pin_journal(body);
+        Ok(receipt)
     }
 
     /// Generic opaque runtime checkpoint. Does not erase pending intent or outbox,
@@ -154,6 +355,28 @@ impl FileStore {
     }
 
     pub fn recover_current(&self) -> Result<Recovery, StoreError> {
+        let current = &self.active()?.current;
+        let outbox = current
+            .outbox
+            .iter()
+            .map(|record| {
+                Ok(Committed {
+                    transaction: record.transaction,
+                    reservation: record.reservation,
+                    exact: self.read_committed(record)?,
+                })
+            })
+            .collect::<Result<_, StoreError>>()?;
+        Ok(Recovery {
+            transaction_high_water: current.transaction_high_water,
+            position_high_water: current.position_high_water,
+            state: current.state.clone(),
+            outbox,
+            process_marker: current.process_marker,
+        })
+    }
+
+    pub fn recover_metadata(&self) -> Result<RecoveryMetadata, StoreError> {
         Ok(self.active()?.current.clone())
     }
 
@@ -178,26 +401,33 @@ impl FileStore {
         retain: &[Transaction],
     ) -> Result<DurableReceipt, StoreError> {
         let mut next = self.next_image()?;
-        if retain.len() > next.current.outbox.len() {
+        let retained: BTreeSet<_> = retain.iter().copied().collect();
+        if retained.len() != retain.len() || retained.len() > next.current.outbox.len() {
             return Err(invalid("retained outbox ids"));
         }
-        for (index, transaction) in retain.iter().enumerate() {
-            if retain[..index].contains(transaction)
-                || !next
-                    .current
-                    .outbox
-                    .iter()
-                    .any(|e| e.transaction == *transaction)
-            {
-                return Err(invalid("unknown or duplicate retained outbox id"));
+        let mut released = BTreeSet::new();
+        next.current.outbox.retain(|entry| {
+            let keep = retained.contains(&entry.transaction);
+            if !keep {
+                released.insert(entry.body);
             }
+            keep
+        });
+        if next.current.outbox.len() != retained.len() {
+            return Err(invalid("unknown retained outbox id"));
         }
-        next.current
-            .outbox
-            .retain(|entry| retain.contains(&entry.transaction));
+        for entry in &next.current.outbox {
+            released.remove(&entry.body);
+        }
         next.current.state = state;
         next.pending = None;
-        self.persist(next, None, Some(Operation::Erase))
+        // Only the newly installed image can stop pinning dropped hashes.
+        let receipt = self.persist(next, None, Some(Operation::Erase))?;
+        for hash in released {
+            let result = self.boxes_mut().unpin_journal(hash);
+            self.retire_on_error(result)?;
+        }
+        Ok(receipt)
     }
 
     /// Marker and per-object runtime progress share the same durability boundary.
@@ -223,16 +453,24 @@ impl FileStore {
     ) -> Result<DurableBytes, StoreError> {
         self.active()?;
         self.reach(Operation::Publish, Boundary::Before)?;
-        let bytes = self
+        let record = self
             .active()?
             .current
             .outbox
             .iter()
             .find(|entry| entry.transaction == transaction)
-            .map(|entry| entry.exact.clone())
+            .copied()
             .ok_or_else(|| invalid("missing committed transaction"))?;
+        let bytes = self.read_committed(&record)?;
         self.reach(Operation::Publish, Boundary::After)?;
         Ok(bytes)
+    }
+
+    fn read_committed(&self, record: &CommittedRef) -> Result<DurableBytes, StoreError> {
+        Ok(DurableBytes::new(
+            record.schema,
+            self.read_box_body(record.body)?,
+        ))
     }
 
     fn active(&self) -> Result<&Image, StoreError> {
@@ -286,17 +524,30 @@ impl FileStore {
         position: Option<Position>,
         special: Option<Operation>,
     ) -> Result<DurableReceipt, StoreError> {
-        // Pure budget/shape errors leave the active image and reservation intact.
-        let frame = journal::encode(&image, self.limits)?;
+        // Pure encoding errors leave the active image and reservation intact.
+        validate_limits(&image, self.limits)?;
+        let (frame, lengths) = journal::encode(&image)?;
+        self.install(image, &frame, lengths, position, special)
+    }
+
+    fn install(
+        &mut self,
+        image: Image,
+        frame: &[u8],
+        lengths: ImageLengths,
+        position: Option<Position>,
+        special: Option<Operation>,
+    ) -> Result<DurableReceipt, StoreError> {
         let receipt = DurableReceipt {
             transaction: image.current.transaction_high_water,
             position,
         };
-        if let Err(error) = self.publish_image(&frame, special) {
+        if let Err(error) = self.publish_image(frame, special) {
             self.image = None; // Retire/zeroize the stale in-memory image as well.
             return Err(error);
         }
         self.image = Some(image);
+        self.lengths = lengths;
         Ok(receipt)
     }
 
@@ -354,6 +605,62 @@ fn invalid(operation: &'static str) -> StoreError {
     StoreError::new(ErrorKind::InvalidOperation, operation)
 }
 
+fn frame_limit(limits: StoreLimits) -> Result<usize, StoreError> {
+    // A v2 journal row has two fixed digests, plus the three counters and schema.
+    limits
+        .max_outbox_entries
+        .checked_mul(112)
+        .and_then(|n| n.checked_add(256))
+        .and_then(|n| n.checked_add(limits.max_state_bytes))
+        .and_then(|n| n.checked_add(limits.max_intent_bytes))
+        .and_then(|n| n.checked_add(limits.max_outbox_bytes))
+        .filter(|n| u64::try_from(*n).is_ok() && *n < isize::MAX as usize)
+        .ok_or_else(|| StoreError::new(ErrorKind::LimitExceeded, "frame budget"))
+}
+
+fn validate_limits(image: &Image, limits: StoreLimits) -> Result<(), StoreError> {
+    if image.current.state.as_slice().len() > limits.max_state_bytes
+        || image.current.outbox.len() > limits.max_outbox_entries
+        || image
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.intent.as_slice().len() > limits.max_intent_bytes)
+    {
+        return Err(StoreError::new(ErrorKind::LimitExceeded, "image budget"));
+    }
+    Ok(())
+}
+
+fn validate_committed_bytes(
+    records: &[CommittedRef],
+    boxes: &BoxFiles,
+    limit: usize,
+    new_tail_len: Option<u64>,
+) -> Result<(), StoreError> {
+    let error = || StoreError::new(ErrorKind::LimitExceeded, "outbox budget");
+    let total = records
+        .iter()
+        .enumerate()
+        .try_fold(0u64, |sum, (index, row)| {
+            let len = if index + 1 == records.len()
+                && let Some(len) = new_tail_len
+            {
+                len
+            } else {
+                boxes.body_len(row.body).expect("verified journal body")
+            };
+            sum.checked_add(len).ok_or_else(error)
+        })?;
+    if total > limit as u64 {
+        return Err(error());
+    }
+    Ok(())
+}
+
+fn usage_overflow() -> StoreError {
+    StoreError::new(ErrorKind::Corrupt, "store usage overflow")
+}
+
 fn path_error(operation: &'static str, error: std::io::Error) -> StoreError {
     if error.kind() == std::io::ErrorKind::PermissionDenied {
         StoreError::new(ErrorKind::InsecurePermissions, operation)
@@ -367,37 +674,56 @@ fn inspect_layout(root: &Path) -> Result<(), StoreError> {
         let name = item
             .map_err(|e| StoreError::io("read directory entry", e))?
             .file_name();
-        if name != CURRENT && name != STAGING && name != LOCK {
+        if name == BOXES_DIR {
+            platform::open_directory(&root.join(name))
+                .map_err(|err| path_error("inspect boxes", err))?;
+        } else if name != CURRENT && name != STAGING && name != LOCK {
             return Err(StoreError::new(ErrorKind::Corrupt, "unexpected store file"));
         }
     }
     Ok(())
 }
 
-fn read_image(root: &Path, limits: StoreLimits) -> Result<Image, StoreError> {
-    let file = platform::open_file(&root.join(CURRENT), false)
+fn read_image(root: &Path, max_frame_bytes: usize) -> Result<(Image, ImageLengths), StoreError> {
+    let mut file = platform::open_file(&root.join(CURRENT), false)
         .map_err(|e| path_error("open current", e))?;
-    let limit = journal::frame_limit(limits)?;
-    let length = file
-        .metadata()
-        .map_err(|e| StoreError::io("image metadata", e))?
-        .len();
-    if length > limit as u64 {
+    let length = usize::try_from(
+        file.metadata()
+            .map_err(|e| StoreError::io("image metadata", e))?
+            .len(),
+    )
+    .map_err(|_| StoreError::new(ErrorKind::Corrupt, "image file length"))?;
+    if length > max_frame_bytes {
         return Err(StoreError::new(
             ErrorKind::LimitExceeded,
             "image file length",
         ));
     }
-    let capacity = limit
-        .checked_add(1)
-        .ok_or_else(|| StoreError::new(ErrorKind::LimitExceeded, "read buffer budget"))?;
-    // No reallocations of secret-bearing input, even if a noncooperating writer
-    // grows the file after metadata was checked. take still enforces the bound.
-    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
-    file.take((limit as u64).saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| StoreError::io("read current", e))?;
-    journal::decode(&bytes, limits)
+    // Use the actual file length, never an untrusted frame declaration. Bound
+    // reads even if a noncooperating writer grows the file after metadata.
+    let mut bytes = Zeroizing::new(Vec::new());
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| journal::allocation())?;
+    bytes.resize(length, 0);
+    file.read_exact(&mut bytes).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            StoreError::new(ErrorKind::Corrupt, "short current image")
+        } else {
+            StoreError::io("read current", e)
+        }
+    })?;
+    if file
+        .read(&mut [0])
+        .map_err(|e| StoreError::io("read current end", e))?
+        != 0
+    {
+        return Err(StoreError::new(
+            ErrorKind::Corrupt,
+            "trailing current image",
+        ));
+    }
+    journal::decode(&bytes)
 }
 
 #[cfg(test)]

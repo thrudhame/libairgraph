@@ -253,6 +253,12 @@ pub fn sync_file(file: &File) -> io::Result<()> {
     unsafe { bool_result(FlushFileBuffers(file.as_raw_handle())) }
 }
 
+pub fn sync_directory(_directory: &File) -> io::Result<()> {
+    // No directory fsync on Windows. Publication uses the write-through move
+    // and installed file flush; scans retry interrupted directory cleanup.
+    Ok(())
+}
+
 pub fn replace(source: &Path, destination: &Path) -> io::Result<()> {
     if source.parent() != destination.parent() {
         return Err(io::Error::new(

@@ -1,4 +1,4 @@
-//! Single-owner, bounded persistence of opaque runtime state and exact outbox bytes.
+//! Single-owner persistence of opaque runtime state and content-addressed bodies.
 //!
 //! Successful reservations permit signing with fresh caller-owned entropy. Only a
 //! successful exact-commit receipt permits publication. IO errors never acknowledge
@@ -6,6 +6,7 @@
 //! the authoritative image. Recovery is not a network/epoch validity decision.
 //! This store is not a cold vault, an app inbox, or an encrypted-at-rest store.
 
+mod box_files;
 pub mod file_store;
 pub mod journal;
 pub mod platform;
@@ -13,6 +14,9 @@ pub mod platform;
 use std::{fmt, io};
 use zeroize::Zeroizing;
 
+pub use box_files::{
+    BOX_FILE_HEADER_BYTES, BoxFile, BoxHeader, BoxKey, BoxRole, BoxWarning, box_body_hash,
+};
 pub use file_store::{FileStore, OpenMode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -81,6 +85,42 @@ pub struct Committed {
     pub transaction: Transaction,
     pub reservation: Reservation,
     pub exact: DurableBytes,
+}
+
+/// Live journal record. `digest` is opaque caller metadata; `body` is the
+/// content address checked by the store. Neither field contains box bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommittedRef {
+    pub transaction: Transaction,
+    pub reservation: Reservation,
+    pub schema: u32,
+    pub digest: [u8; 32],
+    pub body: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryMetadata {
+    pub transaction_high_water: Transaction,
+    pub position_high_water: Position,
+    pub state: DurableBytes,
+    pub outbox: Vec<CommittedRef>,
+    pub process_marker: Option<u64>,
+}
+
+/// Logical lengths of durable data files, excluding scratch, lock and
+/// filesystem overhead. The journal is physically part of the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreUsage {
+    /// Current image length minus `journal_bytes`.
+    pub image_bytes: u64,
+    /// Pending intent and committed records encoded within the current image.
+    pub journal_bytes: u64,
+    pub body_bytes: u64,
+    pub body_count: u64,
+    pub reference_bytes: u64,
+    pub reference_count: u64,
+    /// Sum of the four byte fields, without double counting the journal.
+    pub total_bytes: u64,
 }
 
 /// An owned, zeroizing copy. Caller applies expiry/epoch policy before networking.
@@ -155,6 +195,9 @@ impl std::error::Error for StoreError {
 /// Explicit fault hooks for crash/error tests, never enabled by environment data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
+    JournalBody,
+    BoxBody,
+    BoxWrite,
     Write,
     FileSync,
     Replace,
@@ -168,7 +211,7 @@ pub enum Operation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Boundary {
     Before,
-    /// Only Write: after the first half of the image has been written.
+    /// For Write and JournalBody: after writing the first half.
     During,
     After,
 }

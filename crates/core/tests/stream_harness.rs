@@ -101,6 +101,47 @@ fn author_mut(state: &mut Snapshot) -> &mut Author {
         .unwrap()
 }
 
+struct Placed {
+    boxed: VerifiedBox,
+    position: Position,
+    entry_id: [u8; 32],
+}
+
+fn placed(kernel: &kernel::Kernel, writer: usize, counter: Option<u64>) -> Placed {
+    let (entry_id, blob_id, position) = kernel
+        .events
+        .iter()
+        .find_map(|(node, event)| match event {
+            NodeEvent::ContentPlaced {
+                entry_id,
+                blob_id,
+                position,
+                ..
+            } if *node == writer && counter.is_none_or(|n| n == position.counter) => {
+                Some((*entry_id, *blob_id, *position))
+            }
+            _ => None,
+        })
+        .expect("placed receipt");
+    let recovered = kernel.recovered(writer);
+    assert!(
+        recovered
+            .outbox
+            .iter()
+            .all(|entry| entry.entry_id != entry_id)
+    );
+    let boxed = recovered
+        .held
+        .into_iter()
+        .find_map(|(_, boxed, _)| (boxed.id() == blob_id).then_some(boxed))
+        .expect("placed box in durable tenancy");
+    Placed {
+        boxed,
+        position,
+        entry_id,
+    }
+}
+
 #[test]
 fn snapshot_uses_verified_conversation_id_and_restores_local_authority() {
     let mut state = snapshot(7);
@@ -584,8 +625,14 @@ fn conflicting_authentic_entries_burn_instead_of_picking_a_branch() {
     assert_eq!(first.entries[0].position, second.entries[0].position);
     assert_ne!(first.entries[0].entry_id, second.entries[0].entry_id);
     let mut reader = Reader::default();
-    reader.record_piece(first.cert, &first.piece).unwrap();
-    assert!(reader.record_piece(second.cert, &second.piece).is_err());
+    reader
+        .record_piece(first.cert, first.epoch, &first.piece)
+        .unwrap();
+    assert!(
+        reader
+            .record_piece(second.cert, second.epoch, &second.piece)
+            .is_err()
+    );
     assert_eq!(reader.record_verified(&first.entries[0]), Installation::New);
     assert_eq!(
         reader.record_verified(&second.entries[0]),
@@ -973,6 +1020,7 @@ fn late_durable_write(census: bool) {
     kernel.drain();
     assert!(!finished(&kernel.trace[cut..]));
     let durable = kernel.recovered(WRITER);
+    let placed_entry;
     let boxed = if census {
         let [record] = durable.census.records.as_slice() else {
             panic!("one committed heartbeat")
@@ -981,10 +1029,8 @@ fn late_durable_write(census: bool) {
         assert_eq!(record.read_shelf(), Some(shelf));
         &record.boxed
     } else {
-        let [entry] = durable.outbox.as_slice() else {
-            panic!("one exactly committed entry")
-        };
-        &entry.boxed
+        placed_entry = placed(&kernel, WRITER, None);
+        &placed_entry.boxed
     };
     assert!(shelf.covers(boxed.placement()));
     let empty = fingerprint_from_digest(hash_canonical(&set_fingerprint_preimage([])).unwrap());
@@ -1005,9 +1051,10 @@ fn late_durable_write(census: bool) {
         boxes
     };
     let placements = |trace: &[Trace]| {
-        trace.iter().filter(|record| matches!(record,
-        Trace::Placed { node: WRITER, entry_id } if durable.outbox.iter().any(|entry| entry.entry_id == *entry_id)
-    )).count()
+        trace
+            .iter()
+            .filter(|record| matches!(record, Trace::Placed { node: WRITER, .. }))
+            .count()
     };
     if !census {
         // The kernel checks the placement event against the real exact commit.
@@ -1143,12 +1190,7 @@ fn listing_order(listing_first: bool) {
         kernel.drain();
     } else {
         kernel.drain();
-        let placed = kernel.recovered(WRITER);
-        let entry = placed
-            .outbox
-            .iter()
-            .find(|entry| entry.position.counter == 1)
-            .unwrap();
+        let entry = placed(&kernel, WRITER, Some(1));
         // Trace::Placed is recorded only after checking the exact committed
         // bytes in the real store against the placement receipt.
         assert!(kernel.trace[cut..].iter().any(|record| matches!(record, Trace::Placed { node: WRITER, entry_id } if *entry_id == entry.entry_id)), "writer placement must not wait for the open INDEX reply");
@@ -1167,12 +1209,7 @@ fn listing_order(listing_first: bool) {
             .position(predicate)
             .unwrap_or_else(|| panic!("missing {label}"))
     };
-    let entry = kernel
-        .recovered(WRITER)
-        .outbox
-        .into_iter()
-        .find(|entry| entry.position.counter == 1)
-        .unwrap();
+    let entry = placed(&kernel, WRITER, Some(1));
     let trace = &kernel.trace[cut..];
     let placement = index_of(
         trace,
@@ -1334,8 +1371,9 @@ fn node_publish_pull_decrypt_and_restart_follow_actual_store_receipts() {
             .iter()
             .any(|(owner, event)| *owner == 0 && matches!(event, NodeEvent::ContentPlaced { .. }))
     });
-    let exact = kernel.recovered(0).outbox[0].boxed.bytes().to_vec();
-    let position = kernel.recovered(0).outbox[0].position;
+    let entry = placed(&kernel, 0, None);
+    let exact = entry.boxed.bytes().to_vec();
+    let position = entry.position;
     let reserve = kernel
         .trace
         .iter()
@@ -1450,7 +1488,7 @@ fn node_publish_pull_decrypt_and_restart_follow_actual_store_receipts() {
             .any(|(owner, event)| *owner == 1
                 && matches!(event,NodeEvent::Message {entry_id:id,..} if *id==entry_id))
     );
-    assert_eq!(kernel.recovered(0).outbox[0].boxed.bytes(), exact);
+    assert_eq!(placed(&kernel, 0, None).boxed.bytes(), exact);
     let writer_peer = kernel.nodes[0].core.peer_for(context().ring).unwrap();
     let before = kernel.events.len();
     kernel.restart(0, network_config(1, Vec::new()));
@@ -1464,7 +1502,7 @@ fn node_publish_pull_decrypt_and_restart_follow_actual_store_receipts() {
         kernel.nodes[0].core.peer_for(context().ring).unwrap(),
         writer_peer
     );
-    assert_eq!(kernel.recovered(0).outbox[0].boxed.bytes(), exact);
+    assert_eq!(placed(&kernel, 0, None).boxed.bytes(), exact);
 }
 
 #[test]
@@ -1509,7 +1547,7 @@ fn late_listener_recovers_retained_content_after_a_network_edition_turn() {
             .iter()
             .any(|(node, event)| *node == 0 && matches!(event, NodeEvent::ContentPlaced { .. }))
     });
-    let entry = kernel.recovered(0).outbox.pop().unwrap();
+    let entry = placed(&kernel, 0, None);
     let retained = Shelf::cut(12, entry.boxed.placement().key()).unwrap();
 
     kernel.clock.wall = wall(network_boundary + 7200);
@@ -1526,7 +1564,7 @@ fn late_listener_recovers_retained_content_after_a_network_edition_turn() {
         old_peer
     );
     let held = kernel.recovered(0);
-    assert_eq!(held.outbox[0].boxed.bytes(), entry.boxed.bytes());
+    assert_eq!(placed(&kernel, 0, None).boxed.bytes(), entry.boxed.bytes());
     let knowledge = knowledge(&held);
     for epoch in knowledge.clock.held_epochs(kernel.clock.wall) {
         let live = stream_shelf(&knowledge.secret, &[5; 16], epoch, 12).unwrap();
@@ -1590,7 +1628,7 @@ fn actual_33_box_pull_delivers_every_payload_after_first_batch_of_32() {
             },
         );
         // Drive on the consumer event; reopening/verifying every prior box on
-        // every queue step was redundant. Still verify the real durable outbox.
+        // every queue step was redundant. Check placement retired the outbox.
         kernel.until(|kernel| {
             kernel
                 .events
@@ -1601,7 +1639,9 @@ fn actual_33_box_pull_delivers_every_payload_after_first_batch_of_32() {
                 .count()
                 == index + 1
         });
-        assert_eq!(kernel.recovered(0).outbox.len(), index + 1);
+        let durable = kernel.recovered(0);
+        assert!(durable.outbox.is_empty());
+        assert_eq!(durable.held.len(), index + 1);
     }
     kernel.command(1, Command::Start);
     kernel.until(|kernel| {
@@ -1848,9 +1888,15 @@ fn durable_reader_restore_preserves_piece_conflicts_and_burned_entry_branches() 
     let first = verify_open_entry(knowledge, &first.boxed, &[10], 0..4, 8).unwrap();
     let second = verify_open_entry(knowledge, &second.boxed, &[10], 0..4, 8).unwrap();
     let mut reader = Reader::default();
-    reader.record_piece(first.cert, &first.piece).unwrap();
+    reader
+        .record_piece(first.cert, first.epoch, &first.piece)
+        .unwrap();
     reader.record_verified(&first.entries[0]);
-    assert!(reader.record_piece(second.cert, &second.piece).is_err());
+    assert!(
+        reader
+            .record_piece(second.cert, second.epoch, &second.piece)
+            .is_err()
+    );
     assert_eq!(
         reader.record_verified(&second.entries[0]),
         Installation::Fork
@@ -1874,8 +1920,16 @@ fn durable_reader_restore_preserves_piece_conflicts_and_burned_entry_branches() 
     })
     .unwrap();
     let reader = &mut restored.sole_conversation_mut().unwrap().reader;
-    assert!(reader.record_piece(first.cert, &first.piece).is_err());
-    assert!(reader.record_piece(second.cert, &second.piece).is_err());
+    assert!(
+        reader
+            .record_piece(first.cert, first.epoch, &first.piece)
+            .is_err()
+    );
+    assert!(
+        reader
+            .record_piece(second.cert, second.epoch, &second.piece)
+            .is_err()
+    );
     assert_eq!(
         reader.record_verified(&first.entries[0]),
         Installation::Fork

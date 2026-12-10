@@ -55,6 +55,12 @@ impl Directory {
         self.epoch
     }
     pub fn snapshot(&self) -> Value {
+        self.snapshot_mode(true)
+    }
+    pub(crate) fn catalogless_snapshot(&self) -> Value {
+        self.snapshot_mode(false)
+    }
+    fn snapshot_mode(&self, inline: bool) -> Value {
         Value::Array(vec![
             Value::Uint(self.epoch),
             b(&self.own.id),
@@ -83,12 +89,25 @@ impl Directory {
             Value::Array(
                 self.deposits
                     .iter()
-                    .map(|(id, boxed)| Value::Array(vec![b(id), b(boxed.bytes())]))
+                    .filter(|_| inline)
+                    .map(|(id, boxed)| {
+                        if boxed.is_archived() {
+                            Value::Array(vec![
+                                b(id),
+                                b(&boxed.body_hash()),
+                                boxed.placement().value(),
+                                Value::Uint(boxed.byte_len() as u64),
+                            ])
+                        } else {
+                            Value::Array(vec![b(id), b(boxed.bytes())])
+                        }
+                    })
                     .collect(),
             ),
             Value::Array(
                 self.references
                     .iter()
+                    .filter(|_| inline)
                     .map(|(shelf, ids)| {
                         Value::Array(vec![
                             shelf.value(),
@@ -136,18 +155,30 @@ impl Directory {
             directory.listings.insert(shelf, entries);
         }
         for deposit in fields[4].array()? {
-            let pair = tuple(deposit, 2)?;
+            let pair = deposit.array()?;
+            if !matches!(pair.len(), 2 | 4) {
+                return Err(WireError::Schema("deposit record"));
+            }
             let id = pair[0].fixed()?;
-            let bytes = pair[1].bytes()?.to_vec();
-            let frame = airgraph_wire::schema::BoxFrame::decode(&bytes)?;
-            let boxed = VerifiedBox::verify(bytes, Shelf::from_placement(frame.placement))
-                .map_err(|_| WireError::Schema("deposit verification"))?;
+            let boxed = if pair.len() == 4 {
+                VerifiedBox::archive_reference(
+                    id,
+                    Shelf::from_value(&pair[2])?,
+                    pair[1].fixed()?,
+                    usize::try_from(pair[3].uint()?).map_err(|_| WireError::ResourceLimit)?,
+                )
+            } else {
+                let bytes = pair[1].bytes()?.to_vec();
+                let frame = airgraph_wire::schema::BoxFrame::decode(&bytes)?;
+                VerifiedBox::verify(bytes, Shelf::from_placement(frame.placement))
+                    .map_err(|_| WireError::Schema("deposit verification"))?
+            };
             if boxed.id() != id || directory.deposits.contains_key(&id) {
                 return Err(WireError::Schema("deposit id"));
             }
             directory.used = directory
                 .used
-                .checked_add(boxed.bytes().len())
+                .checked_add(boxed.byte_len())
                 .ok_or(WireError::ResourceLimit)?;
             directory.deposits.insert(id, boxed);
         }
@@ -250,7 +281,7 @@ impl Directory {
         }
         let id = box_bytes.id();
         let duplicate = self.deposits.contains_key(&id);
-        if !duplicate && box_bytes.bytes().len() > self.deposit_budget.saturating_sub(self.used) {
+        if !duplicate && box_bytes.byte_len() > self.deposit_budget.saturating_sub(self.used) {
             return Admission::Capacity;
         }
         let new_reference = self.references.entry(shelf).or_default().insert(id);
@@ -263,7 +294,7 @@ impl Directory {
                 Admission::Duplicate
             };
         }
-        self.used += box_bytes.bytes().len();
+        self.used += box_bytes.byte_len();
         self.deposits.insert(id, box_bytes);
         Admission::Accepted
     }
@@ -359,11 +390,7 @@ mod tests {
     fn tenant_blind_capacity_is_door_only_and_editions_are_current_only() {
         let shelf = Shelf::new(4, [0; 32]).unwrap();
         let mut directory = Directory::new(1, peer(), 16, 32, 1);
-        let boxed = VerifiedBox {
-            id: [1; 32],
-            placement: shelf,
-            bytes: vec![7],
-        };
+        let boxed = VerifiedBox::inline([1; 32], shelf, vec![7]);
         assert_eq!(
             directory.admit_deposit(shelf, 0, boxed.clone(), &[]),
             Admission::WrongEdition
@@ -395,15 +422,7 @@ mod tests {
             Admission::Accepted
         );
         assert_eq!(
-            directory.admit_deposit(
-                shelf,
-                1,
-                VerifiedBox {
-                    id: [2; 32],
-                    ..boxed.clone()
-                },
-                &[]
-            ),
+            directory.admit_deposit(shelf, 1, VerifiedBox::inline([2; 32], shelf, vec![7]), &[]),
             Admission::Capacity
         );
         assert_eq!(

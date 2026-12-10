@@ -1,7 +1,8 @@
-# Opaque runtime store (private M1 format)
+# Opaque runtime store (private format)
 
 `airgraph-store` depends on no Airgraph product crate. It stores versioned opaque
-runtime bytes, one pending authoring intent and a bounded exact-byte outbox.
+runtime bytes, one pending authoring intent, and journal records that refer to
+content-addressed exact bodies. Legacy store limits are still applied.
 It never interprets a reader profile, signs, draws entropy, checks an epoch,
 opens a socket, mints identity, or chooses a recovery/erase policy. Cold vaults,
 future authority keys, chat history and the CLI inbox do not belong here.
@@ -12,7 +13,7 @@ The format is not encrypted at rest; access control is not a vault.
 1. Explicitly create a NEW store directory with `OpenMode::Create(initial_state)`,
    or open a pre-existing store with `OpenMode::Existing`. Creation never replaces
    an existing or incompletely initialized directory.
-2. Read `recover_current()`; apply core-owned calendar/epoch checks. Before any
+2. Read `recover_metadata()`; apply core-owned calendar/epoch checks. Before any
    network effects, `erase_expired(scrubbed_state, retained_commit_transactions)`
    installs state without expired keys/outbox records. Outbox recovery itself is
    not permission to send, and neither offline mode nor backlog extends expiry.
@@ -20,12 +21,15 @@ The format is not encrypted at rest; access control is not a vault.
    returns `Reservation { transaction, position }`. Only that success permits
    the caller to sign/seal, using fresh fallible entropy. Intent includes the
    caller's content digest/context, not reconstructible half-built entropy.
-4. `commit_exact(reservation, exact_bytes, dependent_state)` commits the exact
-   instance plus all dependent runtime state atomically. Only its successful
+4. `commit_exact_with_digest(reservation, exact_bytes, digest, dependent_state)`
+   installs the exact body, then atomically publishes its journal record and
+   all dependent runtime state in the image. Only its successful
    `DurableReceipt` permits publication, subject to current core fences. Its
    transaction is NEW and distinct from the reservation transaction.
 5. `placement_bytes(commit_transaction)` reads the identical durable instance.
    The caller still validates epoch/TTL and never repacks/re-signs that instance.
+   `write_box_reference(header, body_hash)` publishes a holding of that same
+   body; the next checkpoint can release the journal record without rewriting it.
 6. `write_process_marker(marker, progress_state)` stores monotonic finite-batch
    completion with state. Core decides which processing wipes depend on it.
    Calendar expiry through `erase_expired` does not wait for a marker; it also
@@ -45,7 +49,7 @@ namespace replacement became authoritative. Reopen resolves that uncertainty.
 
 ## Success, failure and bounds
 
-Each mutation writes a same-directory `current.next`, syncs the file, replaces
+Each image mutation writes a same-directory `current.next`, syncs the file, replaces
 `current.agstore`, then syncs publication metadata before returning success.
 `store.lock` is held for the handle lifetime with the OS lock (`File::try_lock`,
 Rust 1.95; Unix flock / Windows LockFileEx). It is never unlinked or replaced.
@@ -62,8 +66,8 @@ rescue corrupt/missing current state. Valid current state is loaded before stale
 staging is unlinked and synced. Unexpected files fail closed instead of enabling
 a backup/history ring. No older image is revived after an erase boundary.
 
-`StoreLimits` are caller-supplied local byte/entry budgets. Declared frame size,
-fixed CBOR shapes, byte strings and counts are checked before allocation/copy.
+File reads use actual file lengths. Declared frame size, fixed CBOR shapes, byte
+strings and counts are checked against the bytes present before allocation/copy.
 Transaction/position high-water marks are monotonic and checked for overflow.
 Byte buffers zeroize on retirement and do not reveal bytes through Debug.
 
@@ -74,12 +78,12 @@ Byte buffers zeroize on retirement and do not reveal bytes through Debug.
 | 3 | `UnsupportedVersion` | Unknown PRIVATE store format version; not an app schema or wire version |
 | 4 | `Locked` | Another OS lock holder owns the store |
 | 5 | `InvalidOperation` | Absent/stale reservation, missing commit, bad retain selection or regressing marker |
-| 6 | `LimitExceeded` | Local state/intent/outbox/frame budget exceeded |
+| 6 | `LimitExceeded` | Local state/intent/outbox budget exceeded |
 | 7 | `CounterExhausted` | No fresh u64 transaction or position remains |
 | 8 | `Poisoned` | Prior uncertain IO failure; close/reopen rather than retry or expose stale state |
 | 9 | `InsecurePermissions` | Path permissions/ownership/alias checks failed |
 
-Pure budget/token/shape errors before IO leave the active state and reservation
+Pure token/shape errors before IO leave the active state and reservation
 intact. Once IO/fault processing starts, an error retires the in-memory image;
 all access requires reopen. This prevents a caller from publishing its stale
 view after an uncertain replacement/erase. No token claims anti-rollback
@@ -87,7 +91,7 @@ protection against malicious disk modification or cloning.
 
 ## Private image
 
-Frame: `AGSTORE\0`, big-endian format u32 (1), big-endian body-length u64,
+Frame: `AGSTORE\0`, big-endian format u32 (2), big-endian body-length u64,
 SHA-256(header-before-digest || body), then one fixed-shape CBOR body:
 
 ```text
@@ -95,12 +99,26 @@ SHA-256(header-before-digest || body), then one fixed-shape CBOR body:
  [app_schema_u32, runtime_bstr],
  null | [reservation_transaction, position, [app_schema_u32, intent_bstr]],
  null | process_marker_u64,
- [[commit_transaction, reservation_transaction, position, [app_schema_u32, exact_bstr]], ...]]
+ [[commit_transaction, reservation_transaction, position, app_schema_u32,
+   caller_digest_bstr32, body_hash_bstr32], ...]]
 ```
 
 This namespace is independent of protocol wire v0. The checksum detects damage,
 not forgery, encryption or rollback. CBOR uses the workspace's selected minicbor
 0.26 typed Encoder/Decoder; SHA-256 uses sha2 0.10 only for local integrity.
+
+No migration is performed. Provision old stores separately. Body files live
+under `boxes/bodies/<hash prefix>/` keyed by unpersonalized BLAKE2b-256, and
+ordinary holding references under `boxes/refs/<expiry>/`. `write_box` orders
+body before reference; the caller places the reference before its checkpoint.
+Expiry removes holdings before collecting unreferenced bodies. On startup the
+installed image alone determines the live journal pins before the archive
+sweeps any body. A broken live journal body fails startup. `recover_boxes(now)`
+returns warnings for broken ordinary holdings that were skipped and removed.
+`usage()` measures logical file lengths without double-counting the journal;
+image plus journal is the physical current image's length. No admission policy
+is applied here. The legacy `recover_current()` materializes exact bytes on
+request; `open_exclusive` applies the caller's legacy limits.
 
 ## Platform scope
 

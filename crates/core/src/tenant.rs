@@ -76,18 +76,29 @@ pub struct VerifiedBox {
     pub(crate) id: NodeId,
     pub(crate) placement: Shelf,
     pub(crate) bytes: Vec<u8>,
+    archive: Option<([u8; 32], usize)>,
 }
+
+pub type ReadBoxBody<'a> = dyn FnMut([u8; 32]) -> Option<Vec<u8>> + 'a;
 
 impl VerifiedBox {
     pub fn verify(bytes: Vec<u8>, shelf: Shelf) -> Result<Self, airgraph_crypto::CryptoError> {
         let frame = airgraph_wire::schema::BoxFrame::decode(&bytes)
             .map_err(|_| airgraph_crypto::CryptoError::InvalidEncoding)?;
         let id = airgraph_crypto::digest::verify_outer_postage(&frame, &shelf.placement())?;
-        Ok(Self {
+        Ok(Self::inline(
             id,
-            placement: Shelf::from_placement(frame.placement),
+            Shelf::from_placement(frame.placement),
             bytes,
-        })
+        ))
+    }
+    pub(crate) fn inline(id: NodeId, placement: Shelf, bytes: Vec<u8>) -> Self {
+        Self {
+            id,
+            placement,
+            bytes,
+            archive: None,
+        }
     }
     pub fn id(&self) -> NodeId {
         self.id
@@ -96,7 +107,82 @@ impl VerifiedBox {
         self.placement
     }
     pub fn bytes(&self) -> &[u8] {
+        assert!(self.archive.is_none(), "archived box requires a body read");
         &self.bytes
+    }
+    pub fn body_hash(&self) -> [u8; 32] {
+        self.archive.map_or_else(
+            || airgraph_crypto::digest::body_hash(&self.bytes),
+            |(hash, _)| hash,
+        )
+    }
+    pub fn into_archive(self) -> Self {
+        if self.archive.is_some() {
+            return self;
+        }
+        Self::archive_reference(self.id, self.placement, self.body_hash(), self.bytes.len())
+    }
+    pub(crate) fn archive_reference(
+        id: NodeId,
+        placement: Shelf,
+        hash: [u8; 32],
+        len: usize,
+    ) -> Self {
+        Self {
+            id,
+            placement,
+            archive: Some((hash, len)),
+            bytes: Vec::new(),
+        }
+    }
+    pub fn is_archived(&self) -> bool {
+        self.archive.is_some()
+    }
+    pub(crate) fn byte_len(&self) -> usize {
+        self.archive.map_or(self.bytes.len(), |(_, len)| len)
+    }
+    pub(crate) fn materialize(&self, read: &mut ReadBoxBody<'_>) -> Option<Self> {
+        match self.archive {
+            None => Some(self.clone()),
+            Some((hash, len)) => {
+                let bytes = read(hash)?;
+                if bytes.len() != len || airgraph_crypto::digest::body_hash(&bytes) != hash {
+                    return None;
+                }
+                Some(Self::inline(self.id, self.placement, bytes))
+            }
+        }
+    }
+
+    /// Transport between core and its persistence adapter. Archived rows
+    /// carry metadata; newly admitted rows carry their incoming bytes.
+    pub(crate) fn transfer_value(&self) -> Value {
+        match self.archive {
+            None => b(&self.bytes),
+            Some((digest, len)) => Value::Array(vec![
+                b(&self.id),
+                self.placement.value(),
+                b(&digest),
+                Value::Uint(len as u64),
+            ]),
+        }
+    }
+
+    pub(crate) fn transfer_restore(value: &Value, shelf: Shelf) -> Result<Self, WireError> {
+        if let Value::Bytes(bytes) = value {
+            return Self::verify(bytes.clone(), shelf).map_err(|_| WireError::Schema("held box"));
+        }
+        let fields = tuple(value, 4)?;
+        let placement = Shelf::from_value(&fields[1])?;
+        if !shelf.covers(placement) {
+            return Err(WireError::Schema("held prefix"));
+        }
+        Ok(Self::archive_reference(
+            fields[0].fixed()?,
+            placement,
+            fields[2].fixed()?,
+            usize::try_from(fields[3].uint()?).map_err(|_| WireError::ResourceLimit)?,
+        ))
     }
 }
 
@@ -191,11 +277,11 @@ impl Tenant {
             if self.boxes.contains_key(&box_bytes.id) {
                 continue;
             }
-            if box_bytes.bytes.len() > self.capacity.saturating_sub(self.used) {
+            if box_bytes.byte_len() > self.capacity.saturating_sub(self.used) {
                 result.rejected += 1;
                 continue;
             }
-            self.used += box_bytes.bytes.len();
+            self.used += box_bytes.byte_len();
             self.boxes.insert(
                 box_bytes.id,
                 HeldBox {
@@ -214,7 +300,7 @@ impl Tenant {
         self.used = self
             .boxes
             .values()
-            .map(|held| held.box_bytes.bytes.len())
+            .map(|held| held.box_bytes.byte_len())
             .sum();
     }
     pub fn offer_wake(&mut self, shelf: Shelf, fingerprint: [u8; 16]) -> bool {
@@ -256,11 +342,7 @@ mod tests {
     fn union_in_preserves_receipt_ttl_and_wake_coalesces_only_held_shelf() {
         let shelf = Shelf::new(4, [0; 32]).unwrap();
         let mut tenant = Tenant::new(shelf, Duration::from_secs(10), 4);
-        let boxed = VerifiedBox {
-            id: [1; 32],
-            placement: shelf,
-            bytes: vec![1],
-        };
+        let boxed = VerifiedBox::inline([1; 32], shelf, vec![1]);
         assert_eq!(
             tenant
                 .merge_verified(vec![boxed.clone()], WallTime(Duration::ZERO))
@@ -287,16 +369,8 @@ mod tests {
         let shelf = Shelf::new(4, [0; 32]).unwrap();
         let mut tenant = Tenant::new(shelf, Duration::from_secs(10), 8);
         let boxes = vec![
-            VerifiedBox {
-                id: [1; 32],
-                placement: shelf,
-                bytes: vec![1],
-            },
-            VerifiedBox {
-                id: [2; 32],
-                placement: shelf,
-                bytes: vec![2],
-            },
+            VerifiedBox::inline([1; 32], shelf, vec![1]),
+            VerifiedBox::inline([2; 32], shelf, vec![2]),
         ];
         tenant.merge_verified(boxes, WallTime(Duration::ZERO));
         tenant.withhold_boxes(&[[1; 32]]);

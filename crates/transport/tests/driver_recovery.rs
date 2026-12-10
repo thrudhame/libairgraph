@@ -318,11 +318,21 @@ async fn actual_author_reserve_commit_and_restart_preserve_exact_ciphertext() {
     assert_eq!(before.outbox.len(), 1);
     let exact = before.outbox[0].exact.as_slice().to_vec();
     let store_transaction = before.outbox[0].transaction;
-    let state = Snapshot::decode(VersionedBytes {
-        version: SchemaVersion(before.state.schema()),
-        bytes: BoundedBytes::new(before.state.as_slice().to_vec(), ByteLimit(8 * 1024 * 1024))
-            .unwrap(),
-    })
+    assert!(
+        !before
+            .state
+            .as_slice()
+            .windows(exact.len())
+            .any(|window| window == exact)
+    );
+    let state = Snapshot::decode_reference_state(
+        VersionedBytes {
+            version: SchemaVersion(before.state.schema()),
+            bytes: BoundedBytes::new(before.state.as_slice().to_vec(), ByteLimit(8 * 1024 * 1024))
+                .unwrap(),
+        },
+        |digest| (airgraph_crypto::digest::body_hash(&exact) == digest).then(|| exact.clone()),
+    )
     .unwrap();
     assert_eq!(state.outbox.len(), 1);
     assert_eq!(state.outbox[0].boxed.bytes(), exact);
@@ -344,18 +354,76 @@ async fn actual_author_reserve_commit_and_restart_preserve_exact_ciphertext() {
     node.stop().await.unwrap();
     drop(node);
     let final_state = recovered(&path);
-    let state = Snapshot::decode(VersionedBytes {
-        version: SchemaVersion(final_state.state.schema()),
-        bytes: BoundedBytes::new(
-            final_state.state.as_slice().to_vec(),
-            ByteLimit(8 * 1024 * 1024),
-        )
-        .unwrap(),
-    })
+    let state = Snapshot::decode_reference_state(
+        VersionedBytes {
+            version: SchemaVersion(final_state.state.schema()),
+            bytes: BoundedBytes::new(
+                final_state.state.as_slice().to_vec(),
+                ByteLimit(8 * 1024 * 1024),
+            )
+            .unwrap(),
+        },
+        |digest| {
+            final_state.outbox.iter().find_map(|record| {
+                let bytes = record.exact.as_slice();
+                (airgraph_crypto::digest::body_hash(bytes) == digest).then(|| bytes.to_vec())
+            })
+        },
+    )
     .unwrap();
     assert_eq!(state.outbox.len(), 2);
     assert!(state.outbox[1].position > first_position);
     assert_eq!(state.outbox[0].boxed.bytes(), exact);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn durable_placement_leaves_one_file_and_no_journal_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("writer");
+    let bind = pointer();
+    writer_fixture(&path);
+    let mut node = Node::open(options(&path, bind, false)).unwrap();
+    node.start().await.unwrap();
+    let conv_id = node.list_conversations().await.unwrap()[0].conv_id;
+    node.publish(conv_id, b"one durable copy".to_vec())
+        .await
+        .unwrap();
+    let blob_id = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(event) = node.poll_event(Duration::from_secs(1)).await.unwrap()
+                && let NodeEvent::ContentPlaced { blob_id, .. } = event.event
+            {
+                break blob_id;
+            }
+        }
+    })
+    .await
+    .expect("durable placement");
+    node.stop().await.unwrap();
+    drop(node);
+    let mut store = FileStore::open_exclusive(&path, OpenMode::Existing, limits()).unwrap();
+    let image = store.recover_current().unwrap();
+    assert!(image.outbox.is_empty());
+    store.recover_boxes(0).unwrap();
+    let matches: Vec<_> = store
+        .box_files()
+        .unwrap()
+        .filter(|file| file.header.protocol_id == blob_id)
+        .collect();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].header.role, airgraph_store::BoxRole::Own);
+    let exact = store.read_box(matches[0].key).unwrap();
+    assert!(
+        !image
+            .state
+            .as_slice()
+            .windows(exact.len())
+            .any(|window| window == exact)
+    );
+    drop(store);
+    let mut node = restart_node(options(&path, bind, false)).unwrap();
+    assert!(node.status().await.unwrap().held_boxes >= 1);
+    node.stop().await.unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]

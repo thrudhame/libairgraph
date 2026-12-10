@@ -2,6 +2,8 @@
 
 use airgraph_store::{DurableBytes, ErrorKind, FileStore, OpenMode, StoreLimits, Transaction};
 
+mod support;
+
 fn bytes(value: &[u8]) -> DurableBytes {
     DurableBytes::new(17, value.to_vec())
 }
@@ -259,8 +261,9 @@ fn process_marker_and_calendar_erase_survive_restart_without_old_secret_copies()
     assert_eq!(recovered.process_marker, Some(7));
     assert!(recovered.outbox.is_empty());
     assert_eq!(recovered.state.as_slice(), b"tip-only:deadline-fired");
-    for entry in std::fs::read_dir(&path).unwrap() {
-        let data = std::fs::read(entry.unwrap().path()).unwrap();
+    drop(store);
+    for file in support::files(&path) {
+        let data = std::fs::read(file).unwrap();
         assert!(
             !data
                 .windows(b"expired-secret".len())
