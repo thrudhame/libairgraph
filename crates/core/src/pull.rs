@@ -54,6 +54,21 @@ pub struct WaitingAsk {
     pub ask: Ask,
 }
 
+impl WaitingAsk {
+    /// Queued work is a consumer's intent, not a wire request to share.
+    fn same_intent(self, other: Self) -> bool {
+        self.consumer == other.consumer
+            && self.ask.context == other.ask.context
+            && self.ask.remote == other.ask.remote
+            && self.ask.shelf == other.ask.shelf
+            && match (self.ask.kind, other.ask.kind) {
+                (AskKind::Index { epoch: a }, AskKind::Index { epoch: b }) => a == b,
+                (AskKind::Get { .. }, AskKind::Get { .. }) => true,
+                _ => false,
+            }
+    }
+}
+
 #[derive(Debug)]
 pub struct AskPool {
     budget: usize,
@@ -91,6 +106,13 @@ impl AskPool {
         self.open.values().any(|ask| ask.consumers.contains(&pull))
             || self.waiting.iter().any(|ask| ask.consumer == pull)
     }
+    #[cfg(test)]
+    pub(crate) fn waiter_count(&self, pull: PullId) -> usize {
+        self.waiting
+            .iter()
+            .filter(|ask| ask.consumer == pull)
+            .count()
+    }
     pub fn reserve_remote_ask(
         &mut self,
         consumer: PullId,
@@ -98,17 +120,16 @@ impl AskPool {
         token: RequestToken,
     ) -> Reservation {
         let key = (ask.context.ring, ask.remote);
+        let intent = WaitingAsk { consumer, ask };
         if let Some(open) = self.open.get_mut(&key) {
             if open.ask == ask {
                 open.consumers.insert(consumer);
-                return Reservation::Shared(open.token);
+                let token = open.token;
+                self.remove_waiting_intent(intent);
+                return Reservation::Shared(token);
             }
-            if !self
-                .waiting
-                .iter()
-                .any(|wait| wait.consumer == consumer && wait.ask == ask)
-            {
-                self.waiting.push_back(WaitingAsk { consumer, ask });
+            if !self.waiting.iter().any(|wait| wait.same_intent(intent)) {
+                self.waiting.push_back(intent);
             }
             return Reservation::Waiting;
         }
@@ -128,7 +149,11 @@ impl AskPool {
                 bloom: false,
             },
         );
+        self.remove_waiting_intent(intent);
         Reservation::Started(token)
+    }
+    fn remove_waiting_intent(&mut self, intent: WaitingAsk) {
+        self.waiting.retain(|wait| !wait.same_intent(intent));
     }
     pub fn offer_reach_event(
         &mut self,
@@ -297,6 +322,14 @@ impl Pull {
     pub fn phase(&self) -> PullPhase {
         self.phase
     }
+    #[cfg(test)]
+    pub(crate) fn holder_membership(&self, id: NodeId) -> (bool, bool, bool) {
+        (
+            self.holders.contains(&id),
+            self.in_flight.contains(&id),
+            self.finished.contains(&id),
+        )
+    }
     pub fn listing(&self) -> &[ListingEntry] {
         &self.listing
     }
@@ -340,6 +373,32 @@ impl Pull {
             self.holders.push_back(id);
         }
     }
+    pub(crate) fn needs_ask(&self, ask: Ask) -> bool {
+        if self.phase == PullPhase::Complete
+            || ask.context != self.context
+            || ask.shelf != self.shelf
+        {
+            return false;
+        }
+        match ask.kind {
+            AskKind::Index { epoch } => {
+                epoch == self.epoch
+                    && self.members.contains(&ask.remote)
+                    && !self.issued.contains(&ask.remote)
+            }
+            AskKind::Get { .. } => {
+                self.get_enabled()
+                    && self.holders.contains(&ask.remote)
+                    && self.holder_pending(ask.remote)
+            }
+        }
+    }
+    fn get_enabled(&self) -> bool {
+        self.phase == PullPhase::Asking || self.levers.ask_while_discovering
+    }
+    fn holder_pending(&self, id: NodeId) -> bool {
+        !self.in_flight.contains(&id) && !self.finished.contains(&id)
+    }
     pub fn resume_pull(&self, fingerprint: [u8; 16]) -> Vec<Ask> {
         if self.phase == PullPhase::Complete {
             return Vec::new();
@@ -355,11 +414,11 @@ impl Pull {
                 kind: AskKind::Index { epoch: self.epoch },
             })
             .collect();
-        if self.phase == PullPhase::Asking || self.levers.ask_while_discovering {
+        if self.get_enabled() {
             asks.extend(
                 self.holders
                     .iter()
-                    .filter(|id| !self.in_flight.contains(*id) && !self.finished.contains(*id))
+                    .filter(|id| self.holder_pending(**id))
                     .take(self.width.saturating_sub(self.in_flight.len()))
                     .map(|remote| Ask {
                         context: self.context,
@@ -390,6 +449,9 @@ impl Pull {
         all_admitted: bool,
     ) -> bool {
         self.in_flight.remove(&id);
+        if self.phase == PullPhase::Complete || self.finished.contains(&id) {
+            return false;
+        }
         if !all_admitted {
             self.holders.retain(|holder| *holder != id);
             return false;
@@ -423,5 +485,118 @@ impl Pull {
         self.phase = PullPhase::Complete;
         self.release_own_writes(false, true);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{AddressFamily, ConnectionId, Generation, RequestId};
+
+    fn ask(fingerprint: u8) -> Ask {
+        Ask {
+            context: GenerationContext {
+                ring: RingKey {
+                    connection: ConnectionId(0),
+                    family: AddressFamily::Ipv4,
+                },
+                generation: Generation(0),
+            },
+            remote: [1; 32],
+            shelf: Shelf::cut(4, [0; 32]).unwrap(),
+            kind: AskKind::Get {
+                fingerprint: [fingerprint; 16],
+            },
+        }
+    }
+
+    fn token(at: Ask, id: u8) -> RequestToken {
+        RequestToken {
+            context: at.context,
+            id: RequestId([id; 32]),
+        }
+    }
+
+    #[test]
+    fn stale_reader_waiter_is_removed_when_started_or_shared() {
+        for shared in [false, true] {
+            let mut pool = AskPool::new(2);
+            let owner = PullId(1);
+            let waiter = PullId(2);
+            let old = ask(0);
+            let current = ask(1);
+            let first = token(current, 1);
+            let second = token(current, 2);
+            assert_eq!(
+                pool.reserve_remote_ask(owner, current, first),
+                Reservation::Started(first)
+            );
+            // Exact wire equality is still required for active sharing.
+            assert_eq!(
+                pool.reserve_remote_ask(waiter, old, second),
+                Reservation::Waiting
+            );
+            let different_epoch = Ask {
+                kind: AskKind::Index { epoch: 1 },
+                ..old
+            };
+            let other_epoch = Ask {
+                kind: AskKind::Index { epoch: 2 },
+                ..old
+            };
+            assert_eq!(
+                pool.reserve_remote_ask(waiter, different_epoch, second),
+                Reservation::Waiting
+            );
+            assert_eq!(
+                pool.reserve_remote_ask(waiter, other_epoch, second),
+                Reservation::Waiting
+            );
+            assert_eq!(pool.waiter_count(waiter), 3);
+            let expected = if shared {
+                Reservation::Shared(first)
+            } else {
+                assert_eq!(pool.close(first), vec![owner]);
+                Reservation::Started(second)
+            };
+            assert_eq!(pool.reserve_remote_ask(waiter, current, second), expected);
+            pool.close(if shared { first } else { second });
+            assert_eq!(pool.take_ready_waiter().unwrap().ask, different_epoch);
+            assert_eq!(pool.take_ready_waiter().unwrap().ask, other_epoch);
+            assert!(pool.take_ready_waiter().is_none());
+            assert!(!pool.owns(waiter));
+        }
+    }
+
+    #[test]
+    fn stale_reader_waiter_late_data_only_requeues_an_unfinished_holder() {
+        let get = ask(1);
+        let mut pull = Pull::new(
+            PullId(1),
+            get.context,
+            get.shelf,
+            0,
+            ReaderLevers {
+                ask_while_discovering: false,
+                withhold: false,
+            },
+            vec![get.remote],
+        );
+        pull.discover_members(&[], true);
+        assert!(pull.needs_ask(get));
+        pull.holder_issued(get.remote);
+        assert!(!pull.needs_ask(get));
+        pull.holder_moved_background(get.remote);
+        assert!(!pull.needs_ask(get));
+        assert!(!pull.observe_data(get.remote, true, false, true));
+        assert!(
+            pull.needs_ask(get),
+            "a needed follow-up survives a background completion"
+        );
+        pull.holder_issued(get.remote);
+        assert!(pull.observe_data(get.remote, true, true, true));
+        assert!(!pull.observe_data(get.remote, true, false, true));
+        assert_eq!(pull.holder_membership(get.remote), (false, false, true));
+        assert!(pull.finish_if_terminal(&AskPool::new(2)));
     }
 }
