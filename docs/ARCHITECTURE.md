@@ -309,6 +309,9 @@ flagged receipt. Healthy local writers record the membership-heal arm at
 their next publish; the M2a node does not run the heal.
 The reader records authenticated entries from rejected pieces as evidence
 only. That path can prove a fork but does not install a position or a receipt.
+One node-wide history compares verified piece identities across certificates
+and conversations. It retains available conflicting exact boxes by reference
+and records missing bodies without changing the tenant measuring line.
 
 The archive stores one exact body per BLAKE2b-256 digest under
 `boxes/bodies/<prefix>/`. Each holding has its own hashed file under

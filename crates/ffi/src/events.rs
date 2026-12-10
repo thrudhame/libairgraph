@@ -40,6 +40,7 @@ pub const AG_TRANSFER_ADMISSION: u32 = 25;
 pub const AG_TRACE_REQUEST: u32 = 26;
 pub const AG_TRACE_SESSION_SLOTS: u32 = 27;
 pub const AG_PUBLISH_FULL: u32 = 28;
+pub const AG_PAYLOAD_CONFLICT: u32 = 29;
 
 pub const AG_REQUEST_CONTEXT: u64 = 1;
 pub const AG_REQUEST_TOKEN: u64 = 2;
@@ -186,6 +187,11 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> (AgEvent, Vec<u8>) {
             view.conv_id = conv_id;
             view.author_cert = author_cert;
             view.id = author_cert;
+        }
+        NodeEvent::PayloadConflict { blob_ref, index } => {
+            view.kind = AG_PAYLOAD_CONFLICT;
+            view.blob_id = blob_ref;
+            view.index = index;
         }
         NodeEvent::CensusPressure {
             cohort,

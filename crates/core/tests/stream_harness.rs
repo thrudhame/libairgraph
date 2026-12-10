@@ -9,9 +9,10 @@ use airgraph_core::events::{
     validated_session_input,
 };
 use airgraph_core::identity::*;
+use airgraph_core::piece_history::PieceHistory;
 use airgraph_core::pull::ReaderLevers;
 use airgraph_core::receiver::{
-    EntryScanner, Installation, Reader, ReceiveError, verify_open_entry,
+    EntryScanner, Installation, OpenedPiece, Reader, ReceiveError, verify_open_entry,
 };
 use airgraph_core::recovery::{PersistOperation, Snapshot, decode_persist};
 use airgraph_core::stream::{Position, Tip};
@@ -622,20 +623,30 @@ fn conflicting_authentic_entries_burn_instead_of_picking_a_branch() {
     assert_eq!(first.entries[0].position, second.entries[0].position);
     assert_ne!(first.entries[0].entry_id, second.entries[0].entry_id);
     let mut reader = Reader::default();
-    reader
-        .record_piece(first.cert, first.epoch, &first.piece)
-        .unwrap();
-    assert!(
-        reader
-            .record_piece(second.cert, second.epoch, &second.piece)
-            .is_err()
-    );
+    let mut pieces = PieceHistory::default();
+    observe_fixture_piece(&mut pieces, &first);
+    assert!(!pieces.is_conflicted(first.signer, &first.piece));
+    observe_fixture_piece(&mut pieces, &second);
+    assert!(pieces.is_conflicted(second.signer, &second.piece));
     assert_eq!(reader.record_verified(&first.entries[0]), Installation::New);
     assert_eq!(
         reader.record_verified(&second.entries[0]),
         Installation::Fork
     );
     assert_eq!(reader.entry_forks(), 1);
+}
+
+fn observe_fixture_piece(history: &mut PieceHistory, piece: &OpenedPiece) {
+    history
+        .observe(
+            piece.signer,
+            piece.conv_id,
+            piece.epoch,
+            &piece.piece,
+            piece.entries[0].entry_id,
+            |_| false,
+        )
+        .unwrap();
 }
 
 #[test]
@@ -2043,12 +2054,10 @@ fn conflicting_piece_is_processed_as_evidence_without_installing_its_entry() {
     let first = verify_open_entry(knowledge(&writer), &first, &[10], 0..4, 8).unwrap();
     let other = verify_open_entry(knowledge(&writer), &conflict, &[10], 0..4, 8).unwrap();
     let mut observer = listener(&writer);
+    observe_fixture_piece(&mut observer.piece_history, &first);
     let reader = &mut observer.sole_conversation_mut().unwrap().reader;
-    reader
-        .record_piece(first.cert, first.epoch, &first.piece)
-        .unwrap();
     assert_eq!(reader.record_verified(&first.entries[0]), Installation::New);
-    let expected = reader.value().array().unwrap()[2].clone();
+    let expected = reader.value().array().unwrap()[1].clone();
     observer.held.push((conflict.placement(), conflict, now));
     let root = tempfile::tempdir().unwrap();
     let mut kernel = Kernel::new(root.path(), vec![config()], vec![observer], now);
@@ -2068,7 +2077,7 @@ fn conflicting_piece_is_processed_as_evidence_without_installing_its_entry() {
             .reader
             .value()
             .array()
-            .unwrap()[2],
+            .unwrap()[1],
         expected,
         "a rejected piece must not change the installed tip"
     );
@@ -2078,6 +2087,57 @@ fn conflicting_piece_is_processed_as_evidence_without_installing_its_entry() {
             .iter()
             .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
     );
+}
+
+#[test]
+fn one_piece_signing_key_has_one_history_across_certs_and_conversations() {
+    use kernel::Kernel;
+    let now = wall(72000);
+    let sender = fixture_identity(10);
+    let recipient = fixture_identity(20);
+    let second_persona = fixture_identity(30);
+    let other_cert = Arc::new(LocalIdentity {
+        persona_seed: Secret::new(*second_persona.persona_seed.as_bytes()),
+        device_seed: Secret::new(*sender.device_seed.as_bytes()),
+        cert: mint_device_cert(&second_persona.persona_seed, sender.cert.device_pub).unwrap(),
+    });
+    assert_ne!(sender.cert, other_cert.cert);
+    let (a, mut reader) = established_pair(12, 2, &sender, &recipient, now);
+    let (b, other_reader) = established_pair(24, 2, &other_cert, &recipient, now);
+    reader.conversations.extend(other_reader.conversations);
+    let first = authenticated_batch_variant(&a, &[inner_case(0, 1)], 80, [71; 32]);
+    let second = authenticated_batch_variant(&b, &[inner_case(0, 2)], 81, [71; 32]);
+    reader.held = vec![(first.placement(), first, now)];
+    for phase in 0..2 {
+        if phase == 1 {
+            reader.held = vec![(second.placement(), second.clone(), now)];
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut kernel = Kernel::new(root.path(), vec![config()], vec![reader], now);
+        kernel.command(0, Command::Start);
+        kernel.until(|kernel| kernel.recovered(0).batch.completed.len() == phase + 1);
+        if phase == 1 {
+            assert!(kernel.events.iter().any(|(_, event)| {
+                matches!(event, NodeEvent::ContentFlagged { conv_id, .. } if *conv_id == [24; 32])
+            }));
+            assert!(!kernel.events.iter().any(|(_, event)| {
+                matches!(event, NodeEvent::Message { conv_id, .. } if *conv_id == [24; 32])
+            }));
+            assert!(kernel.events.iter().any(|(_, event)| {
+                matches!(event, NodeEvent::PayloadConflict { blob_ref, index: 0 } if *blob_ref == [71; 32])
+            }));
+            let recovered = kernel.recovered(0);
+            let bodies: Vec<_> = recovered.piece_history.evidence_bodies().collect();
+            assert_eq!(bodies.len(), 2);
+            assert_eq!(bodies.iter().filter(|(_, available)| *available).count(), 1);
+            assert!(
+                !recovered
+                    .certificate_burns
+                    .is_burned(&cert_digest(&other_cert.cert).unwrap())
+            );
+        }
+        reader = kernel.recovered(0);
+    }
 }
 
 #[test]
@@ -2147,21 +2207,18 @@ fn durable_reader_restore_preserves_piece_conflicts_and_burned_entry_branches() 
     let first = verify_open_entry(knowledge, &first.boxed, &[10], 0..4, 8).unwrap();
     let second = verify_open_entry(knowledge, &second.boxed, &[10], 0..4, 8).unwrap();
     let mut reader = Reader::default();
-    reader
-        .record_piece(first.cert, first.epoch, &first.piece)
-        .unwrap();
+    let mut pieces = PieceHistory::default();
+    observe_fixture_piece(&mut pieces, &first);
     reader.record_verified(&first.entries[0]);
-    assert!(
-        reader
-            .record_piece(second.cert, second.epoch, &second.piece)
-            .is_err()
-    );
+    observe_fixture_piece(&mut pieces, &second);
+    assert!(pieces.is_conflicted(second.signer, &second.piece));
     assert_eq!(
         reader.record_verified(&second.entries[0]),
         Installation::Fork
     );
     let root = tempfile::tempdir().unwrap();
     let mut state = listener(&state);
+    state.piece_history = pieces;
     state.sole_conversation_mut().unwrap().reader = reader;
     let path = root.path().join("evidence");
     let store =
@@ -2178,17 +2235,17 @@ fn durable_reader_restore_preserves_piece_conflicts_and_burned_entry_branches() 
         .unwrap(),
     })
     .unwrap();
+    assert!(
+        restored
+            .piece_history
+            .is_conflicted(first.signer, &first.piece)
+    );
+    assert!(
+        restored
+            .piece_history
+            .is_conflicted(second.signer, &second.piece)
+    );
     let reader = &mut restored.sole_conversation_mut().unwrap().reader;
-    assert!(
-        reader
-            .record_piece(first.cert, first.epoch, &first.piece)
-            .is_err()
-    );
-    assert!(
-        reader
-            .record_piece(second.cert, second.epoch, &second.piece)
-            .is_err()
-    );
     assert_eq!(
         reader.record_verified(&first.entries[0]),
         Installation::Duplicate
@@ -2582,8 +2639,8 @@ fn authenticated_piece_evidence_survives_even_when_the_inner_signature_fails() {
             .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
     );
     let saved = kernel.recovered(0);
-    let value = saved.sole_conversation().unwrap().reader.value();
-    assert_eq!(value.array().unwrap()[1].array().unwrap().len(), 1);
+    let signer = knowledge(&writer).writers[0].cert.device_pub;
+    assert!(saved.piece_history.has_sighting(signer, [71; 32], 0));
 }
 
 #[test]

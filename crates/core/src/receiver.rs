@@ -8,7 +8,7 @@ use airgraph_crypto::sign::verify_strict;
 use airgraph_wire::codec::{Value, decode_padded_one, decode_strict};
 use airgraph_wire::schema::{BoxFrame, InnerEnvelope, Piece, tuple};
 use airgraph_wire::v0::TYPE_ENTRIES;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -54,10 +54,8 @@ pub(crate) enum EntryAdmission {
     EvidenceOnly,
 }
 
-type EvidenceBranches = BTreeSet<[u8; 32]>;
 type EntryBranches = BTreeMap<[u8; 32], EntryBranch>;
 type EntryPosition = ([u8; 32], Position);
-type PiecePosition = ([u8; 32], [u8; 32], u64);
 
 #[derive(Debug)]
 struct EntryBranch {
@@ -71,7 +69,6 @@ struct EntryBranch {
 pub struct Reader {
     entries: BTreeMap<EntryPosition, EntryBranches>,
     tips: BTreeMap<[u8; 32], Position>,
-    pieces: BTreeMap<PiecePosition, (u64, EvidenceBranches)>,
 }
 
 impl Reader {
@@ -173,26 +170,6 @@ impl Reader {
             .filter(|entries| entries.len() > 1)
             .flat_map(|entries| entries.values().filter_map(|branch| branch.body))
     }
-    pub fn record_piece(
-        &mut self,
-        cert: [u8; 32],
-        epoch: u64,
-        piece: &Piece,
-    ) -> Result<(), ReceiveError> {
-        let bytes = piece.signed_preimage().map_err(|_| ReceiveError::Shape)?;
-        let digest = hash_raw(&bytes);
-        let (latest, versions) = self
-            .pieces
-            .entry((cert, piece.frag.blob_ref, piece.frag.index))
-            .or_default();
-        *latest = (*latest).max(epoch);
-        versions.insert(digest);
-        if versions.len() > 1 {
-            Err(ReceiveError::PieceConflict)
-        } else {
-            Ok(())
-        }
-    }
     pub fn entry_forks(&self) -> usize {
         self.entries
             .values()
@@ -211,12 +188,7 @@ impl Reader {
                 true
             }
         });
-        let old_pieces = self.pieces.len();
-        self.pieces.retain(|_, (seen, _)| *seen >= epoch);
-        (
-            !erased.is_empty() || old_pieces != self.pieces.len(),
-            erased,
-        )
+        (!erased.is_empty(), erased)
     }
     pub fn value(&self) -> Value {
         let entries = Value::Array(
@@ -248,32 +220,18 @@ impl Reader {
                 })
                 .collect(),
         );
-        let pieces = Value::Array(
-            self.pieces
-                .iter()
-                .map(|((cert, reference, index), (epoch, versions))| {
-                    Value::Array(vec![
-                        Value::Bytes(cert.to_vec()),
-                        Value::Bytes(reference.to_vec()),
-                        Value::Uint(*index),
-                        Value::Uint(*epoch),
-                        versions_value(versions),
-                    ])
-                })
-                .collect(),
-        );
         let tips = Value::Array(
             self.tips
                 .iter()
                 .map(|(cert, tip)| Value::Array(vec![Value::Bytes(cert.to_vec()), tip.value()]))
                 .collect(),
         );
-        Value::Array(vec![entries, pieces, tips])
+        Value::Array(vec![entries, tips])
     }
     pub fn restore(value: &Value) -> Result<Self, ReceiveError> {
         let mut reader = Self::default();
-        let sections = tuple(value, 3).map_err(|_| ReceiveError::Shape)?;
-        for tip in sections[2].array().map_err(|_| ReceiveError::Shape)? {
+        let sections = tuple(value, 2).map_err(|_| ReceiveError::Shape)?;
+        for tip in sections[1].array().map_err(|_| ReceiveError::Shape)? {
             let fields = tuple(tip, 2).map_err(|_| ReceiveError::Shape)?;
             let cert = fields[0].fixed().map_err(|_| ReceiveError::Shape)?;
             let tip = Position::from_value(&fields[1]).map_err(|_| ReceiveError::Shape)?;
@@ -329,67 +287,18 @@ impl Reader {
                 return Err(ReceiveError::Shape);
             }
         }
-        for record in sections[1].array().map_err(|_| ReceiveError::Shape)? {
-            let fields = tuple(record, 5).map_err(|_| ReceiveError::Shape)?;
-            let cert = fields[0].fixed().map_err(|_| ReceiveError::Shape)?;
-            let reference = fields[1].fixed().map_err(|_| ReceiveError::Shape)?;
-            let index = fields[2].uint().map_err(|_| ReceiveError::Shape)?;
-            let epoch = fields[3].uint().map_err(|_| ReceiveError::Shape)?;
-            let versions = restore_versions(&fields[4])?;
-            if reader
-                .pieces
-                .insert((cert, reference, index), (epoch, versions))
-                .is_some()
-            {
-                return Err(ReceiveError::Shape);
-            }
-        }
         Ok(reader)
     }
 }
 
-fn versions_value(versions: &EvidenceBranches) -> Value {
-    Value::Array(
-        versions
-            .iter()
-            .map(|id| Value::Bytes(id.to_vec()))
-            .collect(),
-    )
-}
-fn restore_versions(value: &Value) -> Result<EvidenceBranches, ReceiveError> {
-    let mut versions = BTreeSet::new();
-    for version in value.array().map_err(|_| ReceiveError::Shape)? {
-        let id = version.fixed().map_err(|_| ReceiveError::Shape)?;
-        if !versions.insert(id) {
-            return Err(ReceiveError::Shape);
-        }
-    }
-    if versions.is_empty() {
-        return Err(ReceiveError::Shape);
-    }
-    Ok(versions)
-}
-
 #[test]
 fn reader_evidence_levels_off_and_never_persists_entry_bodies() {
-    use airgraph_wire::schema::FragHeader;
-
     let mut reader = Reader::default();
     let mut steady = Vec::new();
     let body = vec![0xff; 1024];
     for epoch in 100..200u64 {
         for counter in 0..100u64 {
             let id = hash_raw(&[epoch.to_be_bytes(), counter.to_be_bytes()].concat());
-            let piece = Piece {
-                frag: FragHeader {
-                    blob_ref: id,
-                    index: 0,
-                    count: 1,
-                    kind: 0,
-                },
-                payload: body.clone(),
-                piece_sig: [0; 64],
-            };
             let entry = VerifiedEntry {
                 entry_id: id,
                 signed_content: [42; 32],
@@ -400,9 +309,6 @@ fn reader_evidence_levels_off_and_never_persists_entry_bodies() {
                 payload: Zeroizing::new(vec![]),
                 encrypted: body.clone(),
             };
-            reader
-                .record_piece(entry.author_cert, epoch, &piece)
-                .unwrap();
             assert_eq!(reader.record_verified(&entry), Installation::New);
         }
         reader.erase_before(epoch - 3);
@@ -411,7 +317,6 @@ fn reader_evidence_levels_off_and_never_persists_entry_bodies() {
         assert!(!encoded.windows(body.len()).any(|w| w == body));
         if epoch > 105 {
             assert_eq!(reader.entries.len(), 400);
-            assert_eq!(reader.pieces.len(), 400);
             steady.push(encoded.len());
         }
         reader = Reader::restore(&value).unwrap();
@@ -532,6 +437,7 @@ fn evidence_only_can_prove_a_fork_but_cannot_install_or_be_reoffered() {
 pub struct OpenedPiece {
     pub conv_id: [u8; 32],
     pub cert: [u8; 32],
+    pub signer: [u8; 32],
     pub piece: Piece,
     pub epoch: u64,
     pub entries: Vec<VerifiedEntry>,
@@ -566,6 +472,9 @@ impl EntryScanner {
     }
     pub fn authenticated_piece(&self) -> ([u8; 32], &Piece) {
         (self.context.cert, &self.context.piece)
+    }
+    pub(crate) fn authenticated_signer(&self) -> [u8; 32] {
+        self.context.public
     }
     pub fn new(
         knowledge: &Knowledge,
@@ -621,6 +530,7 @@ impl EntryScanner {
         Ok(Some(OpenedPiece {
             conv_id: self.context.conv,
             cert: self.context.cert,
+            signer: self.context.public,
             piece: self.context.piece.clone(),
             epoch: self.context.tip.epoch,
             entries,
@@ -654,6 +564,7 @@ pub fn verify_open_entry(
     Ok(OpenedPiece {
         conv_id: context.conv,
         cert: context.cert,
+        signer: context.public,
         piece: context.piece,
         epoch: context.tip.epoch,
         entries,

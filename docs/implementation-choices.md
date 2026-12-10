@@ -170,3 +170,12 @@ Reader evidence distinguishes an observed branch without an installed
 receipt from installed and installed-flagged receipts. A rejected piece can
 prove a fork but cannot advance the installed tip or become a re-offer.
 Re-provision schema 8 test stores; no migration or wire changes.
+
+## Runtime snapshot schema 10
+
+Piece observations move from each conversation's reader to a local history
+keyed by the verified signing key, `blob_ref`, and index (SPEC 3.6). Each
+observation ages on its conversation's clock. A detected conflict retains
+exact archive references and explicit missing markers while any observation
+remains. It does not burn the signing cert. Re-provision schema 9 test
+stores; no migration, no wire change, and no outer store format change.

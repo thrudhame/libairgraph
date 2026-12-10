@@ -439,6 +439,9 @@ fn event_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
         AG_CONTENT_FLAGGED => {
             json!({"event":"content_flagged", "conv_id":hex(&v.conv_id), "author_cert":hex(&v.author_cert)})
         }
+        AG_PAYLOAD_CONFLICT => {
+            json!({"event":"payload_conflict", "blob_ref":hex(&v.blob_id), "index":v.index})
+        }
         AG_OFFLINE => json!({"event":"offline", "airplane":v.airplane != 0}),
         AG_PUBLISH_FULL => {
             json!({"event":"publish_error", "reason":"store_full", "conv_id":hex(&v.conv_id)})

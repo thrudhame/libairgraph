@@ -2,6 +2,7 @@
 use crate::author::{Author, CommittedEntry, LocalIdentity, WriterIdentity};
 use crate::contract::*;
 use crate::identity::Knowledge;
+use crate::piece_history::PieceHistory;
 use crate::receiver::Reader;
 use crate::stream::{Position, Tip, erase_value};
 use crate::tenant::{Shelf, VerifiedBox};
@@ -57,7 +58,7 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(9);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(10);
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -491,6 +492,7 @@ pub struct Snapshot {
     pub fork_uploads: Vec<VerifiedBox>,
     pub certificate_burns: CertificateBurns,
     pub membership_heals_armed: BTreeSet<[u8; 32]>,
+    pub piece_history: PieceHistory,
 }
 
 impl Default for Snapshot {
@@ -510,6 +512,7 @@ impl Default for Snapshot {
             fork_uploads: Vec::new(),
             certificate_burns: CertificateBurns::default(),
             membership_heals_armed: BTreeSet::new(),
+            piece_history: PieceHistory::default(),
         }
     }
 }
@@ -643,6 +646,7 @@ impl Snapshot {
             ),
             self.certificate_burns.value(),
             Value::Array(self.membership_heals_armed.iter().map(|id| b(id)).collect()),
+            self.piece_history.value(),
         ]);
         let bytes = encode_canonical(&value);
         erase_value(&mut value);
@@ -714,6 +718,11 @@ impl Snapshot {
             }
         }
         evidence_changed
+            | self.piece_history.expire(|conv, epoch| {
+                self.conversations.get(&conv).is_some_and(|state| {
+                    epoch >= *state.knowledge.clock.recovery_epochs(now).start()
+                })
+            })
     }
 
     pub(crate) fn retire_placed(&mut self, placed: &BTreeSet<TransactionId>) {
@@ -725,6 +734,11 @@ impl Snapshot {
         self.conversations
             .values()
             .flat_map(|conv| conv.reader.all_fork_bodies())
+            .chain(
+                self.piece_history
+                    .evidence_bodies()
+                    .filter_map(|(hash, present)| present.then_some(hash)),
+            )
             .collect()
     }
 
@@ -864,7 +878,7 @@ fn parse_snapshot(
     value: &Value,
     mut resolve: Option<&mut dyn FnMut([u8; 32]) -> Option<Vec<u8>>>,
 ) -> Result<Snapshot, WireError> {
-    let fields = tuple(value, 16)?;
+    let fields = tuple(value, 17)?;
     if fields[0].uint()? != u64::from(STATE_SCHEMA.0) {
         return Err(WireError::Schema("state version"));
     }
@@ -1052,6 +1066,7 @@ fn parse_snapshot(
             .iter()
             .map(Value::fixed)
             .collect::<Result<_, _>>()?,
+        piece_history: PieceHistory::restore(&fields[16])?,
     })
 }
 

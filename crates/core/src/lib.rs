@@ -9,6 +9,7 @@ pub mod directory;
 pub mod events;
 pub mod helper;
 pub mod identity;
+pub mod piece_history;
 pub mod pull;
 pub mod receiver;
 pub mod recovery;
