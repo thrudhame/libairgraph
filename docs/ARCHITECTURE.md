@@ -302,6 +302,12 @@ implementation logs an unavailable branch and keeps its hash. SPEC names
 `CAND_MAX` without a value, so no fork-branch limit is installed. Expiry prunes
 ordinary evidence and never advances or wipes the tip merely because entries age out.
 
+A verified fork publishes a local durable cert-wide burn with a cut for the
+forking stream. The node checks that fact for signing authority in all
+conversations. Entry verification can still authenticate later content for
+flagged receipt. Healthy local writers record the membership-heal arm at
+their next publish; the M2a node does not run the heal.
+
 The archive stores one exact body per BLAKE2b-256 digest under
 `boxes/bodies/<prefix>/`. Each holding has its own hashed file under
 `boxes/refs/<expiry>/`. Publication orders body, reference, then runtime

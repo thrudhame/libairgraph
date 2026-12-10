@@ -4026,6 +4026,11 @@ impl Node {
             let installation = conv.reader.record_verified_body(&entry, Some(hash));
             match installation {
                 Installation::Fork => {
+                    self.state.certificate_burns.record_fork(
+                        entry.author_cert,
+                        conv_id,
+                        entry.position,
+                    );
                     pin_source |= conv
                         .reader
                         .fork_bodies(entry.author_cert, entry.position)
@@ -4040,6 +4045,18 @@ impl Node {
                     && (installation != Installation::Duplicate
                         || replay && conv.reader.is_original_unforked_receipt(&entry)) =>
                 {
+                    let flag_now = installation != Installation::Duplicate
+                        && self.state.certificate_burns.flags_new_content(
+                            &entry.author_cert,
+                            &conv_id,
+                            entry.position,
+                        );
+                    if conv.reader.receipt_flag(&entry, flag_now) {
+                        events.push(NodeEvent::ContentFlagged {
+                            conv_id,
+                            author_cert: entry.author_cert,
+                        });
+                    }
                     events.push(NodeEvent::Message {
                         conv_id,
                         author_cert: entry.author_cert,
@@ -4488,9 +4505,26 @@ impl Node {
             .identity
             .validate(&conv.knowledge)
             .map_err(|error| reject(CommandRejection::WriterIdentity(error)))?;
+        let cert = crate::identity::cert_digest(&author.identity.local.cert).map_err(|_| {
+            reject(CommandRejection::WriterIdentity(
+                crate::author::AuthorError::Authority,
+            ))
+        })?;
+        if self.state.certificate_burns.is_burned(&cert) {
+            return Err(reject(CommandRejection::WriterIdentity(
+                crate::author::AuthorError::Authority,
+            )));
+        }
         author
             .reserve_position(payload, conv.knowledge.clock.epoch(now), transaction)
             .map_err(|error| reject(CommandRejection::ReservePosition(error)))?;
+        if self
+            .state
+            .certificate_burns
+            .requires_membership_heal(&conv.knowledge)
+        {
+            self.state.membership_heals_armed.insert(conv_id);
+        }
         self.persist(AfterDurable::Intent(conv_id))
     }
     fn local_adapter_input(

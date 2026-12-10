@@ -56,6 +56,7 @@ type PiecePosition = ([u8; 32], [u8; 32], u64);
 struct EntryBranch {
     entry_id: [u8; 32],
     body: Option<[u8; 32]>,
+    flagged_receipt: bool,
 }
 
 #[derive(Debug, Default)]
@@ -90,6 +91,7 @@ impl Reader {
             EntryBranch {
                 entry_id: entry.entry_id,
                 body,
+                flagged_receipt: false,
             },
         );
         if branches.len() > 1 {
@@ -116,6 +118,18 @@ impl Reader {
                         .get(&entry.signed_content)
                         .is_some_and(|branch| branch.entry_id == entry.entry_id)
             })
+    }
+
+    /// An unacknowledged receipt is re-offered with its original status.
+    /// A burn observed later must not relabel a previously processed receipt.
+    pub(crate) fn receipt_flag(&mut self, entry: &VerifiedEntry, flag_now: bool) -> bool {
+        let branch = self
+            .entries
+            .get_mut(&(entry.author_cert, entry.position))
+            .and_then(|branches| branches.get_mut(&entry.signed_content))
+            .expect("entry evidence recorded before receipt");
+        branch.flagged_receipt |= flag_now;
+        branch.flagged_receipt
     }
     pub(crate) fn fork_bodies(&self, cert: [u8; 32], position: Position) -> Vec<[u8; 32]> {
         self.entries
@@ -195,6 +209,7 @@ impl Reader {
                                         branch.body.map_or(Value::Null, |hash| {
                                             Value::Bytes(hash.to_vec())
                                         }),
+                                        Value::Bool(branch.flagged_receipt),
                                     ])
                                 })
                                 .collect(),
@@ -242,7 +257,7 @@ impl Reader {
             let position = Position::from_value(&fields[1]).map_err(|_| ReceiveError::Shape)?;
             let mut branches = EntryBranches::new();
             for row in fields[2].array().map_err(|_| ReceiveError::Shape)? {
-                let row = tuple(row, 3).map_err(|_| ReceiveError::Shape)?;
+                let row = tuple(row, 4).map_err(|_| ReceiveError::Shape)?;
                 let content = row[0].fixed().map_err(|_| ReceiveError::Shape)?;
                 let entry_id = row[1].fixed().map_err(|_| ReceiveError::Shape)?;
                 let body = if row[2] == Value::Null {
@@ -250,8 +265,18 @@ impl Reader {
                 } else {
                     Some(row[2].fixed().map_err(|_| ReceiveError::Shape)?)
                 };
+                let Value::Bool(flagged_receipt) = row[3] else {
+                    return Err(ReceiveError::Shape);
+                };
                 if branches
-                    .insert(content, EntryBranch { entry_id, body })
+                    .insert(
+                        content,
+                        EntryBranch {
+                            entry_id,
+                            body,
+                            flagged_receipt,
+                        },
+                    )
                     .is_some()
                 {
                     return Err(ReceiveError::Shape);
@@ -398,6 +423,33 @@ fn fork_bodies_are_referenced_beyond_the_ordinary_evidence_window() {
         restored.all_fork_bodies().collect::<Vec<_>>(),
         vec![[10; 32], [20; 32]]
     );
+}
+
+#[test]
+fn receipt_flag_survives_restore_without_relabeling_earlier_receipts() {
+    let mut reader = Reader::default();
+    let mut entry = VerifiedEntry {
+        entry_id: [1; 32],
+        signed_content: [1; 32],
+        author_cert: [9; 32],
+        position: Position {
+            epoch: 10,
+            counter: 0,
+        },
+        parents: vec![],
+        display_timestamp: 0,
+        payload: Zeroizing::new(vec![]),
+        encrypted: vec![],
+    };
+    reader.record_verified(&entry);
+    assert!(!reader.receipt_flag(&entry, false));
+    entry.position.counter += 1;
+    reader.record_verified(&entry);
+    assert!(reader.receipt_flag(&entry, true));
+    let mut reader = Reader::restore(&reader.value()).unwrap();
+    assert!(reader.receipt_flag(&entry, false));
+    entry.position.counter -= 1;
+    assert!(!reader.receipt_flag(&entry, false));
 }
 
 pub struct OpenedPiece {
