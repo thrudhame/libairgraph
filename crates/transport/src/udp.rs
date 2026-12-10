@@ -780,6 +780,7 @@ pub struct UdpMover {
     incoming: HashMap<MessageKey, Incoming>,
     pending_origins: HashMap<MessageKey, PendingOrigin>,
     rounds: HashMap<RequestToken, (u64, Duration)>,
+    // Counts live Outbound.send owners only, not correlation receipts.
     session_sent: HashMap<[u8; 16], usize>,
     attempt_owners: HashMap<RequestToken, AttemptOwner>,
     assembly: Reassembler,
@@ -974,7 +975,6 @@ impl UdpMover {
         self.responder.clear();
         self.stale_request_paths.clear();
         self.handshakes.clear();
-        self.session_sent.clear();
         self.reset_slot_refusal_if_room();
         // Retire cookies too: a pre-sleep confirm cannot revive an old session.
         self.cookies = CookieJar::generate()?;
@@ -1005,6 +1005,7 @@ impl UdpMover {
         self.outgoing_bytes = 0;
         self.outgoing_active = 0;
         self.outgoing.clear();
+        self.session_sent.clear();
         self.incoming.clear();
         self.pending_origins.clear();
         self.rounds.clear();
@@ -1152,7 +1153,10 @@ impl UdpMover {
         Some(deadline)
     }
     fn has_session_budget(&self, id: [u8; 16]) -> bool {
-        self.session_sent.get(&id).copied().unwrap_or(0) < MAX_SESSION_MESSAGES
+        self.session_active_sends(id) < MAX_SESSION_MESSAGES
+    }
+    fn session_active_sends(&self, id: [u8; 16]) -> usize {
+        self.session_sent.get(&id).copied().unwrap_or(0)
     }
     fn session_id(&self, peer: SocketAddr, now: Duration) -> Option<[u8; 16]> {
         self.current_session_id(peer, now)
@@ -1393,19 +1397,23 @@ impl UdpMover {
                 self.queued_bytes + self.outgoing_bytes,
                 REASSEMBLY_BYTES,
             ))
-        } else if self.outbound_transfers() >= MAX_SESSION_MESSAGES {
+        } else if self.outbound_transfers() >= MAX_SESSION_MESSAGES
+            && candidate
+                .reply_path
+                .is_none_or(|path| self.has_session_budget(path.session()))
+        {
+            // Preserve the aggregate guard except for replies waiting on a
+            // full bound session. They still count toward the byte budget.
             Some((
                 "queue_count",
                 self.outbound_transfers(),
                 MAX_SESSION_MESSAGES,
             ))
-        } else if let Some(path) = candidate.reply_path {
+        } else if candidate.reply_path.is_some() {
             let retired = self.reclaim_sessions(now);
             self.invalidations.extend(retired);
             if self.queued_key(&candidate, now).is_none() {
                 Some(("reply_session_unavailable", 0, 1))
-            } else if !self.has_session_budget(path.session()) {
-                Some(("session_budget", MAX_SESSION_MESSAGES, MAX_SESSION_MESSAGES))
             } else {
                 None
             }
@@ -1453,7 +1461,7 @@ impl UdpMover {
                 None => "handshake_pending",
             };
             let linked_session = session
-                .filter(|id| self.has_session_budget(*id))
+                .filter(|id| candidate.reply_path.is_some() || self.has_session_budget(*id))
                 .or_else(|| {
                     self.handshakes.get(&target).and_then(|attempt| {
                         attempt
@@ -1471,13 +1479,7 @@ impl UdpMover {
             if let Some(events) = &mut self.observations {
                 let fact = candidate.observe("mover_queued", reason, linked_session);
                 events.push(if reason == "session_budget" {
-                    fact.occupancy(
-                        self.session_sent
-                            .get(&session.unwrap())
-                            .copied()
-                            .unwrap_or(0),
-                        MAX_SESSION_MESSAGES,
-                    )
+                    fact.occupancy(MAX_SESSION_MESSAGES, MAX_SESSION_MESSAGES)
                 } else {
                     fact
                 });
@@ -2140,7 +2142,8 @@ impl UdpMover {
             reply,
             carrier_refusal,
         } = incoming;
-        if self.incoming.len() >= MAX_SESSION_MESSAGES * MAX_SESSIONS {
+        let active = self.assembly.active_messages();
+        if active >= MAX_SESSION_MESSAGES * MAX_SESSIONS {
             if let Some(events) = &mut self.observations {
                 events.push(
                     RequestObservation {
@@ -2155,7 +2158,7 @@ impl UdpMover {
                             Some(metadata.request.context),
                         )
                     }
-                    .occupancy(self.incoming.len(), MAX_SESSION_MESSAGES * MAX_SESSIONS),
+                    .occupancy(active, MAX_SESSION_MESSAGES * MAX_SESSIONS),
                 );
             }
             return Err(MoverError::Limit);
@@ -2500,7 +2503,6 @@ impl UdpMover {
             if let Some(session) = self.sessions.remove(&id) {
                 self.stale_request_paths.remove(&(id, session.peer()));
             }
-            self.session_sent.remove(&id);
             self.peers.retain(|_, value| *value != id);
             self.responder.retain(|_, responder| {
                 if responder.candidate == Some(id) {
@@ -2579,8 +2581,8 @@ impl UdpMover {
         let Ok(body) = BoundedBytes::new(body, ByteLimit(REASSEMBLY_BYTES)) else {
             return false;
         };
-        // An opener may have reserved receiver state, so keep the exhausted
-        // session's budget charge. No part was sent and only this key moves.
+        // An opener may have reserved receiver state. Only this unsent body
+        // moves; the peer's assembly and replay record remain its own.
         self.stale_request_paths
             .insert((key.session, outgoing.target));
         self.queued_bytes += body.len();
@@ -2775,14 +2777,17 @@ impl UdpMover {
             }
             let Some(key) = key.filter(|key| self.has_session_budget(key.session)) else {
                 if let Some(path) = queued.reply_path {
+                    if key.is_some() {
+                        wait.push_back(queued);
+                        continue;
+                    }
                     self.queued_bytes -= queued.body.len();
                     if let Some(events) = &mut self.observations {
-                        let reason = if key.is_some() {
-                            "session_budget"
-                        } else {
-                            "reply_session_unavailable"
-                        };
-                        events.push(queued.observe("mover_retired", reason, Some(path.session())));
+                        events.push(queued.observe(
+                            "mover_retired",
+                            "reply_session_unavailable",
+                            Some(path.session()),
+                        ));
                     }
                     continue;
                 }
@@ -2824,12 +2829,13 @@ impl UdpMover {
             self.queued_bytes -= queued.body.len();
             self.outgoing_bytes += queued.body.len();
             self.outgoing_active += 1;
-            *self.session_sent.entry(key.session).or_default() += 1;
+            let active = self.session_sent.entry(key.session).or_default();
+            *active += 1;
             if let Some(events) = &mut self.observations {
                 events.push(
                     queued
                         .observe("transfer_reserved", "session_available", Some(key.session))
-                        .occupancy(self.session_sent[&key.session], MAX_SESSION_MESSAGES),
+                        .occupancy(*active, MAX_SESSION_MESSAGES),
                 );
             }
             self.outgoing.insert(
@@ -3032,17 +3038,25 @@ impl UdpMover {
         if let Some(outgoing) = self.outgoing.get_mut(&key)
             && outgoing.send.take().is_some()
         {
-            self.outgoing_bytes -= outgoing.open.body_bytes;
-            self.outgoing_active -= 1;
+            let bytes = outgoing.open.body_bytes;
+            self.release_send_slot(key.session, bytes);
         }
     }
     fn remove_outgoing(&mut self, key: MessageKey) -> Option<Outbound> {
         let outgoing = self.outgoing.remove(&key)?;
         if outgoing.send.is_some() {
-            self.outgoing_bytes -= outgoing.open.body_bytes;
-            self.outgoing_active -= 1;
+            self.release_send_slot(key.session, outgoing.open.body_bytes);
         }
         Some(outgoing)
+    }
+    fn release_send_slot(&mut self, session: [u8; 16], bytes: usize) {
+        self.outgoing_bytes -= bytes;
+        self.outgoing_active -= 1;
+        let active = self.session_sent.get_mut(&session).unwrap();
+        *active -= 1;
+        if *active == 0 {
+            self.session_sent.remove(&session);
+        }
     }
     pub fn next_deadline(&self, now: Duration) -> Option<Duration> {
         self.socket.as_ref()?;
@@ -3073,6 +3087,12 @@ impl UdpMover {
             Some(o.last.and_then(|last| last.checked_add(rto)).unwrap_or(now))
         });
         let reroutes = self.queued.iter().filter_map(|queued| {
+            if self
+                .validated_reply_key(queued, now)
+                .is_some_and(|key| self.has_session_budget(key.session))
+            {
+                return Some(now);
+            }
             let born = queued.retry_born?;
             if !self.handshakes.contains_key(&queued.wire.target) {
                 return Some(now);
@@ -3467,8 +3487,30 @@ pub(crate) mod tests {
             .acknowledge(SelectiveAck { base: 0, bits: 1 })
             .unwrap();
         let header = original.open.clone();
+        for token in 2..=MAX_SESSION_MESSAGES {
+            mover
+                .queue(
+                    NetworkEnvelope {
+                        metadata: NetworkMetadata {
+                            request: RequestToken {
+                                id: RequestId([token as u8; 32]),
+                                ..ask.request
+                            },
+                            origin: ask.recipient,
+                            recipient: ask.origin,
+                            reverse_path: None,
+                            ..ask
+                        },
+                        body: BoundedBytes::new(Verb::Ping.encode().unwrap(), ByteLimit(64))
+                            .unwrap(),
+                    },
+                    NOW,
+                )
+                .unwrap();
+        }
+        mover.tick(NOW).unwrap();
         let reserved = mover.outgoing_bytes;
-        mover.session_sent.insert(session, MAX_SESSION_MESSAGES);
+        assert_eq!(mover.session_sent[&session], MAX_SESSION_MESSAGES);
         mover.queue(response(ask, Response::Pong), NOW).unwrap();
         assert!(matches!(
             mover.queue(response(ask, Response::Accepted), NOW),
