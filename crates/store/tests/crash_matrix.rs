@@ -219,6 +219,8 @@ fn reached_replace(action: &str, point: CutPoint) -> bool {
         | Operation::BoxWrite
         | Operation::BoxRemove
         | Operation::BoxCompact
+        | Operation::BoxCompactReplace
+        | Operation::BoxCompactUnlink
         | Operation::FactGroup
         | Operation::FactPrune
         | Operation::ReceiptRecord

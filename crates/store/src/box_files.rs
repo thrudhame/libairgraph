@@ -1,6 +1,9 @@
 //! Bodies and their expiring holding references share the exclusive store lock.
 
-use crate::{Boundary, CutPoint, ErrorKind, FaultInjector, Operation, StoreError, platform};
+use crate::{
+    Boundary, CutPoint, ErrorKind, FaultInjector, Operation, StoreError,
+    ordinal_proof::OrdinalProof, platform,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -282,6 +285,7 @@ pub enum BoxWarning {
 }
 
 pub(crate) struct BoxFiles {
+    root: PathBuf,
     refs: PathBuf,
     bodies: PathBuf,
     body_bytes: u64,
@@ -290,6 +294,9 @@ pub(crate) struct BoxFiles {
     removed: BTreeMap<BoxSequence, BoxReference>,
     watermarks: BTreeMap<BoxSequence, BoxKey>,
     high_water: BoxSequence,
+    proof: Option<OrdinalProof>,
+    complete: bool,
+    superseded_count: usize,
     bodies_live: BTreeMap<[u8; 32], BodyUse>,
 }
 
@@ -298,6 +305,7 @@ struct ScanCleanup {
     buckets: Vec<PathBuf>,
     staging: Vec<PathBuf>,
     broken: Vec<(BoxKey, BoxSequence)>,
+    superseded: Vec<BoxKey>,
 }
 
 struct BodyUse {
@@ -309,12 +317,14 @@ struct BodyUse {
 impl BoxFiles {
     pub(crate) fn open(
         store: &Path,
+        proof: Option<OrdinalProof>,
         journal_hashes: impl IntoIterator<Item = [u8; 32]>,
     ) -> Result<(Self, Vec<BoxWarning>), StoreError> {
         let root = store.join(BOXES_DIR);
         let refs = root.join("refs");
         let bodies = root.join("bodies");
         let mut this = Self {
+            root,
             refs,
             bodies,
             body_bytes: 0,
@@ -322,7 +332,12 @@ impl BoxFiles {
             semantic: BTreeMap::new(),
             removed: BTreeMap::new(),
             watermarks: BTreeMap::new(),
-            high_water: BoxSequence::default(),
+            high_water: proof
+                .as_ref()
+                .map_or(BoxSequence::default(), OrdinalProof::high_water),
+            proof,
+            complete: false,
+            superseded_count: 0,
             bodies_live: BTreeMap::new(),
         };
         inspect_optional_directory(&this.bodies)?;
@@ -347,9 +362,9 @@ impl BoxFiles {
         // Validate the installed archive, including its versions, before any
         // repair can delete evidence or change even a mixed-format directory.
         let cleanup = this.scan()?;
-        ensure_directory(&root, store)?;
-        ensure_directory(&this.refs, &root)?;
-        ensure_directory(&this.bodies, &root)?;
+        ensure_directory(&this.root, store)?;
+        ensure_directory(&this.refs, &this.root)?;
+        ensure_directory(&this.bodies, &this.root)?;
         let warnings = this.repair(cleanup)?;
         this.sweep_unused_bodies()?;
         Ok((this, warnings))
@@ -358,9 +373,26 @@ impl BoxFiles {
     fn scan(&mut self) -> Result<ScanCleanup, StoreError> {
         let mut cleanup = ScanCleanup::default();
         let mut ordinals = BTreeSet::new();
-        if !inspect_optional_directory(&self.refs)? {
-            return Ok(cleanup);
+        if inspect_optional_directory(&self.refs)? {
+            self.scan_buckets(&mut cleanup, &mut ordinals)?;
         }
+        self.superseded_count = cleanup.superseded.len();
+        // All physical ordinals were checked for uniqueness, including any
+        // copies superseded by proof. Count the union without double-counting.
+        let outside_proof = ordinals.len() - 2 * self.superseded_count;
+        self.complete = self.proof.as_ref().is_some_and(|proof| {
+            cleanup.broken.is_empty()
+                && self.watermarks.is_empty()
+                && proof.completes(outside_proof, self.high_water)
+        });
+        Ok(cleanup)
+    }
+
+    fn scan_buckets(
+        &mut self,
+        cleanup: &mut ScanCleanup,
+        ordinals: &mut BTreeSet<BoxSequence>,
+    ) -> Result<(), StoreError> {
         for entry in read_directory(&self.refs)? {
             let entry = entry.map_err(|err| io_error("read box bucket", err))?;
             let path = entry.path();
@@ -386,11 +418,20 @@ impl BoxFiles {
                 match Record::decode(&read_reference_data(&file)?, key)? {
                     Record::Reference(reference) => {
                         let reference = *reference;
-                        self.observe_ordinal(&mut ordinals, reference.admission)?;
+                        let covered = self.is_retired(reference.admission);
+                        self.observe_ordinal(ordinals, reference.admission)?;
                         if let Some(removal) = reference.removal {
-                            self.observe_ordinal(&mut ordinals, removal)?;
-                            self.removed.insert(removal, reference);
+                            self.observe_ordinal(ordinals, removal)?;
+                            if covered != self.is_retired(removal) {
+                                return Err(corrupt("ordinal proof splits a removal"));
+                            }
+                            if covered {
+                                cleanup.superseded.push(key);
+                            } else {
+                                self.removed.insert(removal, reference);
+                            }
                         } else {
+                            self.require_outside_proof(reference.admission)?;
                             match self.live_file(reference) {
                                 Ok(file) => self.add_reference(file)?,
                                 Err(error) if error.kind() == ErrorKind::Corrupt => {
@@ -401,18 +442,33 @@ impl BoxFiles {
                         }
                     }
                     Record::Watermark(sequence) => {
-                        self.observe_ordinal(&mut ordinals, sequence)?;
+                        self.require_outside_proof(sequence)?;
+                        self.observe_ordinal(ordinals, sequence)?;
                         self.watermarks.insert(sequence, key);
                     }
                     Record::BrokenLive(admission) => {
-                        self.observe_ordinal(&mut ordinals, admission)?;
+                        self.require_outside_proof(admission)?;
+                        self.observe_ordinal(ordinals, admission)?;
                         cleanup.broken.push((key, admission));
                     }
                 }
             }
             cleanup.buckets.push(path);
         }
-        Ok(cleanup)
+        Ok(())
+    }
+
+    fn is_retired(&self, sequence: BoxSequence) -> bool {
+        self.proof
+            .as_ref()
+            .is_some_and(|proof| proof.contains(sequence))
+    }
+
+    fn require_outside_proof(&self, sequence: BoxSequence) -> Result<(), StoreError> {
+        if self.is_retired(sequence) {
+            return Err(corrupt("ordinal proof overlaps live or damaged reference"));
+        }
+        Ok(())
     }
 
     fn observe_ordinal(
@@ -428,6 +484,18 @@ impl BoxFiles {
     }
 
     fn repair(&mut self, cleanup: ScanCleanup) -> Result<Vec<BoxWarning>, StoreError> {
+        if self.complete && !cleanup.superseded.is_empty() {
+            // The prior process may have exited after rename, before sync.
+            // Reestablish the installed proof's authority before deletion.
+            OrdinalProof::sync_installed(&self.root)?;
+            for key in cleanup.superseded {
+                unlink_synced(&self.reference_path(key))?;
+            }
+            self.superseded_count = 0;
+        }
+        if self.proof.is_some() {
+            OrdinalProof::remove_staging(&self.root)?;
+        }
         for staging in cleanup.staging {
             unlink_synced(&staging)?;
         }
@@ -552,19 +620,31 @@ impl BoxFiles {
         self.high_water
     }
 
+    pub(crate) fn complete_history(&self) -> Option<(BoxSequence, Vec<BoxReference>)> {
+        self.complete.then(|| (self.high_water, self.history()))
+    }
+
+    pub(crate) fn has_proof(&self) -> bool {
+        self.proof.is_some()
+    }
+
     pub(crate) fn counts(&self) -> Result<(u64, u64, u64, u64), StoreError> {
         let live = self.index.len() as u64;
         let reference_bytes = [
             (live, BOX_FILE_HEADER_BYTES),
             (self.removed.len() as u64, REMOVAL_BYTES),
+            (self.superseded_count as u64, REMOVAL_BYTES),
             (self.watermarks.len() as u64, WATERMARK_BYTES),
         ]
         .into_iter()
-        .try_fold(0u64, |bytes, (count, width)| {
-            count
-                .checked_mul(width as u64)
-                .and_then(|n| bytes.checked_add(n))
-        })
+        .try_fold(
+            self.proof.as_ref().map_or(0, OrdinalProof::bytes),
+            |bytes, (count, width)| {
+                count
+                    .checked_mul(width as u64)
+                    .and_then(|n| bytes.checked_add(n))
+            },
+        )
         .ok_or_else(|| corrupt("reference byte count"))?;
         Ok((
             self.body_bytes,
@@ -825,6 +905,77 @@ impl BoxFiles {
         Ok(())
     }
 
+    pub(crate) fn select_retired(
+        &self,
+        removals: &[BoxSequence],
+    ) -> Result<Vec<BoxReference>, StoreError> {
+        if !self.has_proof() {
+            return Err(StoreError::new(
+                ErrorKind::UnsupportedVersion,
+                "ordinal proof unavailable",
+            ));
+        }
+        if !self.complete {
+            return Err(StoreError::new(
+                ErrorKind::InvalidOperation,
+                "incomplete box reference history",
+            ));
+        }
+        let removals_set: BTreeSet<_> = removals.iter().copied().collect();
+        if removals_set.len() != removals.len() {
+            return Err(StoreError::new(
+                ErrorKind::InvalidOperation,
+                "duplicate selected removal",
+            ));
+        }
+        removals_set
+            .into_iter()
+            .map(|sequence| {
+                self.removed.get(&sequence).copied().ok_or_else(|| {
+                    StoreError::new(ErrorKind::InvalidOperation, "unknown selected removal")
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn compact_selected(
+        &mut self,
+        selected: &[BoxReference],
+        faults: &mut dyn FaultInjector,
+    ) -> Result<(), StoreError> {
+        if selected.is_empty() {
+            return Ok(());
+        }
+        for reference in selected {
+            let path = self.reference_path(reference.key);
+            if !matches!(Record::decode(&read_reference_data(&path)?, reference.key)?,
+                Record::Reference(found) if *found == *reference)
+            {
+                return Err(corrupt("selected removal changed"));
+            }
+            // A prior process may have seen the removal rename without sync.
+            // Its durable tombstone must precede proof, never a live reference.
+            let directory = open_directory(&self.bucket(reference.key.expires))?;
+            platform::sync_publication(&directory, &path)
+                .map_err(|err| io_error("sync selected removal authority", err))?;
+        }
+        self.proof = Some(
+            self.proof
+                .as_ref()
+                .expect("selected proof format")
+                .publish_selected(&self.root, selected, faults)?,
+        );
+        for reference in selected {
+            // Never change body custody: these are already verified tombstones.
+            let cut = |boundary| reach(faults, Operation::BoxCompactUnlink, boundary);
+            unlink_synced_with_cut(&self.reference_path(reference.key), cut)?;
+            remove_empty_bucket(&self.refs, &self.bucket(reference.key.expires))?;
+            self.removed
+                .remove(&reference.removal.expect("selected removal"));
+        }
+        Ok(())
+    }
+
     fn write_watermark(
         &mut self,
         key: BoxKey,
@@ -1040,9 +1191,19 @@ pub(crate) fn remove_file(path: &Path) -> Result<(), StoreError> {
 }
 
 pub(crate) fn unlink_synced(path: &Path) -> Result<(), StoreError> {
+    unlink_synced_with_cut(path, |_| Ok(()))
+}
+
+fn unlink_synced_with_cut(
+    path: &Path,
+    mut cut: impl FnMut(Boundary) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
     let parent = open_directory(path.parent().expect("reference directory"))?;
+    cut(Boundary::Before)?;
     remove_file(path)?;
-    platform::sync_directory(&parent).map_err(|error| io_error("sync reference unlink", error))
+    cut(Boundary::During)?;
+    platform::sync_directory(&parent).map_err(|error| io_error("sync reference unlink", error))?;
+    cut(Boundary::After)
 }
 
 fn remove_empty_bucket(root: &Path, path: &Path) -> Result<(), StoreError> {

@@ -1471,8 +1471,29 @@ impl Node {
 
     /// Refresh metadata from the adapter's verified ordered archive. A gap
     /// supplies no exact historical authority; live observations are separate.
-    pub fn set_archive_recognition(&mut self, facts: Option<Vec<ServingLifetime>>) {
+    pub fn set_archive_recognition(
+        &mut self,
+        facts: Option<Vec<ServingLifetime>>,
+        removals_since: Option<u64>,
+    ) {
         self.archive_history.replace(facts);
+        if let Some(previous) = removals_since {
+            for (&ring, work) in &mut self.rings {
+                work.histories
+                    .retain(|&shelf, _| !self.archive_history.retired_since(ring, shelf, previous));
+            }
+        }
+    }
+
+    /// Only this policy owner can decide which serving lifetimes are older
+    /// than every exact cut in their scope. The adapter commits the proof.
+    pub fn reclaimable_archive_removals(&self) -> Vec<u64> {
+        self.archive_history.reclaimable_removals()
+    }
+
+    /// Forget selected references only after the store publishes the proof.
+    pub fn discard_archive_removals(&mut self, removals: &[u64]) {
+        self.archive_history.discard(removals);
     }
 
     fn install_restored(&mut self, state: Snapshot) {
@@ -1823,7 +1844,7 @@ impl Node {
             self.tenants
                 .entry(*shelf)
                 .or_insert_with(|| Tenant::new(*shelf, Self::ttl(), self.config.tenant_capacity))
-                .merge_verified(vec![boxed.clone()], *received);
+                .restore_owner(boxed.clone(), *received);
         }
         // Census descriptors retain custody and the posted marker, not
         // serving authority. An admitted heartbeat is restored from held.

@@ -486,6 +486,9 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
     snapshot.transaction = TransactionId(1024);
     snapshot.batch.number = 100;
     let mut node = open(path.clone(), true, RECEIVED + 10).unwrap();
+    let proof_path = path.join("boxes/retired/ordinals");
+    let empty_proof = std::fs::read(&proof_path).unwrap();
+    assert!(node.durable.store.requires_ordinal_proof().unwrap());
     let mut sizes = Vec::new();
     let mut physical_facts = Vec::new();
     let mut all_ids = BTreeSet::new();
@@ -534,6 +537,7 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
                 #[cfg(unix)]
                 let installed = std::fs::File::open(&image).unwrap();
                 let bytes = std::fs::read(&image).unwrap();
+                let proof = std::fs::read(&proof_path).unwrap();
                 let prior_receipts = receipt_files(&path);
                 node.acknowledge(row.1).await.unwrap();
                 let after = node.durable.store.recover_metadata().unwrap();
@@ -545,6 +549,7 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
                     assert_eq!((prior.dev(), prior.ino()), (current.dev(), current.ino()));
                 }
                 assert_eq!(std::fs::read(&image).unwrap(), bytes);
+                assert_eq!(std::fs::read(&proof_path).unwrap(), proof);
                 assert_eq!(
                     after.transaction_high_water.0,
                     before.transaction_high_water.0 + 1
@@ -602,6 +607,11 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
         assert!(snapshot.batch.marker_durable);
         assert!(snapshot.batch.completed.is_empty());
         assert!(snapshot.batch.processing.is_empty());
+        assert_ne!(
+            std::fs::read(&proof_path).unwrap(),
+            empty_proof,
+            "processing removal should exercise ordinal compaction alongside compact ACK replay"
+        );
         assert_eq!(snapshot.acknowledged, all_ids);
         assert_eq!(
             snapshot.conversations[&conv]
@@ -636,8 +646,8 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
                         .any(|b| b == b"authenticated C15 receive")
                 );
             }
-            // The physical counter also includes ordered archive removal
-            // records and watermarks, even though no serving references remain.
+            // The physical counter includes both surviving archive records
+            // and the proof covering pruned ordinals.
             let box_reference_bytes: u64 = std::fs::read_dir(path.join("boxes/refs"))
                 .unwrap()
                 .flat_map(|bucket| std::fs::read_dir(bucket.unwrap().path()).unwrap())
@@ -645,7 +655,7 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
                 .sum();
             assert_eq!(
                 node.durable.store.usage().unwrap().reference_bytes,
-                bytes + box_reference_bytes + 112
+                bytes + box_reference_bytes + std::fs::metadata(&proof_path).unwrap().len() + 112
             );
             assert_eq!(
                 receipt_files(&path).len(),

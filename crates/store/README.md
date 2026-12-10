@@ -133,13 +133,36 @@ Expiry and checkpoint pruning atomically replace a reference at its existing
 path with a checksummed removal record before releasing its body pin. A removal
 retains the original metadata and both ordinals but owns no bytes and is never
 in `box_files()`. `box_reference_history()` returns retained facts ordered by
-admission. `compact_box_references(oldest_cut)` can discard facts whose removal
+admission. For legacy formats, `compact_box_references(oldest_cut)` can discard facts whose removal
 is at or before that caller-proven cut. If discarding the newest fact, the
 store first replaces its record with a checksummed high-water-only marker.
 `usage().reference_bytes` includes history and markers; `reference_count`
 counts only live references. Neither the store nor its metadata decides shelf
 visibility. Older images and references are rejected before recovery cleanup;
 there is no in-place migration.
+
+For fresh runtime stores, `OpenMode::CreateWithOrdinalProof` selects private
+image format 6. It preserves the format-5 receipt fields and semantics and
+requires `boxes/retired/ordinals`, published before the initial image. Formats
+3 through 5 do not use this record; older binaries reject format 6 before
+repair. The proof frame is `AGRETIR1`, zero or more inclusive pairs of
+big-endian u64 ordinals, then a BLAKE2b-256 checksum over the preceding bytes
+(personalization `ag retired v1`). Ranges are nonzero, sorted, disjoint and
+nonadjacent; there are no object identities. Admissions neither read nor write
+the proof.
+
+`complete_box_reference_history()` returns high-water and admission-ordered
+surviving lifetimes only when verified facts and proved discards cover every
+observed ordinal. Damage watermarks preserve order but do not supply facts;
+an entirely unobserved lost suffix cannot be detected. The caller selects
+distinct retired lifetimes by removal ordinal and proves policy eligibility.
+`compact_retired_box_references()` verifies their tombstones, publishes and
+syncs both their ordinals in the proof, then unlinks only the selected files.
+It never compacts incomplete or legacy histories. A surviving covered tombstone
+no longer appears in history and is reclaimed on complete reopen after
+reasserting publication of the proof. A partial overlap, or coverage of a
+live or damaged record, rejects the open before cleanup. Reference bytes include the
+proof and any still-present covered tombstones.
 
 A `Processing` reference gives the reader temporary custody, not a serving
 holding. It shares the existing body and reference format and usage accounting.

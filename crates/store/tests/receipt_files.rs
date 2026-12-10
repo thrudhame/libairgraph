@@ -18,7 +18,11 @@ fn state(n: u8) -> DurableBytes {
 }
 
 fn seed(path: &Path) -> FileStore {
-    let mut store = FileStore::open(path, OpenMode::CreateWithReceipts(state(1))).unwrap();
+    seed_with_mode(path, OpenMode::CreateWithReceipts(state(1)))
+}
+
+fn seed_with_mode(path: &Path, mode: OpenMode) -> FileStore {
+    let mut store = FileStore::open(path, mode).unwrap();
     store
         .replace_with_facts(
             state(2),
@@ -72,6 +76,36 @@ fn row<'a>(store: &'a FileStore, expected: &[u8]) -> &'a [u8] {
 
 fn open(path: &Path) -> FileStore {
     FileStore::open_for_schema(path, OpenMode::Existing, SCHEMA).unwrap()
+}
+
+#[test]
+fn r1_receipt_replay_and_fold_preserve_the_ordinal_proof_format() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = seed_with_mode(&path, OpenMode::CreateWithOrdinalProof(state(1)));
+    let installed = fs::read(path.join(CURRENT)).unwrap();
+    let proof = fs::read(path.join("boxes/retired/ordinals")).unwrap();
+    assert_eq!(&installed[8..12], &6u32.to_be_bytes());
+    assert_eq!(consume(&mut store, 100, RECEIPT), Transaction(3));
+    assert_eq!(fs::read(path.join(CURRENT)).unwrap(), installed);
+    drop(store);
+    let mut store = open(&path);
+    assert_eq!(row(&store, RECEIPT), CONSUMED);
+    assert_eq!(store.receipt_core_high_water().unwrap(), Some(100));
+    assert_eq!(fold(&mut store), Transaction(4));
+    drop(store);
+    let store = open(&path);
+    assert_eq!(row(&store, RECEIPT), CONSUMED);
+    assert_eq!(row(&store, SECOND), b"unrelated updated fact");
+    assert_eq!(store.receipt_core_high_water().unwrap(), Some(100));
+    assert_eq!(
+        &fs::read(path.join(CURRENT)).unwrap()[8..12],
+        &6u32.to_be_bytes()
+    );
+    assert_eq!(
+        fs::read(path.join("boxes/retired/ordinals")).unwrap(),
+        proof
+    );
 }
 
 #[test]

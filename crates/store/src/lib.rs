@@ -10,6 +10,7 @@ mod box_files;
 mod fact_files;
 pub mod file_store;
 pub mod journal;
+mod ordinal_proof;
 pub mod platform;
 mod receipt_files;
 
@@ -206,6 +207,8 @@ pub enum Operation {
     BoxWrite,
     BoxRemove,
     BoxCompact,
+    BoxCompactReplace,
+    BoxCompactUnlink,
     FactGroup,
     FactPrune,
     ReceiptRecord,
