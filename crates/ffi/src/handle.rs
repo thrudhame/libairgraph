@@ -189,7 +189,9 @@ impl From<BlockingError> for Failure {
             BlockingError::InvalidInput
             | BlockingError::InvalidOptions(_)
             | BlockingError::CommandRejected(_) => AG_INVALID_INPUT,
-            BlockingError::Node(DriverError::Store(_)) => AG_STORE_ERROR,
+            BlockingError::Node(DriverError::Store(_) | DriverError::UnsupportedStoreSchema) => {
+                AG_STORE_ERROR
+            }
             BlockingError::Node(_) => AG_NODE_ERROR,
             BlockingError::WorkerIo(_) | BlockingError::WorkerStopped => AG_WORKER_ERROR,
         };

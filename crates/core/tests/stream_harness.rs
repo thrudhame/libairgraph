@@ -1726,6 +1726,14 @@ struct InnerCase {
     bad_signature: bool,
 }
 fn authenticated_batch(state: &Snapshot, cases: &[InnerCase]) -> VerifiedBox {
+    authenticated_batch_with_nonce(state, cases, 80)
+}
+
+fn authenticated_batch_with_nonce(
+    state: &Snapshot,
+    cases: &[InnerCase],
+    nonce_base: u8,
+) -> VerifiedBox {
     let author = author(state);
     let knowledge = knowledge(state);
     let tip = &author.tip;
@@ -1798,7 +1806,7 @@ fn authenticated_batch(state: &Snapshot, cases: &[InnerCase]) -> VerifiedBox {
             Value::Bytes(
                 aead_seal(
                     &tip.message_key(case.key_counter).unwrap(),
-                    &[80 + index as u8; 24],
+                    &[nonce_base + index as u8; 24],
                     &[],
                     plain,
                 )
@@ -1824,7 +1832,13 @@ fn authenticated_batch(state: &Snapshot, cases: &[InnerCase]) -> VerifiedBox {
         tip.epoch,
     )
     .unwrap();
-    let wire_piece = aead_seal(&seal, &[90; 24], &[], &encode_canonical(&piece.value())).unwrap();
+    let wire_piece = aead_seal(
+        &seal,
+        &[nonce_base; 24],
+        &[],
+        &encode_canonical(&piece.value()),
+    )
+    .unwrap();
     let seed = Secret::new([91; 32]);
     let shelf = airgraph_core::stream::stream_shelf(
         &knowledge.secret,
@@ -1851,6 +1865,35 @@ fn inner_case(counter: u64, timestamp: u64) -> InnerCase {
         payload: b"authenticated",
         bad_signature: false,
     }
+}
+
+#[test]
+fn signed_content_not_ciphertext_identifies_reader_branches_across_restore() {
+    let state = snapshot(7);
+    let knowledge = knowledge(&state);
+    let original = authenticated_batch_with_nonce(&state, &[inner_case(0, 1)], 80);
+    let resealed = authenticated_batch_with_nonce(&state, &[inner_case(0, 1)], 90);
+    let mut difference = inner_case(0, 1);
+    difference.payload = b"different signed content";
+    let different = authenticated_batch_with_nonce(&state, &[difference], 100);
+    let [first, duplicate, other] = [original, resealed, different].map(|boxed| {
+        verify_open_entry(knowledge, &boxed, &[10], 0..1, 8)
+            .unwrap()
+            .entries
+            .pop()
+            .unwrap()
+    });
+    assert_ne!(first.entry_id, duplicate.entry_id);
+    let mut reader = Reader::default();
+    assert_eq!(reader.record_verified(&first), Installation::New);
+    let mut reader = Reader::restore(&reader.value()).unwrap();
+    assert_eq!(reader.record_verified(&duplicate), Installation::Duplicate);
+    assert_eq!(reader.entry_forks(), 0);
+    assert_eq!(reader.record_verified(&other), Installation::Fork);
+    let mut reader = Reader::restore(&reader.value()).unwrap();
+    assert_eq!(reader.record_verified(&first), Installation::Duplicate);
+    assert_eq!(reader.record_verified(&other), Installation::Duplicate);
+    assert_eq!(reader.entry_forks(), 1);
 }
 
 #[test]
@@ -1964,7 +2007,7 @@ fn durable_reader_restore_preserves_piece_conflicts_and_burned_entry_branches() 
     );
     assert_eq!(
         reader.record_verified(&first.entries[0]),
-        Installation::Fork
+        Installation::Duplicate
     );
     assert_eq!(reader.entry_forks(), 1);
 }

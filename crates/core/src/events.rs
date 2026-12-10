@@ -740,6 +740,13 @@ struct OpenKey {
     conversation: [u8; 32],
 }
 
+struct PendingOpen {
+    scanner: EntryScanner,
+    received: WallTime,
+    source: VerifiedBox,
+    replay: bool,
+}
+
 type RecognitionKey = (RequestToken, Peer, Shelf);
 
 struct LiveRecognition {
@@ -779,7 +786,7 @@ pub struct Node {
     new_archive_boxes: Option<Vec<crate::recovery::HeldBox>>,
     store_room: Option<(u64, u64)>,
     validated_sessions: HashMap<(GenerationContext, Peer), [u8; 16]>,
-    pending_open: BTreeMap<OpenKey, (EntryScanner, WallTime, VerifiedBox)>,
+    pending_open: BTreeMap<OpenKey, PendingOpen>,
     retained_replay: VecDeque<(VerifiedBox, WallTime)>,
     open_turn: usize,
     copy_work: HashMap<CopyKey, CopyWork>,
@@ -3931,7 +3938,7 @@ impl Node {
         } else {
             boxed.clone()
         };
-        self.open_box_at(boxed, received, source)
+        self.open_box_at(boxed, received, source, false)
     }
 
     fn open_box_at(
@@ -3939,6 +3946,7 @@ impl Node {
         boxed: &VerifiedBox,
         received: WallTime,
         source: VerifiedBox,
+        replay: bool,
     ) -> Result<Vec<NodeEvent>, StepError> {
         let wall = self.current_wall();
         let blob = boxed.id();
@@ -3978,8 +3986,15 @@ impl Node {
                     author_cert: cert,
                 });
             }
-            self.pending_open
-                .insert(key, (scanner, received, source.clone()));
+            self.pending_open.insert(
+                key,
+                PendingOpen {
+                    scanner,
+                    received,
+                    source: source.clone(),
+                    replay,
+                },
+            );
         }
         Ok(events)
     }
@@ -3987,6 +4002,7 @@ impl Node {
         &mut self,
         opened: OpenedPiece,
         source: &VerifiedBox,
+        replay: bool,
     ) -> Result<Vec<NodeEvent>, StepError> {
         let conv_id = opened.conv_id;
         let conv = self
@@ -4007,7 +4023,8 @@ impl Node {
         let mut pin_source = false;
         let hash = source.body_hash();
         for entry in opened.entries {
-            match conv.reader.record_verified_body(&entry, Some(hash)) {
+            let installation = conv.reader.record_verified_body(&entry, Some(hash));
+            match installation {
                 Installation::Fork => {
                     pin_source |= conv
                         .reader
@@ -4018,8 +4035,10 @@ impl Node {
                         author_cert: entry.author_cert,
                     });
                 }
-                Installation::New | Installation::Older | Installation::Duplicate
-                    if !piece_conflict && !self.state.acknowledged.contains(&entry.entry_id) =>
+                _ if !piece_conflict
+                    && !self.state.acknowledged.contains(&entry.entry_id)
+                    && (installation != Installation::Duplicate
+                        || replay && conv.reader.is_original_unforked_receipt(&entry)) =>
                 {
                     events.push(NodeEvent::Message {
                         conv_id,
@@ -4031,7 +4050,9 @@ impl Node {
                 }
                 _ => {}
             }
-            self.state.batch.completed.insert(entry.entry_id);
+            if installation != Installation::Duplicate {
+                self.state.batch.completed.insert(entry.entry_id);
+            }
         }
         if pin_source && self.new_archive_boxes.is_some() && !source.is_archived() {
             self.state.fork_uploads.push(source.clone());
@@ -4062,7 +4083,7 @@ impl Node {
             if boxed.is_archived() {
                 self.retained_replay.push_back((boxed, received));
             } else {
-                let events = self.open_box_at(&boxed, received, boxed.clone())?;
+                let events = self.open_box_at(&boxed, received, boxed.clone(), true)?;
                 self.calendar_events.extend(events);
             }
         }
@@ -4092,7 +4113,7 @@ impl Node {
                 && let Some(boxed) = held.materialize(read)
             {
                 effects.extend(
-                    self.open_box_at(&boxed, received, held)?
+                    self.open_box_at(&boxed, received, held, true)?
                         .into_iter()
                         .map(|event| Self::emit(event, None)),
                 );
@@ -4106,8 +4127,12 @@ impl Node {
         }
         let id = ids[self.open_turn % ids.len()];
         self.open_turn = self.open_turn.wrapping_add(1);
-        let (mut scanner, received, source) =
-            self.pending_open.remove(&id).expect("scanner selected");
+        let PendingOpen {
+            mut scanner,
+            received,
+            source,
+            replay,
+        } = self.pending_open.remove(&id).expect("scanner selected");
         if self.current_wall().0 >= received.0.saturating_add(Self::ttl()) {
             return self.schedule_open_entries();
         }
@@ -4127,7 +4152,7 @@ impl Node {
                     .checked_add(1)
                     .ok_or(StepError::InvalidInput)?;
                 self.state.batch.marker_durable = false;
-                let events = self.accept_opened(opened, &source)?;
+                let events = self.accept_opened(opened, &source, replay)?;
                 self.state.batch.marker_durable = true;
                 let mut effects: Effects = events
                     .into_iter()
@@ -4137,7 +4162,15 @@ impl Node {
                 self.persist(AfterDurable::Effects(effects))
             }
             Ok(None) => {
-                self.pending_open.insert(id, (scanner, received, source));
+                self.pending_open.insert(
+                    id,
+                    PendingOpen {
+                        scanner,
+                        received,
+                        source,
+                        replay,
+                    },
+                );
                 self.schedule_open_entries()
             }
             Err(_) => self.schedule_open_entries(),
@@ -4248,14 +4281,19 @@ impl Node {
             }
         }
         let conversations = &self.state.conversations;
-        self.pending_open.retain(|_, (scanner, received, _)| {
-            conversations.get(&scanner.conv_id()).is_some_and(|conv| {
-                conv.knowledge
-                    .clock
-                    .recovery_epochs(clock.wall)
-                    .contains(&scanner.epoch())
-            }) && clock.wall.0 < received.0.saturating_add(Self::ttl())
-        });
+        self.pending_open.retain(
+            |_,
+             PendingOpen {
+                 scanner, received, ..
+             }| {
+                conversations.get(&scanner.conv_id()).is_some_and(|conv| {
+                    conv.knowledge
+                        .clock
+                        .recovery_epochs(clock.wall)
+                        .contains(&scanner.epoch())
+                }) && clock.wall.0 < received.0.saturating_add(Self::ttl())
+            },
+        );
         self.message_validity.retain(|_, until| *until > clock.wall);
         let epoch = Self::network_epoch(clock);
         for sample in &mut self.state.census.samples {

@@ -57,7 +57,7 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(6);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(7);
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -590,7 +590,7 @@ impl Snapshot {
         resolve: Option<&mut dyn FnMut([u8; 32]) -> Option<Vec<u8>>>,
     ) -> Result<Self, StepError> {
         if state.version != STATE_SCHEMA {
-            return Err(StepError::InvalidInput);
+            return Err(StepError::UnsupportedStoreSchema);
         }
         let mut value =
             decode_strict(state.bytes.as_slice()).map_err(|_| StepError::InvalidInput)?;

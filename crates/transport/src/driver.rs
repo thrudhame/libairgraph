@@ -47,6 +47,7 @@ pub enum DriverError {
     Core(StepError),
     Mover(MoverError),
     Store(StoreError),
+    UnsupportedStoreSchema,
     Clock,
     PersistenceProtocol,
     CounterExhausted,
@@ -57,6 +58,7 @@ impl std::fmt::Display for DriverError {
         match self {
             Self::Core(error) => write!(f, "node driver: {error}"),
             Self::Mover(error) => write!(f, "node driver: {error}"),
+            Self::UnsupportedStoreSchema => write!(f, "{}", StepError::UnsupportedStoreSchema),
             Self::Store(error) => {
                 write!(f, "{error}")?;
                 if let Some(io) = error
@@ -83,7 +85,10 @@ impl Error for DriverError {
 }
 impl From<StepError> for DriverError {
     fn from(error: StepError) -> Self {
-        Self::Core(error)
+        match error {
+            StepError::UnsupportedStoreSchema => Self::UnsupportedStoreSchema,
+            _ => Self::Core(error),
+        }
     }
 }
 impl From<MoverError> for DriverError {
@@ -797,13 +802,13 @@ impl Node {
             OpenMode::Existing
         };
         let mut store = FileStore::open(&options.path, mode)?;
+        let recovery = store.recover_metadata()?;
+        let mut snapshot = recover_snapshot(&recovery, limit)?;
         let geometry =
             airgraph_wire::derive_box_geometry().map_err(|_| DriverError::PersistenceProtocol)?;
         for warning in store.recover_boxes(sample.wall.0.as_secs())? {
             eprintln!("airgraph store box recovery: {warning:?}");
         }
-        let recovery = store.recover_metadata()?;
-        let mut snapshot = recover_snapshot(&recovery, limit)?;
         store.prune_checkpoint_references(
             &snapshot.fork_body_references(),
             &snapshot.census.body_references(),
@@ -1737,6 +1742,7 @@ fn peer_rejection(error: &MoverError) -> bool {
 }
 fn persistence_failure(error: &DriverError) -> PersistenceFailure {
     match error {
+        DriverError::UnsupportedStoreSchema => PersistenceFailure::UnsupportedVersion,
         DriverError::Store(error) => match error.kind() {
             ErrorKind::Corrupt => PersistenceFailure::Corrupt,
             ErrorKind::UnsupportedVersion => PersistenceFailure::UnsupportedVersion,

@@ -392,6 +392,7 @@ impl std::error::Error for CommandRejection {}
 pub enum StepError {
     Entropy(EntropyError),
     InvalidInput,
+    UnsupportedStoreSchema,
     CommandRejected(CommandRejection),
 }
 
@@ -400,6 +401,9 @@ impl fmt::Display for StepError {
         match self {
             Self::Entropy(error) => write!(formatter, "core step failed: {error}"),
             Self::InvalidInput => formatter.write_str("invalid core input"),
+            Self::UnsupportedStoreSchema => {
+                formatter.write_str("unsupported store schema, re-provision")
+            }
             Self::CommandRejected(rejection) => rejection.fmt(formatter),
         }
     }
@@ -409,7 +413,7 @@ impl std::error::Error for StepError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Entropy(error) => Some(error),
-            Self::InvalidInput => None,
+            Self::InvalidInput | Self::UnsupportedStoreSchema => None,
             Self::CommandRejected(rejection) => Some(rejection),
         }
     }

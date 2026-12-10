@@ -293,9 +293,10 @@ retiring the journal reference in the image. Recovery requires an exact match
 for each live own journal reference; a later missing held box is logged and
 skipped. There is no outbox count or byte quota.
 
-Reader progress belongs to core. It records positions, identifiers, and
-digests within the recovery window, not another copy of the signed piece or
-encrypted entry. An ordinary observation does not keep an archive body alive.
+Reader progress belongs to core. It records positions, signed-content digests,
+and original ciphertext receipt IDs within the recovery window, not another
+copy of the signed piece or encrypted entry. An ordinary observation does not
+keep an archive body alive.
 A verified fork retains references and pins available bodies; the working
 implementation logs an unavailable branch and keeps its hash. SPEC names
 `CAND_MAX` without a value, so no fork-branch limit is installed. Expiry prunes
