@@ -2034,6 +2034,53 @@ fn a_healthy_observer_records_heal_arming_at_its_next_publish() {
 }
 
 #[test]
+fn conflicting_piece_is_processed_as_evidence_without_installing_its_entry() {
+    use kernel::Kernel;
+    let now = wall(72000);
+    let writer = snapshot(7);
+    let first = authenticated_batch_with_nonce(&writer, &[inner_case(0, 1)], 93);
+    let conflict = authenticated_batch_with_nonce(&writer, &[inner_case(3, 1)], 94);
+    let first = verify_open_entry(knowledge(&writer), &first, &[10], 0..4, 8).unwrap();
+    let other = verify_open_entry(knowledge(&writer), &conflict, &[10], 0..4, 8).unwrap();
+    let mut observer = listener(&writer);
+    let reader = &mut observer.sole_conversation_mut().unwrap().reader;
+    reader
+        .record_piece(first.cert, first.epoch, &first.piece)
+        .unwrap();
+    assert_eq!(reader.record_verified(&first.entries[0]), Installation::New);
+    let expected = reader.value().array().unwrap()[2].clone();
+    observer.held.push((conflict.placement(), conflict, now));
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = Kernel::new(root.path(), vec![config()], vec![observer], now);
+    kernel.command(0, Command::Start);
+    kernel.until(|kernel| {
+        kernel
+            .recovered(0)
+            .batch
+            .completed
+            .contains(&other.entries[0].entry_id)
+    });
+    let restored = kernel.recovered(0);
+    assert_eq!(
+        restored
+            .sole_conversation()
+            .unwrap()
+            .reader
+            .value()
+            .array()
+            .unwrap()[2],
+        expected,
+        "a rejected piece must not change the installed tip"
+    );
+    assert!(
+        !kernel
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
+    );
+}
+
+#[test]
 fn per_entry_scanner_resumes_past_first_slice_and_orders_by_signed_position() {
     let state = snapshot(7);
     let boxed = authenticated_batch(&state, &[inner_case(18, 999), inner_case(19, 1)]);

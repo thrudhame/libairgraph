@@ -307,6 +307,8 @@ forking stream. The node checks that fact for signing authority in all
 conversations. Entry verification can still authenticate later content for
 flagged receipt. Healthy local writers record the membership-heal arm at
 their next publish; the M2a node does not run the heal.
+The reader records authenticated entries from rejected pieces as evidence
+only. That path can prove a fork but does not install a position or a receipt.
 
 The archive stores one exact body per BLAKE2b-256 digest under
 `boxes/bodies/<prefix>/`. Each holding has its own hashed file under

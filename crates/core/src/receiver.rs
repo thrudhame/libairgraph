@@ -45,6 +45,13 @@ pub enum Installation {
     Duplicate,
     Fork,
     Older,
+    EvidenceOnly,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryAdmission {
+    Install,
+    EvidenceOnly,
 }
 
 type EvidenceBranches = BTreeSet<[u8; 32]>;
@@ -56,6 +63,7 @@ type PiecePosition = ([u8; 32], [u8; 32], u64);
 struct EntryBranch {
     entry_id: [u8; 32],
     body: Option<[u8; 32]>,
+    installed: bool,
     flagged_receipt: bool,
 }
 
@@ -68,34 +76,53 @@ pub struct Reader {
 
 impl Reader {
     pub fn record_verified(&mut self, entry: &VerifiedEntry) -> Installation {
-        self.record_verified_body(entry, None)
+        self.record_verified_body(entry, None, EntryAdmission::Install)
     }
 
     pub(crate) fn record_verified_body(
         &mut self,
         entry: &VerifiedEntry,
         body: Option<[u8; 32]>,
+        admission: EntryAdmission,
     ) -> Installation {
         let branches = self
             .entries
             .entry((entry.author_cert, entry.position))
             .or_default();
+        let disputed = branches.len() > 1;
+        let install = admission == EntryAdmission::Install;
         if let Some(previous) = branches.get_mut(&entry.signed_content) {
             if previous.entry_id == entry.entry_id {
                 previous.body = previous.body.or(body);
             }
-            return Installation::Duplicate;
-        }
-        branches.insert(
-            entry.signed_content,
-            EntryBranch {
-                entry_id: entry.entry_id,
-                body,
-                flagged_receipt: false,
-            },
-        );
-        if branches.len() > 1 {
-            return Installation::Fork;
+            if previous.installed || disputed {
+                return Installation::Duplicate;
+            }
+            if !install {
+                return Installation::EvidenceOnly;
+            }
+            if previous.entry_id != entry.entry_id {
+                previous.entry_id = entry.entry_id;
+                previous.body = body;
+            }
+            previous.installed = true;
+        } else {
+            let fork = !branches.is_empty();
+            branches.insert(
+                entry.signed_content,
+                EntryBranch {
+                    entry_id: entry.entry_id,
+                    body,
+                    installed: install && !fork,
+                    flagged_receipt: false,
+                },
+            );
+            if fork {
+                return Installation::Fork;
+            }
+            if !install {
+                return Installation::EvidenceOnly;
+            }
         }
         if self
             .tips
@@ -116,7 +143,7 @@ impl Reader {
                 branches.len() == 1
                     && branches
                         .get(&entry.signed_content)
-                        .is_some_and(|branch| branch.entry_id == entry.entry_id)
+                        .is_some_and(|branch| branch.installed && branch.entry_id == entry.entry_id)
             })
     }
 
@@ -209,7 +236,10 @@ impl Reader {
                                         branch.body.map_or(Value::Null, |hash| {
                                             Value::Bytes(hash.to_vec())
                                         }),
-                                        Value::Bool(branch.flagged_receipt),
+                                        Value::Uint(
+                                            u64::from(branch.installed)
+                                                + u64::from(branch.flagged_receipt),
+                                        ),
                                     ])
                                 })
                                 .collect(),
@@ -265,15 +295,20 @@ impl Reader {
                 } else {
                     Some(row[2].fixed().map_err(|_| ReceiveError::Shape)?)
                 };
-                let Value::Bool(flagged_receipt) = row[3] else {
-                    return Err(ReceiveError::Shape);
-                };
+                let (installed, flagged_receipt) =
+                    match row[3].uint().map_err(|_| ReceiveError::Shape)? {
+                        0 => (false, false),
+                        1 => (true, false),
+                        2 => (true, true),
+                        _ => return Err(ReceiveError::Shape),
+                    };
                 if branches
                     .insert(
                         content,
                         EntryBranch {
                             entry_id,
                             body,
+                            installed,
                             flagged_receipt,
                         },
                     )
@@ -285,10 +320,12 @@ impl Reader {
             if branches.is_empty() {
                 return Err(ReceiveError::Shape);
             }
-            if reader.entries.insert((cert, position), branches).is_some() {
+            if branches.values().any(|branch| branch.installed)
+                && reader.tips.get(&cert).is_none_or(|tip| *tip < position)
+            {
                 return Err(ReceiveError::Shape);
             }
-            if reader.tips.get(&cert).is_none_or(|tip| *tip < position) {
+            if reader.entries.insert((cert, position), branches).is_some() {
                 return Err(ReceiveError::Shape);
             }
         }
@@ -399,13 +436,13 @@ fn fork_bodies_are_referenced_beyond_the_ordinary_evidence_window() {
         encrypted: Vec::new(),
     };
     assert_eq!(
-        reader.record_verified_body(&entry, Some([10; 32])),
+        reader.record_verified_body(&entry, Some([10; 32]), EntryAdmission::Install),
         Installation::New
     );
     assert!(reader.is_original_unforked_receipt(&entry));
     entry.entry_id = [3; 32];
     assert_eq!(
-        reader.record_verified_body(&entry, Some([30; 32])),
+        reader.record_verified_body(&entry, Some([30; 32]), EntryAdmission::Install),
         Installation::Duplicate
     );
     assert!(!reader.is_original_unforked_receipt(&entry));
@@ -413,7 +450,7 @@ fn fork_bodies_are_referenced_beyond_the_ordinary_evidence_window() {
     entry.entry_id = [2; 32];
     entry.signed_content = [2; 32];
     assert_eq!(
-        reader.record_verified_body(&entry, Some([20; 32])),
+        reader.record_verified_body(&entry, Some([20; 32]), EntryAdmission::Install),
         Installation::Fork
     );
     let mut restored = Reader::restore(&reader.value()).unwrap();
@@ -450,6 +487,46 @@ fn receipt_flag_survives_restore_without_relabeling_earlier_receipts() {
     assert!(reader.receipt_flag(&entry, false));
     entry.position.counter -= 1;
     assert!(!reader.receipt_flag(&entry, false));
+}
+
+#[test]
+fn evidence_only_can_prove_a_fork_but_cannot_install_or_be_reoffered() {
+    let mut reader = Reader::default();
+    let mut entry = VerifiedEntry {
+        entry_id: [1; 32],
+        signed_content: [1; 32],
+        author_cert: [9; 32],
+        position: Position {
+            epoch: 10,
+            counter: 3,
+        },
+        parents: vec![],
+        display_timestamp: 0,
+        payload: Zeroizing::new(vec![]),
+        encrypted: vec![],
+    };
+    assert_eq!(
+        reader.record_verified_body(&entry, None, EntryAdmission::EvidenceOnly),
+        Installation::EvidenceOnly
+    );
+    let mut reader = Reader::restore(&reader.value()).unwrap();
+    assert!(reader.tips.is_empty());
+    assert!(!reader.is_original_unforked_receipt(&entry));
+    // A separately admissible piece may carry the same signed entry later.
+    assert_eq!(reader.record_verified(&entry), Installation::New);
+    entry.position.counter += 1;
+    assert_eq!(
+        reader.record_verified_body(&entry, None, EntryAdmission::EvidenceOnly),
+        Installation::EvidenceOnly
+    );
+    entry.signed_content = [2; 32];
+    assert_eq!(
+        reader.record_verified_body(&entry, None, EntryAdmission::EvidenceOnly),
+        Installation::Fork
+    );
+    let reader = Reader::restore(&reader.value()).unwrap();
+    assert_eq!(reader.tips[&entry.author_cert].counter, 3);
+    assert_eq!(reader.entry_forks(), 1);
 }
 
 pub struct OpenedPiece {
