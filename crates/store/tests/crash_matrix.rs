@@ -217,6 +217,10 @@ fn reached_replace(action: &str, point: CutPoint) -> bool {
         Operation::JournalBody
         | Operation::BoxBody
         | Operation::BoxWrite
+        | Operation::BoxRemove
+        | Operation::BoxCompact
+        | Operation::FactGroup
+        | Operation::FactPrune
         | Operation::Write
         | Operation::FileSync => false,
         Operation::Replace => point.boundary == Boundary::After,
@@ -511,11 +515,13 @@ fn processing_process_exit_matrix_recovers_admission_in_publication_order() {
             usize::from(has_image),
             "{label}"
         );
-        assert_eq!(
-            support::files(&refs).len(),
-            usize::from(has_image),
-            "{label}"
-        );
+        assert_eq!(support::files(&refs).len(), usize::from(has_ref), "{label}");
+        let history = store.box_reference_history().unwrap();
+        assert_eq!(history.len(), usize::from(has_ref), "{label}");
+        if let [fact] = &history[..] {
+            assert_eq!(fact.key, refs_before_prune[0].key, "{label}");
+            assert_eq!(fact.removal.is_none(), has_image, "{label}");
+        }
         if has_image {
             assert_eq!(
                 store.read_box_body(body).unwrap(),
@@ -557,9 +563,13 @@ fn processing_completion_image_survives_crash_before_prune() {
         store.recover_metadata().unwrap().state.as_slice(),
         PROCESSING_COMPLETE
     );
-    assert_eq!(store.used_box_bytes().unwrap(), 0);
+    assert_eq!(store.usage().unwrap().body_bytes, 0);
+    assert_eq!(store.usage().unwrap().reference_count, 0);
     assert!(support::files(&root.join("boxes/bodies")).is_empty());
-    assert!(support::files(&root.join("boxes/refs")).is_empty());
+    let history = store.box_reference_history().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].key, file.key);
+    assert!(history[0].removal.is_some());
 }
 
 #[test]

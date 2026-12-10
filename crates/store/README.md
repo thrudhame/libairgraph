@@ -79,7 +79,7 @@ Byte buffers zeroize on retirement and do not reveal bytes through Debug.
 | 4 | `Locked` | Another OS lock holder owns the store |
 | 5 | `InvalidOperation` | Absent/stale reservation, missing commit, bad retain selection or regressing marker |
 | 6 | `LimitExceeded` | Legacy error kind; not emitted for storage quota |
-| 7 | `CounterExhausted` | No fresh u64 transaction or position remains |
+| 7 | `CounterExhausted` | No fresh u64 transaction, position, or archive ordinal remains |
 | 8 | `Poisoned` | Prior uncertain IO failure; close/reopen rather than retry or expose stale state |
 | 9 | `InsecurePermissions` | Path permissions/ownership/alias checks failed |
 
@@ -91,7 +91,7 @@ protection against malicious disk modification or cloning.
 
 ## Private image
 
-Frame: `AGSTORE\0`, big-endian format u32 (2), big-endian body-length u64,
+Frame: `AGSTORE\0`, big-endian format u32 (3), big-endian body-length u64,
 SHA-256(header-before-digest || body), then one fixed-shape CBOR body:
 
 ```text
@@ -119,6 +119,27 @@ returns warnings for broken ordinary holdings that were skipped and removed.
 image plus journal is the physical current image's length. No admission policy
 is applied here. The legacy `recover_current()` materializes exact bytes on
 request; legacy limits at open are ignored.
+
+An installed v3 reference records a nonzero, store-local admission ordinal.
+The live pathname is the BLAKE2b-256 digest of its 192-byte metadata and ordinal
+prefix. Its independent 16-byte order tag binds the ordinal to that path and
+expiry, allowing ordinary damaged live metadata to be discarded only when the
+ordinal remains verifiable. Otherwise recovery fails closed. Semantic identity
+does not include the ordinal; a live duplicate uses the original reference.
+The exclusive owner allocates from the same counter for admissions and removals.
+Admission still publishes only the one reference after its body is durable.
+
+Expiry and checkpoint pruning atomically replace a reference at its existing
+path with a checksummed removal record before releasing its body pin. A removal
+retains the original metadata and both ordinals but owns no bytes and is never
+in `box_files()`. `box_reference_history()` returns retained facts ordered by
+admission. `compact_box_references(oldest_cut)` can discard facts whose removal
+is at or before that caller-proven cut. If discarding the newest fact, the
+store first replaces its record with a checksummed high-water-only marker.
+`usage().reference_bytes` includes history and markers; `reference_count`
+counts only live references. Neither the store nor its metadata decides shelf
+visibility. Older images and references are rejected before recovery cleanup;
+there is no in-place migration.
 
 A `Processing` reference gives the reader temporary custody, not a serving
 holding. It shares the existing body and reference format and usage accounting.

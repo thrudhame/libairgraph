@@ -137,7 +137,7 @@ fn due_scanner(node: &Node) -> (DeadlineToken, DeadlineAt) {
 
 fn recovered(node: &Node) -> (RecoveryMetadata, Snapshot) {
     let metadata = node.durable.store.recover_metadata().unwrap();
-    let snapshot = recover_snapshot(&metadata, LIMIT).unwrap();
+    let snapshot = recover_snapshot(&node.durable.store, &metadata, LIMIT).unwrap();
     (metadata, snapshot)
 }
 

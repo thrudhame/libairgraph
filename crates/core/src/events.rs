@@ -16,6 +16,7 @@ use crate::receiver::{
     EntryAdmission, EntryPosition, EntryScanner, Installation, OpenedPiece, ReceiptMember,
     reopen_receipts,
 };
+use crate::recognition_history::{ArchiveHistory, RecentSets, ServingLifetime};
 use crate::recovery::{
     AuthorIntent, ExaminedScope, ExaminedScopes, PersistAction, ProcessProof, PublicationResult,
     SavedRing, Snapshot, encode_persist,
@@ -30,7 +31,7 @@ use airgraph_crypto::digest::hash_canonical;
 use airgraph_wire::codec::{Value, decode_strict, encode_canonical};
 use airgraph_wire::recognition::{
     Bloom, Fingerprint, Recognition, RecognitionAsk, RecognitionSelection, RecognitionShelf,
-    SnapshotHistory, bloom_preimage, fingerprint_from_digest, set_fingerprint_preimage,
+    bloom_preimage, fingerprint_from_digest, set_fingerprint_preimage,
 };
 use airgraph_wire::schema::{NodeInfo, Response, Verb, b, tuple};
 use airgraph_wire::v0;
@@ -736,7 +737,7 @@ struct RingWork {
     join: Lookup,
     seed_pending: usize,
     directory: Directory,
-    histories: BTreeMap<Shelf, SnapshotHistory>,
+    histories: BTreeMap<Shelf, RecentSets>,
     helper: Helper,
 }
 #[derive(Debug)]
@@ -855,9 +856,23 @@ enum Task {
     Refresh(RingKey),
     Registrations(RingKey),
     OpenEntries,
+    ReportOpenFailure(StepError),
     VerifyOwnHistory,
-    RetryReceipt,
+    RetryReceipt(WallTime),
     Census(u64),
+}
+
+impl Task {
+    fn is_open_entries(&self) -> bool {
+        matches!(self, Self::OpenEntries | Self::ReportOpenFailure(_))
+    }
+
+    fn receipt_retry_at(&self) -> Option<WallTime> {
+        match self {
+            Self::RetryReceipt(at) => Some(*at),
+            _ => None,
+        }
+    }
 }
 #[derive(Debug)]
 enum AfterDurable {
@@ -1022,6 +1037,7 @@ pub struct Node {
     holder_resolutions: HashMap<(GenerationContext, NodeId), HolderResolution>,
     registrations: Registrations,
     recognition: HashMap<RecognitionKey, LiveRecognition>,
+    archive_history: ArchiveHistory,
     cascades: BTreeMap<(u64, u8, Shelf), Cascade>,
     known_holders: BTreeMap<(u64, u8, Shelf), Vec<[u8; 32]>>,
     pending: Option<(TransactionId, AfterDurable)>,
@@ -1044,6 +1060,8 @@ pub struct Node {
     scrub_pending: bool,
     placed_outbox: BTreeSet<TransactionId>,
     new_archive_boxes: Option<Vec<crate::recovery::HeldBox>>,
+    reference_fact_mode: bool,
+    archive_fact_delta: Option<(TransactionId, crate::recovery::ReferenceFactDelta)>,
     store_room: Option<(u64, u64)>,
     validated_sessions: HashMap<(GenerationContext, Peer), [u8; 16]>,
     pending_open: BTreeMap<OpenKey, PendingOpen>,
@@ -1054,11 +1072,13 @@ pub struct Node {
     batch_bodies: VecDeque<BodyWork>,
     next_batch: BTreeMap<[u8; 32], BodyWork>,
     open_turn: usize,
+    open_slice: Option<(OpenKey, u64)>,
     copy_work: HashMap<CopyKey, CopyWork>,
     copy_consumers: HashMap<PullId, CopyKey>,
     calendar_events: Vec<NodeEvent>,
     message_validity: HashMap<[u8; 32], WallTime>,
     receipt_retries: BTreeSet<[u8; 32]>,
+    receipt_retry_ran_in_wave: bool,
     observations: Option<Vec<PolicyObservation>>,
     ask_wait_trace: Option<HashMap<AskTraceKey, AskDecision>>,
 }
@@ -1091,6 +1111,7 @@ impl Node {
             holder_resolutions: HashMap::new(),
             registrations: Registrations::default(),
             recognition: HashMap::new(),
+            archive_history: ArchiveHistory::default(),
             cascades: BTreeMap::new(),
             known_holders: BTreeMap::new(),
             pending: None,
@@ -1116,6 +1137,8 @@ impl Node {
             scrub_pending: false,
             placed_outbox: BTreeSet::new(),
             new_archive_boxes: None,
+            reference_fact_mode: false,
+            archive_fact_delta: None,
             store_room: None,
             validated_sessions: HashMap::new(),
             pending_open: BTreeMap::new(),
@@ -1126,11 +1149,13 @@ impl Node {
             batch_bodies: VecDeque::new(),
             next_batch: BTreeMap::new(),
             open_turn: 0,
+            open_slice: None,
             copy_work: HashMap::new(),
             copy_consumers: HashMap::new(),
             calendar_events: Vec::new(),
             message_validity: HashMap::new(),
             receipt_retries: BTreeSet::new(),
+            receipt_retry_ran_in_wave: false,
             observations: None,
             ask_wait_trace: None,
         })
@@ -1300,9 +1325,11 @@ impl Node {
         self.save_rings();
         let transaction = self.state.transaction;
         let state = match &mut self.new_archive_boxes {
-            Some(new) => self
-                .state
-                .encode_transaction(self.config.state_limit, &std::mem::take(new))?,
+            Some(new) => self.state.encode_transaction(
+                self.config.state_limit,
+                &std::mem::take(new),
+                self.reference_fact_mode,
+            )?,
             None => self.state.encode(self.config.state_limit)?,
         };
         let action = match &after {
@@ -1349,6 +1376,9 @@ impl Node {
             self.scrub_pending = false;
         }
         let persist = encode_persist(transaction, state, action, self.config.state_limit)?;
+        if self.reference_fact_mode {
+            self.archive_fact_delta = Some((transaction, self.state.take_reference_delta()));
+        }
         if self.new_archive_boxes.is_some()
             && matches!(
                 after,
@@ -1403,7 +1433,34 @@ impl Node {
         self.last_clock = clock;
         self.install_restored(state);
         self.new_archive_boxes = Some(Vec::new());
+        self.reference_fact_mode = true;
         Ok(())
+    }
+
+    /// The single owner receives the fact dependency only with its exact
+    /// checkpoint request. Other inputs cannot consume that dependency.
+    pub fn take_archive_fact_delta(
+        &mut self,
+        id: TransactionId,
+    ) -> Result<crate::recovery::ReferenceFactDelta, StepError> {
+        if self
+            .archive_fact_delta
+            .as_ref()
+            .is_none_or(|(transaction, _)| *transaction != id)
+        {
+            return Err(StepError::InvalidInput);
+        }
+        Ok(self
+            .archive_fact_delta
+            .take()
+            .expect("matched dependency")
+            .1)
+    }
+
+    /// Refresh metadata from the adapter's verified ordered archive. A gap
+    /// supplies no exact historical authority; live observations are separate.
+    pub fn set_archive_recognition(&mut self, facts: Option<Vec<ServingLifetime>>) {
+        self.archive_history.replace(facts);
     }
 
     fn install_restored(&mut self, state: Snapshot) {
@@ -1466,7 +1523,8 @@ impl Node {
         self.state.held.push((shelf, boxed, received));
     }
 
-    fn hold_own_box(&mut self, row: crate::recovery::HeldBox) {
+    // Promotion from a durable custody pin still needs a serving reference.
+    fn place_held_box(&mut self, row: crate::recovery::HeldBox) {
         if row.1.is_archived()
             && let Some(new) = &mut self.new_archive_boxes
         {
@@ -1755,20 +1813,8 @@ impl Node {
                 .or_insert_with(|| Tenant::new(*shelf, Self::ttl(), self.config.tenant_capacity))
                 .merge_verified(vec![boxed.clone()], *received);
         }
-        for record in self
-            .state
-            .census
-            .records
-            .iter()
-            .filter(|record| record.released && record.boxed.is_archived())
-        {
-            if let Some(shelf) = record.read_shelf() {
-                self.tenants
-                    .entry(shelf)
-                    .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
-                    .merge_verified(vec![record.boxed.clone()], record.received);
-            }
-        }
+        // Census descriptors retain custody and the posted marker, not
+        // serving authority. An admitted heartbeat is restored from held.
     }
     fn start_after_durable(
         &mut self,
@@ -2158,13 +2204,18 @@ impl Node {
             hash_canonical(&set_fingerprint_preimage(ids.clone()))
                 .map_err(|_| StepError::InvalidInput)?,
         );
-        self.rings
-            .get_mut(&ring)
-            .expect("reader ring")
-            .histories
-            .entry(shelf)
-            .or_default()
-            .remember(fingerprint, ids);
+        // The archive path keeps durable serving cuts and observations of the
+        // actual serving view. A reader calculation omits the ring mailbox
+        // and can include a withheld box; it is not a serving observation.
+        if self.new_archive_boxes.is_none() {
+            self.rings
+                .get_mut(&ring)
+                .expect("reader ring")
+                .histories
+                .entry(shelf)
+                .or_default()
+                .remember(fingerprint, ids);
+        }
         Ok(fingerprint)
     }
     fn advance_pulls(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
@@ -2978,7 +3029,7 @@ impl Node {
                 .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
                 .merge_verified(vec![holding.clone()], entry.received);
             if result.new_boxes > 0 {
-                self.hold_own_box((shelf, entry.boxed.clone(), entry.received));
+                self.place_held_box((shelf, entry.boxed.clone(), entry.received));
                 self.withhold_merge(shelf, &[entry.boxed.id()], entropy)?;
                 effects.push(Self::emit(
                     NodeEvent::ContentPlaced {
@@ -3016,6 +3067,14 @@ impl Node {
             .collect();
         for (index, record) in records {
             let shelf = record.read_shelf().ok_or(StepError::InvalidInput)?;
+            if self
+                .tenants
+                .values()
+                .any(|tenant| tenant.holds_exact(&record.boxed))
+            {
+                self.state.census.records[index].released = true;
+                continue;
+            }
             let result = self
                 .tenants
                 .entry(shelf)
@@ -3023,11 +3082,11 @@ impl Node {
                 .merge_verified(vec![record.boxed.clone()], record.received);
             if result.new_boxes > 0 {
                 let id = record.boxed.id();
-                self.hold_box((shelf, record.boxed, record.received));
+                self.place_held_box((shelf, record.boxed, record.received));
+                self.state.census.records[index].released = true;
                 self.withhold_merge(shelf, &[id], entropy)?;
                 effects.extend(self.cascade_merge(shelf, result.new_boxes, true, entropy)?);
             }
-            self.state.census.records[index].released = true;
         }
         Ok(effects)
     }
@@ -3200,8 +3259,12 @@ impl Node {
             .histories
             .entry(shelf)
             .or_default();
-        history.remember(snapshot, boxes.iter().map(VerifiedBox::id));
         let ids: Vec<_> = boxes.iter().map(VerifiedBox::id).collect();
+        history.remember(snapshot, ids.iter().copied());
+        let history = history.matching(
+            self.archive_history.for_shelf(ring, shelf),
+            recognition.fingerprint(),
+        );
         let mut salt = [0; 16];
         entropy.fill(&mut salt).map_err(StepError::Entropy)?;
         let key = (metadata.request, metadata.origin, shelf);
@@ -3223,7 +3286,7 @@ impl Node {
             RecognitionShelf {
                 fingerprint: snapshot,
                 randomized_ids: &ids,
-                history,
+                history: &history,
             },
             salt,
             |salt, id| hash_canonical(&bloom_preimage(salt, id)).expect("canonical array"),
@@ -4351,17 +4414,16 @@ impl Node {
         received: WallTime,
         source: VerifiedBox,
         replay: bool,
-    ) -> Result<Vec<NodeEvent>, StepError> {
+    ) -> Result<(bool, Vec<NodeEvent>), StepError> {
         let wall = self.current_wall();
         let private_live = self.private_receive_is_live();
         let blob = boxed.id();
-        let mut events = Vec::new();
         let body = source.body_hash();
         let mut examined = ExaminedScopes::new();
         let mut staged = Vec::new();
         // A transport shelf is a prefix shared by any number of local
         // streams. Its discovery has one owner but yields all open contexts.
-        for (&conv_id, conv) in &mut self.state.conversations {
+        for (&conv_id, conv) in &self.state.conversations {
             let key = OpenKey {
                 blob,
                 conversation: conv_id,
@@ -4395,20 +4457,31 @@ impl Node {
                 }
                 Err(_) => continue,
             };
+            let (_, piece) = scanner.authenticated_piece();
+            let sighting =
+                PieceSighting::new(scanner.authenticated_signer(), scanner.epoch(), piece, body)
+                    .map_err(|_| StepError::InvalidInput)?;
+            staged.push((key, scanner, knowledge.generation, sighting));
+        }
+
+        // Prepare every fallible observation before applying any facts for this
+        // exact body. A failed probe leaves the body at the head of its lane.
+        let mut changed = false;
+        let mut events = Vec::new();
+        let examined = Arc::new(examined);
+        for (key, scanner, generation, sighting) in staged {
+            let conv_id = key.conversation;
             let (cert, piece) = scanner.authenticated_piece();
-            let signer = scanner.authenticated_signer();
             let held = &self.state.held;
-            let conflict = self
-                .state
-                .piece_history
-                .observe(signer, conv_id, scanner.epoch(), piece, body, |hash| {
-                    hash == body || held.iter().any(|(_, boxed, _)| boxed.body_hash() == hash)
-                })
-                .map_err(|_| StepError::InvalidInput)?;
-            if conflict {
+            let observation =
                 self.state
-                    .process_coverage
-                    .dispute_piece(PieceId::of(signer, piece));
+                    .piece_history
+                    .record_sighting(conv_id, &sighting, |hash| {
+                        hash == body || held.iter().any(|(_, boxed, _)| boxed.body_hash() == hash)
+                    });
+            changed |= observation.changed;
+            if observation.new_conflict {
+                self.state.process_coverage.dispute_piece(sighting.id);
                 events.push(NodeEvent::PayloadConflict {
                     blob_ref: piece.frag.blob_ref,
                     index: piece.frag.index,
@@ -4418,7 +4491,7 @@ impl Node {
                     author_cert: cert,
                 });
             }
-            if self.state.piece_history.is_conflicted(signer, piece)
+            if self.state.piece_history.conflicted(sighting.id)
                 && self.new_archive_boxes.is_some()
                 && !source.is_archived()
                 && !self
@@ -4428,14 +4501,8 @@ impl Node {
                     .any(|existing| existing.body_hash() == body)
             {
                 self.state.fork_uploads.push(source.clone());
+                changed = true;
             }
-            staged.push((key, scanner, knowledge.generation));
-        }
-        self.state
-            .process_coverage
-            .extend_examined(&body, &examined);
-        let examined = Arc::new(examined);
-        for (key, scanner, generation) in staged {
             self.pending_open.insert(
                 key,
                 PendingOpen {
@@ -4448,13 +4515,18 @@ impl Node {
                 },
             );
         }
-        Ok(events)
+        changed |= self
+            .state
+            .process_coverage
+            .extend_examined(&body, &examined);
+        Ok((changed, events))
     }
     fn accept_opened(
         &mut self,
         opened: OpenedPiece,
         source: &VerifiedBox,
         replay: bool,
+        expires: WallTime,
         read: &mut ReadBoxBody<'_>,
     ) -> Result<(Vec<NodeEvent>, Option<BTreeSet<u64>>), StepError> {
         let wall = self.current_wall();
@@ -4560,6 +4632,9 @@ impl Node {
                         && (installation != Installation::Duplicate
                             || replay && conv.reader.is_original_unforked_receipt(&entry)) =>
                 {
+                    if installation != Installation::Duplicate {
+                        conv.reader.open_original_receipt(&entry, expires);
+                    }
                     let flag_now = installation != Installation::Duplicate
                         && self.state.certificate_burns.flags_new_content(
                             &entry.author_cert,
@@ -4654,21 +4729,34 @@ impl Node {
             || self
                 .deadlines
                 .values()
-                .any(|task| matches!(task, Task::RetryReceipt))
+                .any(|task| task.receipt_retry_at().is_some())
         {
             return Ok(Vec::new());
         }
+        let at = self.current_wall();
         Ok(vec![self.arm(
             DeadlineScope::Node,
-            self.current_wall(),
-            Task::RetryReceipt,
+            at,
+            Task::RetryReceipt(at),
         )?])
+    }
+
+    fn receipt_retry_competes(&self) -> bool {
+        // The driver's due-token snapshot can dispatch either lane first.
+        // If retry already ran, its replacement is for the next snapshot
+        // (and its final turn has no replacement at all).
+        self.receipt_retry_ran_in_wave
+            || self.deadlines.values().any(|task| {
+                task.receipt_retry_at()
+                    .is_some_and(|at| at <= self.current_wall())
+            })
     }
 
     fn resume_receipt_retry(&mut self, read: &mut ReadBoxBody<'_>) -> Result<Effects, StepError> {
         let Some(hash) = self.receipt_retries.pop_first() else {
             return Ok(Vec::new());
         };
+        self.receipt_retry_ran_in_wave = true;
         let mut effects = self.schedule_receipt_retry()?;
         let now = self.current_wall();
         let Some((source, received)) = self
@@ -4943,12 +5031,7 @@ impl Node {
             || !self.closed_reconnects.is_empty()
             || self.reconnect_inventory_ready()
             || self.reconnect_inventory.is_none() && !self.next_batch.is_empty();
-        if !ready
-            || self
-                .deadlines
-                .values()
-                .any(|task| matches!(task, Task::OpenEntries))
-        {
+        if !ready || self.deadlines.values().any(Task::is_open_entries) {
             return Ok(Vec::new());
         }
         Ok(vec![self.arm(
@@ -5056,10 +5139,8 @@ impl Node {
         }
     }
 
-    fn complete_body_when_idle(&mut self, id: [u8; 32]) {
-        if !self.pending_open.keys().any(|key| key.blob == id) {
-            self.state.batch.finish_body(&id);
-        }
+    fn complete_body_when_idle(&mut self, id: [u8; 32]) -> bool {
+        !self.pending_open.keys().any(|key| key.blob == id) && self.state.batch.finish_body(&id)
     }
 
     fn expire_batch_work(&mut self, now: WallTime, private_live: bool) {
@@ -5105,62 +5186,134 @@ impl Node {
         }
     }
 
+    fn probe_batch_head(
+        &mut self,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<(bool, Vec<NodeEvent>), StepError> {
+        let work = self.batch_bodies.front().expect("nonempty body lane");
+        let id = work.boxed.id();
+        let live = !crate::clock::receipt_expired(work.received, Self::ttl(), self.current_wall());
+        let (changed, events) = if live && self.requires_process(&work.boxed.body_hash()) {
+            // A failed read of staged live work is not PROCESS progress. Missing
+            // holdings on restore never enter this queue in the first place.
+            let boxed = work
+                .boxed
+                .materialize(read)
+                .ok_or(StepError::InvalidInput)?;
+            self.open_box_at(&boxed, work.received, work.boxed.clone(), work.replay)?
+        } else {
+            (false, Vec::new())
+        };
+        self.batch_bodies.pop_front();
+        Ok((self.complete_body_when_idle(id) || changed, events))
+    }
+
+    fn probe_receive_bodies(&mut self, read: &mut ReadBoxBody<'_>) -> Result<Effects, StepError> {
+        let mut changed = false;
+        let mut effects = Vec::new();
+        // A cooperative input quantum, not a batch size or a work limit.
+        for _ in 0..self.batch_bodies.len().min(v0::BATCH) {
+            match self.probe_batch_head(read) {
+                Ok((progress, events)) => {
+                    changed |= progress;
+                    effects.extend(events.into_iter().map(|event| Self::emit(event, None)));
+                }
+                Err(error) if changed => {
+                    // A step returning an error cannot return successful effects.
+                    // Publish the prefix and its signals first; then report the
+                    // original failure without retrying or completing that body.
+                    effects.push(self.arm(
+                        DeadlineScope::Node,
+                        self.current_wall(),
+                        Task::ReportOpenFailure(error),
+                    )?);
+                    return self.persist(AfterDurable::Effects(effects));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        effects.extend(self.schedule_open_entries()?);
+        if changed {
+            self.persist(AfterDurable::Effects(effects))
+        } else {
+            Ok(effects)
+        }
+    }
+
     fn resume_open_entries(&mut self, read: &mut ReadBoxBody<'_>) -> Result<Effects, StepError> {
         if self.seal_receive_batch()? && !self.batch_bodies.is_empty() {
             let effects = self.schedule_open_entries()?;
             return self.persist(AfterDurable::BatchSealed(effects));
         }
-        if let Some(work) = self.batch_bodies.front() {
-            let id = work.boxed.id();
-            let live =
-                !crate::clock::receipt_expired(work.received, Self::ttl(), self.current_wall());
-            let materialized = if live && self.requires_process(&work.boxed.body_hash()) {
-                work.boxed.materialize(read)
-            } else {
-                None
-            };
-            if live
-                && self.requires_process(&work.boxed.body_hash())
-                && materialized.is_none()
-                && self.state.batch.processing.contains_key(&id)
-            {
-                // A live Processing reference promises an exact body. An IO
-                // failure is not a durable PROCESS result or calendar expiry.
-                return Err(StepError::InvalidInput);
-            }
-            let BodyWork {
-                boxed: source,
-                received,
-                replay,
-            } = self.batch_bodies.pop_front().expect("peeked work");
-            let mut effects = Vec::new();
-            if let Some(boxed) = materialized {
-                effects.extend(
-                    self.open_box_at(&boxed, received, source, replay)?
-                        .into_iter()
-                        .map(|event| Self::emit(event, None)),
-                );
-            }
-            self.complete_body_when_idle(id);
-            effects.extend(self.schedule_open_entries()?);
-            return self.persist(AfterDurable::Effects(effects));
+        if !self.batch_bodies.is_empty() {
+            return self.probe_receive_bodies(read);
         }
-        let ids: Vec<_> = self.pending_open.keys().copied().collect();
-        if ids.is_empty() {
+        if self.pending_open.is_empty() {
             if !self.state.batch.processing.is_empty() {
                 return Err(StepError::InvalidInput);
             }
-            if self.state.batch.remaining.take().is_some() {
-                // All available work was processed or expired. Restored
-                // missing bodies cannot prolong the old batch.
-                self.state.batch.marker_durable = true;
-                self.state.batch.wipe_cutoff = self.recovery_batch.then(|| self.current_wall());
+            // All available work was processed or expired. Restored missing
+            // bodies cannot prolong the old batch.
+            let wipe_cutoff = self.recovery_batch.then(|| self.current_wall());
+            if self.state.batch.finish_at_marker(wipe_cutoff) {
                 return self.persist(AfterDurable::BatchMarker);
             }
             return self.schedule_open_entries();
         }
-        let id = ids[self.open_turn % ids.len()];
-        self.open_turn = self.open_turn.wrapping_add(1);
+        self.advance_receive_scanners(read)
+    }
+
+    fn advance_receive_scanners(
+        &mut self,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<Effects, StepError> {
+        let mut budget = self.config.max_counter_trials;
+        let mut changed = false;
+        let mut effects = Vec::new();
+        let yield_to_retry = self.receipt_retry_competes();
+        while budget != 0 && !self.pending_open.is_empty() {
+            // Keep the existing scanner rotation and full logical slice. If
+            // a previous scan left fewer trials than a fresh slice, finish
+            // the interrupted slice next turn before rotating again.
+            let (key, slice) = match self.open_slice.take() {
+                Some((key, slice)) if self.pending_open.contains_key(&key) => (key, slice),
+                _ => {
+                    let index = self.open_turn % self.pending_open.len();
+                    self.open_turn = self.open_turn.wrapping_add(1);
+                    let key = *self
+                        .pending_open
+                        .keys()
+                        .nth(index)
+                        .expect("scanner selected");
+                    (key, self.config.max_counter_trials)
+                }
+            };
+            changed |= self.advance_receive_scanner(key, slice, &mut budget, &mut effects, read)?;
+            if yield_to_retry {
+                // One logical slice, even if it finished early or produced
+                // no output. The existing scheduler will run the next token.
+                break;
+            }
+        }
+        effects.extend(self.schedule_open_entries()?);
+        if changed {
+            // The existing image contains each terminal scanner's own
+            // reader/conflict and PROCESS progress. Only its receipt releases
+            // these ordered effects; the owning batch marker is a later write.
+            self.persist(AfterDurable::Effects(effects))
+        } else {
+            Ok(effects)
+        }
+    }
+
+    fn advance_receive_scanner(
+        &mut self,
+        id: OpenKey,
+        slice: u64,
+        budget: &mut u64,
+        effects: &mut Effects,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<bool, StepError> {
         let PendingOpen {
             mut scanner,
             received,
@@ -5170,10 +5323,14 @@ impl Node {
             examined,
         } = self.pending_open.remove(&id).expect("scanner selected");
         if self.current_wall().0 >= received.0.saturating_add(Self::ttl()) {
-            self.complete_body_when_idle(id.blob);
-            return self.schedule_open_entries();
+            return Ok(self.complete_body_when_idle(id.blob));
         }
-        match scanner.advance(self.config.max_counter_trials) {
+        let offered = slice.min(*budget);
+        let mut unused = offered;
+        let advanced = scanner.advance_with_budget(&mut unused);
+        let spent = offered - unused;
+        *budget -= spent;
+        match advanced {
             Ok(Some(opened)) => {
                 let expires = WallTime(received.0.saturating_add(Self::ttl()));
                 for entry in &opened.entries {
@@ -5186,7 +5343,8 @@ impl Node {
                 let piece = PieceId::of(opened.signer, &opened.piece);
                 let cert = opened.cert;
                 let stream = opened.entries[0].stream_index;
-                let (events, complete) = self.accept_opened(opened, &source, replay, read)?;
+                let (events, complete) =
+                    self.accept_opened(opened, &source, replay, expires, read)?;
                 if let Some(counters) = complete {
                     self.state.process_coverage.record(
                         source.body_hash(),
@@ -5204,14 +5362,13 @@ impl Node {
                     );
                 }
                 self.complete_body_when_idle(id.blob);
-                let mut effects: Effects = events
-                    .into_iter()
-                    .map(|event| Self::emit(event, None))
-                    .collect();
-                effects.extend(self.schedule_open_entries()?);
-                self.persist(AfterDurable::Effects(effects))
+                effects.extend(events.into_iter().map(|event| Self::emit(event, None)));
+                Ok(true)
             }
             Ok(None) => {
+                if spent < slice {
+                    self.open_slice = Some((id, slice - spent));
+                }
                 self.pending_open.insert(
                     id,
                     PendingOpen {
@@ -5223,13 +5380,9 @@ impl Node {
                         examined,
                     },
                 );
-                self.schedule_open_entries()
+                Ok(false)
             }
-            Err(_) => {
-                self.complete_body_when_idle(id.blob);
-                let effects = self.schedule_open_entries()?;
-                self.persist(AfterDurable::Effects(effects))
-            }
+            Err(_) => Ok(self.complete_body_when_idle(id.blob)),
         }
     }
 }
@@ -5279,7 +5432,7 @@ impl Node {
         let network: Vec<_> = self
             .deadlines
             .iter()
-            .filter(|(_, task)| !matches!(task, Task::OpenEntries))
+            .filter(|(_, task)| !task.is_open_entries())
             .map(|(token, _)| *token)
             .collect();
         for token in &network {
@@ -5557,8 +5710,14 @@ impl Node {
                 Zeroizing::new(payload),
             ),
             Command::Acknowledge { entry_id } => {
-                self.state.acknowledged.insert(entry_id);
-                self.persist(AfterDurable::Events(Vec::new()))
+                if self
+                    .state
+                    .consume_original_receipt(entry_id, self.last_clock.wall)
+                {
+                    self.persist(AfterDurable::Events(Vec::new()))
+                } else {
+                    Ok(Vec::new())
+                }
             }
         }
     }
@@ -6610,7 +6769,8 @@ impl Node {
         };
         match task {
             Task::OpenEntries => return self.resume_open_entries(read),
-            Task::RetryReceipt => return self.resume_receipt_retry(read),
+            Task::ReportOpenFailure(error) => return Err(error),
+            Task::RetryReceipt(_) => return self.resume_receipt_retry(read),
             _ => {}
         }
         if !self.online || self.state.airplane {
@@ -6619,7 +6779,7 @@ impl Node {
         match task {
             Task::Join(key) => self.begin_join(key, entropy),
             Task::VerifyOwnHistory => self.verify_own_history(read),
-            Task::OpenEntries | Task::RetryReceipt => {
+            Task::OpenEntries | Task::ReportOpenFailure(_) | Task::RetryReceipt(_) => {
                 unreachable!("local processing was dispatched before the online gate")
             }
             Task::Registrations(key) => self.send_registration_jobs(key, entropy),
@@ -6706,6 +6866,11 @@ impl Node {
         }
         self.last_clock = clock;
         self.calendar(clock, entropy)?;
+        if matches!(input, Input::ClockAdvanced) {
+            // This input precedes each driver deadline snapshot, including
+            // repeated snapshots at the same wall and monotonic readings.
+            self.receipt_retry_ran_in_wave = false;
+        }
         if self.pending.is_some()
             && !matches!(
                 input,
@@ -7269,6 +7434,729 @@ mod observation_tests {
             panic!("expected one checkpoint: {effects:?}");
         };
         decode_persist(persist).unwrap()
+    }
+
+    #[test]
+    fn r1_one_probe_quantum_checkpoints_each_exact_body_before_the_marker() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        node.config.state_limit = ByteLimit(16 * 1024 * 1024);
+        let now = node.last_clock;
+        let bodies: Vec<_> = (0..=v0::BATCH)
+            .map(|_| make_heartbeat(0, 1, &mut entropy).unwrap())
+            .collect();
+        let ids: BTreeSet<_> = bodies.iter().map(VerifiedBox::id).collect();
+        assert_eq!(ids.len(), v0::BATCH + 1);
+        for boxed in bodies {
+            node.queue_received_box(&boxed, &[], [0; 32]);
+        }
+        let sealed = node.resume_open_entries(&mut |_| None).unwrap();
+        let PersistOperation::Replace { state: before } = checkpoint(&sealed) else {
+            panic!("not a seal");
+        };
+        let (_, receipt) = c16_checkpoint(&sealed);
+        node.step(receipt, now, &mut entropy).unwrap();
+        let earlier = Snapshot::decode(before).unwrap();
+        assert_eq!(earlier.batch.remaining.as_ref(), Some(&ids));
+        let (mut before_cut, _, _, _) = pull_input();
+        before_cut.install_restored(earlier);
+        before_cut.last_clock = now;
+        before_cut
+            .stage_retained_entries(false, None, &mut |_| None)
+            .unwrap();
+        assert_eq!(before_cut.batch_bodies.len(), ids.len());
+
+        let progress = c16_open_entries(&mut node, &mut entropy);
+        let PersistOperation::Replace { state: after } = checkpoint(&progress) else {
+            panic!("not body progress");
+        };
+        let progress_state = Snapshot::decode(after).unwrap();
+        let last = *ids.last().unwrap();
+        let remaining = BTreeSet::from([last]);
+        assert_eq!(progress_state.batch.remaining.as_ref(), Some(&remaining));
+        assert_eq!(
+            progress_state
+                .batch
+                .processing
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            remaining
+        );
+        assert_eq!(
+            progress_state.transaction.0,
+            before_cut.state.transaction.0 + 1
+        );
+        assert!(!progress_state.batch.marker_durable);
+        let (mut after_cut, _, _, _) = pull_input();
+        after_cut.install_restored(progress_state);
+        after_cut.last_clock = now;
+        after_cut
+            .stage_retained_entries(false, None, &mut |_| None)
+            .unwrap();
+        assert_eq!(
+            after_cut
+                .batch_bodies
+                .iter()
+                .map(|work| work.boxed.id())
+                .collect::<Vec<_>>(),
+            [last]
+        );
+
+        let later = make_heartbeat(0, 1, &mut entropy).unwrap();
+        node.queue_received_box(&later, &[], [0; 32]);
+        let wrong = Input::Durable(TransactionId(node.state.transaction.0 + 1));
+        assert!(node.step(wrong, now, &mut entropy).unwrap().is_empty());
+        assert_eq!(node.batch_bodies.len(), 1);
+        assert_eq!(node.batch_bodies[0].boxed.id(), last);
+        assert!(node.pending_open.is_empty());
+        assert_eq!(
+            node.next_batch.keys().copied().collect::<Vec<_>>(),
+            [later.id()]
+        );
+        let (_, receipt) = c16_checkpoint(&progress);
+        node.step(receipt, now, &mut entropy).unwrap();
+        let done = c16_open_entries(&mut node, &mut entropy);
+        let (done, receipt) = c16_checkpoint(&done);
+        assert_eq!(done.batch.remaining, Some(BTreeSet::new()));
+        assert!(!done.batch.marker_durable);
+        node.step(receipt, now, &mut entropy).unwrap();
+        let marker = c16_open_entries(&mut node, &mut entropy);
+        assert!(matches!(
+            checkpoint(&marker),
+            PersistOperation::ProcessMarker { .. }
+        ));
+        assert_eq!(node.next_batch.len(), 1);
+        let (_, receipt) = c16_checkpoint(&marker);
+        node.step(receipt, now, &mut entropy).unwrap();
+        let next = c16_open_entries(&mut node, &mut entropy);
+        c16_assert_exact_batch(&c16_checkpoint(&next).0, &later);
+    }
+
+    fn r1_authored_entries(
+        knowledge: &crate::identity::Knowledge,
+        now: WallTime,
+        seed: u8,
+        count: u64,
+        entropy: &mut Sequence,
+    ) -> Vec<crate::author::CommittedEntry> {
+        use crate::author::{Author, CommitContext, LocalIdentity, WriterIdentity};
+        use airgraph_crypto::Secret;
+
+        let row = knowledge
+            .writers
+            .iter()
+            .find(|row| row.stream_index == [seed; 16])
+            .unwrap();
+        let mut author = Author::new(
+            WriterIdentity {
+                local: Arc::new(LocalIdentity {
+                    persona_seed: Secret::new([seed; 32]),
+                    device_seed: Secret::new([seed + 1; 32]),
+                    cert: row.cert,
+                }),
+                stream_index: row.stream_index,
+            },
+            crate::stream::Tip {
+                epoch: row.tip.as_ref().unwrap().epoch,
+                chain: Secret::new([seed; 32]),
+            },
+            None,
+            vec![],
+        );
+        (0..count)
+            .map(|counter| {
+                let reserve = TransactionId(2 * counter + 1);
+                let commit = TransactionId(reserve.0 + 1);
+                author
+                    .reserve_position(
+                        r1_payload(seed, counter),
+                        knowledge.clock.epoch(now),
+                        reserve,
+                    )
+                    .unwrap();
+                author
+                    .commit_entry(
+                        reserve,
+                        commit,
+                        knowledge,
+                        CommitContext {
+                            read_depth: 4,
+                            timestamp: now.0.as_secs(),
+                            now,
+                            ttl: Node::ttl(),
+                            maximum_derive: 2,
+                        },
+                        entropy,
+                    )
+                    .unwrap();
+                author.place_committed(commit).unwrap()
+            })
+            .collect()
+    }
+
+    fn r1_payload(seed: u8, counter: u64) -> Vec<u8> {
+        format!("R1 terminal scanner payload for writer {seed}, counter {counter}").into_bytes()
+    }
+
+    fn r1_messages(effects: Effects) -> Vec<([u8; 32], Position, Vec<u8>)> {
+        effects
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::Emit(event) => match decode_event(&event).unwrap() {
+                    NodeEvent::Message {
+                        entry_id,
+                        position,
+                        payload,
+                        ..
+                    } => Some((entry_id, position, payload)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn r1_stage_scanners(node: &mut Node, entropy: &mut Sequence) -> Snapshot {
+        let now = node.last_clock;
+        let seal = node.resume_open_entries(&mut |_| None).unwrap();
+        node.step(persistence_receipt(seal), now, entropy).unwrap();
+        let probes = c16_open_entries(node, entropy);
+        let (before, body_receipt) = c16_checkpoint(&probes);
+        node.step(body_receipt, now, entropy).unwrap();
+        before
+    }
+
+    fn r1_retry_order(retry_first: bool) {
+        let (mut node, mut entropy, _, _) = pull_input();
+        let now = node.last_clock;
+        node.config.max_counter_trials = 16;
+        node.config.state_limit = ByteLimit(1024 * 1024);
+        let knowledge = private_receive_fixture();
+        let conv_id = knowledge.conv_id;
+        let certs: BTreeMap<_, _> = knowledge
+            .writers
+            .iter()
+            .map(|row| {
+                (
+                    row.stream_index,
+                    crate::identity::cert_digest(&row.cert).unwrap(),
+                )
+            })
+            .collect();
+        let a = r1_authored_entries(&knowledge, now.wall, 10, 3, &mut entropy);
+        let b = r1_authored_entries(&knowledge, now.wall, 20, 4, &mut entropy);
+        let app_events = |entry: &crate::author::CommittedEntry| {
+            let author_cert = certs[&entry.stream_index];
+            let mut events = Vec::new();
+            if entry.stream_index == [10; 16] && entry.position.counter >= 1 {
+                events.push(NodeEvent::ContentFlagged {
+                    conv_id,
+                    author_cert,
+                });
+            }
+            events.push(NodeEvent::Message {
+                conv_id,
+                author_cert,
+                entry_id: entry.entry_id,
+                position: entry.position,
+                payload: r1_payload(entry.stream_index[0], entry.position.counter),
+            });
+            events
+        };
+        let messages_and_flags = |effects: Effects| {
+            effects
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    Effect::Emit(envelope) => match decode_event(&envelope).unwrap() {
+                        event @ (NodeEvent::ContentFlagged { .. } | NodeEvent::Message { .. }) => {
+                            Some(event)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        node.state = Snapshot::with_conversation(knowledge, None);
+        node.state
+            .certificate_burns
+            .record_fork(certs[&a[1].stream_index], conv_id, a[1].position);
+        for entry in [&a[0], &a[1], &b[0]] {
+            node.state
+                .held
+                .push((entry.boxed.placement(), entry.boxed.clone(), now.wall));
+            node.queue_received_box(&entry.boxed, &[], [0; 32]);
+        }
+        r1_stage_scanners(&mut node, &mut entropy);
+        while !node.pending_open.is_empty() {
+            let progress = c16_open_entries(&mut node, &mut entropy);
+            node.step(persistence_receipt(progress), now, &mut entropy)
+                .unwrap();
+        }
+        let marker = c16_open_entries(&mut node, &mut entropy);
+        node.step(persistence_receipt(marker), now, &mut entropy)
+            .unwrap();
+        let ack = Command::Acknowledge {
+            entry_id: b[0].entry_id,
+        }
+        .encode(CommandId(1))
+        .unwrap();
+        let ack = node.step(ack, now, &mut entropy).unwrap();
+        node.step(persistence_receipt(ack), now, &mut entropy)
+            .unwrap();
+
+        let mut old = [&a[0], &a[1]];
+        old.sort_by_key(|entry| entry.boxed.body_hash());
+        node.stage_receipt_retries();
+        assert_eq!(
+            node.receipt_retries,
+            old.iter().map(|entry| entry.boxed.body_hash()).collect()
+        );
+        if retry_first {
+            node.schedule_receipt_retry().unwrap();
+        }
+        let mut fresh = [&a[2], &b[1], &b[2], &b[3]].to_vec();
+        fresh.sort_by_key(|entry| entry.boxed.id());
+        for entry in &fresh {
+            node.queue_received_box(&entry.boxed, &[], [0; 32]);
+        }
+        r1_stage_scanners(&mut node, &mut entropy);
+        if !retry_first {
+            node.schedule_receipt_retry().unwrap();
+        }
+
+        let mut turn = node.open_turn;
+        for (wave, retry) in old.into_iter().map(Some).chain([None]).enumerate() {
+            // Snapshot before delivering either token, as the driver does.
+            // Rearms are not serviced until the next wave, even at this same clock.
+            node.step(Input::ClockAdvanced, now, &mut entropy).unwrap();
+            let mut due: Vec<_> = node
+                .deadlines
+                .iter()
+                .filter_map(|(token, task)| match task {
+                    Task::OpenEntries => Some((*token, false)),
+                    Task::RetryReceipt(_) => Some((*token, true)),
+                    _ => None,
+                })
+                .collect();
+            due.sort_by_key(|(token, _)| token.id.0);
+            let expected_order = if retry.is_none() {
+                &[false][..]
+            } else if retry_first {
+                &[true, false]
+            } else {
+                &[false, true]
+            };
+            assert_eq!(
+                due.iter().map(|(_, retry)| *retry).collect::<Vec<_>>(),
+                expected_order
+            );
+
+            let mut actual = Vec::new();
+            let mut remaining = None;
+            for (token, retry) in due {
+                let effects = node
+                    .step(Input::Deadline(token), now, &mut entropy)
+                    .unwrap();
+                if retry {
+                    assert!(
+                        !effects
+                            .iter()
+                            .any(|effect| matches!(effect, Effect::Persist(_)))
+                    );
+                    actual.extend(messages_and_flags(effects));
+                } else {
+                    let (saved, receipt) = c16_checkpoint(&effects);
+                    assert!(messages_and_flags(effects).is_empty());
+                    remaining = saved.batch.remaining;
+                    actual.extend(messages_and_flags(
+                        node.step(receipt, now, &mut entropy).unwrap(),
+                    ));
+                }
+            }
+            let mut expected = Vec::new();
+            for &is_retry in expected_order {
+                if is_retry {
+                    expected.extend(app_events(retry.unwrap()));
+                } else {
+                    let count = if retry.is_some() { 1 } else { fresh.len() };
+                    for _ in 0..count {
+                        expected.extend(app_events(fresh.remove(turn % fresh.len())));
+                        turn += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                actual, expected,
+                "scanner/retry FIFO changed in wave {wave} (retry_first={retry_first})"
+            );
+            assert_eq!(
+                remaining,
+                Some(fresh.iter().map(|entry| entry.boxed.id()).collect())
+            );
+        }
+        assert!(node.receipt_retries.is_empty());
+        let marker = c16_open_entries(&mut node, &mut entropy);
+        assert!(
+            messages_and_flags(
+                node.step(persistence_receipt(marker), now, &mut entropy)
+                    .unwrap()
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn r1_terminal_retry_scanner_first() {
+        r1_retry_order(false);
+    }
+
+    #[test]
+    fn r1_terminal_retry_retry_first() {
+        r1_retry_order(true);
+    }
+
+    #[test]
+    fn r1_one_terminal_receipt_checkpoints_each_exact_entry_in_order() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        let now = node.last_clock;
+        let knowledge = private_receive_fixture();
+        let conv = knowledge.conv_id;
+        let mut entries = [10, 20].map(|seed| {
+            r1_authored_entries(&knowledge, now.wall, seed, 1, &mut entropy)
+                .pop()
+                .unwrap()
+        });
+        entries.sort_by_key(|entry| entry.boxed.id());
+        node.state = Snapshot::with_conversation(knowledge, None);
+        for entry in &entries {
+            node.queue_received_box(&entry.boxed, &[], [0; 32]);
+        }
+        let before = r1_stage_scanners(&mut node, &mut entropy);
+        assert_eq!(
+            before.batch.remaining,
+            Some(entries.iter().map(|entry| entry.boxed.id()).collect())
+        );
+        assert_eq!(node.pending_open.len(), 2);
+        let next = make_heartbeat(0, 1, &mut entropy).unwrap();
+        node.queue_received_box(&next, &[], [0; 32]);
+
+        let progress = c16_open_entries(&mut node, &mut entropy);
+        let PersistOperation::Replace { state } = checkpoint(&progress) else {
+            panic!("terminal turn must propose one replacement and no outputs");
+        };
+        for entry in &entries {
+            let payload = r1_payload(entry.stream_index[0], entry.position.counter);
+            assert!(
+                !state
+                    .bytes
+                    .as_slice()
+                    .windows(payload.len())
+                    .any(|window| window == payload)
+            );
+        }
+        let saved = Snapshot::decode(state).unwrap();
+        assert_eq!(
+            saved.batch.remaining,
+            Some(BTreeSet::new()),
+            "both terminal bodies must share one checkpoint"
+        );
+        assert_eq!(saved.transaction.0, before.transaction.0 + 1);
+        assert_eq!(saved.batch.number, before.batch.number);
+        assert!(!saved.batch.marker_durable);
+        assert!(saved.batch.processing.is_empty());
+        let reader = &saved.conversations[&conv];
+        let mut expected = Vec::new();
+        for entry in entries {
+            let hash = entry.boxed.body_hash();
+            let proof = saved
+                .process_coverage
+                .matching(&hash, &reader.knowledge)
+                .expect("this exact body needs its own PROCESS result");
+            assert_eq!(proof.counters, BTreeSet::from([entry.position.counter]));
+            assert_eq!(proof.stream, entry.stream_index);
+            let receipt = reader
+                .reader
+                .original_receipt(hash, proof.cert, proof.stream, entry.position)
+                .expect("this exact body needs its own authenticated reader receipt");
+            assert_eq!(receipt.entry_id, entry.entry_id);
+            expected.push((
+                entry.entry_id,
+                entry.position,
+                r1_payload(entry.stream_index[0], entry.position.counter),
+            ));
+        }
+        let wrong = TransactionId(saved.transaction.0 + 1);
+        assert!(
+            node.step(Input::Durable(wrong), now, &mut entropy)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(node.next_batch.len(), 1);
+
+        // A stopped owner with only the earlier image has neither Message
+        // available and must redo both genuine scans, not invent a marker.
+        let (mut restarted, mut restart_entropy, _, _) = pull_input();
+        restarted.install_restored(before);
+        restarted.last_clock = now;
+        restarted
+            .stage_retained_entries(false, None, &mut |_| None)
+            .unwrap();
+        assert_eq!(restarted.batch_bodies.len(), 2);
+        assert!(
+            restarted
+                .step(Input::Durable(saved.transaction), now, &mut restart_entropy)
+                .unwrap()
+                .is_empty()
+        );
+        let staged = restarted.resume_open_entries(&mut |_| None).unwrap();
+        assert!(
+            staged
+                .iter()
+                .all(|effect| matches!(effect, Effect::ArmDeadline(_)))
+        );
+        assert_eq!(restarted.pending_open.len(), 2);
+        let attempt = c16_open_entries(&mut restarted, &mut restart_entropy);
+        let (_, Input::Durable(failed)) = c16_checkpoint(&attempt) else {
+            unreachable!()
+        };
+        assert!(
+            r1_messages(
+                restarted
+                    .step(
+                        Input::PersistenceFailed {
+                            transaction: failed,
+                            failure: crate::contract::PersistenceFailure::Io,
+                        },
+                        now,
+                        &mut restart_entropy
+                    )
+                    .unwrap()
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            restarted
+                .step(Input::Durable(failed), now, &mut restart_entropy)
+                .unwrap_err(),
+            StepError::InvalidInput
+        );
+
+        assert_eq!(
+            r1_messages(
+                node.step(Input::Durable(saved.transaction), now, &mut entropy)
+                    .unwrap()
+            ),
+            expected
+        );
+        assert!(
+            node.step(Input::Durable(saved.transaction), now, &mut entropy)
+                .unwrap()
+                .is_empty()
+        );
+        let marker = c16_open_entries(&mut node, &mut entropy);
+        assert!(
+            matches!(checkpoint(&marker), PersistOperation::ProcessMarker { marker, .. } if marker == saved.batch.number)
+        );
+        assert_eq!(node.next_batch.len(), 1);
+        assert!(
+            node.step(Input::Durable(saved.transaction), now, &mut entropy)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            r1_messages(
+                node.step(persistence_receipt(marker), now, &mut entropy)
+                    .unwrap()
+            )
+            .is_empty()
+        );
+        let later_seal = c16_open_entries(&mut node, &mut entropy);
+        let (later, _) = c16_checkpoint(&later_seal);
+        assert_eq!(later.batch.number, saved.batch.number + 1);
+        c16_assert_exact_batch(&later, &next);
+    }
+
+    #[test]
+    fn r1_terminal_turn_shares_two_trials_and_rotates_incomplete_scanners() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        let now = node.last_clock;
+        let knowledge = private_receive_fixture();
+        let a = r1_authored_entries(&knowledge, now.wall, 10, 3, &mut entropy);
+        let b = r1_authored_entries(&knowledge, now.wall, 20, 3, &mut entropy);
+        node.state = Snapshot::with_conversation(knowledge, None);
+        let fast = &a[0];
+        let mut slow = [&a[2], &b[2]];
+        slow.sort_by_key(|entry| entry.boxed.id());
+        for entry in [fast, slow[0], slow[1]] {
+            node.queue_received_box(&entry.boxed, &[], [0; 32]);
+        }
+        let before = r1_stage_scanners(&mut node, &mut entropy);
+        assert_eq!(node.config.max_counter_trials, 2);
+        assert_eq!(node.pending_open.len(), 3);
+        let first = node
+            .pending_open
+            .keys()
+            .position(|key| key.blob == fast.boxed.id())
+            .unwrap();
+        node.open_turn = first;
+        let first_slow = (first + 1) % 2;
+        let ids = || {
+            slow.iter()
+                .map(|entry| entry.boxed.id())
+                .collect::<BTreeSet<_>>()
+        };
+
+        // The fast scanner spends one trial. The first slow scanner can use
+        // only the other trial; both genuine slow bodies remain in the image.
+        let progress = c16_open_entries(&mut node, &mut entropy);
+        let (current, receipt) = c16_checkpoint(&progress);
+        assert_eq!(current.transaction.0, before.transaction.0 + 1);
+        assert_eq!(current.batch.remaining, Some(ids()));
+        let effects = node.step(receipt, now, &mut entropy).unwrap();
+        assert_eq!(r1_messages(effects)[0].0, fast.entry_id);
+
+        // Finish the first slow scanner's slice, then spend one trial on its
+        // peer. No counter hit means no replacement or progress to recover.
+        let volatile = c16_open_entries(&mut node, &mut entropy);
+        assert!(matches!(volatile.as_slice(), [Effect::ArmDeadline(_)]));
+        assert_eq!(node.state.transaction, current.transaction);
+        assert_eq!(node.state.batch.remaining, Some(ids()));
+
+        for (index, remaining) in [
+            (
+                first_slow,
+                BTreeSet::from([slow[1 - first_slow].boxed.id()]),
+            ),
+            (1 - first_slow, BTreeSet::new()),
+        ] {
+            let progress = c16_open_entries(&mut node, &mut entropy);
+            let (current, receipt) = c16_checkpoint(&progress);
+            assert_eq!(current.batch.remaining, Some(remaining));
+            let effects = r1_messages(node.step(receipt, now, &mut entropy).unwrap());
+            assert_eq!(
+                effects,
+                [(
+                    slow[index].entry_id,
+                    slow[index].position,
+                    r1_payload(slow[index].stream_index[0], 2)
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn r1_terminal_receipt_does_not_release_an_expired_group_member() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        let knowledge = private_receive_fixture();
+        let second = Duration::from_secs(1);
+        node.last_clock.wall = WallTime(second);
+        let now = node.last_clock;
+        let first = r1_authored_entries(&knowledge, now.wall, 10, 1, &mut entropy)
+            .pop()
+            .unwrap();
+        let second_entry = r1_authored_entries(&knowledge, now.wall, 20, 1, &mut entropy)
+            .pop()
+            .unwrap();
+        node.state = Snapshot::with_conversation(knowledge, None);
+        node.queue_received_box(&first.boxed, &[], [0; 32]);
+        node.queue_received_box(&second_entry.boxed, &[], [0; 32]);
+        node.next_batch.get_mut(&first.boxed.id()).unwrap().received = WallTime(Duration::ZERO);
+        r1_stage_scanners(&mut node, &mut entropy);
+        let progress = c16_open_entries(&mut node, &mut entropy);
+        let (saved, receipt) = c16_checkpoint(&progress);
+        assert_eq!(saved.batch.remaining, Some(BTreeSet::new()));
+
+        let cutoff = ClockSample {
+            wall: WallTime(Node::ttl()),
+            ..now
+        };
+        assert!(
+            node.step(Input::ClockAdvanced, cutoff, &mut entropy)
+                .unwrap()
+                .is_empty()
+        );
+        let mut effects = node.step(receipt, cutoff, &mut entropy).unwrap();
+        if matches!(effects.as_slice(), [Effect::Persist(_)]) {
+            // A calendar scrub may publish first, but cannot revive the
+            // expired member of the earlier matching progress receipt.
+            effects = node
+                .step(persistence_receipt(effects), cutoff, &mut entropy)
+                .unwrap();
+        }
+        assert_eq!(
+            r1_messages(effects),
+            [(
+                second_entry.entry_id,
+                second_entry.position,
+                r1_payload(20, 0)
+            )]
+        );
+    }
+
+    #[test]
+    fn r1_live_read_failure_checkpoints_the_prefix_then_reports_the_fault() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        node.config.state_limit = ByteLimit(1024 * 1024);
+        node.new_archive_boxes = Some(Vec::new());
+        let now = node.last_clock;
+        let bodies: BTreeMap<_, _> = (0..3)
+            .map(|_| make_heartbeat(0, 1, &mut entropy).unwrap())
+            .map(|boxed| (boxed.id(), boxed))
+            .collect();
+        for boxed in bodies.values() {
+            node.queue_received_box(boxed, &[], [0; 32]);
+        }
+        let sealed = node
+            .resume_open_entries(&mut |_| panic!("seal must not read"))
+            .unwrap();
+        let (_, receipt) = c16_checkpoint(&sealed);
+        node.step(receipt, now, &mut entropy).unwrap();
+
+        let [good, failed, unread] = bodies.values().collect::<Vec<_>>().try_into().unwrap();
+        let mut reads = Vec::new();
+        let token = *node
+            .deadlines
+            .iter()
+            .find(|(_, task)| task.is_open_entries())
+            .unwrap()
+            .0;
+        let checkpoint = node
+            .step_with_archive(Input::Deadline(token), now, &mut entropy, &mut |hash| {
+                reads.push(hash);
+                (hash == good.body_hash()).then(|| good.bytes().to_vec())
+            })
+            .unwrap();
+        assert_eq!(reads, [good.body_hash(), failed.body_hash()]);
+        let (saved, receipt) = c16_checkpoint(&checkpoint);
+        let remaining = BTreeSet::from([failed.id(), unread.id()]);
+        assert_eq!(saved.batch.remaining, Some(remaining.clone()));
+        assert_eq!(
+            saved
+                .batch
+                .processing
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            remaining
+        );
+        assert!(!saved.batch.marker_durable);
+        let effects = node.step(receipt, now, &mut entropy).unwrap();
+        let [Effect::ArmDeadline(report)] = effects.as_slice() else {
+            panic!("expected deferred failure only")
+        };
+        assert_eq!(
+            node.step_with_archive(
+                Input::Deadline(report.token),
+                now,
+                &mut entropy,
+                &mut |_| panic!("must not retry the reported read")
+            )
+            .unwrap_err(),
+            StepError::InvalidInput
+        );
+        assert_eq!(node.state.batch.remaining, Some(remaining));
+        assert_eq!(node.batch_bodies[0].boxed.id(), failed.id());
     }
 
     #[test]

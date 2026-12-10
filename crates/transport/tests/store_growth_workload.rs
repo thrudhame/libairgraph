@@ -4,10 +4,7 @@
 
 use airgraph_core::author::{Author, LocalIdentity, WriterIdentity};
 use airgraph_core::clock::{FamilyClock, TENANT_TTL};
-use airgraph_core::contract::{
-    AddressFamily, BoundedBytes, ByteLimit, ConnectionId, RingKey, SchemaVersion, VersionedBytes,
-    WallTime,
-};
+use airgraph_core::contract::{AddressFamily, ByteLimit, ConnectionId, RingKey, WallTime};
 use airgraph_core::identity::{Knowledge, WriterRow, cert_digest, mint_device_cert};
 use airgraph_core::recovery::Snapshot;
 use airgraph_core::stream::{Position, Tip};
@@ -621,14 +618,7 @@ fn audit_evidence(path: &Path, expected_conversations: usize) -> usize {
     let recovered = store.recover_metadata().unwrap();
     assert!(recovered.outbox.is_empty());
     assert_eq!(store.usage().unwrap().journal_bytes, 0);
-    let state = Snapshot::decode_reference_state(
-        VersionedBytes {
-            version: SchemaVersion(recovered.state.schema()),
-            bytes: BoundedBytes::new(recovered.state.as_slice().to_vec(), LIMIT).unwrap(),
-        },
-        |_| panic!("quiescent reader checkpoint tried to resolve a journal body"),
-    )
-    .unwrap();
+    let state = airgraph_transport::driver::recover_reference_snapshot(&store, LIMIT).unwrap();
     assert_eq!(state.conversations.len(), expected_conversations);
     assert!(state.outbox.is_empty() && state.held.is_empty());
     assert!(state.fork_body_references().is_empty());

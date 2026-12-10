@@ -24,9 +24,19 @@ use airgraph_crypto::sign::{public_key, sign};
 use airgraph_store::{DurableBytes, FileStore, OpenMode, StoreLimits};
 use airgraph_wire::codec::{Value, encode_canonical};
 use airgraph_wire::schema::{BoxFrame, Card, FragHeader, InnerEnvelope, Piece, b};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 use support::*;
+
+fn installed_entry_ids(state: &Snapshot) -> BTreeSet<[u8; 32]> {
+    state
+        .conversations
+        .values()
+        .flat_map(|conv| conv.reader.audit_entry_ids())
+        .filter_map(|(id, installed)| installed.then_some(id))
+        .collect()
+}
 
 fn snapshot(secret_byte: u8) -> Snapshot {
     snapshot_for(secret_byte, [6; 32])
@@ -2174,7 +2184,8 @@ fn listing_order(listing_first: bool) {
         .collect();
     assert_eq!(delivered, [(entry.entry_id, PAYLOAD)]);
     let recovered = kernel.recovered(READER);
-    assert!(recovered.batch.marker_durable && recovered.batch.completed.contains(&entry.entry_id));
+    assert!(recovered.batch.marker_durable);
+    assert!(installed_entry_ids(&recovered).contains(&entry.entry_id));
     assert!(
         recovered
             .held
@@ -2274,7 +2285,7 @@ fn node_publish_pull_decrypt_and_restart_follow_actual_store_receipts() {
     let state = kernel.recovered(1);
     assert!(state.sole_conversation().unwrap().author.is_none());
     assert!(state.batch.marker_durable);
-    assert!(state.batch.completed.contains(&entry_id));
+    assert!(installed_entry_ids(&state).contains(&entry_id));
     assert!(
         state
             .held
@@ -2491,7 +2502,7 @@ fn actual_33_box_pull_delivers_every_payload_after_first_batch_of_32() {
     let first_marker = kernel.until_process_marker(1, reader_start);
     // Read the FIRST marker checkpoint before processing its receipt or
     // waiting on delivery. The continuation belongs to this same snapshot.
-    assert_eq!(kernel.recovered(1).batch.completed, expected);
+    assert_eq!(installed_entry_ids(&kernel.recovered(1)), expected);
     let batches: Vec<_> = kernel.trace[reader_start..first_marker]
         .iter()
         .filter_map(|item| match item {
@@ -2524,7 +2535,7 @@ fn actual_33_box_pull_delivers_every_payload_after_first_batch_of_32() {
     }
     let state = kernel.recovered(1);
     assert_eq!(state.held.len(), 33);
-    assert_eq!(state.batch.completed.len(), 33);
+    assert_eq!(installed_entry_ids(&state), expected);
 }
 
 struct InnerCase {
@@ -2905,6 +2916,16 @@ fn one_piece_signing_key_has_one_history_across_certs_and_conversations() {
     reader.conversations.extend(other_reader.conversations);
     let first = authenticated_batch_variant(&a, &[inner_case(0, 1)], 80, [71; 32]);
     let second = authenticated_batch_variant(&b, &[inner_case(0, 2)], 81, [71; 32]);
+    let id = |state, boxed| {
+        verify_open_entry(knowledge(state), boxed, &[10], 0..1, 8)
+            .unwrap()
+            .entries[0]
+            .entry_id
+    };
+    let expected = [
+        ([12; 32], id(&a, &first), true),
+        ([24; 32], id(&b, &second), false),
+    ];
     reader.held = vec![(first.placement(), first, now)];
     for phase in 0..2 {
         if phase == 1 {
@@ -2913,7 +2934,28 @@ fn one_piece_signing_key_has_one_history_across_certs_and_conversations() {
         let root = tempfile::tempdir().unwrap();
         let mut kernel = Kernel::new(root.path(), vec![config()], vec![reader], now);
         kernel.command(0, Command::Start);
-        kernel.until(|kernel| kernel.recovered(0).batch.completed.len() == phase + 1);
+        // The second phase may write the first batch's marker before it can
+        // process the other body. Check both durable branch dispositions, not
+        // the number of IDs (including evidence-only IDs) in the active batch.
+        let (conv, entry, installed) = expected[phase];
+        kernel.until(|kernel| {
+            kernel.recovered(0).conversations[&conv]
+                .reader
+                .audit_entry_ids()
+                .any(|row| row == (entry, installed))
+        });
+        let observed: BTreeSet<_> = kernel
+            .recovered(0)
+            .conversations
+            .iter()
+            .flat_map(|(&conv, state)| {
+                state
+                    .reader
+                    .audit_entry_ids()
+                    .map(move |(id, installed)| (conv, id, installed))
+            })
+            .collect();
+        assert_eq!(observed, expected[..=phase].iter().copied().collect());
         if phase == 1 {
             assert!(kernel.events.iter().any(|(_, event)| {
                 matches!(event, NodeEvent::ContentFlagged { conv_id, .. } if *conv_id == [24; 32])
@@ -3101,7 +3143,12 @@ fn d_c10_entry_fork_custody(archive_first: bool) {
         ..Snapshot::default()
     };
     let root = tempfile::tempdir().unwrap();
-    let conf = || network_config(2, vec![peer(1).pointer]);
+    let conf = || NodeConfig {
+        // Both branches are in one batch. Leave the second scanner outstanding
+        // when the first commits, even when a PROCESS turn groups completions.
+        max_counter_trials: 1,
+        ..network_config(2, vec![peer(1).pointer])
+    };
     let mut kernel = Kernel::new(
         root.path(),
         vec![network_config(1, vec![]), conf()],
@@ -3134,6 +3181,11 @@ fn d_c10_entry_fork_custody(archive_first: bool) {
     kernel.until(|kernel| kernel.recovered(1).batch.completed.contains(first_id));
     let first_snapshot = kernel.store(1).recover_current().unwrap().state;
     let first_row = kernel.recovered(1);
+    assert_eq!(first_row.batch.completed, BTreeSet::from([*first_id]));
+    assert_eq!(first_row.batch.remaining, Some([second.id()].into()));
+    assert!(first_row.batch.processing.contains_key(&second.id()));
+    assert!(!first_row.batch.marker_durable);
+    assert!(kernel.receipt_queued(1, first_row.transaction));
     assert_eq!(
         first_row.sole_conversation().unwrap().reader.entry_forks(),
         0
@@ -3156,6 +3208,9 @@ fn d_c10_entry_fork_custody(archive_first: bool) {
     );
 
     kernel.until(|kernel| kernel.recovered(1).batch.completed.contains(second_id));
+    let second_row = kernel.recovered(1);
+    assert_eq!(second_row.batch.number, first_row.batch.number);
+    assert_eq!(second_row.batch.completed, [*first_id, *second_id].into());
     kernel.until_process_marker(1, 0);
     kernel.drain();
     assert!(kernel.recovered(1).certificate_burns.is_burned(&cert));
@@ -3646,35 +3701,58 @@ fn authenticated_piece_evidence_survives_even_when_the_inner_signature_fails() {
 }
 
 #[test]
-fn reconnect_marker_follows_all_objects_in_the_finite_snapshot() {
-    use kernel::{Kernel, Trace};
+fn c15_reconnect_marker_retires_completed_ids_after_all_objects() {
+    c15_marker_after_all_objects(false);
+}
+
+#[test]
+fn c15_reopened_progress_retires_completed_ids_at_the_same_marker() {
+    c15_marker_after_all_objects(true);
+}
+
+fn c15_marker_after_all_objects(reopen: bool) {
+    use kernel::Kernel;
     let writer = snapshot(7);
     let mut snapshot = listener(&writer);
+    let mut expected = BTreeSet::new();
     for (counter, tag) in [(0, 80), (1, 81)] {
         let boxed = authenticated_batch_variant(&writer, &[inner_case(counter, 1)], tag, [tag; 32]);
+        let opened =
+            verify_open_entry(knowledge(&writer), &boxed, &[10], counter..counter + 1, 8).unwrap();
+        assert!(expected.insert(opened.entries[0].entry_id));
         snapshot.held.push((boxed.placement(), boxed, wall(72000)));
     }
+    let config = || NodeConfig {
+        rings: vec![],
+        ..config()
+    };
     let root = tempfile::tempdir().unwrap();
     let mut kernel = Kernel::new(root.path(), vec![config()], vec![snapshot], wall(72000));
     kernel.command(0, Command::Start);
-    kernel.until(|kernel| {
-        kernel.trace.iter().any(|item| {
-            matches!(
-                item,
-                Trace::Durable {
-                    node: 0,
-                    operation: "marker"
-                }
-            )
-        })
-    });
-    let batch = kernel.recovered(0).batch;
-    assert!(batch.marker_durable);
+    kernel.until(|k| k.recovered(0).batch.remaining == Some(BTreeSet::new()));
+    let progress = kernel.recovered(0);
+    assert!(!progress.batch.marker_durable);
+    assert!(kernel.receipt_queued(0, progress.transaction));
+    assert_eq!(kernel.journal_marker(0), None);
     assert_eq!(
-        batch.completed.len(),
-        2,
-        "the completion marker covered only part of the reconnect snapshot"
+        progress.batch.completed, expected,
+        "the terminal progress checkpoint covered only part of the reconnect snapshot"
     );
+    assert_eq!(installed_entry_ids(&progress), expected);
+    if reopen {
+        kernel.restart(0, config());
+        kernel.command(0, Command::Start);
+    }
+    kernel.until_process_marker(0, 0);
+    let marked = kernel.recovered(0);
+    assert_eq!(marked.batch.number, progress.batch.number);
+    assert!(marked.batch.processing.is_empty());
+    assert!(kernel.receipt_queued(0, marked.transaction));
+    assert!(
+        marked.batch.completed.is_empty(),
+        "durable marker still retained redundant per-entry IDs"
+    );
+    assert_eq!(installed_entry_ids(&marked), expected);
 }
 
 #[test]
@@ -3709,6 +3787,9 @@ fn c14_reopen_before_marker(ack: bool) {
     assert_ne!(fixtures[0].1, fixtures[1].1);
     let config = || NodeConfig {
         rings: vec![],
+        // Keep the crash cut after one durable object with another still
+        // outstanding, even when a receive turn can checkpoint several.
+        max_counter_trials: 1,
         ..config()
     };
     let root = tempfile::tempdir().unwrap();
@@ -3764,7 +3845,10 @@ fn c14_reopen_before_marker(ack: bool) {
     kernel.until_process_marker(0, restart_trace);
     let resumed = kernel.recovered(0);
     assert_eq!(resumed.batch.number, original);
-    assert_eq!(resumed.batch.completed, BTreeSet::from([first, second]));
+    assert_eq!(
+        installed_entry_ids(&resumed),
+        BTreeSet::from([first, second])
+    );
     kernel.drain_current();
     let restarted = &kernel.events[restart_events..];
     let processed: Vec<_> = restarted
@@ -3851,7 +3935,10 @@ fn c14_reopen_finishes_multi_entry_piece_despite_acked_member_and_durable_sighti
     assert_eq!(messages, [second.entry_id]);
     let recovered = kernel.recovered(0);
     assert!(recovered.batch.marker_durable && recovered.batch.remaining.is_none());
-    assert!(recovered.batch.completed.contains(&second.entry_id));
+    assert_eq!(
+        installed_entry_ids(&recovered),
+        BTreeSet::from([first.entry_id, second.entry_id])
+    );
 }
 
 #[test]
@@ -3936,7 +4023,9 @@ fn c14_same_protocol_id_with_changed_outer_bytes_still_runs_process() {
     kernel.command(0, Command::Start);
     kernel.drain_current();
     let mut processed = kernel.recovered(0);
-    let entry_id = *processed.batch.completed.first().unwrap();
+    let ids = installed_entry_ids(&processed);
+    let entry_id = *ids.first().expect("durable acceptance of the original box");
+    assert_eq!(ids.len(), 1);
     assert!(processed.batch.marker_durable);
     processed.acknowledged.insert(entry_id);
     // Provision a copy of the checkpoint whose holding contains the valid
@@ -4010,7 +4099,9 @@ fn c14_unchanged_multiple_conversations_skip_process_before_archive_read() {
             .iter()
             .any(|trace| matches!(trace, Trace::BodyRead { node: 0, hash: read } if *read == hash))
     );
-    let entry_id = *kernel.recovered(0).batch.completed.first().unwrap();
+    let ids = installed_entry_ids(&kernel.recovered(0));
+    let entry_id = *ids.first().expect("durable acceptance of the original box");
+    assert_eq!(ids.len(), 1);
     kernel.command(0, Command::Acknowledge { entry_id });
     kernel.drain();
     let batch = kernel.recovered(0).batch.number;
@@ -4150,7 +4241,7 @@ fn full_store_restart_processes_read_only_data_in_the_original_batch() {
         })
         .collect();
     assert_eq!(
-        (resumed.batch.completed, delivered),
+        (installed_entry_ids(&resumed), delivered),
         (BTreeSet::from([entry_id]), vec![(entry_id, payload)]),
         "original batch {original} was marked complete without processing and delivering its read-only DATA"
     );
@@ -4445,6 +4536,27 @@ fn c18_family_turn(delay_receipt: bool) {
         RETIRING
     );
     let network_deadlines: Vec<_> = kernel.deadlines(0).map(|d| d.token).collect();
+    let retiring_entries = verify_open_entry(
+        &kernel.recovered(0).conversations[&private].knowledge,
+        &retiring,
+        &[RETIRING],
+        0..2,
+        8,
+    )
+    .unwrap();
+    let [first, second] = retiring_entries.entries.as_slice() else {
+        panic!("two authenticated retiring entries")
+    };
+    let expected = BTreeSet::from([first.entry_id, second.entry_id]);
+    let staged = |state: &Snapshot| {
+        state.piece_history.has_sighting(
+            retiring_entries.signer,
+            retiring_entries.piece.frag.blob_ref,
+            retiring_entries.piece.frag.index,
+        )
+    };
+    assert!(!staged(&kernel.recovered(0)));
+    let before = kernel.events.len();
 
     // Import stages retained entries for an ordinary batch. Both retiring
     // members are unacknowledged, so a stale scanner could deliver.
@@ -4469,29 +4581,63 @@ fn c18_family_turn(delay_receipt: bool) {
         };
         kernel.fire(0, deadline);
     };
-    for _ in 0..4 {
-        // seal, stage both bodies, then open the first inner entry
+    // Wait for the real retiring piece sighting. Seal and body probing need
+    // not occupy a fixed number of turns before the first scanner advance.
+    while !staged(&kernel.recovered(0)) {
         fire(&mut kernel);
         kernel.drain();
     }
     let scanning = kernel.recovered(0);
     assert_eq!(scanning.batch.remaining, Some([retiring.id()].into()));
-    let before = kernel.events.len();
-    if delay_receipt {
+    assert!(scanning.batch.completed.is_empty());
+    let delayed = if delay_receipt {
+        kernel.watch_entry_checkpoint(0, first.entry_id);
+        let pending = loop {
+            fire(&mut kernel);
+            assert!(kernel.step_queued());
+            if let Some((_, pending)) = entry_checkpoint(&kernel.trace, 0, first.entry_id) {
+                break pending;
+            }
+            kernel.drain();
+        };
+        let progress = kernel.recovered(0);
+        assert!(progress.transaction > scanning.transaction);
+        assert_eq!(progress.transaction, pending);
+        assert_eq!(progress.batch.number, scanning.batch.number);
+        assert_eq!(progress.batch.completed, expected);
+        let reader = &progress.conversations[&private].reader;
+        assert_eq!(
+            reader
+                .audit_entry_ids()
+                .filter_map(|(id, installed)| (installed && expected.contains(&id)).then_some(id))
+                .collect::<BTreeSet<_>>(),
+            expected
+        );
+        assert_eq!(progress.batch.remaining, Some(Default::default()));
+        assert!(!progress.batch.marker_durable);
+        assert!(kernel.receipt_queued(0, pending));
+        Some(pending)
+    } else {
+        // One real counter trial opens the first member (counter zero),
+        // leaving the second member of the same piece still unopened.
         fire(&mut kernel);
         kernel.drain();
-        fire(&mut kernel);
-        kernel.until(|k| k.recovered(0).transaction > scanning.transaction);
-        let progress = kernel.recovered(0);
-        assert_eq!(progress.batch.remaining, Some(Default::default()));
-        assert!(kernel.receipt_queued(0, progress.transaction));
-    }
+        let partial = kernel.recovered(0);
+        assert_eq!(partial.batch.remaining, scanning.batch.remaining);
+        assert!(partial.batch.completed.is_empty());
+        None
+    };
     let generation = kernel.nodes[0].core.context_for(context().ring).unwrap();
     assert_eq!(kernel.clock.wall.0.as_secs() / 7200, PREVIOUS);
     let cut = kernel.trace.len();
     kernel.clock.wall = turn;
     kernel.input_next(0, Input::ClockAdvanced);
     kernel.drain();
+    if let Some(transaction) = delayed {
+        assert!(kernel.trace[cut..].iter().any(|item| matches!(item,
+            Trace::Receipt { node: 0, transaction: received } if *received == transaction
+        )));
+    }
     // Finish just the ordinary batch; do not fire cadence or any network work.
     let mut processing_turns = 0;
     while kernel.recovered(0).batch.remaining.is_some() {
