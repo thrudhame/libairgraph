@@ -329,10 +329,14 @@ the image is not a catalog. Census checkpoints name their bodies by hash.
 Core selects holdings by metadata and the driver lends one body read at a time;
 the serving path has no application body cache. The 8 MiB soak measuring line
 counts logical on-disk bytes in the image (including the journal), bodies and
-holding references, without double-counting the journal. At the line the node
-stops admitting new ordinary holds and reports a publish error, but it can
-read, serve, recover, and finish already committed work. The store enforces no
-disk cap. Re-provision old M1/M2a stores; the old layout is not migrated.
+holding references, including orphan deposits, without double-counting the
+journal. At the line the node stops merging new tenant holdings and reports a
+publish error, but it can read, serve, recover, and finish already committed
+work. Ordinary orphan deposits and ancestor copies still go through the same
+directory admission: current edition, proximity (including closer refusal),
+and the existing deposit budget. Admitted deposits expire at the Network Epoch
+turn. The store enforces no disk cap. Re-provision old M1/M2a stores; the old
+layout is not migrated.
 
 Reconnect inventories retained boxes and the initial holders' ordinary pull
 results before opening the finite batch. Stop and Airplane close the inventory
