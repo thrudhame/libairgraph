@@ -30,6 +30,7 @@ pub enum ReceiveError {
 #[derive(Debug)]
 pub struct VerifiedEntry {
     pub entry_id: [u8; 32],
+    signed_content: [u8; 32],
     pub author_cert: [u8; 32],
     pub position: Position,
     pub parents: Vec<[u8; 32]>,
@@ -47,9 +48,15 @@ pub enum Installation {
 }
 
 type EvidenceBranches = BTreeSet<[u8; 32]>;
-type EntryBranches = BTreeMap<[u8; 32], Option<[u8; 32]>>;
+type EntryBranches = BTreeMap<[u8; 32], EntryBranch>;
 type EntryPosition = ([u8; 32], Position);
 type PiecePosition = ([u8; 32], [u8; 32], u64);
+
+#[derive(Debug)]
+struct EntryBranch {
+    entry_id: [u8; 32],
+    body: Option<[u8; 32]>,
+}
 
 #[derive(Debug, Default)]
 pub struct Reader {
@@ -72,15 +79,19 @@ impl Reader {
             .entries
             .entry((entry.author_cert, entry.position))
             .or_default();
-        if let Some(previous) = branches.get_mut(&entry.entry_id) {
-            *previous = previous.or(body);
-            return if branches.len() > 1 {
-                Installation::Fork
-            } else {
-                Installation::Duplicate
-            };
+        if let Some(previous) = branches.get_mut(&entry.signed_content) {
+            if previous.entry_id == entry.entry_id {
+                previous.body = previous.body.or(body);
+            }
+            return Installation::Duplicate;
         }
-        branches.insert(entry.entry_id, body);
+        branches.insert(
+            entry.signed_content,
+            EntryBranch {
+                entry_id: entry.entry_id,
+                body,
+            },
+        );
         if branches.len() > 1 {
             return Installation::Fork;
         }
@@ -94,12 +105,24 @@ impl Reader {
         self.tips.insert(entry.author_cert, entry.position);
         Installation::New
     }
+    /// Re-offer only the original receipt, never a re-encrypted copy or a
+    /// previously disputed position.
+    pub(crate) fn is_original_unforked_receipt(&self, entry: &VerifiedEntry) -> bool {
+        self.entries
+            .get(&(entry.author_cert, entry.position))
+            .is_some_and(|branches| {
+                branches.len() == 1
+                    && branches
+                        .get(&entry.signed_content)
+                        .is_some_and(|branch| branch.entry_id == entry.entry_id)
+            })
+    }
     pub(crate) fn fork_bodies(&self, cert: [u8; 32], position: Position) -> Vec<[u8; 32]> {
         self.entries
             .get(&(cert, position))
             .filter(|entries| entries.len() > 1)
             .map_or_else(Vec::new, |entries| {
-                entries.values().filter_map(|hash| *hash).collect()
+                entries.values().filter_map(|branch| branch.body).collect()
             })
     }
 
@@ -107,7 +130,7 @@ impl Reader {
         self.entries
             .values()
             .filter(|entries| entries.len() > 1)
-            .flat_map(|entries| entries.values().filter_map(|hash| *hash))
+            .flat_map(|entries| entries.values().filter_map(|branch| branch.body))
     }
     pub fn record_piece(
         &mut self,
@@ -141,7 +164,7 @@ impl Reader {
         let mut erased = Vec::new();
         self.entries.retain(|(_, position), ids| {
             if position.epoch < epoch && ids.len() < 2 {
-                erased.extend(ids.keys().copied());
+                erased.extend(ids.values().map(|branch| branch.entry_id));
                 false
             } else {
                 true
@@ -165,10 +188,11 @@ impl Reader {
                         Value::Array(
                             branches
                                 .iter()
-                                .map(|(id, body)| {
+                                .map(|(content, branch)| {
                                     Value::Array(vec![
-                                        Value::Bytes(id.to_vec()),
-                                        body.map_or(Value::Null, |hash| {
+                                        Value::Bytes(content.to_vec()),
+                                        Value::Bytes(branch.entry_id.to_vec()),
+                                        branch.body.map_or(Value::Null, |hash| {
                                             Value::Bytes(hash.to_vec())
                                         }),
                                     ])
@@ -218,14 +242,18 @@ impl Reader {
             let position = Position::from_value(&fields[1]).map_err(|_| ReceiveError::Shape)?;
             let mut branches = EntryBranches::new();
             for row in fields[2].array().map_err(|_| ReceiveError::Shape)? {
-                let row = tuple(row, 2).map_err(|_| ReceiveError::Shape)?;
-                let id = row[0].fixed().map_err(|_| ReceiveError::Shape)?;
-                let body = if row[1] == Value::Null {
+                let row = tuple(row, 3).map_err(|_| ReceiveError::Shape)?;
+                let content = row[0].fixed().map_err(|_| ReceiveError::Shape)?;
+                let entry_id = row[1].fixed().map_err(|_| ReceiveError::Shape)?;
+                let body = if row[2] == Value::Null {
                     None
                 } else {
-                    Some(row[1].fixed().map_err(|_| ReceiveError::Shape)?)
+                    Some(row[2].fixed().map_err(|_| ReceiveError::Shape)?)
                 };
-                if branches.insert(id, body).is_some() {
+                if branches
+                    .insert(content, EntryBranch { entry_id, body })
+                    .is_some()
+                {
                     return Err(ReceiveError::Shape);
                 }
             }
@@ -302,6 +330,7 @@ fn reader_evidence_levels_off_and_never_persists_entry_bodies() {
             };
             let entry = VerifiedEntry {
                 entry_id: id,
+                signed_content: [42; 32],
                 author_cert: [1; 32],
                 position: Position { epoch, counter },
                 parents: vec![],
@@ -333,6 +362,7 @@ fn fork_bodies_are_referenced_beyond_the_ordinary_evidence_window() {
     let mut reader = Reader::default();
     let mut entry = VerifiedEntry {
         entry_id: [1; 32],
+        signed_content: [1; 32],
         author_cert: [9; 32],
         position: Position {
             epoch: 10,
@@ -347,13 +377,22 @@ fn fork_bodies_are_referenced_beyond_the_ordinary_evidence_window() {
         reader.record_verified_body(&entry, Some([10; 32])),
         Installation::New
     );
+    assert!(reader.is_original_unforked_receipt(&entry));
+    entry.entry_id = [3; 32];
+    assert_eq!(
+        reader.record_verified_body(&entry, Some([30; 32])),
+        Installation::Duplicate
+    );
+    assert!(!reader.is_original_unforked_receipt(&entry));
     assert_eq!(reader.all_fork_bodies().count(), 0);
     entry.entry_id = [2; 32];
+    entry.signed_content = [2; 32];
     assert_eq!(
         reader.record_verified_body(&entry, Some([20; 32])),
         Installation::Fork
     );
     let mut restored = Reader::restore(&reader.value()).unwrap();
+    assert!(!restored.is_original_unforked_receipt(&entry));
     restored.erase_before(11);
     assert_eq!(
         restored.all_fork_bodies().collect::<Vec<_>>(),
@@ -595,6 +634,7 @@ fn open_inner(
     }
     Ok(Some(VerifiedEntry {
         entry_id: hash_raw(encrypted),
+        signed_content: airgraph_crypto::digest::body_hash(&preimage),
         author_cert: context.cert,
         position: inner.position,
         parents: inner.parents,

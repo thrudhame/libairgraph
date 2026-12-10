@@ -134,6 +134,35 @@ async fn existing_corrupt_store_never_becomes_create_or_a_new_identity() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn schema_six_store_open_requests_reprovision_without_rewriting() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("node");
+    let snapshot = state_bytes(&Snapshot::default());
+    let Value::Array(mut fields) =
+        airgraph_wire::codec::decode_strict(snapshot.as_slice()).unwrap()
+    else {
+        panic!("runtime snapshot array");
+    };
+    fields[0] = Value::Uint(6);
+    let legacy = DurableBytes::new(
+        6,
+        airgraph_wire::codec::encode_canonical(&Value::Array(fields)),
+    );
+    drop(FileStore::open_exclusive(&path, OpenMode::Create(legacy), limits()).unwrap());
+    let image = path.join("current.agstore");
+    let before = std::fs::read(&image).unwrap();
+    let error = Node::open(options(&path, pointer(), false))
+        .err()
+        .expect("schema 6 must not be opened");
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported store schema, re-provision")
+    );
+    assert_eq!(std::fs::read(image).unwrap(), before);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn stop_reopen_keeps_current_ring_identity_and_exclusive_owner() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("node");

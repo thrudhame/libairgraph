@@ -143,3 +143,14 @@ syntax/help errors; only a recognized version operation returns `Command`.
 hook is a staged Git source/whitespace check only; guest fmt/clippy/tests
 and cold-start remain separate gates. Portability linker settings are not
 chosen yet in `.cargo/config.toml`; C15 owns that configuration.
+
+## Runtime snapshot schema 7
+
+Reader evidence keys each branch by a local digest of the verified entry's
+canonical signed preimage. It keeps the original ciphertext `entry_id` for
+receipts and an optional archive body reference. Re-encryption does not make
+a new branch. The protocol entry address and wire format are unchanged.
+
+Schema 6 has no signed-content identity and is not migrated. Opening it
+reports `unsupported store schema, re-provision`. Preserve old fixtures and
+provision fresh test stores. The outer store framing is unchanged.
