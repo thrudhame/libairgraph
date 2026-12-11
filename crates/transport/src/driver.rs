@@ -35,9 +35,9 @@ use airgraph_core::recovery::{
 use airgraph_core::tenant::VerifiedBox;
 use airgraph_crypto::fill_random;
 use airgraph_store::{
-    BoxHeader, BoxRole, BoxSequence, DurableBytes, DurableReceipt, ErrorKind, FactChange,
-    FactUpdate, FileStore, OpenMode, RecoveryMetadata, Reservation, StoreError, StoreLimits,
-    Transaction,
+    ArchiveCheckpoint, BoxBody, BoxHeader, BoxRole, BoxSequence, BoxWrite, DurableBytes,
+    DurableReceipt, ErrorKind, FactChange, FactUpdate, FileStore, OpenMode, RecoveryMetadata,
+    Reservation, StoreError, StoreLimits, Transaction,
 };
 
 pub use airgraph_core::events::{ConversationInfo, NodeConfig, NodeEvent, RingConfig};
@@ -228,7 +228,11 @@ struct Durability {
     removed_boxes: bool,
 }
 
-fn archive_retained_boxes(store: &mut FileStore, snapshot: &Snapshot) -> Result<(), DriverError> {
+fn plan_retained_boxes<'a>(
+    store: &FileStore,
+    snapshot: &'a Snapshot,
+    writes: &mut Vec<BoxWrite<'a>>,
+) -> Result<(), DriverError> {
     use airgraph_wire::schema::encode_placement;
     let recovery = store.recover_metadata()?;
     for (shelf, boxed, received) in &snapshot.held {
@@ -281,11 +285,12 @@ fn archive_retained_boxes(store: &mut FileStore, snapshot: &Snapshot) -> Result<
             conversation,
             ring: [0; 9],
         };
-        if journal_own || boxed.is_archived() {
-            store.write_box_reference(header, body)?;
+        let body = if journal_own || boxed.is_archived() {
+            BoxBody::Existing(body)
         } else {
-            store.write_box(header, boxed.bytes())?;
-        }
+            BoxBody::New(boxed.bytes())
+        };
+        writes.push(BoxWrite { header, body });
     }
     let span = airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600;
     for deposit in &snapshot.deposit_uploads {
@@ -305,11 +310,7 @@ fn archive_retained_boxes(store: &mut FileStore, snapshot: &Snapshot) -> Result<
             conversation: None,
             ring,
         };
-        if deposit.boxed.is_archived() {
-            store.write_box_reference(header, deposit.boxed.body_hash())?;
-        } else {
-            store.write_box(header, deposit.boxed.bytes())?;
-        }
+        writes.push(archive_write(header, &deposit.boxed));
     }
     for record in snapshot
         .census
@@ -320,8 +321,8 @@ fn archive_retained_boxes(store: &mut FileStore, snapshot: &Snapshot) -> Result<
         let shelf = record
             .read_shelf()
             .ok_or(DriverError::PersistenceProtocol)?;
-        store.write_box(
-            BoxHeader {
+        writes.push(BoxWrite {
+            header: BoxHeader {
                 role: BoxRole::Census,
                 protocol_id: record.boxed.id(),
                 shelf: encode_placement(&shelf.placement()),
@@ -334,16 +335,27 @@ fn archive_retained_boxes(store: &mut FileStore, snapshot: &Snapshot) -> Result<
                 conversation: None,
                 ring: [0; 9],
             },
-            record.boxed.bytes(),
-        )?;
+            body: BoxBody::New(record.boxed.bytes()),
+        });
     }
     Ok(())
 }
 
-fn retain_fork_bodies(
-    store: &mut FileStore,
-    snapshot: &Snapshot,
+fn archive_write(header: BoxHeader, boxed: &VerifiedBox) -> BoxWrite<'_> {
+    let body = if boxed.is_archived() {
+        BoxBody::Existing(boxed.body_hash())
+    } else {
+        BoxBody::New(boxed.bytes())
+    };
+    BoxWrite { header, body }
+}
+
+fn plan_fork_bodies<'a>(
+    store: &FileStore,
+    snapshot: &'a Snapshot,
     hashes: &BTreeSet<[u8; 32]>,
+    writes: &mut Vec<BoxWrite<'a>>,
+    journal_hash: Option<[u8; 32]>,
 ) -> Result<BTreeSet<[u8; 32]>, DriverError> {
     if hashes.is_empty() {
         return Ok(BTreeSet::new());
@@ -353,6 +365,14 @@ fn retain_fork_bodies(
         .filter(|file| file.header.role == BoxRole::Fork)
         .map(|file| file.body)
         .collect();
+    let new_bodies = writes
+        .iter()
+        .filter_map(|write| match write.body {
+            BoxBody::New(bytes) => Some(airgraph_store::box_body_hash(bytes)),
+            BoxBody::Existing(_) => None,
+        })
+        .chain(journal_hash)
+        .collect::<BTreeSet<_>>();
     for hash in hashes.difference(&pinned).copied().collect::<Vec<_>>() {
         let header = BoxHeader {
             role: BoxRole::Fork,
@@ -363,15 +383,17 @@ fn retain_fork_bodies(
             conversation: None,
             ring: [0; 9],
         };
-        if let Some(boxed) = snapshot
+        let body = if let Some(boxed) = snapshot
             .fork_uploads
             .iter()
-            .find(|boxed| boxed.body_hash() == hash)
+            .find(|boxed| boxed.body_hash() == hash && !boxed.is_archived())
         {
-            store.write_box(header, boxed.bytes())?;
+            BoxBody::New(boxed.bytes())
+        } else if new_bodies.contains(&hash) {
+            BoxBody::Existing(hash)
         } else {
-            match store.write_box_reference(header, hash) {
-                Ok(_) => (),
+            match store.read_box_body(hash) {
+                Ok(_) => BoxBody::Existing(hash),
                 Err(error) if error.kind() == ErrorKind::Corrupt => {
                     eprintln!(
                         "airgraph: fork ciphertext body {hash:02x?} unavailable; retaining evidence metadata"
@@ -380,9 +402,9 @@ fn retain_fork_bodies(
                 }
                 Err(error) => return Err(error.into()),
             }
-        }
+        };
+        writes.push(BoxWrite { header, body });
         pinned.insert(hash);
-        eprintln!("airgraph: retained verified fork body {hash:02x?}");
     }
     Ok(pinned)
 }
@@ -779,33 +801,29 @@ impl Durability {
         })
     }
 
-    fn publish_processing(
-        &mut self,
-        checkpoint: &Snapshot,
-    ) -> Result<ProcessingReferences, DriverError> {
+    fn plan_processing<'a>(
+        &self,
+        checkpoint: &'a Snapshot,
+        writes: &mut Vec<BoxWrite<'a>>,
+    ) -> ProcessingReferences {
         let mut retained = BTreeSet::new();
         for (boxed, received) in checkpoint.batch.processing.values() {
             let header = processing_header(boxed, *received);
             let key = (boxed.body_hash(), header.expires);
             if !self.processing.contains(&key) {
-                if boxed.is_archived() {
-                    // A new descriptor may transfer custody from the own journal.
-                    self.store.write_box_reference(header, key.0)?;
-                } else {
-                    self.store.write_box(header, boxed.bytes())?;
-                }
-                self.processing.insert(key);
+                // A new descriptor may transfer custody from the own journal.
+                writes.push(archive_write(header, boxed));
             }
             retained.insert(key);
         }
-        Ok(retained)
+        retained
     }
 
     fn retire_processing(&mut self, retained: ProcessingReferences) -> Result<(), DriverError> {
-        if self.processing != retained {
+        if !self.processing.is_subset(&retained) {
             self.remove_archive_boxes(|store| Ok(store.prune_processing_references(&retained)?))?;
-            self.processing = retained;
         }
+        self.processing = retained;
         Ok(())
     }
 
@@ -819,21 +837,6 @@ impl Durability {
         remove(&mut self.store)?;
         self.removed_boxes |= self.store.box_reference_high_water()? != before;
         Ok(())
-    }
-
-    fn journal_checkpoint(
-        &mut self,
-        state: &VersionedBytes,
-    ) -> Result<(DurableBytes, Snapshot, ProcessingReferences), DriverError> {
-        let decoded = snapshot_copy(state)?;
-        let retained = if self.archive {
-            archive_retained_boxes(&mut self.store, &decoded)?;
-            self.publish_processing(&decoded)?
-        } else {
-            BTreeSet::new()
-        };
-        let checkpoint = decoded.encode_reference_state(ByteLimit(state.bytes.len()))?;
-        Ok((to_store(checkpoint), decoded, retained))
     }
 
     fn try_app_ack(
@@ -970,9 +973,30 @@ impl Durability {
                 return self.complete(core, receipt, decoded.airplane, fence);
             }
         }
-        let (checkpoint, decoded, processing) = self.journal_checkpoint(state)?;
+        let decoded = snapshot_copy(state)?;
+        let checkpoint = to_store(decoded.encode_reference_state(ByteLimit(state.bytes.len()))?);
+        let limit = ByteLimit(checkpoint.as_slice().len());
+        let mut writes = Vec::new();
+        let processing = if self.archive {
+            plan_retained_boxes(&self.store, &decoded, &mut writes)?;
+            self.plan_processing(&decoded, &mut writes)
+        } else {
+            BTreeSet::new()
+        };
         if self.archive && !facts.fork_bodies().is_empty() {
-            let present = retain_fork_bodies(&mut self.store, &decoded, facts.fork_bodies())?;
+            let journal_hash = match &operation {
+                PersistOperation::CommitExact { exact, .. } => {
+                    Some(airgraph_store::box_body_hash(exact.bytes.as_slice()))
+                }
+                _ => None,
+            };
+            let present = plan_fork_bodies(
+                &self.store,
+                &decoded,
+                facts.fork_bodies(),
+                &mut writes,
+                journal_hash,
+            )?;
             facts.retain_piece_custody(|hash| present.contains(&hash));
         }
         let rows: Vec<_> = facts.encode().collect();
@@ -991,13 +1015,16 @@ impl Durability {
             FactUpdate::Delta(&changes)
         };
         let airplane = decoded.airplane;
-        let (receipt, airplane, retained) = match operation {
+        let checkpoint = ArchiveCheckpoint {
+            state: checkpoint,
+            facts: update,
+            writes: &writes,
+        };
+        let receipt = match operation {
             PersistOperation::ReserveIntent { scope, intent, .. } => {
-                let reservation = self.store.reserve_intent_with_state_and_facts(
-                    to_store(intent),
-                    checkpoint,
-                    update,
-                )?;
+                let (reservation, receipt) = self
+                    .store
+                    .reserve_intent_checkpoint(to_store(intent), checkpoint)?;
                 self.retire_processing(processing)?;
                 if self
                     .reservations
@@ -1006,14 +1033,7 @@ impl Durability {
                 {
                     return Err(DriverError::PersistenceProtocol);
                 }
-                (
-                    DurableReceipt {
-                        transaction: reservation.transaction,
-                        position: Some(reservation.position),
-                    },
-                    airplane,
-                    None,
-                )
+                return self.complete(core, receipt, airplane, fence);
             }
             PersistOperation::CommitExact {
                 scope,
@@ -1029,22 +1049,17 @@ impl Durability {
                     return Err(DriverError::PersistenceProtocol);
                 }
                 let digest = airgraph_crypto::digest::hash_raw(exact.bytes.as_slice());
-                let receipt = self.store.commit_exact_with_digest_and_facts(
+                let receipt = self.store.commit_exact_checkpoint(
                     reservation,
                     to_store(exact),
                     digest,
                     checkpoint,
-                    update,
                 )?;
                 self.reservations.remove(&intent);
                 self.committed.insert(core, receipt.transaction);
-                (receipt, airplane, Some(processing))
+                receipt
             }
-            PersistOperation::Replace { .. } => (
-                self.store.replace_with_facts(checkpoint, update)?,
-                airplane,
-                Some(processing),
-            ),
+            PersistOperation::Replace { .. } => self.store.replace_checkpoint(checkpoint)?,
             PersistOperation::Erase { retain, .. } => {
                 let mut records = Vec::new();
                 for token in &retain {
@@ -1055,10 +1070,7 @@ impl Durability {
                             .ok_or(DriverError::PersistenceProtocol)?,
                     );
                 }
-                let limit = ByteLimit(checkpoint.as_slice().len());
-                let receipt = self
-                    .store
-                    .erase_expired_with_facts(checkpoint, &records, update)?;
+                let receipt = self.store.erase_expired_checkpoint(&records, checkpoint)?;
                 if self.archive {
                     let checkpoint = recover_reference_snapshot(&self.store, limit)?;
                     self.remove_archive_boxes(|store| {
@@ -1067,18 +1079,13 @@ impl Durability {
                 }
                 self.committed.retain(|token, _| retain.contains(token));
                 self.reservations.clear();
-                (receipt, airplane, Some(processing))
+                receipt
             }
-            PersistOperation::ProcessMarker { marker, .. } => (
-                self.store
-                    .write_process_marker_with_facts(marker, checkpoint, update)?,
-                airplane,
-                Some(processing),
-            ),
+            PersistOperation::ProcessMarker { marker, .. } => self
+                .store
+                .write_process_marker_checkpoint(marker, checkpoint)?,
         };
-        if let Some(retained) = retained {
-            self.retire_processing(retained)?;
-        }
+        self.retire_processing(processing)?;
         self.complete(core, receipt, airplane, fence)
     }
 
@@ -2424,11 +2431,15 @@ mod tests {
     }
 
     #[test]
-    fn piece_evidence_pins_one_exact_body_and_checkpoints_missing_hashes() {
+    fn group_commit_piece_evidence_pins_same_checkpoint_body_and_records_missing_hash() {
         use airgraph_wire::schema::{FragHeader, Piece};
         let root = tempfile::tempdir().unwrap();
         let mut storage = storage(&root.path().join("node"));
-        let mut snapshot = Snapshot::default();
+        storage.archive = true;
+        let mut snapshot = Snapshot {
+            transaction: TransactionId(1),
+            ..Snapshot::default()
+        };
         let boxed = airgraph_core::census::make_heartbeat(0, 1, &mut OsEntropy).unwrap();
         let body = boxed.body_hash();
         let missing = [53; 32];
@@ -2451,35 +2462,23 @@ mod tests {
             .piece_history
             .observe([50; 32], [56; 32], 2, &piece, body, |_| true)
             .unwrap();
-        snapshot.fork_uploads.push(boxed);
-        retain_fork_bodies(
-            &mut storage.store,
-            &snapshot,
-            &snapshot.fork_body_references(),
-        )
-        .unwrap();
-        reconcile_piece_body_availability(&storage.store, &mut snapshot).unwrap();
-        let checkpoint = snapshot.encode_reference_state(ByteLimit(8192)).unwrap();
-        let delta = snapshot.fixture_reference_facts();
-        let encoded: Vec<_> = delta.encode().collect();
-        let changes: Vec<_> = encoded
-            .iter()
-            .map(|(key, value)| FactChange {
-                key,
-                value: value.as_ref().map(|v| v.as_slice()),
-            })
-            .collect();
-        storage
-            .store
-            .replace_with_facts(to_store(checkpoint), FactUpdate::Delta(&changes))
+        let exact = boxed.bytes().to_vec();
+        // No Fork upload: the fork must find the verified tenant body planned
+        // by this same checkpoint, not misclassify it as missing on disk.
+        snapshot
+            .held
+            .push((boxed.placement(), boxed, WallTime(Duration::from_secs(10))));
+        let done = storage
+            .execute_operation(
+                snapshot.transaction,
+                PersistOperation::Replace {
+                    state: snapshot.encode(ByteLimit(1024 * 1024)).unwrap(),
+                },
+                0,
+            )
             .unwrap();
+        assert!(storage.finish_durable(&done));
         let restored = recover_reference_snapshot(&storage.store, ByteLimit(8192)).unwrap();
-        retain_fork_bodies(
-            &mut storage.store,
-            &restored,
-            &restored.fork_body_references(),
-        )
-        .unwrap();
         assert_eq!(restored.fork_body_references(), [body].into());
         assert!(
             restored
@@ -2488,7 +2487,15 @@ mod tests {
                 .any(|record| record == (missing, false))
         );
         assert_eq!(storage.store.usage().unwrap().body_count, 1);
-        assert_eq!(storage.store.usage().unwrap().reference_count, 1);
+        assert_eq!(storage.store.usage().unwrap().reference_count, 2);
+        assert_eq!(storage.store.read_box_body(body).unwrap(), exact);
+        storage
+            .store
+            .expire_boxes(10 + airgraph_core::clock::TENANT_TTL.as_secs())
+            .unwrap();
+        let fork = storage.store.box_files().unwrap().next().unwrap();
+        assert_eq!(fork.header.role, BoxRole::Fork);
+        assert_eq!(storage.store.read_box(fork.key).unwrap(), exact);
         prune_evidence_references(&mut storage.store, &Snapshot::default()).unwrap();
         assert_eq!(storage.store.usage().unwrap().body_count, 0);
     }

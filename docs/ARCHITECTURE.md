@@ -333,8 +333,8 @@ stores. Preserve old test state separately and provision a new state directory.
 
 The archive body is the single durable copy of an exact box, including at the
 own commit boundary. Core and the journal keep position/digest metadata and
-the body address. Placement publishes a holding for that existing body before
-retiring the journal reference in the image. Recovery requires an exact match
+the body address. Placement activates a holding for that existing body under
+the same image that retires the journal reference. Recovery requires an exact match
 for each live own journal reference; a later missing held box is logged and
 skipped. There is no outbox count or byte quota.
 
@@ -365,9 +365,16 @@ and records missing bodies without changing the tenant measuring line.
 
 The archive stores one exact body per BLAKE2b-256 digest under
 `boxes/bodies/<prefix>/`. Each holding has its own hashed file under
-`boxes/refs/<expiry>/`. Publication orders body, reference, then runtime
-checkpoint. Expiry removes references durably before removing an unreferenced
-body. Recovery rebuilds the catalog from the file names and verified contents;
+`boxes/refs/<expiry>/`. One typed Persist syncs the new body files and their
+touched directories, then the references and their directories, before facts
+and the one runtime image. Grouped references become authoritative at that
+image, not at their own rename. Reopen syncs the checked installed image
+before repairing the archive and retires validated grouped references beyond
+the physical image transaction (never the compact ACK high-water). These
+inactive references do not count toward holdings or ordinal history. Direct
+archive writes retain their immediate authority. Expiry removes references
+durably before removing an unreferenced body. Recovery rebuilds the catalog
+from the file names and verified contents;
 the image is not a catalog. Census checkpoints name their bodies by hash.
 Core selects holdings by metadata and the driver lends one body read at a time;
 the serving path has no application body cache. The 8 MiB soak measuring line
@@ -422,9 +429,9 @@ delayed plaintext without waiting for a Network Epoch turn. Offline calendar
 expiry, the author tip, and the published listener's archive floor are
 unchanged.
 An unheld box needed to resume processing uses a `Processing` reference in
-the same body store, never a listed or served holding. The driver publishes
-body, reference, then image. It drops the reference after the object's
-progress is durable or ordinary expiry, whichever comes first. If the box
+the same body store, never a listed or served holding. The owning image
+activates the reference with its other archive writes. The driver drops it
+after the object's progress is durable or ordinary expiry, whichever comes first. If the box
 also has a tenant reference, both references address the same body file.
 Processing is not refused at the measuring line; its bytes count in total
 store usage like any other reference and body.

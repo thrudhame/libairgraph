@@ -280,6 +280,76 @@ fn c15_schema_15_open_rejects_before_removing_staging() {
     assert_eq!(std::fs::read(staging).unwrap(), b"schema 15 staging");
 }
 
+#[test]
+fn group_commit_actual_schema_16_store_is_rejected_without_repair() {
+    // Stopped Node emitted by signed cdb1753, with an archive holding, receipt
+    // head, ordinal proof, and interrupted image/ref scratch.
+    let fixture = include_str!("fixtures/schema-16-stopped-store.hex");
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("node");
+    let mut expected = std::collections::BTreeMap::new();
+    for entry in fixture.split('>').filter(|entry| !entry.is_empty()) {
+        let (name, hex) = entry.split_once('\n').unwrap();
+        let hex: String = hex.lines().collect();
+        let bytes: Vec<_> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        expected.insert(std::path::PathBuf::from(name), bytes);
+    }
+    for (name, bytes) in &expected {
+        let parent = root.join(name).parent().unwrap().to_owned();
+        let mut dirs = std::fs::DirBuilder::new();
+        dirs.recursive(true);
+        let mut file = std::fs::OpenOptions::new();
+        file.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            dirs.mode(0o700);
+            file.mode(0o600);
+        }
+        dirs.create(parent).unwrap();
+        std::io::Write::write_all(&mut file.open(root.join(name)).unwrap(), bytes).unwrap();
+    }
+    assert_eq!(
+        &expected[Path::new("current.agstore")][8..12],
+        &6u32.to_be_bytes()
+    );
+    assert!(expected.contains_key(Path::new("current.next")));
+    assert!(expected.keys().any(|p| p.starts_with("boxes/bodies")));
+    assert!(expected.keys().any(|p| p.ends_with("box.next")));
+    let error = Node::open(options(&root, pointer(), false))
+        .err()
+        .expect("old Node must require re-provisioning");
+    assert!(matches!(
+        error,
+        airgraph_transport::DriverError::UnsupportedStoreSchema
+    ));
+    assert_eq!(error.to_string(), "unsupported store schema, re-provision");
+    assert_eq!(store_tree_files(&root), expected);
+}
+
+fn store_tree_files(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut dirs = vec![root.to_owned()];
+    let mut files = std::collections::BTreeMap::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                dirs.push(path);
+            } else {
+                files.insert(
+                    path.strip_prefix(root).unwrap().to_owned(),
+                    std::fs::read(&path).unwrap(),
+                );
+            }
+        }
+    }
+    files
+}
+
 fn assert_old_store_schema_requires_reprovision(version: u32) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("node");

@@ -9,11 +9,14 @@ use std::{
 use zeroize::Zeroizing;
 
 use crate::{
-    Boundary, BoxFile, BoxHeader, BoxKey, BoxReference, BoxSequence, BoxWarning, Committed,
-    CommittedRef, CutPoint, DurableBytes, DurableReceipt, ErrorKind, FactRoot, FactUpdate,
-    FaultInjector, Operation, Position, ReceiptCheckpoint, Recovery, RecoveryMetadata, Reservation,
-    StoreError, StoreLimits, StoreUsage, Transaction, box_body_hash,
-    box_files::{BOXES_DIR, BoxFiles},
+    Boundary, BoxFile, BoxHeader, BoxKey, BoxReference, BoxSequence, BoxWarning, BoxWrite,
+    Committed, CommittedRef, CutPoint, DurableBytes, DurableReceipt, ErrorKind, FactRoot,
+    FactUpdate, FaultInjector, Operation, Position, ReceiptCheckpoint, Recovery, RecoveryMetadata,
+    Reservation, StoreError, StoreLimits, StoreUsage, Transaction, box_body_hash,
+    box_files::{
+        BOXES_DIR, BoxFiles,
+        group::{GroupCut, GroupPhase},
+    },
     fact_files::{FactFiles, PreparedFacts},
     journal::{self, Image, ImageLengths, Pending},
     ordinal_proof::OrdinalProof,
@@ -34,6 +37,23 @@ pub enum OpenMode {
     CreateWithReceipts(DurableBytes),
     /// Fresh runtime format with both receipt and ordinal proof authorities.
     CreateWithOrdinalProof(DurableBytes),
+}
+
+/// One opaque checkpoint and the archive inputs owned by its image install.
+pub struct ArchiveCheckpoint<'a> {
+    pub state: DurableBytes,
+    pub facts: FactUpdate<'a>,
+    pub writes: &'a [BoxWrite<'a>],
+}
+
+impl ArchiveCheckpoint<'_> {
+    fn without_writes(state: DurableBytes, facts: FactUpdate<'_>) -> ArchiveCheckpoint<'_> {
+        ArchiveCheckpoint {
+            state,
+            facts,
+            writes: &[],
+        }
+    }
 }
 
 pub struct FileStore {
@@ -141,6 +161,7 @@ impl FileStore {
             None => read_image(&root)?,
         };
         check_schema(&image.current.state, schema)?;
+        let installed = image.current.transaction_high_water;
         // Validate the required authority before recovery can mutate anything.
         let proof = if image.ordinal_proof {
             Some(if creating {
@@ -155,7 +176,7 @@ impl FileStore {
         let receipts = if let Some(core) = image.receipt_core {
             let base = ReceiptCheckpoint {
                 image: lengths.checksum,
-                store: image.current.transaction_high_water,
+                store: installed,
             };
             let (files, transaction, core) =
                 ReceiptFiles::open(&root, creating, base, core, &mut facts)?;
@@ -184,8 +205,13 @@ impl FileStore {
             #[cfg(unix)]
             platform::sync_created_parent(&store.root)
                 .map_err(|e| StoreError::io("sync created parent", e))?;
+        } else {
+            // A process can leave the new current visible before its parent
+            // sync. Make that physical choice durable before archive recovery
+            // removes dependencies or another image can advance the fence.
+            store.sync_image_authority()?;
         }
-        let (boxes, warnings) = BoxFiles::open(
+        let (boxes, warnings) = BoxFiles::open_with_image(
             &store.root,
             proof,
             store
@@ -194,6 +220,7 @@ impl FileStore {
                 .outbox
                 .iter()
                 .map(|record| record.body),
+            installed,
         )?;
         if !creating {
             // A staged image is NEVER read or promoted. Reject incompatible
@@ -340,10 +367,7 @@ impl FileStore {
         // A process may have exited after replacing the image, but before its
         // parent sync. Do not remove that previous image's dependencies until
         // we have reasserted the installed authority's publication boundary.
-        let sync = platform::sync_publication(&self.directory, &self.root.join(CURRENT))
-            .map_err(|e| StoreError::io("sync fact prune authority", e));
-        self.retire_on_error(sync)?;
-        self.image_synced = true;
+        self.sync_image_authority()?;
         self.prune_synced_reference_facts()?;
         self.prune_synced_receipts()
     }
@@ -403,14 +427,7 @@ impl FileStore {
             return Ok(None);
         };
         let transaction = Transaction(increment(base.store.0)?);
-        if !self.image_synced {
-            // A previous process may have exited after the image rename but
-            // before syncing it. Don't supersede the old image's head yet.
-            let sync = platform::sync_publication(&self.directory, &self.root.join(CURRENT))
-                .map_err(|e| StoreError::io("sync receipt image authority", e));
-            self.retire_on_error(sync)?;
-            self.image_synced = true;
-        }
+        self.sync_image_authority()?;
         let result = self.receipts.as_mut().expect("enabled receipts").publish(
             base.image,
             transaction,
@@ -538,10 +555,27 @@ impl FileStore {
         state: DurableBytes,
         facts: FactUpdate<'_>,
     ) -> Result<Reservation, StoreError> {
+        self.reserve_intent_checkpoint(intent, ArchiveCheckpoint::without_writes(state, facts))
+            .map(|(reservation, _)| reservation)
+    }
+
+    /// Reserve and install the grouped checkpoint before allowing construction.
+    pub fn reserve_intent_checkpoint(
+        &mut self,
+        intent: DurableBytes,
+        checkpoint: ArchiveCheckpoint<'_>,
+    ) -> Result<(Reservation, DurableReceipt), StoreError> {
         let (mut next, reservation) = self.next_reservation(intent)?;
-        next.current.state = state;
-        self.persist_with_facts(next, Some(reservation.position), None, facts)?;
-        Ok(reservation)
+        next.current.state = checkpoint.state;
+        let receipt = self.persist_checkpoint(
+            next,
+            Some(reservation.position),
+            None,
+            checkpoint.facts,
+            checkpoint.writes,
+            None,
+        )?;
+        Ok((reservation, receipt))
     }
 
     fn next_reservation(&self, intent: DurableBytes) -> Result<(Image, Reservation), StoreError> {
@@ -569,8 +603,8 @@ impl FileStore {
         exact: DurableBytes,
         state: DurableBytes,
     ) -> Result<DurableReceipt, StoreError> {
-        let hash = box_body_hash(exact.as_slice());
-        self.commit_body(reservation, exact, hash, hash, state, FactUpdate::Unchanged)
+        let digest = box_body_hash(exact.as_slice());
+        self.commit_exact_with_digest(reservation, exact, digest, state)
     }
 
     /// Install the exact body before publishing the journal record and dependent
@@ -600,55 +634,42 @@ impl FileStore {
         state: DurableBytes,
         facts: FactUpdate<'_>,
     ) -> Result<DurableReceipt, StoreError> {
-        let hash = box_body_hash(exact.as_slice());
-        self.commit_body(reservation, exact, digest, hash, state, facts)
+        self.commit_exact_checkpoint(
+            reservation,
+            exact,
+            digest,
+            ArchiveCheckpoint::without_writes(state, facts),
+        )
     }
 
-    fn commit_body(
+    /// Publish the exact journal body in the group's body phase, then install
+    /// the single image that activates its pin and the grouped references.
+    pub fn commit_exact_checkpoint(
         &mut self,
         reservation: Reservation,
         exact: DurableBytes,
         digest: [u8; 32],
-        body: [u8; 32],
-        state: DurableBytes,
-        facts: FactUpdate<'_>,
+        checkpoint: ArchiveCheckpoint<'_>,
     ) -> Result<DurableReceipt, StoreError> {
         self.require_reservation(reservation)?;
         let mut next = self.next_image()?;
         next.pending = None;
-        next.current.state = state;
+        next.current.state = checkpoint.state;
         next.current.outbox.push(CommittedRef {
             transaction: next.current.transaction_high_water,
             reservation,
             schema: exact.schema(),
             digest,
-            body,
+            body: box_body_hash(exact.as_slice()),
         });
-        // Perform fallible image preparation before writing a body. Any error
-        // after the body operation begins requires a reopen to resolve authority.
-        let prepared = self.prepare_facts(&mut next, facts)?;
-        let (frame, lengths) = journal::encode(&next)?;
-        self.reach(Operation::JournalBody, Boundary::Before)?;
-        let faults = &mut self.faults;
-        let result =
-            self.boxes
-                .as_mut()
-                .expect("open boxes")
-                .put_body(body, exact.as_slice(), || {
-                    faults
-                        .reach(CutPoint {
-                            operation: Operation::JournalBody,
-                            boundary: Boundary::During,
-                        })
-                        .map_err(|error| StoreError::io("injected journal body cutpoint", error))
-                });
-        self.retire_on_error(result)?;
-        self.reach(Operation::JournalBody, Boundary::After)?;
-        self.publish_facts(prepared.as_ref())?;
-        let receipt = self.install(next, &frame, lengths, Some(reservation.position), None)?;
-        self.boxes_mut().pin_journal(body);
-        self.finish_facts(prepared)?;
-        Ok(receipt)
+        self.persist_checkpoint(
+            next,
+            Some(reservation.position),
+            None,
+            checkpoint.facts,
+            checkpoint.writes,
+            Some(exact.as_slice()),
+        )
     }
 
     /// Generic opaque runtime checkpoint. Does not erase pending intent or outbox,
@@ -663,9 +684,17 @@ impl FileStore {
         state: DurableBytes,
         facts: FactUpdate<'_>,
     ) -> Result<DurableReceipt, StoreError> {
+        self.replace_checkpoint(ArchiveCheckpoint::without_writes(state, facts))
+    }
+
+    /// Install a checkpoint that owns all of the supplied archive writes.
+    pub fn replace_checkpoint(
+        &mut self,
+        checkpoint: ArchiveCheckpoint<'_>,
+    ) -> Result<DurableReceipt, StoreError> {
         let mut next = self.next_image()?;
-        next.current.state = state;
-        self.persist_with_facts(next, None, None, facts)
+        next.current.state = checkpoint.state;
+        self.persist_checkpoint(next, None, None, checkpoint.facts, checkpoint.writes, None)
     }
 
     pub fn recover_current(&self) -> Result<Recovery, StoreError> {
@@ -725,6 +754,15 @@ impl FileStore {
         retain: &[Transaction],
         facts: FactUpdate<'_>,
     ) -> Result<DurableReceipt, StoreError> {
+        self.erase_expired_checkpoint(retain, ArchiveCheckpoint::without_writes(state, facts))
+    }
+
+    /// Install the grouped checkpoint before releasing old journal pins.
+    pub fn erase_expired_checkpoint(
+        &mut self,
+        retain: &[Transaction],
+        checkpoint: ArchiveCheckpoint<'_>,
+    ) -> Result<DurableReceipt, StoreError> {
         let mut next = self.next_image()?;
         let retained: BTreeSet<_> = retain.iter().copied().collect();
         if retained.len() != retain.len() || retained.len() > next.current.outbox.len() {
@@ -744,10 +782,17 @@ impl FileStore {
         for entry in &next.current.outbox {
             released.remove(&entry.body);
         }
-        next.current.state = state;
+        next.current.state = checkpoint.state;
         next.pending = None;
         // Only the newly installed image can stop pinning dropped hashes.
-        let receipt = self.persist_with_facts(next, None, Some(Operation::Erase), facts)?;
+        let receipt = self.persist_checkpoint(
+            next,
+            None,
+            Some(Operation::Erase),
+            checkpoint.facts,
+            checkpoint.writes,
+            None,
+        )?;
         for hash in released {
             let result = self.boxes_mut().unpin_journal(hash);
             self.retire_on_error(result)?;
@@ -771,13 +816,32 @@ impl FileStore {
         state: DurableBytes,
         facts: FactUpdate<'_>,
     ) -> Result<DurableReceipt, StoreError> {
+        self.write_process_marker_checkpoint(
+            marker,
+            ArchiveCheckpoint::without_writes(state, facts),
+        )
+    }
+
+    /// Install the grouped checkpoint and marker under the same receipt.
+    pub fn write_process_marker_checkpoint(
+        &mut self,
+        marker: u64,
+        checkpoint: ArchiveCheckpoint<'_>,
+    ) -> Result<DurableReceipt, StoreError> {
         let mut next = self.next_image()?;
         if next.current.process_marker.is_some_and(|old| marker < old) {
             return Err(invalid("process marker regression"));
         }
         next.current.process_marker = Some(marker);
-        next.current.state = state;
-        self.persist_with_facts(next, None, Some(Operation::ProcessMarker), facts)
+        next.current.state = checkpoint.state;
+        self.persist_checkpoint(
+            next,
+            None,
+            Some(Operation::ProcessMarker),
+            checkpoint.facts,
+            checkpoint.writes,
+            None,
+        )
     }
 
     /// Byte-identical readback only, not a policy decision to send. Fault tests
@@ -839,6 +903,16 @@ impl FileStore {
         Ok(())
     }
 
+    fn sync_image_authority(&mut self) -> Result<(), StoreError> {
+        if !self.image_synced {
+            let result = platform::sync_publication(&self.directory, &self.root.join(CURRENT))
+                .map_err(|e| StoreError::io("sync recovered image authority", e));
+            self.retire_on_error(result)?;
+            self.image_synced = true;
+        }
+        Ok(())
+    }
+
     fn remove_staging(&mut self) -> Result<(), StoreError> {
         let staging = self.root.join(STAGING);
         match platform::open_file(&staging, false) {
@@ -859,21 +933,53 @@ impl FileStore {
         position: Option<Position>,
         special: Option<Operation>,
     ) -> Result<DurableReceipt, StoreError> {
-        self.persist_with_facts(image, position, special, FactUpdate::Unchanged)
+        self.persist_checkpoint(image, position, special, FactUpdate::Unchanged, &[], None)
     }
 
-    fn persist_with_facts(
+    fn persist_checkpoint(
         &mut self,
         mut image: Image,
         position: Option<Position>,
         special: Option<Operation>,
         update: FactUpdate<'_>,
+        writes: &[BoxWrite<'_>],
+        journal: Option<&[u8]>,
     ) -> Result<DurableReceipt, StoreError> {
         // Pure preparation errors leave the active image and reservation intact.
         let prepared = self.prepare_facts(&mut image, update)?;
         let (frame, lengths) = journal::encode(&image)?;
+        let owner = image.current.transaction_high_water;
+        let group = if writes.is_empty() && journal.is_none() {
+            None
+        } else {
+            let mut publishing = false;
+            let faults = self.faults.as_mut();
+            let result = self.boxes.as_ref().expect("open boxes").publish_group(
+                owner,
+                writes,
+                journal,
+                |cut| {
+                    publishing = true;
+                    if let Some(point) = archive_cut(cut, !writes.is_empty()) {
+                        faults
+                            .reach(point)
+                            .map_err(|e| StoreError::io("injected archive cutpoint", e))?;
+                    }
+                    Ok(())
+                },
+            );
+            Some(if publishing {
+                self.retire_on_error(result)?
+            } else {
+                result?
+            })
+        };
         self.publish_facts(prepared.as_ref())?;
         let receipt = self.install(image, &frame, lengths, position, special)?;
+        if let Some(group) = group {
+            let result = self.boxes_mut().install_group(receipt.transaction, group);
+            self.retire_on_error(result)?;
+        }
         self.finish_facts(prepared)?;
         Ok(receipt)
     }
@@ -972,6 +1078,35 @@ impl FileStore {
         self.reach(Operation::Ack, Boundary::After)?;
         Ok(())
     }
+}
+
+fn archive_cut(cut: GroupCut<'_>, references: bool) -> Option<CutPoint> {
+    let barrier = |phase| match phase {
+        GroupPhase::Bodies => Operation::BoxBodyBarrier,
+        GroupPhase::References => Operation::BoxReferenceBarrier,
+    };
+    let (operation, boundary) = match cut {
+        GroupCut::Operation(point) => return Some(point),
+        _ if !references => return None, // Preserve the journal-only cut trace.
+        GroupCut::BeforeBarrier(phase) => (barrier(phase), Boundary::Before),
+        GroupCut::AfterBarrier(phase) => (barrier(phase), Boundary::After),
+        #[cfg(unix)]
+        GroupCut::DirectorySynced(phase, _) => (barrier(phase), Boundary::During),
+        #[cfg(windows)]
+        GroupCut::InstalledFileSynced(phase, _) => (barrier(phase), Boundary::During),
+        GroupCut::Replaced(phase, _) => (
+            match phase {
+                GroupPhase::Bodies => Operation::BoxBodyReplace,
+                GroupPhase::References => Operation::BoxReferenceReplace,
+            },
+            Boundary::After,
+        ),
+        GroupCut::DataSynced(_) => return None,
+    };
+    Some(CutPoint {
+        operation,
+        boundary,
+    })
 }
 
 fn no_fault(_point: CutPoint) -> std::io::Result<()> {
