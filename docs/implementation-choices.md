@@ -252,6 +252,15 @@ A history gap is not proof of a removal or a compaction floor. Schema 14 and
 earlier are rejected before archive repair: `unsupported store schema,
 re-provision`. There is no legacy migration or wire change.
 
+On a saturated Bloom fallback only, the holder freezes the already visible
+IDs in descending durable admission order. The most recent live reference
+for an ID in the query's shared prefix or exact ring mailbox supplies its
+rank. IDs without a verified rank still participate after the ranked IDs in
+their shuffled order. This advances recent arrivals without changing normal
+recognition or low-risk Bloom replies. Each disjoint page still checks current
+visibility and custody; order and membership do not refresh during the sweep,
+and an empty DATA still ends it without renewing the original lifetime.
+
 ## Runtime snapshot schema 16
 
 The installed image has no per-entry Reader branches, exact PROCESS

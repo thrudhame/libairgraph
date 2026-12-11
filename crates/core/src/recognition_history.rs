@@ -8,7 +8,10 @@ use airgraph_wire::{
     },
     v0::SNAPSHOT_HISTORY,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+};
 
 #[derive(Clone, Copy, Debug)]
 pub enum ServingProjection {
@@ -112,6 +115,26 @@ impl ArchiveHistory {
                 .into_iter()
                 .flatten(),
         )
+    }
+
+    /// Order an already selected cut without granting servability. An ID's
+    /// newest live owner in this projection supplies its rank; missing ranks
+    /// follow all ranked IDs in their original shuffled order.
+    pub(crate) fn order_for_sweep(&self, ring: RingKey, shelf: Shelf, ids: &mut [NodeId]) {
+        if !self.usable {
+            return;
+        }
+        let mut ranks = HashMap::<_, u64>::new();
+        for fact in self
+            .facts(ring, shelf)
+            .filter(|fact| fact.removed.is_none())
+        {
+            let rank = ranks.entry(fact.id).or_insert(fact.admitted);
+            *rank = (*rank).max(fact.admitted);
+        }
+        if !ranks.is_empty() {
+            ids.sort_by_cached_key(|id| Reverse(ranks.get(id).copied()));
+        }
     }
 
     pub(crate) fn for_shelf(&mut self, ring: RingKey, shelf: Shelf) -> Option<&RecentSets> {
@@ -338,6 +361,105 @@ fn rebuild<'a>(facts: impl Iterator<Item = &'a ServingLifetime>) -> RecentSets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r1_newest_first_ranks_only_live_owners_in_the_serving_projection() {
+        use crate::contract::{AddressFamily, ConnectionId};
+        let ring = RingKey {
+            connection: ConnectionId(1),
+            family: AddressFamily::Ipv4,
+        };
+        let other_ring = RingKey {
+            connection: ConnectionId(2),
+            ..ring
+        };
+        let shelf = Shelf::cut(1, [0; 32]).unwrap();
+        let shared = ServingProjection::Shared {
+            paid: Shelf::cut(2, [0x40; 32]).unwrap(),
+        };
+        let out_of_prefix = ServingProjection::Shared {
+            paid: Shelf::cut(1, [0x80; 32]).unwrap(),
+        };
+        let mailbox = ServingProjection::Mailbox { ring, shelf };
+        let [
+            overlap,
+            readmitted,
+            shared_only,
+            mailbox_only,
+            unranked_a,
+            unranked_b,
+            unranked_c,
+        ] = [1, 2, 3, 4, 5, 6, 7].map(|id| [id; 32]);
+        let facts = [
+            (overlap, shared, 1, None),
+            (readmitted, shared, 2, Some(3)),
+            (shared_only, shared, 4, None),
+            (overlap, mailbox, 5, None),
+            (mailbox_only, mailbox, 6, None),
+            (readmitted, shared, 7, None),
+            (overlap, shared, 8, Some(9)),
+            (unranked_a, shared, 10, Some(11)),
+            (unranked_b, out_of_prefix, 12, None),
+            (
+                shared_only,
+                ServingProjection::Mailbox {
+                    ring: other_ring,
+                    shelf,
+                },
+                13,
+                None,
+            ),
+            (
+                shared_only,
+                ServingProjection::Mailbox {
+                    ring,
+                    shelf: Shelf::cut(0, [0; 32]).unwrap(),
+                },
+                14,
+                None,
+            ),
+        ];
+        let mut archive = ArchiveHistory::default();
+        archive.replace(Some(
+            facts
+                .into_iter()
+                .map(|(id, projection, admitted, removed)| ServingLifetime {
+                    id,
+                    projection,
+                    admitted,
+                    removed,
+                })
+                .collect(),
+        ));
+        let shuffled = [
+            unranked_c,
+            shared_only,
+            overlap,
+            unranked_a,
+            mailbox_only,
+            readmitted,
+            unranked_b,
+        ];
+        let mut ids = shuffled;
+        archive.order_for_sweep(ring, shelf, &mut ids);
+        assert_eq!(
+            ids,
+            [
+                readmitted,
+                mailbox_only,
+                overlap,
+                shared_only,
+                unranked_c,
+                unranked_a,
+                unranked_b
+            ]
+        );
+
+        archive.replace(None);
+        let mut ids = shuffled;
+        archive.order_for_sweep(ring, shelf, &mut ids);
+        assert_eq!(ids, shuffled);
+    }
 
     #[test]
     fn r1_durable_limit_counts_membership_changes_not_owners_or_other_shelves() {

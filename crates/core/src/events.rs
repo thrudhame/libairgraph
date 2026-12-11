@@ -3711,7 +3711,7 @@ impl Node {
             .histories
             .entry(shelf)
             .or_default();
-        let ids: Vec<_> = boxes.iter().map(VerifiedBox::id).collect();
+        let mut ids: Vec<_> = boxes.iter().map(VerifiedBox::id).collect();
         history.remember(snapshot, ids.iter().copied());
         let history = history.matching(
             self.archive_history.for_shelf(ring, shelf),
@@ -3740,6 +3740,7 @@ impl Node {
                 Response::RecognitionChallenge { salt }
             }
             Ok(RecognitionSelection::Boxes(_)) if high_risk_salt(&recognition).is_some() => {
+                self.archive_history.order_for_sweep(ring, shelf, &mut ids);
                 live.sweep = Some(ServingSweep {
                     salt: high_risk_salt(&recognition).expect("high-risk continuation"),
                     snapshot,
@@ -11778,14 +11779,20 @@ mod observation_tests {
             }
 
             fn hold(&mut self, count: usize, received: WallTime) -> BTreeSet<Digest> {
+                self.hold_ordered(count, received).into_iter().collect()
+            }
+
+            fn hold_ordered(&mut self, count: usize, received: WallTime) -> Vec<Digest> {
                 let cohort = Node::network_epoch(ClockSample {
                     wall: received,
                     ..self.node.last_clock
                 });
-                let mut ids = BTreeSet::new();
+                let mut ids = Vec::new();
+                let mut seen = BTreeSet::new();
                 for _ in 0..count {
                     let boxed = make_heartbeat(cohort, 1, &mut self.entropy).unwrap();
-                    assert!(ids.insert(boxed.id()));
+                    assert!(seen.insert(boxed.id()));
+                    ids.push(boxed.id());
                     let descriptor = boxed.archive_descriptor();
                     assert!(
                         self.bodies
@@ -11888,6 +11895,18 @@ mod observation_tests {
                 recognition: Recognition,
                 expected: Fingerprint,
             ) -> BTreeSet<Digest> {
+                self.ordered_data(token, clock, recognition, expected)
+                    .into_iter()
+                    .collect()
+            }
+
+            fn ordered_data(
+                &mut self,
+                token: u8,
+                clock: ClockSample,
+                recognition: Recognition,
+                expected: Fingerprint,
+            ) -> Vec<Digest> {
                 let Some(Response::Data(Verb::Data {
                     shelf,
                     snapshot,
@@ -11899,13 +11918,16 @@ mod observation_tests {
                 assert_eq!(shelf, self.shelf.placement());
                 assert_eq!(snapshot, expected);
                 assert!(boxes.len() <= v0::BATCH);
-                let mut ids = BTreeSet::new();
-                for bytes in boxes {
-                    let boxed = VerifiedBox::verify(bytes, self.shelf).unwrap();
-                    assert_eq!(self.bodies.get(&boxed.body_hash()).unwrap(), boxed.bytes());
-                    assert!(ids.insert(boxed.id()), "repeated ID within a page");
-                }
-                ids
+                let mut seen = BTreeSet::new();
+                boxes
+                    .into_iter()
+                    .map(|bytes| {
+                        let boxed = VerifiedBox::verify(bytes, self.shelf).unwrap();
+                        assert_eq!(self.bodies.get(&boxed.body_hash()).unwrap(), boxed.bytes());
+                        assert!(seen.insert(boxed.id()), "repeated ID within a page");
+                        boxed.id()
+                    })
+                    .collect()
             }
         }
 
@@ -11920,6 +11942,127 @@ mod observation_tests {
                 wall: WallTime(wall),
                 monotonic: MonotonicTime(Duration::from_secs(seconds)),
             }
+        }
+
+        #[test]
+        fn r1_newest_first_freezes_exact_data_pages_at_the_bloom_repeat() {
+            use crate::recognition_history::ServingProjection;
+
+            let ttl = Node::ttl();
+            let before = clock(ttl + Duration::from_secs(1), 4);
+            let mut holder = Holder::new(before);
+            let [expiring] = holder
+                .hold_ordered(1, WallTime(Duration::from_secs(2)))
+                .try_into()
+                .unwrap();
+            let unranked = holder.hold(3, before.wall);
+            let mut admitted = vec![expiring];
+            admitted.extend(holder.hold_ordered(2 * v0::BATCH, before.wall));
+            let bloom = holder.high_risk(1, before);
+
+            // The newest body arrived after the challenge but before its
+            // repeat. All other live admissions share its receipt second.
+            let newest = holder.hold_ordered(1, before.wall)[0];
+            admitted.push(newest);
+            holder.entropy = FixtureEntropy(1 << 32);
+            let projection = ServingProjection::Shared { paid: holder.shelf };
+            let mut facts: Vec<_> = admitted
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| ServingLifetime {
+                    id,
+                    projection,
+                    admitted: i as u64 + 1,
+                    removed: None,
+                })
+                .collect();
+            holder
+                .node
+                .set_archive_recognition(Some(facts.clone()), None);
+
+            let mut ids: Vec<_> = admitted
+                .iter()
+                .copied()
+                .chain(unranked.iter().copied())
+                .collect();
+            ids.sort_unstable();
+            let cut = fingerprint(&ids.iter().copied().collect());
+            shuffle(&mut ids, &mut FixtureEntropy(holder.entropy.0)).unwrap();
+            let mut ordered: Vec<_> = admitted.iter().rev().copied().collect();
+            ordered.extend(ids.into_iter().filter(|id| unranked.contains(id)));
+            let first = holder.ordered_data(1, before, bloom.clone(), cut);
+            assert_eq!(
+                first.first(),
+                Some(&newest),
+                "page one did not lead with the newest durable ID"
+            );
+            assert_eq!(first, ordered[..v0::BATCH]);
+
+            let cutoff = clock(ttl + Duration::from_secs(2), 5);
+            let erase = holder
+                .node
+                .step(Input::ClockAdvanced, cutoff, &mut holder.entropy)
+                .unwrap();
+            let receipt = persistence_receipt(erase);
+            assert!(
+                holder
+                    .node
+                    .step(receipt, cutoff, &mut holder.entropy)
+                    .unwrap()
+                    .is_empty()
+            );
+            let late = holder.hold_ordered(1, cutoff.wall)[0];
+            let older = admitted[1];
+            let duplicate = holder
+                .node
+                .state
+                .held
+                .iter()
+                .find(|(_, boxed, _)| boxed.id() == older)
+                .unwrap()
+                .1
+                .clone();
+            holder.node.hold_box((holder.shelf, duplicate, cutoff.wall));
+            holder.node.restore_tenants();
+            facts[0].removed = Some(admitted.len() as u64 + 1);
+            facts.extend(
+                [late, older]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, id)| ServingLifetime {
+                        id,
+                        projection,
+                        admitted: admitted.len() as u64 + 2 + i as u64,
+                        removed: None,
+                    }),
+            );
+            holder
+                .node
+                .set_archive_recognition(Some(facts), Some(admitted.len() as u64));
+            let withheld = ordered[v0::BATCH];
+            holder
+                .node
+                .tenants
+                .get_mut(&holder.shelf)
+                .unwrap()
+                .withhold_boxes(&[withheld]);
+            for page in ordered[v0::BATCH..].chunks(v0::BATCH) {
+                let expected: Vec<_> = page
+                    .iter()
+                    .copied()
+                    .filter(|id| *id != withheld && *id != expiring)
+                    .collect();
+                assert_eq!(holder.ordered_data(1, cutoff, bloom.clone(), cut), expected);
+            }
+            assert!(
+                holder
+                    .ordered_data(1, cutoff, bloom.clone(), cut)
+                    .is_empty()
+            );
+            assert_eq!(
+                holder.get(1, cutoff, bloom),
+                Some(Response::Refused { closer: vec![] })
+            );
         }
 
         #[test]
