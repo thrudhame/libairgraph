@@ -245,6 +245,11 @@ impl Ring {
         }
         self.book.finish_probe(probe, alive)
     }
+    pub(crate) fn forget_contact(&mut self, context: GenerationContext, peer: Peer) {
+        if self.accepts(context) {
+            self.book.forget_contact(peer);
+        }
+    }
     /// Retire immediately, even if fresh entropy fails; old authority never revives.
     pub fn start_rejoin_fence(
         &mut self,

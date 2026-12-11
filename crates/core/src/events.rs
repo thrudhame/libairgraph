@@ -763,15 +763,42 @@ impl ResolutionWaiter {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct WakeIntent {
+    held: Shelf,
+    recipient: Shelf,
+    fingerprint: Fingerprint,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum WakeDial {
+    Cached,
+    Resolved,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ResolutionConsumer {
+    Reader(ResolutionWaiter),
+    Wake(WakeIntent),
+}
+
 #[derive(Debug)]
-struct HolderResolution {
+struct ContactResolution {
     lookup: Lookup,
     namers: HashMap<Peer, Peer>,
-    waiters: Vec<ResolutionWaiter>,
+    consumers: Vec<ResolutionConsumer>,
     // A matching NODES reply can supply a path even if the old-wins book
     // has no room. Keep it for current consumers until reserved, not as a
-    // second long-lived book. Each consumer still computes its own GET.
+    // second long-lived book.
     resolved: Option<Contact>,
+}
+
+impl ContactResolution {
+    fn has_reader(&self, waiter: ResolutionWaiter) -> bool {
+        self.consumers.iter().any(
+            |consumer| matches!(consumer, ResolutionConsumer::Reader(entry) if *entry == waiter),
+        )
+    }
 }
 
 type AskTraceKey = (GenerationContext, NodeId, ResolutionWaiter);
@@ -780,13 +807,17 @@ type AskTraceKey = (GenerationContext, NodeId, ResolutionWaiter);
 enum Pending {
     Join,
     Discover(PullId),
-    ResolveHolder(NodeId),
+    ResolveContact(NodeId),
     RegDiscover(Shelf),
     CopyFind(CopyKey, Shelf),
     Register,
     Reader,
     Probe(Box<crate::book::Probe>),
     Carry,
+    Wake {
+        intent: WakeIntent,
+        dial: WakeDial,
+    },
     Forward {
         upstream: Box<NetworkMetadata>,
         hops_left: u8,
@@ -1176,7 +1207,7 @@ pub struct Node {
     deadlines: HashMap<DeadlineToken, Task>,
     asks: AskPool,
     pulls: HashMap<PullId, Discovery>,
-    holder_resolutions: HashMap<(GenerationContext, NodeId), HolderResolution>,
+    contact_resolutions: HashMap<(GenerationContext, NodeId), ContactResolution>,
     registrations: Registrations,
     recognition: HashMap<RecognitionKey, LiveRecognition>,
     archive_history: ArchiveHistory,
@@ -1250,7 +1281,7 @@ impl Node {
             deadlines: HashMap::new(),
             asks: AskPool::new(v0::DEVICE_CONNECTIONS),
             pulls: HashMap::new(),
-            holder_resolutions: HashMap::new(),
+            contact_resolutions: HashMap::new(),
             registrations: Registrations::default(),
             recognition: HashMap::new(),
             archive_history: ArchiveHistory::default(),
@@ -1998,6 +2029,7 @@ impl Node {
                 false
             }
         });
+        self.retire_unheld_wakes();
         // Census descriptors retain custody and the posted marker, not
         // serving authority. An admitted heartbeat is restored from held.
     }
@@ -2541,9 +2573,9 @@ impl Node {
             self.observe_ask(id, ask, AskDecision::Stale);
             return Ok(false);
         };
-        let resolution = self.holder_resolutions.get(&(ask.context, ask.remote));
+        let resolution = self.contact_resolutions.get(&(ask.context, ask.remote));
         if resolution.is_some_and(|work| {
-            work.resolved.is_none() && work.waiters.contains(&ResolutionWaiter::new(id, ask))
+            work.resolved.is_none() && work.has_reader(ResolutionWaiter::new(id, ask))
         }) {
             return Ok(false);
         }
@@ -2645,11 +2677,13 @@ impl Node {
     }
     fn mark_ask_issued(&mut self, id: PullId, ask: Ask, token: RequestToken) {
         let key = (ask.context, ask.remote);
-        if let Some(resolution) = self.holder_resolutions.get_mut(&key) {
+        if let Some(resolution) = self.contact_resolutions.get_mut(&key) {
             let waiter = ResolutionWaiter::new(id, ask);
-            resolution.waiters.retain(|entry| *entry != waiter);
-            if resolution.waiters.is_empty() {
-                let _ = self.retire_holder_resolution(key);
+            resolution.consumers.retain(
+                |consumer| !matches!(consumer, ResolutionConsumer::Reader(entry) if *entry == waiter),
+            );
+            if resolution.consumers.is_empty() {
+                let _ = self.retire_contact_resolution(key);
             }
         }
         if let Some(discovery) = self.pulls.get_mut(&id) {
@@ -2679,48 +2713,62 @@ impl Node {
     ) -> Result<bool, StepError> {
         let key = (ask.context, ask.remote);
         let waiter = ResolutionWaiter::new(id, ask);
-        if let Some(resolution) = self.holder_resolutions.get_mut(&key) {
-            if !resolution.waiters.contains(&waiter) {
-                resolution.waiters.push(waiter);
+        let decision = if self.contact_resolutions.contains_key(&key) {
+            AskDecision::RouteWaiting
+        } else {
+            AskDecision::RouteStarted
+        };
+        self.observe_ask(id, ask, decision);
+        effects.extend(self.resolve_contact(key, ResolutionConsumer::Reader(waiter), entropy)?);
+        Ok(!self.contact_resolutions.contains_key(&key))
+    }
+
+    fn resolve_contact(
+        &mut self,
+        key @ (context, target): (GenerationContext, NodeId),
+        consumer: ResolutionConsumer,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        if let Some(resolution) = self.contact_resolutions.get_mut(&key) {
+            if !matches!(consumer, ResolutionConsumer::Reader(waiter) if resolution.has_reader(waiter))
+            {
+                resolution.consumers.push(consumer);
             }
-            self.observe_ask(id, ask, AskDecision::RouteWaiting);
-            return Ok(false);
+            return self.send_resolved_wakes(key, entropy);
         }
-        self.observe_ask(id, ask, AskDecision::RouteStarted);
-        let book = self.rings[&ask.context.ring].ring.book();
-        let seeds = book.nearest(&ask.remote, v0::K_REPLY);
+        let book = self.rings[&context.ring].ring.book();
+        let seeds = book.nearest(&target, v0::K_REPLY);
         let namers = book
             .contacts()
             .into_iter()
             .filter(|contact| seeds.contains(&contact.peer))
             .filter_map(|contact| Some((contact.peer, contact.namer?)))
             .collect();
-        self.holder_resolutions.insert(
+        self.contact_resolutions.insert(
             key,
-            HolderResolution {
-                lookup: Lookup::new(ask.remote, seeds),
+            ContactResolution {
+                lookup: Lookup::new(target, seeds),
                 namers,
-                waiters: vec![waiter],
+                consumers: vec![consumer],
                 resolved: None,
             },
         );
-        effects.extend(self.advance_holder_resolution(key, entropy)?);
-        Ok(!self.holder_resolutions.contains_key(&key))
+        self.advance_contact_resolution(key, entropy)
     }
 
-    fn advance_holder_resolution(
+    fn advance_contact_resolution(
         &mut self,
         key @ (context, target): (GenerationContext, NodeId),
         entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
-        let Some(resolution) = self.holder_resolutions.get_mut(&key) else {
+        let Some(resolution) = self.contact_resolutions.get_mut(&key) else {
             return Ok(Vec::new());
         };
         let next = resolution
             .lookup
             .advance_nearest(v0::LOOKUP_ALPHA, v0::K_REPLY);
         if resolution.lookup.settled() {
-            self.fail_holder_resolution(key);
+            self.fail_contact_resolution(key);
             return Ok(Vec::new());
         }
         let queries: Vec<_> = next
@@ -2734,22 +2782,25 @@ impl Node {
                     context.ring,
                     peer,
                     Verb::FindNode { target },
-                    Pending::ResolveHolder(target),
+                    Pending::ResolveContact(target),
                     namer,
                     entropy,
                 )?;
                 if self.ask_wait_trace.is_some()
                     && let Effect::Send(envelope) = &effect
                 {
-                    let count = self.holder_resolutions[&key].waiters.len();
+                    let count = self.contact_resolutions[&key].consumers.len();
                     for index in 0..count {
-                        let waiter = self.holder_resolutions[&key].waiters[index];
-                        self.observe_ask_path(
-                            context,
-                            target,
-                            waiter,
-                            AskDecision::RouteQuery(envelope.metadata.request, peer.pointer),
-                        );
+                        if let ResolutionConsumer::Reader(waiter) =
+                            self.contact_resolutions[&key].consumers[index]
+                        {
+                            self.observe_ask_path(
+                                context,
+                                target,
+                                waiter,
+                                AskDecision::RouteQuery(envelope.metadata.request, peer.pointer),
+                            );
+                        }
                     }
                 }
                 Ok(effect)
@@ -2757,18 +2808,21 @@ impl Node {
             .collect()
     }
 
-    fn cancel_holder_queries(&mut self, (context, target): (GenerationContext, NodeId)) {
+    fn cancel_contact_queries(&mut self, (context, target): (GenerationContext, NodeId)) {
         self.attempts.retain(|token, attempt| {
             token.context != context
-                || !matches!(attempt.purpose, Pending::ResolveHolder(id) if id == target)
+                || !matches!(attempt.purpose, Pending::ResolveContact(id) if id == target)
         });
     }
 
-    fn fail_holder_resolution(&mut self, key @ (_, target): (GenerationContext, NodeId)) {
-        let Some(resolution) = self.retire_holder_resolution(key) else {
+    fn fail_contact_resolution(&mut self, key @ (_, target): (GenerationContext, NodeId)) {
+        let Some(resolution) = self.retire_contact_resolution(key) else {
             return;
         };
-        for waiter in resolution.waiters {
+        for consumer in resolution.consumers {
+            let ResolutionConsumer::Reader(waiter) = consumer else {
+                continue; // WAKE has no semantic caller to notify about a non-answer.
+            };
             self.observe_ask_path(key.0, target, waiter, AskDecision::RouteFailed);
             self.asks.retain_waiters(|pending| {
                 pending.ask.context != key.0
@@ -2792,12 +2846,12 @@ impl Node {
         }
     }
 
-    fn retire_holder_resolution(
+    fn retire_contact_resolution(
         &mut self,
         key: (GenerationContext, NodeId),
-    ) -> Option<HolderResolution> {
-        self.cancel_holder_queries(key);
-        self.holder_resolutions.remove(&key)
+    ) -> Option<ContactResolution> {
+        self.cancel_contact_queries(key);
+        self.contact_resolutions.remove(&key)
     }
 }
 
@@ -3400,23 +3454,32 @@ impl Node {
             return Ok(effects);
         };
         for target in cascade.schedule_wake_batch() {
-            let peer = self.rings[&key]
+            let intent = WakeIntent {
+                held: shelf,
+                recipient: target.shelf,
+                fingerprint,
+            };
+            let resolution = (context, target.id);
+            let contact = self.rings[&key]
                 .ring
                 .book()
                 .contacts()
                 .into_iter()
-                .find(|contact| contact.peer.id == target.id)
-                .map(|contact| contact.peer);
-            if let Some(peer) = peer {
-                effects.push(self.send_request(
-                    key,
-                    peer,
-                    Verb::Wake {
-                        shelf: target.shelf.placement(),
-                        fingerprint,
-                    },
-                    Pending::Carry,
-                    None,
+                .find(|contact| contact.peer.id == target.id);
+            if let Some(contact) =
+                contact.filter(|_| !self.contact_resolutions.contains_key(&resolution))
+            {
+                effects.extend(self.dial_wake(
+                    context,
+                    intent,
+                    contact,
+                    WakeDial::Cached,
+                    entropy,
+                )?);
+            } else {
+                effects.extend(self.resolve_contact(
+                    resolution,
+                    ResolutionConsumer::Wake(intent),
                     entropy,
                 )?);
             }
@@ -3445,6 +3508,95 @@ impl Node {
             effects.push(effect);
         }
         Ok(effects)
+    }
+
+    fn dial_wake(
+        &mut self,
+        context: GenerationContext,
+        intent: WakeIntent,
+        contact: Contact,
+        dial: WakeDial,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Option<Effect>, StepError> {
+        let Some(work) = self
+            .rings
+            .get(&context.ring)
+            .filter(|work| work.ring.accepts(context) && work.ring.phase() == RingPhase::Ready)
+        else {
+            return Ok(None);
+        };
+        if !self.tenants.contains_key(&intent.held) {
+            return Ok(None);
+        }
+        let own = work.ring.peer();
+        let namer = contact.namer.filter(|namer| {
+            namer.id != own.id
+                && namer.pointer != own.pointer
+                && namer.id != contact.peer.id
+                && namer.pointer != contact.peer.pointer
+                && namer.pointer.is_ipv4() == contact.peer.pointer.is_ipv4()
+        });
+        self.send_request(
+            context.ring,
+            contact.peer,
+            Verb::Wake {
+                shelf: intent.recipient.placement(),
+                fingerprint: intent.fingerprint,
+            },
+            Pending::Wake { intent, dial },
+            namer,
+            entropy,
+        )
+        .map(Some)
+    }
+
+    fn send_resolved_wakes(
+        &mut self,
+        key: (GenerationContext, NodeId),
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let resolution = self
+            .contact_resolutions
+            .get_mut(&key)
+            .expect("live resolution");
+        let Some(contact) = resolution.resolved else {
+            return Ok(Vec::new());
+        };
+        let mut wakes = Vec::new();
+        resolution.consumers.retain(|consumer| match consumer {
+            ResolutionConsumer::Reader(_) => true,
+            ResolutionConsumer::Wake(intent) => {
+                wakes.push(*intent);
+                false
+            }
+        });
+        if resolution.consumers.is_empty() {
+            self.retire_contact_resolution(key);
+        }
+        let mut effects = Vec::new();
+        for intent in wakes {
+            effects.extend(self.dial_wake(key.0, intent, contact, WakeDial::Resolved, entropy)?);
+        }
+        Ok(effects)
+    }
+
+    fn retire_unheld_wakes(&mut self) {
+        let held = &self.tenants;
+        self.attempts.retain(|_, attempt| {
+            !matches!(attempt.purpose, Pending::Wake { intent, .. } if !held.contains_key(&intent.held))
+        });
+        let mut empty = Vec::new();
+        for (key, resolution) in &mut self.contact_resolutions {
+            resolution.consumers.retain(|consumer| {
+                !matches!(consumer, ResolutionConsumer::Wake(intent) if !held.contains_key(&intent.held))
+            });
+            if resolution.consumers.is_empty() {
+                empty.push(*key);
+            }
+        }
+        for key in empty {
+            self.retire_contact_resolution(key);
+        }
     }
 
     fn advance_wake_group(
@@ -3644,6 +3796,9 @@ impl Node {
                 return Ok(Vec::new());
             }
             if let Ok(response) = Response::decode(envelope.body.as_slice()) {
+                if matches!(attempt.purpose, Pending::Wake { .. }) {
+                    return Ok(Vec::new()); // WAKE has only mover outcomes.
+                }
                 return self.network_response(metadata, response, entropy, read);
             }
             // Self-owned INDEX/GET still use the same request/reply machinery,
@@ -4033,7 +4188,7 @@ impl Node {
             && !self
                 .attempts
                 .get(&token)
-                .is_some_and(|attempt| matches!(attempt.purpose, Pending::ResolveHolder(_)))
+                .is_some_and(|attempt| matches!(attempt.purpose, Pending::ResolveContact(_)))
         {
             return self.recognition_challenge(metadata, response, entropy);
         }
@@ -4086,8 +4241,8 @@ impl Node {
                 }
                 effects.extend(self.advance_pulls(entropy)?);
             }
-            (Pending::ResolveHolder(target), Response::Nodes(nodes)) => {
-                effects.extend(self.observe_holder_nodes(
+            (Pending::ResolveContact(target), Response::Nodes(nodes)) => {
+                effects.extend(self.observe_resolution_nodes(
                     (token.context, target),
                     origin,
                     &nodes,
@@ -4095,7 +4250,7 @@ impl Node {
                 )?);
                 effects.extend(self.advance_pulls(entropy)?);
             }
-            (purpose @ Pending::ResolveHolder(_), _) => {
+            (purpose @ Pending::ResolveContact(_), _) => {
                 effects.extend(self.fail_purpose(purpose, attempt.metadata, entropy)?);
                 effects.extend(self.advance_pulls(entropy)?);
             }
@@ -4433,7 +4588,7 @@ impl Node {
         effects.extend(self.advance_copies(key, entropy)?);
         Ok(effects)
     }
-    fn observe_holder_nodes(
+    fn observe_resolution_nodes(
         &mut self,
         key @ (context, target): (GenerationContext, NodeId),
         namer: Peer,
@@ -4448,23 +4603,23 @@ impl Node {
             .collect();
         let peers = self.file_nodes(context.ring, namer, &nodes);
         let resolution = self
-            .holder_resolutions
+            .contact_resolutions
             .get_mut(&key)
-            .expect("owned holder query");
+            .expect("owned point query");
         if let Some(peer) = peers.iter().copied().find(|peer| peer.id == target) {
             resolution.resolved = Some(Contact {
                 peer,
                 namer: Some(namer),
                 first_hand: false,
             });
-            self.cancel_holder_queries(key);
-            return Ok(Vec::new());
+            self.cancel_contact_queries(key);
+            return self.send_resolved_wakes(key, entropy);
         }
         resolution.lookup.observe_reply(namer.id, &peers);
         for peer in peers {
             resolution.namers.entry(peer).or_insert(namer);
         }
-        self.advance_holder_resolution(key, entropy)
+        self.advance_contact_resolution(key, entropy)
     }
 
     fn file_nodes(&mut self, key: RingKey, namer: Peer, nodes: &[NodeInfo]) -> Vec<Peer> {
@@ -4552,12 +4707,12 @@ impl Node {
                     discovery.lookup.failed(metadata.recipient.id);
                 }
             }
-            Pending::ResolveHolder(target) => {
+            Pending::ResolveContact(target) => {
                 let resolution = (metadata.request.context, target);
-                if let Some(work) = self.holder_resolutions.get_mut(&resolution) {
+                if let Some(work) = self.contact_resolutions.get_mut(&resolution) {
                     work.lookup.failed(metadata.recipient.id);
                 }
-                effects.extend(self.advance_holder_resolution(resolution, entropy)?);
+                effects.extend(self.advance_contact_resolution(resolution, entropy)?);
             }
             Pending::RegDiscover(shelf) => {
                 if let Some(lookup) = self.registration_lookups.get_mut(&(key, shelf)) {
@@ -4584,7 +4739,7 @@ impl Node {
                 );
             }
             Pending::Reader => self.close_failed_reader(metadata.request),
-            Pending::Carry => {}
+            Pending::Carry | Pending::Wake { .. } => {}
             Pending::Forward { upstream, .. } => {
                 let requester = match upstream.path {
                     NetworkPath::Direct => upstream.origin,
@@ -5772,7 +5927,7 @@ impl Node {
                 }
             }
         }
-        self.holder_resolutions.clear();
+        self.contact_resolutions.clear();
         self.registrations.retire();
         self.registration_lookups.clear();
         self.registration_scheduled.clear();
@@ -5837,7 +5992,7 @@ impl Node {
             self.copy_consumers.remove(&consumer);
         }
         self.copy_work.retain(|copy, _| copy.ring != key);
-        self.holder_resolutions
+        self.contact_resolutions
             .retain(|(context, _), _| context.ring != key);
         self.validated_sessions
             .retain(|(context, _), _| context.ring != key);
@@ -6987,7 +7142,7 @@ impl Node {
                             .is_some_and(|work| {
                                 work.ring.accepts(envelope.metadata.request.context)
                             })
-                        && self.owns_recognition_send(envelope)
+                        && self.owns_live_send(envelope)
                 }
                 Effect::ArmDeadline(Deadline {
                     token:
@@ -7012,14 +7167,14 @@ impl Node {
             .collect()
     }
 
-    fn owns_recognition_send(&self, envelope: &NetworkEnvelope) -> bool {
+    fn owns_live_send(&self, envelope: &NetworkEnvelope) -> bool {
         if envelope.metadata.reverse_path.is_some()
             || self.attempts.contains_key(&envelope.metadata.request)
         {
             return true;
         }
-        // Give-up or refusal can be queued behind the very write that was
-        // holding back a continuation. Draining it must not revive the ask.
+        // A deferred send must not revive a retired query, signal or GET
+        // continuation when its holding write becomes durable.
         let Ok(verb) = airgraph_wire::decode_verb(envelope.body.as_slice()) else {
             return true;
         };
@@ -7032,9 +7187,38 @@ impl Node {
             Verb::Get {
                 recognition: Recognition::Bloom { .. },
                 ..
-            }
+            } | Verb::Wake { .. }
+                | Verb::FindNode { .. }
         )
     }
+    fn fail_wake_reach(
+        &mut self,
+        attempt: &Attempt,
+        outcome: NetworkOutcome,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let Pending::Wake { intent, dial } = attempt.purpose else {
+            unreachable!("only a WAKE attempt owns a WAKE reach");
+        };
+        if outcome == NetworkOutcome::DirectUnreachable
+            && attempt.via.is_none()
+            && matches!(dial, WakeDial::Cached)
+            && self.tenants.contains_key(&intent.held)
+        {
+            // A failed cached dial with no carry path enters the ordinary
+            // finite lookup. A dial from that lookup cannot start a new one.
+            return self.resolve_contact(
+                (
+                    attempt.metadata.request.context,
+                    attempt.metadata.recipient.id,
+                ),
+                ResolutionConsumer::Wake(intent),
+                entropy,
+            );
+        }
+        Ok(Vec::new())
+    }
+
     fn completion(
         &mut self,
         completion: NetworkCompletion,
@@ -7060,6 +7244,23 @@ impl Node {
         } else {
             None
         };
+        let wake = matches!(attempt.purpose, Pending::Wake { .. });
+        if wake && attempt.via.is_none() {
+            let recipient = attempt.metadata.recipient;
+            let ring = &mut self.rings.get_mut(&token.context.ring).expect("ring").ring;
+            if handshake_failed {
+                ring.forget_contact(token.context, recipient);
+            } else if completion.outcome == NetworkOutcome::FinalDelivered {
+                ring.observe_contact(
+                    token.context,
+                    Contact {
+                        peer: recipient,
+                        namer: None,
+                        first_hand: true,
+                    },
+                );
+            }
+        }
         let ask = self.asks.ask(token);
         if handshake_failed
             && attempt.via.is_none()
@@ -7067,18 +7268,20 @@ impl Node {
         {
             let key = (ask.context, ask.remote);
             if self
-                .holder_resolutions
+                .contact_resolutions
                 .get(&key)
                 .and_then(|work| work.resolved)
                 .is_some_and(|route| route.peer == attempt.metadata.recipient)
             {
                 // Invalidate the temporary resolution path for waiting
                 // consumers, not an ask that can still be carried.
-                self.fail_holder_resolution(key);
+                self.fail_contact_resolution(key);
             }
         }
         let mut effects = Vec::new();
-        if (handshake_failed && fallback.is_none())
+        if wake && completion.outcome == NetworkOutcome::FinalDelivered {
+            self.attempts.remove(&token);
+        } else if (handshake_failed && fallback.is_none())
             || matches!(
                 completion.outcome,
                 NetworkOutcome::Refused | NetworkOutcome::GaveUp
@@ -7087,7 +7290,11 @@ impl Node {
             // Close via the owning purpose while the reader ask and all its
             // consumers are still available to the failure transition.
             let mut attempt = self.attempts.remove(&token).expect("attempt");
-            effects.extend(self.fail_purpose(attempt.purpose, attempt.metadata, entropy)?);
+            if wake {
+                effects.extend(self.fail_wake_reach(&attempt, completion.outcome, entropy)?);
+            } else {
+                effects.extend(self.fail_purpose(attempt.purpose, attempt.metadata, entropy)?);
+            }
             if let Some(previous) = attempt.relay_predecessor.take() {
                 // The mover declined this enqueue; only its ordinary failure
                 // is reported upstream. The old transfer was not replaced.
@@ -9344,6 +9551,329 @@ mod observation_tests {
                 .ok()
                 .map(|verb| (send.as_ref(), verb))
         })
+    }
+
+    fn b03_merge(
+        node: &mut Node,
+        entropy: &mut Sequence,
+        key: RingKey,
+        target: Peer,
+    ) -> (Shelf, Verb, Effects) {
+        let boxed = make_heartbeat(0, 5, entropy).unwrap();
+        let shelf = Shelf::cut(4, boxed.placement().key()).unwrap();
+        node.listings.insert(
+            shelf_ring_key(key, shelf),
+            vec![ListingEntry {
+                id: target.id,
+                write_depth: 5,
+            }],
+        );
+        let context = node.context_for(key).unwrap();
+        let mut pull = Pull::new(PullId(0), context, shelf, 0, node.config.levers, vec![]);
+        assert!(pull.release_own_writes(false, true));
+        node.pulls.insert(
+            PullId(0),
+            Discovery {
+                lookup: Lookup::new(shelf.key(), vec![]),
+                pull,
+            },
+        );
+        node.state.census.records.push(HeartbeatRecord {
+            cohort: 0,
+            boxed: boxed.clone(),
+            received: node.current_wall(),
+            released: false,
+        });
+        let effects = node.reconcile_outbox(entropy).unwrap();
+        assert!(node.tenants[&shelf].holds_exact(&boxed));
+        assert!(
+            node.cascades.is_empty(),
+            "the selected name exhausts the group"
+        );
+        // Finish the fixture's pull, independently of WAKE route and completion.
+        node.pulls.clear();
+        let wake = Verb::Wake {
+            shelf: shelf.placement(),
+            fingerprint: node.fingerprint(key, shelf).unwrap(),
+        };
+        (shelf, wake, effects)
+    }
+
+    fn b03_nodes(peer: Peer) -> Response {
+        Response::Nodes(vec![NodeInfo {
+            id: peer.id,
+            pointer: peer.pointer,
+        }])
+    }
+
+    fn b03_complete(
+        node: &mut Node,
+        entropy: &mut Sequence,
+        metadata: NetworkMetadata,
+        outcome: NetworkOutcome,
+    ) -> Effects {
+        step_completion(node, entropy, NetworkCompletion { metadata, outcome })
+    }
+
+    fn b03_expect_forward(
+        node: &mut Node,
+        entropy: &mut Sequence,
+        direct: NetworkMetadata,
+        namer: Peer,
+        wake: Verb,
+    ) -> NetworkMetadata {
+        let effects = b03_complete(node, entropy, direct, NetworkOutcome::DirectUnreachable);
+        let send = only_send(&effects);
+        assert_eq!(
+            send.metadata,
+            NetworkMetadata {
+                recipient: namer,
+                ..direct
+            }
+        );
+        assert_eq!(
+            airgraph_wire::decode_verb(send.body.as_slice()).unwrap(),
+            Verb::Forward {
+                to: direct.recipient.pointer,
+                hops_left: v0::MAX_HELPERS,
+                message: Box::new(wake),
+            }
+        );
+        NetworkMetadata {
+            path: NetworkPath::Carried { carrier: namer },
+            ..direct
+        }
+    }
+
+    #[test]
+    fn b03_cache_miss_walks_the_ring_then_dials_and_carries_the_exact_wake() {
+        let (mut node, mut entropy, key) = wake_node(10);
+        let seed = holder_peer(2);
+        let namer = holder_peer(8);
+        let target = holder_peer(9);
+        let own = node.peer_for(key).unwrap();
+        let context = node.context_for(key).unwrap();
+        let ring = &mut node.rings.get_mut(&key).unwrap().ring;
+        *ring = Ring::restore(context, own, 0, vec![], 1);
+        assert!(ring.joined(context));
+        assert!(ring.registrations_scheduled(context));
+        wake_contact(&mut node, key, seed);
+        let (_, wake, effects) = b03_merge(&mut node, &mut entropy, key, target);
+        let query = holder_query(&effects, seed, target);
+        assert_eq!(query.request.context, context);
+        assert_eq!(query.origin, own);
+        assert_eq!(query.path, NetworkPath::Direct);
+        let mut wrong = query;
+        wrong.recipient.pointer.set_port(9001);
+        assert!(receive_answer(&mut node, wrong, b03_nodes(target), &mut entropy).is_empty());
+
+        let next = receive_answer(&mut node, query, b03_nodes(namer), &mut entropy);
+        let second = holder_query(&next, namer, target);
+        assert_eq!(second.request.context, context);
+        assert_ne!(second.request, query.request);
+        let found = receive_answer(&mut node, second, b03_nodes(target), &mut entropy);
+        let send = only_send(&found);
+        assert_eq!(send.metadata.recipient, target);
+        assert!(
+            !node.rings[&key]
+                .ring
+                .book()
+                .contacts()
+                .iter()
+                .any(|contact| contact.peer == target),
+            "the WAKE must use the exact NODES pair even when the old-wins book rejects it"
+        );
+        assert_eq!(send.metadata.origin, own);
+        assert_eq!(send.metadata.request.context, context);
+        assert_eq!(send.metadata.path, NetworkPath::Direct);
+        assert_eq!(
+            airgraph_wire::decode_verb(send.body.as_slice()).unwrap(),
+            wake
+        );
+        let carried = b03_expect_forward(&mut node, &mut entropy, send.metadata, namer, wake);
+        assert!(b03_complete(&mut node, &mut entropy, carried, NetworkOutcome::GaveUp).is_empty());
+        assert!(node.attempts.is_empty());
+        assert!(receive_answer(&mut node, second, b03_nodes(target), &mut entropy).is_empty());
+    }
+
+    #[test]
+    fn b03_cached_hearsay_carries_and_retires_only_on_terminal_delivery() {
+        let (mut node, mut entropy, key) = wake_node(10);
+        let (mut recipient, mut recipient_entropy, _) = wake_node(40);
+        let target = recipient.peer_for(key).unwrap();
+        let namer = holder_peer(2);
+        wake_contact(&mut node, key, namer);
+        let ring = &mut node.rings.get_mut(&key).unwrap().ring;
+        let context = ring.context();
+        ring.observe_contact(
+            context,
+            Contact {
+                peer: target,
+                namer: Some(namer),
+                first_hand: false,
+            },
+        );
+        let (shelf, wake, effects) = b03_merge(&mut node, &mut entropy, key, target);
+        let send = only_send(&effects);
+        assert_eq!(send.metadata.request.context, context);
+        assert_eq!(send.metadata.recipient, target);
+        assert_eq!(
+            airgraph_wire::decode_verb(send.body.as_slice()).unwrap(),
+            wake
+        );
+        let mut held = Tenant::new(shelf, Node::ttl(), usize::MAX);
+        held.begin_pull();
+        recipient.tenants.insert(shelf, held);
+        assert!(wake_deliver(&mut recipient, &mut recipient_entropy, send).is_empty());
+        assert!(recipient.tenants.get_mut(&shelf).unwrap().finish_pull());
+
+        let carried = b03_expect_forward(&mut node, &mut entropy, send.metadata, namer, wake);
+        for (metadata, outcome) in [
+            (send.metadata, NetworkOutcome::FinalDelivered),
+            (carried, NetworkOutcome::IntermediateAccepted { by: namer }),
+        ] {
+            assert!(b03_complete(&mut node, &mut entropy, metadata, outcome).is_empty());
+            assert!(node.attempts.contains_key(&carried.request));
+        }
+        assert!(
+            receive_answer(&mut node, send.metadata, Response::Accepted, &mut entropy).is_empty()
+        );
+        assert!(
+            node.attempts.contains_key(&carried.request),
+            "WAKE has no semantic response"
+        );
+        assert!(
+            b03_complete(
+                &mut node,
+                &mut entropy,
+                carried,
+                NetworkOutcome::FinalDelivered
+            )
+            .is_empty()
+        );
+        assert!(node.attempts.is_empty());
+        assert!(b03_complete(&mut node, &mut entropy, carried, NetworkOutcome::GaveUp).is_empty());
+    }
+
+    #[test]
+    fn b03_unreachable_direct_route_without_namer_uses_fresh_resolution() {
+        let (mut node, mut entropy, key) = wake_node(10);
+        let old = holder_peer(9);
+        let mut target = old;
+        target.pointer.set_port(9001);
+        let seed = holder_peer(2);
+        wake_contact(&mut node, key, seed);
+        wake_contact(&mut node, key, old);
+        let (_, wake, effects) = b03_merge(&mut node, &mut entropy, key, old);
+        let direct = only_send(&effects).metadata;
+        assert_eq!(direct.recipient, old);
+        let lookup = b03_complete(
+            &mut node,
+            &mut entropy,
+            direct,
+            NetworkOutcome::DirectUnreachable,
+        );
+        let query = holder_query(&lookup, seed, target);
+        assert_eq!(query.request.context, direct.request.context);
+        let found = receive_answer(&mut node, query, b03_nodes(target), &mut entropy);
+        let retry = only_send(&found);
+        assert_eq!(retry.metadata.recipient, target);
+        assert_ne!(retry.metadata.request, direct.request);
+        assert_eq!(retry.metadata.request.context, direct.request.context);
+        assert_eq!(
+            airgraph_wire::decode_verb(retry.body.as_slice()).unwrap(),
+            wake
+        );
+        assert!(
+            b03_complete(
+                &mut node,
+                &mut entropy,
+                direct,
+                NetworkOutcome::DirectUnreachable
+            )
+            .is_empty()
+        );
+        assert!(
+            b03_complete(
+                &mut node,
+                &mut entropy,
+                retry.metadata,
+                NetworkOutcome::FinalDelivered
+            )
+            .is_empty()
+        );
+        assert!(node.attempts.is_empty());
+    }
+
+    #[test]
+    fn b03_shared_resolution_does_not_share_wake_and_reader_completion() {
+        let target = holder_peer(9);
+        let (mut node, mut entropy, reader, _, query) = listed_holder(target);
+        // The reader fixture's 1024-byte tenant cannot hold a full Census box.
+        node.config.tenant_capacity = usize::MAX;
+        let context = query.request.context;
+        let key = context.ring;
+        let ring = &mut node.rings.get_mut(&key).unwrap().ring;
+        assert!(ring.joined(context));
+        assert!(ring.registrations_scheduled(context));
+        let reader_work = node.pulls.remove(&reader).unwrap();
+        let (_, wake, merge) = b03_merge(&mut node, &mut entropy, key, target);
+        assert!(
+            merge.is_empty(),
+            "the reader's FIND_NODE is already in flight"
+        );
+        node.pulls.insert(reader, reader_work);
+        let found = receive_answer(&mut node, query, b03_nodes(target), &mut entropy);
+        let sends: Vec<_> = wake_requests(&found).collect();
+        let [(wake_send, wake_verb), (get_send, get_verb)] = sends.as_slice() else {
+            panic!("the one resolved contact must reach both consumers: {sends:?}");
+        };
+        assert_eq!(*wake_verb, wake);
+        assert!(matches!(get_verb, Verb::Get { .. }));
+        assert_eq!(wake_send.metadata.recipient, target);
+        assert_eq!(get_send.metadata.recipient, target);
+        assert_ne!(wake_send.metadata.request, get_send.metadata.request);
+        assert!(
+            b03_complete(
+                &mut node,
+                &mut entropy,
+                wake_send.metadata,
+                NetworkOutcome::FinalDelivered
+            )
+            .is_empty()
+        );
+        assert!(!node.attempts.contains_key(&wake_send.metadata.request));
+        assert!(node.attempts.contains_key(&get_send.metadata.request));
+        assert!(node.asks.owns(reader));
+    }
+
+    #[test]
+    fn b03_retirement_or_shelf_release_cannot_send_a_resolved_wake() {
+        for relinquish in [false, true] {
+            let (mut node, mut entropy, key) = wake_node(10);
+            let seed = holder_peer(2);
+            let target = holder_peer(9);
+            wake_contact(&mut node, key, seed);
+            let (shelf, _, start) = b03_merge(&mut node, &mut entropy, key, target);
+            let query = holder_query(&start, seed, target);
+            if relinquish {
+                let held = std::mem::take(&mut node.state.held);
+                node.restore_tenants();
+                assert!(!node.tenants.contains_key(&shelf));
+                node.state.held = held;
+                node.restore_tenants();
+                assert!(node.tenants.contains_key(&shelf));
+            } else {
+                let mut pointer = query.origin.pointer;
+                pointer.set_port(9001);
+                let changed = observed_pointer_input(query.request.context, pointer).unwrap();
+                let effects = node.step(changed, node.last_clock, &mut entropy).unwrap();
+                assert!(matches!(effects.as_slice(), [Effect::Persist(_)]));
+                assert_ne!(node.context_for(key), Some(query.request.context));
+            }
+            assert!(!node.attempts.contains_key(&query.request));
+            assert!(receive_answer(&mut node, query, b03_nodes(target), &mut entropy).is_empty());
+        }
     }
 
     #[test]
@@ -11850,7 +12380,7 @@ mod observation_tests {
         assert!(failed.is_empty());
         assert!(!node.pulls.contains_key(&pull));
         assert!(node.attempts.is_empty());
-        assert!(node.holder_resolutions.is_empty());
+        assert!(node.contact_resolutions.is_empty());
     }
 
     #[test]
@@ -11864,7 +12394,7 @@ mod observation_tests {
         assert_ne!(node.context_for(context.ring), Some(context));
         assert!(!node.pulls.contains_key(&pull));
         assert!(!node.attempts.contains_key(&query.request));
-        assert!(node.holder_resolutions.is_empty());
+        assert!(node.contact_resolutions.is_empty());
     }
 
     #[test]
