@@ -587,11 +587,7 @@ async fn r1_census_retries_normal_admission_and_exact_duplicate_does_not_write()
                     "open retires only the expired filler"
                 );
             }
-            holder.start().await.unwrap();
-            make_join_due(&mut holder, ring);
-            assert!(
-                matches!(holder.poll_event(Duration::ZERO).await.unwrap().unwrap().event, NodeEvent::LocalReady { ring: key, .. } if key == ring)
-            );
+            start_history_node(&mut holder, &[ring]).await;
             let released = duplicate || round == 2;
             let current = fingerprint(&[if released { &heartbeat } else { &filler }]);
             assert!(
@@ -811,14 +807,7 @@ async fn r1_archived_holder_reopens_every_durable_member_cut() {
         Arc::new(AtomicU64::new(now)),
     )
     .unwrap();
-    holder.start().await.unwrap();
-    for ring in [first, second] {
-        make_join_due(&mut holder, ring);
-        assert!(
-            matches!(holder.poll_event(Duration::ZERO).await.unwrap().unwrap().event,
-            NodeEvent::LocalReady { ring: key, .. } if key == ring)
-        );
-    }
+    start_history_node(&mut holder, &[first, second]).await;
     // No request populated either ring's history before reopening. Assert the
     // normal driver reply after the mover's validated request seam.
     type CutCase<'a> = (
