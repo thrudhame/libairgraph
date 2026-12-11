@@ -684,17 +684,28 @@ struct SendState {
     open_attempts: u8,
 }
 
+#[derive(Default)]
+enum IngressSend {
+    #[default]
+    None,
+    Progress,
+    Acknowledged(MessageKey),
+}
+
 impl Outbound {
-    fn relay_handed_off(&self) -> bool {
+    fn ack_retirement(&self) -> Option<(&'static str, NetworkOutcome)> {
+        let send = self.send.as_ref()?;
+        if !send.admitted || !send.window.complete() {
+            return None;
+        }
+        if self.reply {
+            // Replies have no further delivery receipt on this hop.
+            return Some(("reply_parts_acked", NetworkOutcome::GaveUp));
+        }
         // These fields are assigned together from the mover-validated inbound
         // reverse path, never on a requester-originated FORWARD.
-        !self.reply
-            && self.open.forwarded_for.is_some()
-            && self.open.carrier_id.is_some()
-            && self
-                .send
-                .as_ref()
-                .is_some_and(|send| send.admitted && send.window.complete())
+        (self.open.forwarded_for.is_some() && self.open.carrier_id.is_some())
+            .then_some(("relay_hop_handed_off", NetworkOutcome::RelayHopHandedOff))
     }
 
     fn observe(
@@ -1829,12 +1840,53 @@ impl UdpMover {
         )
         .await
     }
+    /// Apply one datagram, including prompt send progression for standalone
+    /// callers. Call `tick` separately for maintenance without inbound work.
     pub fn ingest(
         &mut self,
         bytes: &[u8],
         observed: SocketAddr,
         wall_secs: u64,
         now: Duration,
+    ) -> Result<MoverOutput, MoverError> {
+        let mut send = IngressSend::None;
+        let mut output = self.apply_datagram(bytes, observed, wall_secs, now, &mut send)?;
+        if !matches!(send, IngressSend::None) {
+            output.append(self.progress_sends(now)?);
+        }
+        Ok(output)
+    }
+
+    /// Apply a ready datagram and its immediate effects. The driver's `tick`
+    /// after the drain owns all timer-driven send progression for the turn.
+    pub(crate) fn ingest_ready(
+        &mut self,
+        bytes: &[u8],
+        observed: SocketAddr,
+        wall_secs: u64,
+        now: Duration,
+    ) -> Result<MoverOutput, MoverError> {
+        let mut send = IngressSend::None;
+        let mut output = self.apply_datagram(bytes, observed, wall_secs, now, &mut send)?;
+        if let IngressSend::Acknowledged(key) = send
+            && let Some(outgoing) = self.outgoing.get(&key)
+            && !request_expired(outgoing.born, now)
+            && let Some((reason, outcome)) = outgoing.ack_retirement()
+        {
+            // Exact ACK-driven completion is not timer maintenance. In
+            // particular, release relay custody before the next core input.
+            self.retire_send(key, Some(reason), outcome, &mut output);
+        }
+        Ok(output)
+    }
+
+    fn apply_datagram(
+        &mut self,
+        bytes: &[u8],
+        observed: SocketAddr,
+        wall_secs: u64,
+        now: Duration,
+        send_progress: &mut IngressSend,
     ) -> Result<MoverOutput, MoverError> {
         if self.socket.is_none() {
             return Err(MoverError::Offline);
@@ -1981,7 +2033,7 @@ impl UdpMover {
                 self.sessions.insert(id, session);
                 self.confirm_session_use(observed, id, false, now);
                 self.retire_displaced_sessions(observed, now);
-                output.append(self.progress_sends(now)?);
+                *send_progress = IngressSend::Progress;
                 return Ok(output);
             }
             _ => {}
@@ -2000,7 +2052,9 @@ impl UdpMover {
             now,
         );
         match frame.kind {
-            FrameKind::RequestOpen | FrameKind::ReplyOpen => self.receive_open(&authenticated, now),
+            FrameKind::RequestOpen | FrameKind::ReplyOpen => {
+                self.receive_open(&authenticated, now, send_progress)
+            }
             FrameKind::MessageAdmitted => {
                 let (reply, round) = decode_transfer(&frame.payload)?;
                 let key = MessageKey {
@@ -2021,7 +2075,8 @@ impl UdpMover {
                 {
                     events.push(outgoing.observe(key, "remote_admitted", "message_admitted"));
                 }
-                self.progress_sends(now)
+                *send_progress = IngressSend::Progress;
+                Ok(output)
             }
             FrameKind::RequestPart | FrameKind::ReplyPart => self.receive_part(&authenticated, now),
             FrameKind::SelectiveAck => {
@@ -2051,7 +2106,8 @@ impl UdpMover {
                         .ok_or(MoverError::Unvalidated)?
                         .record_rtt(sample);
                 }
-                self.progress_sends(now)
+                *send_progress = IngressSend::Acknowledged(key);
+                Ok(output)
             }
             FrameKind::OriginChallenge => {
                 let value = decode_strict(&frame.payload)?;
@@ -2117,6 +2173,7 @@ impl UdpMover {
         &mut self,
         authenticated: &AuthenticatedFrame,
         now: Duration,
+        send_progress: &mut IngressSend,
     ) -> Result<MoverOutput, MoverError> {
         let frame = authenticated.frame();
         let open = MessageOpen::decode(&frame.payload)?;
@@ -2297,7 +2354,8 @@ impl UdpMover {
                     attempts: 0,
                 },
             );
-            return self.progress_sends(now);
+            *send_progress = IngressSend::Progress;
+            return Ok(MoverOutput::default());
         }
         let session = self
             .sessions
@@ -2856,8 +2914,8 @@ impl UdpMover {
         Ok(output)
     }
 
-    // Also called by ingest to respond promptly; it must never reclaim an
-    // assembly before the rest of the driver's readable burst is applied.
+    // Called by tick, or by standalone ingest to respond promptly. The
+    // driver's datagram-application path must not run this timer pass.
     fn progress_sends(&mut self, now: Duration) -> Result<MoverOutput, MoverError> {
         if self.socket.is_none() {
             return Err(MoverError::Offline);
@@ -3123,12 +3181,8 @@ impl UdpMover {
                 retire(*key, "request_lifetime", NetworkOutcome::GaveUp);
                 continue;
             }
-            if outgoing.relay_handed_off() {
-                retire(
-                    *key,
-                    "relay_hop_handed_off",
-                    NetworkOutcome::RelayHopHandedOff,
-                );
+            if let Some((reason, outcome)) = outgoing.ack_retirement() {
+                retire(*key, reason, outcome);
                 continue;
             }
             let Some(send) = &mut outgoing.send else {
@@ -3189,10 +3243,6 @@ impl UdpMover {
                 let frame = session.sign_frame(frame, now)?;
                 output.packet(session.peer(), frame)?;
             }
-            if outgoing.reply && send.window.complete() {
-                retire(*key, "reply_parts_acked", NetworkOutcome::GaveUp);
-                continue;
-            }
             if send.window.complete() {
                 // Re-open asks for the receiver's cached acceptance receipt if
                 // final delivery was lost; never manufacture it from part ACKs.
@@ -3236,20 +3286,8 @@ impl UdpMover {
             }
         }
         for (index, (key, outcome)) in retired.into_iter().enumerate() {
-            if let Some(outgoing) = self.remove_outgoing(key) {
-                if let (Some(events), Some(reasons)) = (&mut self.observations, &retire_reasons) {
-                    events.push(outgoing.observe(key, "mover_retired", reasons[index]));
-                }
-                if outgoing.reply {
-                    continue;
-                }
-                output
-                    .events
-                    .push(MoverEvent::Completion(NetworkCompletion {
-                        metadata: outgoing.metadata,
-                        outcome,
-                    }));
-            }
+            let reason = retire_reasons.as_ref().map(|reasons| reasons[index]);
+            self.retire_send(key, reason, outcome, &mut output);
         }
         // The first promotion can be later than local admission. Keep its
         // lookup and round numbering alive for that interval, but don't reap
@@ -3327,6 +3365,27 @@ impl UdpMover {
             output.events = events;
         }
         Ok(output)
+    }
+    fn retire_send(
+        &mut self,
+        key: MessageKey,
+        reason: Option<&'static str>,
+        outcome: NetworkOutcome,
+        output: &mut MoverOutput,
+    ) {
+        if let Some(outgoing) = self.remove_outgoing(key) {
+            if let (Some(events), Some(reason)) = (&mut self.observations, reason) {
+                events.push(outgoing.observe(key, "mover_retired", reason));
+            }
+            if !outgoing.reply {
+                output
+                    .events
+                    .push(MoverEvent::Completion(NetworkCompletion {
+                        metadata: outgoing.metadata,
+                        outcome,
+                    }));
+            }
+        }
     }
     fn release_outgoing_body(&mut self, key: MessageKey) {
         if let Some(outgoing) = self.outgoing.get_mut(&key)

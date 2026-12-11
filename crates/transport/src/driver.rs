@@ -2115,7 +2115,7 @@ impl Node {
                     .ok_or(DriverError::PersistenceProtocol)?;
                 let before = mover.active_context();
                 let ingested =
-                    mover.ingest(&bytes, observed, clock.wall.0.as_secs(), clock.monotonic.0);
+                    mover.ingest_ready(&bytes, observed, clock.wall.0.as_secs(), clock.monotonic.0);
                 if self.observe {
                     collect_mover_observations(&mut self.events, ring, mover);
                 }
@@ -2217,6 +2217,8 @@ impl Node {
                 }
                 next = self.ready_datagram();
             }
+            // Flush even when ingress queued app output: this turn owns the
+            // timer work deferred by ingest_ready.
             self.advance_calendar()?;
             self.flush_movers().await
         }
@@ -2646,7 +2648,7 @@ mod tests {
             let (_root, mut node, mut peer, ctx, remote) = request_path_nodes(trace).await;
             assert!(request_path_queue(&mut node, ctx, remote).is_none());
             let mut packets = vec![];
-            node.flush_movers().await.unwrap();
+            node.service_turn(None).await.unwrap();
             for expected in [
                 FrameKind::Hello,
                 FrameKind::Confirm,
@@ -2672,13 +2674,7 @@ mod tests {
                     }
                 }
                 peer.dispatch(&output.datagrams).await.unwrap();
-                for _ in output.datagrams {
-                    let mover = &node.movers[&ctx.ring];
-                    let packet = mover.receive_datagram().await.unwrap();
-                    node.ingest_received(ctx.ring, Ok(DatagramRead::Received(packet.0, packet.1)))
-                        .await
-                        .unwrap();
-                }
+                node.service_turn(None).await.unwrap();
             }
             assert_eq!(
                 packets,
