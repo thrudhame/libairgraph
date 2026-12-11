@@ -685,6 +685,18 @@ struct SendState {
 }
 
 impl Outbound {
+    fn relay_handed_off(&self) -> bool {
+        // These fields are assigned together from the mover-validated inbound
+        // reverse path, never on a requester-originated FORWARD.
+        !self.reply
+            && self.open.forwarded_for.is_some()
+            && self.open.carrier_id.is_some()
+            && self
+                .send
+                .as_ref()
+                .is_some_and(|send| send.admitted && send.window.complete())
+    }
+
     fn observe(
         &self,
         key: MessageKey,
@@ -3098,17 +3110,25 @@ impl UdpMover {
         }
         self.queued = wait;
         let mut open_exhausted = Vec::new();
-        let mut give_up = Vec::new();
+        let mut retired = Vec::new();
         let mut retire_reasons = self.observations.as_ref().map(|_| Vec::new());
-        let mut retire = |key, reason| {
-            give_up.push(key);
+        let mut retire = |key, reason, outcome| {
+            retired.push((key, outcome));
             if let Some(reasons) = &mut retire_reasons {
                 reasons.push(reason);
             }
         };
         for (key, outgoing) in &mut self.outgoing {
             if request_expired(outgoing.born, now) {
-                retire(*key, "request_lifetime");
+                retire(*key, "request_lifetime", NetworkOutcome::GaveUp);
+                continue;
+            }
+            if outgoing.relay_handed_off() {
+                retire(
+                    *key,
+                    "relay_hop_handed_off",
+                    NetworkOutcome::RelayHopHandedOff,
+                );
                 continue;
             }
             let Some(send) = &mut outgoing.send else {
@@ -3144,7 +3164,7 @@ impl UdpMover {
             let parts = match send.window.poll(now) {
                 Ok(parts) => parts,
                 Err(MoverError::Exhausted) => {
-                    retire(*key, "part_retries");
+                    retire(*key, "part_retries", NetworkOutcome::GaveUp);
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -3170,7 +3190,7 @@ impl UdpMover {
                 output.packet(session.peer(), frame)?;
             }
             if outgoing.reply && send.window.complete() {
-                retire(*key, "reply_parts_acked");
+                retire(*key, "reply_parts_acked", NetworkOutcome::GaveUp);
                 continue;
             }
             if send.window.complete() {
@@ -3181,7 +3201,7 @@ impl UdpMover {
                     .is_none_or(|last| now >= last && now - last >= rto)
                 {
                     if send.open_attempts > MOVER_RETRIES {
-                        retire(*key, "delivery_retries");
+                        retire(*key, "delivery_retries", NetworkOutcome::GaveUp);
                         continue;
                     }
                     let kind = if outgoing.reply {
@@ -3215,7 +3235,7 @@ impl UdpMover {
                 }
             }
         }
-        for (index, key) in give_up.into_iter().enumerate() {
+        for (index, (key, outcome)) in retired.into_iter().enumerate() {
             if let Some(outgoing) = self.remove_outgoing(key) {
                 if let (Some(events), Some(reasons)) = (&mut self.observations, &retire_reasons) {
                     events.push(outgoing.observe(key, "mover_retired", reasons[index]));
@@ -3227,7 +3247,7 @@ impl UdpMover {
                     .events
                     .push(MoverEvent::Completion(NetworkCompletion {
                         metadata: outgoing.metadata,
-                        outcome: NetworkOutcome::GaveUp,
+                        outcome,
                     }));
             }
         }
@@ -3892,6 +3912,145 @@ pub(crate) mod tests {
         );
         assert_eq!(mover.queued_bytes, reserved);
         assert!(mover.attempt_owners.is_empty() && mover.rounds.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn r1_hop_handoff_returns_only_the_complete_relay_send_slot() {
+        let (mut mover, upstream, inbound_session) = transfer_pair();
+        let recipient = Peer {
+            id: [4; 32],
+            pointer: "127.0.0.2:1700".parse().unwrap(),
+        };
+        let session = [4; 16];
+        mover
+            .install_responder_session(Session::slot_fixture(session, recipient.pointer, NOW), NOW);
+        let carried = NetworkMetadata {
+            recipient,
+            path: NetworkPath::Carried {
+                carrier: upstream.recipient,
+            },
+            origin_validation: OriginValidation::Unvalidated,
+            ..upstream
+        };
+        let requester_originated = NetworkMetadata {
+            request: RequestToken {
+                id: RequestId([2; 32]),
+                ..upstream.request
+            },
+            origin: upstream.recipient,
+            path: NetworkPath::Direct,
+            reverse_path: None,
+            ..carried
+        };
+        let queue = |mover: &mut UdpMover, metadata, verb: Verb| {
+            let bytes = verb.encode().unwrap();
+            let limit = ByteLimit(bytes.len());
+            mover
+                .queue(
+                    NetworkEnvelope {
+                        metadata,
+                        body: BoundedBytes::new(bytes, limit).unwrap(),
+                    },
+                    NOW,
+                )
+                .unwrap();
+        };
+        let shelf = airgraph_core::tenant::Shelf::cut(0, [0; 32]).unwrap();
+        let heartbeat =
+            airgraph_core::census::make_heartbeat(0, 1, &mut crate::driver::OsEntropy).unwrap();
+        queue(
+            &mut mover,
+            carried,
+            Verb::Deposit {
+                shelf: shelf.placement(),
+                snapshot: [0; 16],
+                epoch: 0,
+                boxes: vec![heartbeat.bytes().to_vec()],
+            },
+        );
+        queue(&mut mover, requester_originated, Verb::Ping);
+        mover.progress_sends(NOW).unwrap();
+        let relay = MessageKey {
+            session,
+            token: carried.request.id.0,
+            reply: false,
+            round: 7,
+        };
+        let ordinary = MessageKey {
+            token: requester_originated.request.id.0,
+            round: 0,
+            ..relay
+        };
+        let upstream_key = MessageKey {
+            session: inbound_session,
+            ..relay
+        };
+        let open = &mover.outgoing[&relay].open;
+        assert_eq!(open.forwarded_for, Some(upstream.origin.pointer));
+        assert_eq!(open.carrier_id, Some(upstream.recipient.id));
+        let parts = open.body_bytes.div_ceil(PART_PAYLOAD_BYTES);
+        assert!((2..MOVER_WINDOW).contains(&parts));
+        let reserved = mover.outgoing_bytes;
+        let ordinary_bytes = mover.outgoing[&ordinary].open.body_bytes;
+        for key in [relay, ordinary] {
+            mover
+                .outgoing
+                .get_mut(&key)
+                .unwrap()
+                .send
+                .as_mut()
+                .unwrap()
+                .admitted = true;
+        }
+        mover.progress_sends(NOW).unwrap();
+        let ack = |mover: &mut UdpMover, key, bits| {
+            mover
+                .outgoing
+                .get_mut(&key)
+                .unwrap()
+                .send
+                .as_mut()
+                .unwrap()
+                .window
+                .acknowledge(SelectiveAck { base: 0, bits })
+                .unwrap();
+        };
+        ack(&mut mover, relay, 1);
+        ack(&mut mover, ordinary, 1);
+        let partial = mover.progress_sends(NOW).unwrap();
+        assert!(partial.events.is_empty() && partial.datagrams.is_empty());
+        assert_eq!(mover.outgoing_bytes, reserved);
+        assert_eq!(mover.session_sent[&session], 2);
+
+        ack(&mut mover, relay, (1 << parts) - 1);
+        let done = mover.progress_sends(NOW).unwrap();
+        assert!(
+            !mover.outgoing.contains_key(&relay),
+            "the fully ACKed helper send still occupies its slot"
+        );
+        assert!(
+            matches!(done.events.as_slice(), [MoverEvent::Completion(completion)]
+            if completion.metadata == carried && completion.outcome == NetworkOutcome::RelayHopHandedOff)
+        );
+        assert!(done.datagrams.is_empty());
+        assert_eq!(mover.outbound_transfers(), 1);
+        assert_eq!(mover.outgoing_bytes, ordinary_bytes);
+        assert_eq!(mover.session_sent[&session], 1);
+        assert_eq!(
+            mover.outgoing[&ordinary]
+                .send
+                .as_ref()
+                .unwrap()
+                .open_attempts,
+            1
+        );
+        assert!(
+            mover
+                .attempt_owners
+                .contains_key(&requester_originated.request)
+        );
+        assert!(mover.incoming[&upstream_key].body_delivered);
+        assert!(mover.progress_sends(NOW).unwrap().events.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]

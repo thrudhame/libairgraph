@@ -113,6 +113,7 @@ pub(crate) fn outcome_reason(outcome: NetworkOutcome) -> &'static str {
     match outcome {
         NetworkOutcome::DirectUnreachable => "direct_unreachable",
         NetworkOutcome::IntermediateAccepted { .. } => "intermediate_accepted",
+        NetworkOutcome::RelayHopHandedOff => "relay_hop_handed_off",
         NetworkOutcome::FinalDelivered => "final_delivered",
         NetworkOutcome::Refused => "refused",
         NetworkOutcome::GaveUp => "gave_up",

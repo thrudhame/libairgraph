@@ -280,7 +280,11 @@ pub struct NetworkEnvelope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkOutcome {
     DirectUnreachable,
-    IntermediateAccepted { by: Peer },
+    IntermediateAccepted {
+        by: Peer,
+    },
+    /// Only the helper's local send ended; this says nothing about the ask.
+    RelayHopHandedOff,
     FinalDelivered,
     Refused,
     GaveUp,

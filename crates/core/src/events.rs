@@ -876,6 +876,12 @@ pub struct ForwardRound {
 }
 
 impl Attempt {
+    fn owns_relay_handoff(&self, metadata: NetworkMetadata) -> bool {
+        matches!(self.purpose, Pending::Forward { .. })
+            && metadata.reverse_path.is_some()
+            && self.metadata == metadata
+    }
+
     fn finite_get(&self) -> bool {
         matches!(&self.verb, Verb::Get { recognition, .. } if high_risk_salt(recognition).is_some())
     }
@@ -7285,6 +7291,12 @@ impl Node {
         {
             return Ok(Vec::new());
         }
+        if completion.outcome == NetworkOutcome::RelayHopHandedOff {
+            if attempt.owns_relay_handoff(completion.metadata) {
+                self.attempts.remove(&token);
+            }
+            return Ok(Vec::new());
+        }
         let handshake_failed = completion.outcome == NetworkOutcome::DirectUnreachable;
         let fallback = if handshake_failed {
             attempt.fallback()
@@ -12258,6 +12270,96 @@ mod observation_tests {
         assert!(reader.asks.ask(first.metadata.request).is_none());
         assert!(!reader.pulls.contains_key(&pull));
         assert!(next.iter().all(|effect| !matches!(effect, Effect::Send(_))));
+    }
+
+    #[test]
+    fn r1_hop_handoff_retires_only_the_exact_local_forward() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        node.pulls.clear();
+        let ring = node.config.rings[0].key;
+        let context = node.context_for(ring).unwrap();
+        let carrier = node.peer_for(ring).unwrap();
+        let target = holder_peer(3);
+        let upstream = NetworkMetadata {
+            request: RequestToken {
+                context,
+                id: RequestId([1; 32]),
+            },
+            origin: holder_peer(4),
+            recipient: carrier,
+            path: NetworkPath::Direct,
+            origin_validation: OriginValidation::ReturnRoutable,
+            reverse_path: Some(ReversePathToken([1; 32])),
+        };
+        let relayed = NetworkMetadata {
+            recipient: target,
+            path: NetworkPath::Carried { carrier },
+            origin_validation: OriginValidation::Unvalidated,
+            ..upstream
+        };
+        let ordinary = NetworkMetadata {
+            request: RequestToken {
+                id: RequestId([2; 32]),
+                ..upstream.request
+            },
+            origin: carrier,
+            path: NetworkPath::Direct,
+            reverse_path: None,
+            ..relayed
+        };
+        node.rings.get_mut(&ring).unwrap().ring.observe_contact(
+            context,
+            Contact {
+                peer: target,
+                namer: None,
+                first_hand: true,
+            },
+        );
+        node.send_attempt(
+            relayed,
+            Verb::Ping,
+            Pending::Forward {
+                upstream: Box::new(upstream),
+                hops_left: 0,
+                round: Some(2),
+            },
+            None,
+        )
+        .unwrap();
+        node.send_attempt(ordinary, Verb::Ping, Pending::Carry, None)
+            .unwrap();
+        let stale = NetworkMetadata {
+            reverse_path: Some(ReversePathToken([9; 32])),
+            ..relayed
+        };
+        let step = |node: &mut Node, entropy: &mut Sequence, metadata| {
+            step_completion(
+                node,
+                entropy,
+                NetworkCompletion {
+                    metadata,
+                    outcome: NetworkOutcome::RelayHopHandedOff,
+                },
+            )
+        };
+        assert!(step(&mut node, &mut entropy, stale).is_empty());
+        assert!(step(&mut node, &mut entropy, ordinary).is_empty());
+        assert!(node.attempts.contains_key(&relayed.request));
+        assert!(step(&mut node, &mut entropy, relayed).is_empty());
+        assert!(
+            !node.attempts.contains_key(&relayed.request),
+            "the exact helper attempt was not retired"
+        );
+        assert!(node.attempts.contains_key(&ordinary.request));
+        assert!(
+            node.rings[&ring]
+                .ring
+                .book()
+                .contacts()
+                .iter()
+                .any(|contact| contact.peer == target)
+        );
+        assert!(step(&mut node, &mut entropy, relayed).is_empty());
     }
 
     #[test]
