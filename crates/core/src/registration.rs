@@ -1,8 +1,10 @@
 //! Registration obligations are current-context and current-destination only.
-use crate::contract::{AddressFamily, GenerationContext, Peer, RequestToken, RingKey};
+use crate::contract::{
+    AddressFamily, DeadlineToken, GenerationContext, Peer, RequestToken, RingKey,
+};
 use crate::seats::{Seat, stripe_member};
 use crate::tenant::Shelf;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobState {
@@ -21,11 +23,26 @@ pub struct RegistrationJob {
     pub state: JobState,
 }
 
-type RegistrationKey = ((u64, u8), Shelf, [u8; 32]);
+pub(crate) type Ladder = (Shelf, u16);
+type RegistrationKey = ((u64, u8), Ladder, [u8; 32]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Initial {
+    Unscheduled,
+    Armed(DeadlineToken),
+    Spent,
+}
+
+#[derive(Debug)]
+struct SelectedJob {
+    job: RegistrationJob,
+    initial: Initial,
+    namer: Option<Peer>,
+}
 
 #[derive(Debug, Default)]
 pub struct Registrations {
-    jobs: BTreeMap<RegistrationKey, RegistrationJob>,
+    jobs: BTreeMap<RegistrationKey, SelectedJob>,
 }
 
 fn ring_order(ring: RingKey) -> (u64, u8) {
@@ -40,20 +57,23 @@ fn ring_order(ring: RingKey) -> (u64, u8) {
 }
 
 impl Registrations {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
     pub fn jobs(&self) -> Vec<RegistrationJob> {
-        self.jobs.values().copied().collect()
+        self.jobs.values().map(|entry| entry.job).collect()
     }
     pub fn begin_attempt(&mut self, shelf: Shelf, member: [u8; 32], token: RequestToken) -> bool {
-        let Some(job) = self
-            .jobs
-            .get_mut(&(ring_order(token.context.ring), shelf, member))
-        else {
+        let Some(entry) = self.jobs.values_mut().find(|entry| {
+            entry.job.context == token.context
+                && entry.job.shelf == shelf
+                && entry.job.member.id == member
+                && entry.job.state == JobState::Pending
+                && entry.initial == Initial::Spent
+        }) else {
             return false;
         };
-        if job.context != token.context || job.state != JobState::Pending {
-            return false;
-        }
-        job.state = JobState::Waiting(token);
+        entry.job.state = JobState::Waiting(token);
         true
     }
     pub fn refresh_seats(
@@ -65,78 +85,188 @@ impl Registrations {
         writer: [u8; 32],
         seats: &[Seat],
     ) {
-        let members: Vec<_> = seats
-            .iter()
-            .filter_map(|seat| stripe_member(seat, &writer))
-            .collect();
-        self.jobs.retain(|(ring, held, id), job| {
-            *ring != ring_order(context.ring)
+        self.select_members(
+            context,
+            epoch,
+            (shelf, write_depth),
+            seats
+                .iter()
+                .filter_map(|seat| Some((stripe_member(seat, &writer)?, None))),
+            Initial::Spent,
+        );
+    }
+
+    pub(crate) fn select_current(
+        &mut self,
+        context: GenerationContext,
+        epoch: u64,
+        ladder: Ladder,
+        members: impl Iterator<Item = (Peer, Option<Peer>)>,
+    ) {
+        self.select_members(context, epoch, ladder, members, Initial::Unscheduled);
+    }
+
+    fn select_members(
+        &mut self,
+        context: GenerationContext,
+        epoch: u64,
+        ladder: Ladder,
+        members: impl Iterator<Item = (Peer, Option<Peer>)>,
+        initial: Initial,
+    ) {
+        let members: Vec<_> = members.collect();
+        let order = ring_order(context.ring);
+        self.jobs.retain(|(ring, held, _), entry| {
+            let job = entry.job;
+            *ring != order
                 || (job.context == context
                     && job.epoch == epoch
-                    && (*held != shelf || members.iter().any(|member| member.id == *id)))
+                    && (*held != ladder || members.iter().any(|(peer, _)| *peer == job.member)))
         });
-        for member in members {
-            let job = self
+        for (member, namer) in members {
+            let entry = self
                 .jobs
-                .entry((ring_order(context.ring), shelf, member.id))
-                .or_insert(RegistrationJob {
-                    context,
-                    epoch,
-                    shelf,
-                    write_depth,
-                    member,
-                    state: JobState::Pending,
+                .entry((order, ladder, member.id))
+                .or_insert(SelectedJob {
+                    job: RegistrationJob {
+                        context,
+                        epoch,
+                        shelf: ladder.0,
+                        write_depth: ladder.1,
+                        member,
+                        state: JobState::Pending,
+                    },
+                    initial,
+                    namer,
                 });
-            if job.member != member || job.write_depth != write_depth {
-                *job = RegistrationJob {
-                    context,
-                    epoch,
-                    shelf,
-                    write_depth,
-                    member,
-                    state: JobState::Pending,
-                };
+            if namer.is_some() {
+                entry.namer = namer;
             }
         }
     }
-    /// Only the initial scheduling or an EXISTING pull/wake opportunity calls
-    /// this method. There is no registration retry deadline or private cadence.
+
+    pub(crate) fn unscheduled(&self, context: GenerationContext) -> BTreeSet<Ladder> {
+        self.jobs
+            .values()
+            .filter(|entry| entry.job.context == context && entry.initial == Initial::Unscheduled)
+            .map(|entry| (entry.job.shelf, entry.job.write_depth))
+            .collect()
+    }
+
+    pub(crate) fn arm_initial(
+        &mut self,
+        context: GenerationContext,
+        ladder: Ladder,
+        token: DeadlineToken,
+    ) {
+        for entry in self.jobs.values_mut().filter(|entry| {
+            entry.job.context == context
+                && (entry.job.shelf, entry.job.write_depth) == ladder
+                && entry.initial == Initial::Unscheduled
+        }) {
+            entry.initial = Initial::Armed(token);
+        }
+    }
+
+    pub(crate) fn has_initial(&self, token: DeadlineToken) -> bool {
+        self.jobs
+            .values()
+            .any(|entry| entry.initial == Initial::Armed(token))
+    }
+
+    pub(crate) fn eligible(
+        &self,
+        context: GenerationContext,
+        initial: Option<DeadlineToken>,
+    ) -> Vec<(RegistrationJob, Option<Peer>)> {
+        let gate = initial.map_or(Initial::Spent, Initial::Armed);
+        self.jobs
+            .values()
+            .filter(|entry| {
+                entry.job.context == context
+                    && entry.job.state == JobState::Pending
+                    && entry.initial == gate
+            })
+            .map(|entry| (entry.job, entry.namer))
+            .collect()
+    }
+
+    pub(crate) fn begin_scheduled(
+        &mut self,
+        job: RegistrationJob,
+        initial: Option<DeadlineToken>,
+        token: RequestToken,
+    ) {
+        let entry = self
+            .jobs
+            .get_mut(&(
+                ring_order(token.context.ring),
+                (job.shelf, job.write_depth),
+                job.member.id,
+            ))
+            .expect("selected job");
+        debug_assert_eq!(entry.job, job);
+        debug_assert_eq!(
+            entry.initial,
+            initial.map_or(Initial::Spent, Initial::Armed)
+        );
+        entry.initial = Initial::Spent;
+        entry.job.state = JobState::Waiting(token);
+    }
+
+    pub(crate) fn has_attempt(&self, token: RequestToken) -> bool {
+        self.jobs
+            .values()
+            .any(|entry| entry.job.state == JobState::Waiting(token))
+    }
+
+    pub(crate) fn retain_ladders(&mut self, held: &BTreeSet<Ladder>) {
+        self.jobs.retain(|(_, ladder, _), _| held.contains(ladder));
+    }
+
+    /// Only an explicit existing pull/wake opportunity spends pending retries.
     pub fn opportunity(
         &mut self,
         context: GenerationContext,
         mut next_token: impl FnMut() -> RequestToken,
     ) -> Vec<RegistrationJob> {
-        let mut send = Vec::new();
-        for job in self
-            .jobs
-            .values_mut()
-            .filter(|job| job.context == context && job.state == JobState::Pending)
-        {
-            job.state = JobState::Waiting(next_token());
-            send.push(*job);
-        }
-        send
+        self.eligible(context, None)
+            .into_iter()
+            .map(|(mut job, _)| {
+                let token = next_token();
+                self.begin_scheduled(job, None, token);
+                job.state = JobState::Waiting(token);
+                job
+            })
+            .collect()
     }
+
     pub fn observe_confirmation(&mut self, token: RequestToken, accepted: bool) -> bool {
-        let Some(job) = self
-            .jobs
-            .values_mut()
-            .find(|job| job.context == token.context && job.state == JobState::Waiting(token))
-        else {
-            return false;
-        };
-        job.state = if accepted {
+        self.observe_result(token, accepted).is_some()
+    }
+
+    pub(crate) fn observe_result(
+        &mut self,
+        token: RequestToken,
+        accepted: bool,
+    ) -> Option<RegistrationJob> {
+        let entry = self.jobs.values_mut().find(|entry| {
+            entry.job.context == token.context && entry.job.state == JobState::Waiting(token)
+        })?;
+        let previous = entry.job;
+        entry.job.state = if accepted {
             JobState::Accepted
         } else {
             JobState::Pending
         };
-        true
+        Some(previous)
     }
+
     pub fn release_shelf(&mut self, shelf: Shelf) {
-        self.jobs.retain(|(_, held, _), _| *held != shelf);
+        self.jobs.retain(|(_, (held, _), _), _| *held != shelf);
     }
     pub fn retire_context(&mut self, context: GenerationContext) {
-        self.jobs.retain(|_, job| job.context != context);
+        self.jobs.retain(|_, entry| entry.job.context != context);
     }
     pub fn retire(&mut self) {
         self.jobs.clear();

@@ -803,6 +803,36 @@ fn network_config(index: u8, seeds: Vec<std::net::SocketAddr>) -> NodeConfig {
     config
 }
 
+// The kernel's usual one-byte counter repeats fragment references after 256
+// draws. This longer fixture must not create signed conflicts by construction.
+#[derive(Default)]
+struct RestartEntropy(u64);
+
+impl Entropy for RestartEntropy {
+    fn fill(&mut self, destination: &mut [u8]) -> Result<(), EntropyError> {
+        for chunk in destination.chunks_mut(32) {
+            let serial = self.0.to_be_bytes();
+            self.0 = self.0.checked_add(1).ok_or(EntropyError::Unavailable)?;
+            let mut block = airgraph_crypto::digest::hash_raw(&serial);
+            // Distinct fragment-reference draws cannot alias.
+            block[8..16].copy_from_slice(&serial);
+            chunk.copy_from_slice(&block[..chunk.len()]);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn restart_fixture_entropy_does_not_wrap_fragment_references() {
+    let mut entropy = RestartEntropy::default();
+    let mut refs = BTreeSet::new();
+    for _ in 0..512 {
+        let mut reference = [0; 32];
+        entropy.fill(&mut reference).unwrap();
+        assert!(refs.insert(reference));
+    }
+}
+
 #[test]
 fn two_pairs_exchange_and_resume_with_verified_author_and_conversation() {
     use kernel::Kernel;
@@ -828,6 +858,7 @@ fn two_pairs_exchange_and_resume_with_verified_author_and_conversation() {
         vec![node_a, node_b, node_c],
         now,
     );
+    kernel.set_entropy(RestartEntropy::default());
     for node in 0..3 {
         kernel.command(node, Command::Start);
         kernel.until(|kernel| ready(kernel, node));
@@ -1067,14 +1098,19 @@ fn c19_own_stream_barriers(distinct: bool, shared_row: bool) {
     }
     kernel.nodes[1].core.enable_observations();
     if distinct {
-        kernel.hold_lookup(1, foreign_shelf.key());
+        kernel.hold_reader_lookup(1, foreign_shelf.key());
     }
     kernel.command(1, Command::Start);
     kernel.drain();
     let held_process = (!distinct).then(|| kernel.hold_due_calendar(1));
     kernel.until(|kernel| ready(kernel, 1));
     let has = |response: &Response, target: &VerifiedBox| matches!(response, Response::Data(Verb::Data { boxes, .. }) if boxes.iter().any(|bytes| bytes == target.bytes()));
-    let held_own = kernel.take_reply(1, |_, response| has(&response, &previous.boxed));
+    let held_own = kernel.take_paced_reply(1, |_, _, response| has(&response, &previous.boxed));
+    if distinct {
+        let (pre_ready, post_ready) = kernel.lookup_cut();
+        assert!(pre_ready > 0, "registration lookup passed before Ready");
+        assert!(post_ready > 0, "foreign reader lookup is still held");
+    }
     let author_state = |kernel: &Kernel| {
         kernel.recovered(1).conversations[&previous.conv_id]
             .author
@@ -1789,11 +1825,17 @@ fn late_durable_write(census: bool) {
 
     let cut = kernel.trace.len();
     kernel.fire(WRITER, cadence);
-    let listing = kernel.take_reply(WRITER, |_, response| {
-        matches!(response, Response::Listing { .. })
+    let indexer = kernel.nodes[INDEXER].core.peer_for(context().ring).unwrap();
+    let listing = kernel.take_paced_reply(WRITER, |kernel, envelope, response| {
+        envelope.metadata.origin == indexer
+            && matches!(response, Response::Listing { .. })
+            && kernel.trace[cut..].iter().any(|record| matches!(record,
+                Trace::Policy { node: WRITER, observation: AskIssued { ask, token, .. } }
+                    if *token == envelope.metadata.request && ask.shelf == shelf && matches!(ask.kind, AskKind::Index { .. })
+            ))
     });
     let listing_token = listing.metadata.request;
-    kernel.drain();
+    kernel.drain_index_bursts();
     let pull = kernel.trace[cut..]
         .iter()
         .find_map(|record| match record {
@@ -1964,28 +2006,6 @@ fn listing_order(listing_first: bool) {
     const HOLDER: usize = 3;
     const PAYLOAD: &[u8] = b"position one";
 
-    fn drain_index_bursts(kernel: &mut Kernel) {
-        loop {
-            kernel.drain();
-            // Service the real INDEX pace, not registration, wake, or pull
-            // cadence. Keep all calendar cuts under the fixture's control.
-            let view = &*kernel;
-            let next = (0..view.nodes.len())
-                .flat_map(|node| {
-                    view.deadlines(node)
-                        .filter_map(move |deadline| match deadline.at {
-                            DeadlineAt::Monotonic(at) => Some((at, node, deadline)),
-                            DeadlineAt::Calendar(_) => None,
-                        })
-                })
-                .min_by_key(|(at, node, deadline)| (*at, *node, deadline.token.id.0));
-            let Some((_, node, deadline)) = next else {
-                break;
-            };
-            kernel.fire(node, deadline);
-        }
-    }
-
     let root = tempfile::tempdir().unwrap();
     // Carry forward the durable author position, not the previous box or any
     // active registration/pull from the old runtime.
@@ -2021,7 +2041,7 @@ fn listing_order(listing_first: bool) {
             .find(|d| matches!(d.token.scope, DeadlineScope::Ring(_)))
             .unwrap();
         kernel.fire(node, join);
-        drain_index_bursts(kernel);
+        kernel.drain_index_bursts();
         assert!(ready(kernel, node));
         cadence
     };
@@ -2053,6 +2073,11 @@ fn listing_order(listing_first: bool) {
 
     let reader_started_at = kernel.clock.wall;
     let reader_tick = start(&mut kernel, READER);
+    // Seed this fixture's reciprocal listings through real directory ingress.
+    // Only INDEXER lists WRITER, so the measured reader GET cannot be released
+    // by a bootstrap hint, a cached name, or a listing from another seat.
+    // Do not spend registration jitter or any unrelated cadence to set this up.
+    register(&mut kernel, WRITER, INDEXER, 1);
     // Register only after the reader's startup pull has drained. In the late
     // case, only the remote indexer knows it. In the early case, the writer's
     // real local INDEX can name it before any local GET releases placement,
@@ -2063,6 +2088,7 @@ fn listing_order(listing_first: bool) {
     }
     let peer_id = |node: usize| kernel.nodes[node].core.peer_for(context().ring).unwrap().id;
     let (writer_id, reader_id, indexer_id) = (peer_id(WRITER), peer_id(READER), peer_id(INDEXER));
+    let holder_id = peer_id(HOLDER);
 
     let cut = kernel.trace.len();
     kernel.command(
@@ -2073,8 +2099,16 @@ fn listing_order(listing_first: bool) {
         },
     );
     let listing_token = if listing_first {
-        drain_index_bursts(&mut kernel);
-        kernel.trace[cut..]
+        let data = kernel.take_paced_reply(WRITER, |kernel, envelope, response| {
+            envelope.metadata.origin.id == holder_id
+                && matches!(response, Response::Data(Verb::Data { shelf: sent, boxes, .. }) if sent == shelf.placement() && boxes.is_empty())
+                && kernel.trace[cut..].iter().any(|record| matches!(record,
+                    Trace::Policy { node: WRITER, observation: AskIssued { ask, token, .. } }
+                        if *token == envelope.metadata.request && ask.shelf == shelf && matches!(ask.kind, AskKind::Get { .. })
+                ))
+        });
+        kernel.drain_index_bursts();
+        let token = kernel.trace[cut..]
             .iter()
             .find_map(|record| match record {
                 Trace::Policy {
@@ -2088,20 +2122,27 @@ fn listing_order(listing_first: bool) {
                 }
                 _ => None,
             })
-            .expect("writer's real local INDEX")
+            .expect("writer's real local INDEX");
+        kernel.input(WRITER, Input::Network(data));
+        kernel.drain_index_bursts();
+        token
     } else {
-        let listing = kernel.take_reply(WRITER, |envelope, response| {
+        let listing = kernel.take_paced_reply(WRITER, |kernel, envelope, response| {
             envelope.metadata.origin.id == indexer_id
                 && matches!(response, Response::Listing { entries, .. } if entries.iter().any(|entry| entry.id == reader_id && entry.write_depth == 1))
+                && kernel.trace[cut..].iter().any(|record| matches!(record,
+                    Trace::Policy { node: WRITER, observation: AskIssued { ask, token, .. } }
+                        if *token == envelope.metadata.request && ask.shelf == shelf && matches!(ask.kind, AskKind::Index { .. })
+                ))
         });
         let listing_token = listing.metadata.request;
-        drain_index_bursts(&mut kernel);
+        kernel.drain_index_bursts();
         let entry = placed(&kernel, WRITER, Some(1));
         // Trace::Placed is recorded only after checking the exact committed
         // bytes in the real store against the placement receipt.
         assert!(kernel.trace[cut..].iter().any(|record| matches!(record, Trace::Placed { node: WRITER, entry_id } if *entry_id == entry.entry_id)), "writer placement must not wait for the open INDEX reply");
         kernel.input(WRITER, Input::Network(listing));
-        drain_index_bursts(&mut kernel);
+        kernel.drain_index_bursts();
         assert!(!kernel.trace[cut..].iter().any(|record| matches!(
             record,
             Trace::Wake { .. } | Trace::Message { node: READER, .. }
@@ -2176,7 +2217,7 @@ fn listing_order(listing_first: bool) {
         );
         let tick = kernel.trace.len();
         kernel.fire(READER, reader_tick);
-        drain_index_bursts(&mut kernel);
+        kernel.drain_index_bursts();
         tick
     };
     kernel.watch_entry_checkpoint(READER, entry.entry_id);
@@ -2190,7 +2231,7 @@ fn listing_order(listing_first: bool) {
         });
         let Some(deadline) = deadline else { break };
         kernel.fire(READER, deadline);
-        drain_index_bursts(&mut kernel);
+        kernel.drain_index_bursts();
     }
     let trace = &kernel.trace[pull_started..];
     let index = index_of(

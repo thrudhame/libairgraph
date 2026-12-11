@@ -78,10 +78,12 @@ pub struct Kernel {
     deadlines: HashMap<(usize, DeadlineToken), Deadline>,
     owners: HashMap<(usize, RequestId), (usize, RequestToken)>,
     held_lookup: Option<(usize, [u8; 32])>,
+    pre_ready_lookup_tokens: HashSet<RequestToken>,
+    pre_ready_lookup_replies: usize,
     held_lookup_tokens: HashSet<RequestToken>,
     held_lookup_replies: Vec<Work>,
     pub clock: ClockSample,
-    entropy: FixedEntropy,
+    entropy: Box<dyn Entropy>,
     pub trace: Vec<Trace>,
     entry_probe: Option<(usize, [u8; 32])>,
     external: HashSet<(usize, RequestId)>,
@@ -149,18 +151,23 @@ impl Kernel {
             deadlines: HashMap::new(),
             owners: HashMap::new(),
             held_lookup: None,
+            pre_ready_lookup_tokens: HashSet::new(),
+            pre_ready_lookup_replies: 0,
             held_lookup_tokens: HashSet::new(),
             held_lookup_replies: Vec::new(),
             clock: ClockSample {
                 wall,
                 monotonic: MonotonicTime(Duration::ZERO),
             },
-            entropy: FixedEntropy(1),
+            entropy: Box::new(FixedEntropy(1)),
             trace: Vec::new(),
             entry_probe: None,
             external: HashSet::new(),
             replies: Vec::new(),
         }
+    }
+    pub fn set_entropy(&mut self, entropy: impl Entropy + 'static) {
+        self.entropy = Box::new(entropy);
     }
     pub fn command(&mut self, node: usize, command: Command) {
         self.queue
@@ -172,8 +179,14 @@ impl Kernel {
     pub fn input_next(&mut self, node: usize, input: Input) {
         self.queue.push_front(Work::Input(node, input));
     }
-    pub fn hold_lookup(&mut self, node: usize, target: [u8; 32]) {
+    pub fn hold_reader_lookup(&mut self, node: usize, target: [u8; 32]) {
         assert!(self.held_lookup.replace((node, target)).is_none());
+    }
+    pub fn lookup_cut(&self) -> (usize, usize) {
+        (
+            self.pre_ready_lookup_replies,
+            self.held_lookup_replies.len(),
+        )
     }
     pub fn release_lookup(&mut self) {
         assert!(self.held_lookup.take().is_some());
@@ -483,6 +496,9 @@ impl Kernel {
             if self.held_lookup_tokens.contains(&request) {
                 self.held_lookup_replies.push(reply);
             } else {
+                if self.pre_ready_lookup_tokens.remove(&request) {
+                    self.pre_ready_lookup_replies += 1;
+                }
                 self.queue.push_back(reply);
             }
             return;
@@ -503,7 +519,13 @@ impl Kernel {
         if let Ok(Verb::FindNode { target }) = verb
             && self.held_lookup == Some((from, target))
         {
-            self.held_lookup_tokens.insert(original.request);
+            if self.events.iter().any(|(owner, event)| {
+                *owner == from && matches!(event, NodeEvent::LocalReady { .. })
+            }) {
+                self.held_lookup_tokens.insert(original.request);
+            } else {
+                self.pre_ready_lookup_tokens.insert(original.request);
+            }
         }
         self.owners
             .insert((to, original.request.id), (from, original.request));
@@ -619,11 +641,30 @@ impl Kernel {
         to: usize,
         matches: impl Fn(&NetworkEnvelope, Response) -> bool,
     ) -> NetworkEnvelope {
+        self.take_reply_with_drive(to, |_, reply, body| matches(reply, body), |_| false)
+    }
+
+    #[track_caller]
+    pub fn take_paced_reply(
+        &mut self,
+        to: usize,
+        matches: impl Fn(&Self, &NetworkEnvelope, Response) -> bool,
+    ) -> NetworkEnvelope {
+        self.take_reply_with_drive(to, matches, Self::fire_next_index_burst)
+    }
+
+    #[track_caller]
+    fn take_reply_with_drive(
+        &mut self,
+        to: usize,
+        matches: impl Fn(&Self, &NetworkEnvelope, Response) -> bool,
+        drive: impl Fn(&mut Self) -> bool,
+    ) -> NetworkEnvelope {
         loop {
             if let Some(index) = self.queue.iter().position(|work| match work {
                 Work::Input(node, Input::Network(envelope)) if *node == to => {
                     Response::decode(envelope.body.as_slice())
-                        .is_ok_and(|response| matches(envelope, response))
+                        .is_ok_and(|response| matches(self, envelope, response))
                 }
                 _ => false,
             }) {
@@ -633,7 +674,37 @@ impl Kernel {
                 };
                 return envelope;
             }
-            assert!(self.step_queued(), "expected response was never queued");
+            assert!(
+                self.step_queued() || drive(self),
+                "expected response was never queued"
+            );
+        }
+    }
+
+    fn fire_next_index_burst(&mut self) -> bool {
+        // The fixture only advances the existing monotonic INDEX pace here,
+        // never a wall-clock pull, registration jitter, or wake opportunity.
+        let next = self
+            .deadlines
+            .iter()
+            .filter_map(|((node, _), deadline)| match deadline.at {
+                DeadlineAt::Monotonic(at) => Some((at, *node, *deadline)),
+                DeadlineAt::Calendar(_) => None,
+            })
+            .min_by_key(|(at, node, deadline)| (*at, *node, deadline.token.id.0));
+        let Some((_, node, deadline)) = next else {
+            return false;
+        };
+        self.fire(node, deadline);
+        true
+    }
+
+    pub fn drain_index_bursts(&mut self) {
+        loop {
+            self.drain();
+            if !self.fire_next_index_burst() {
+                break;
+            }
         }
     }
 
@@ -697,7 +768,7 @@ impl Kernel {
         let KernelNode { core, store, .. } = &mut self.nodes[node];
         let trace = &mut self.trace;
         let effects = core
-            .step_with_archive(input, self.clock, &mut self.entropy, &mut |hash| {
+            .step_with_archive(input, self.clock, self.entropy.as_mut(), &mut |hash| {
                 trace.push(Trace::BodyRead { node, hash });
                 store.read_box_body(hash).ok()
             })
@@ -753,7 +824,7 @@ impl Kernel {
                 .unwrap(),
             }),
             self.clock,
-            &mut self.entropy,
+            self.entropy.as_mut(),
         )
         .unwrap();
         self.nodes.insert(

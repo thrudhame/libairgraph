@@ -16,6 +16,10 @@ fn find(effects: &Effects, target: NodeId) -> Vec<NetworkMetadata> {
     sends(effects, |verb| *verb == Verb::FindNode { target })
 }
 
+fn registrations(effects: &Effects) -> Vec<NetworkMetadata> {
+    sends(effects, |verb| matches!(verb, Verb::Register { .. }))
+}
+
 fn ready(effect: &Effect) -> bool {
     matches!(effect, Effect::Emit(event) if matches!(decode_event(event), Ok(NodeEvent::LocalReady { .. })))
 }
@@ -43,6 +47,18 @@ fn answer(
         entropy,
     )
     .unwrap()
+}
+
+fn held_heartbeat(node: &mut Node, entropy: &mut Sequence, depth: u16) -> Shelf {
+    let boxed = make_heartbeat(0, depth, entropy).unwrap();
+    let shelf = boxed.placement();
+    node.state.census.records.push(HeartbeatRecord {
+        cohort: 0,
+        boxed,
+        received: node.current_wall(),
+        released: false,
+    });
+    shelf
 }
 
 fn remote(id: u8, subnet: u8) -> Peer {
@@ -200,4 +216,286 @@ fn b14_named_join_hop_can_use_exact_namer() {
     assert_eq!(forwarded.len(), 1, "learned hop lost the exact namer");
     assert_eq!(forwarded[0].recipient, seed);
     assert_eq!(forwarded[0].request, hop.request);
+}
+
+#[test]
+fn b13_first_ready_waits_for_local_schedule_not_register_acceptance() {
+    let (mut node, mut entropy, _, _) = pull_input();
+    let key = node.config.rings[0].key;
+    let member = remote(3, 3);
+    node.pulls.clear();
+    node.online = true;
+    node.config.minimum_depth = 5;
+    let shelf = held_heartbeat(&mut node, &mut entropy, 5);
+    wake_contact(&mut node, key, member);
+    let first = node.begin_join(key, &mut entropy).unwrap();
+    assert!(
+        !first.iter().any(ready),
+        "Ready preceded retained-shelf discovery and scheduling"
+    );
+    assert_eq!(node.rings[&key].ring.phase(), RingPhase::Registering);
+    assert!(
+        node.pulls.is_empty(),
+        "ordinary reader duties crossed the fence"
+    );
+    let query = find(&first, shelf.key())[0];
+    let done = answer(
+        &mut node,
+        &mut entropy,
+        query,
+        member,
+        Response::Nodes(vec![]),
+    );
+    let ready_at = done.iter().position(ready).expect("first Ready");
+    assert!(
+        done[..ready_at]
+            .iter()
+            .any(|e| matches!(e, Effect::ArmDeadline(_)))
+    );
+    assert!(registrations(&done).is_empty());
+    assert!(node.registrations.jobs().iter().any(|job| job.member == member && job.state != crate::registration::JobState::Accepted));
+}
+
+#[test]
+fn b13_no_retained_shelves_needs_no_remote_registration() {
+    let (mut node, mut entropy, _, _) = pull_input();
+    let key = node.config.rings[0].key;
+    node.pulls.clear();
+    node.online = true;
+    let joined = node.begin_join(key, &mut entropy).unwrap();
+    assert_eq!(joined.iter().filter(|e| ready(e)).count(), 1);
+    assert!(node.registrations.jobs().is_empty());
+}
+
+fn registration_fixture(depth: u16) -> (Node, Sequence, RingKey, Shelf, Peer, Effects) {
+    registration_fixture_at(depth, Duration::ZERO)
+}
+
+fn registration_fixture_at(
+    depth: u16,
+    at: Duration,
+) -> (Node, Sequence, RingKey, Shelf, Peer, Effects) {
+    let (mut node, mut entropy, key) = wake_node(1);
+    node.config.minimum_depth = 4;
+    if !at.is_zero() {
+        node.last_clock.wall = WallTime(at);
+        node.initialize_rings(node.last_clock, &mut entropy)
+            .unwrap();
+        let ring = &mut node.rings.get_mut(&key).unwrap().ring;
+        assert!(ring.joined(ring.context()));
+        assert!(ring.registrations_scheduled(ring.context()));
+    }
+    let shelf = held_heartbeat(&mut node, &mut entropy, depth);
+    let member = remote(0x43, 3);
+    wake_contact(&mut node, key, member);
+    let starts = node.begin_pulls(key, &mut entropy).unwrap();
+    let mut effects = Vec::new();
+    for request in sends(&starts, |v| matches!(v, Verb::FindNode { .. })) {
+        effects.extend(answer(
+            &mut node,
+            &mut entropy,
+            request,
+            member,
+            Response::Nodes(vec![]),
+        ));
+    }
+    (node, entropy, key, shelf, member, effects)
+}
+
+fn jitter_deadlines(node: &Node, effects: &Effects) -> Vec<DeadlineToken> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::ArmDeadline(d)
+                if matches!(node.deadlines[&d.token], Task::Registrations(_)) =>
+            {
+                Some(d.token)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn b12_current_closer_name_triggers_an_ordinary_point_lookup() {
+    let (mut node, mut entropy, key, shelf, member, effects) = registration_fixture(4);
+    let deadline = jitter_deadlines(&node, &effects)[0];
+    let started = node
+        .deadline(deadline, &mut entropy, &mut |_| None)
+        .unwrap();
+    let registered = registrations(&started)
+        .into_iter()
+        .find(|m| m.recipient == member)
+        .unwrap();
+    let closer = remote(0, 4);
+    assert!(
+        !node.rings[&key]
+            .ring
+            .book()
+            .contacts()
+            .iter()
+            .any(|c| c.peer == closer)
+    );
+    let correction = answer(
+        &mut node,
+        &mut entropy,
+        registered,
+        member,
+        Response::Refused {
+            closer: vec![closer.id],
+        },
+    );
+    let point = find(&correction, closer.id);
+    assert!(
+        !point.is_empty(),
+        "current closer referral did not start a same-ring point lookup"
+    );
+    assert!(
+        point
+            .iter()
+            .all(|m| m.request.context == registered.request.context)
+    );
+    assert!(registrations(&correction).is_empty());
+    assert!(
+        !find(&correction, shelf.key())
+            .iter()
+            .any(|m| m.recipient == closer)
+    );
+    assert!(
+        answer(
+            &mut node,
+            &mut entropy,
+            registered,
+            member,
+            Response::Accepted
+        )
+        .is_empty()
+    );
+    let learned = answer(
+        &mut node,
+        &mut entropy,
+        point[0],
+        point[0].recipient,
+        b03_nodes(closer),
+    );
+    let query = find(&learned, shelf.key())
+        .into_iter()
+        .find(|m| m.recipient == closer)
+        .expect("point result feeds the owned shelf walk");
+    let fallback = b03_complete(
+        &mut node,
+        &mut entropy,
+        query,
+        NetworkOutcome::DirectUnreachable,
+    );
+    let carried = sends(
+        &fallback,
+        |verb| matches!(verb, Verb::Forward { to, .. } if *to == closer.pointer),
+    );
+    assert_eq!(carried[0].recipient, point[0].recipient);
+    assert_eq!(carried[0].request, query.request);
+}
+
+#[test]
+fn b12_silent_selected_member_triggers_corrective_discovery_without_retry() {
+    let (mut node, mut entropy, key, shelf, member, effects) = registration_fixture(4);
+    let deadline = jitter_deadlines(&node, &effects)[0];
+    let started = node
+        .deadline(deadline, &mut entropy, &mut |_| None)
+        .unwrap();
+    let registered = registrations(&started)
+        .into_iter()
+        .find(|m| m.recipient == member)
+        .unwrap();
+    let other = remote(4, 4);
+    wake_contact(&mut node, key, other);
+    let correction = b03_complete(&mut node, &mut entropy, registered, NetworkOutcome::GaveUp);
+    assert!(
+        find(&correction, shelf.key())
+            .iter()
+            .any(|m| m.recipient == other),
+        "ordinary response bound did not rediscover around a silent selected member"
+    );
+    assert!(registrations(&correction).is_empty());
+}
+
+#[test]
+fn b19_each_jitter_deadline_owns_its_shelf_only() {
+    let (mut node, mut entropy, _, _, member, effects) = registration_fixture(5);
+    let deadlines = jitter_deadlines(&node, &effects);
+    assert_eq!(deadlines.len(), 2);
+    let mut spent = HashSet::new();
+    for token in deadlines {
+        let fired = node.deadline(token, &mut entropy, &mut |_| None).unwrap();
+        let shelves: HashSet<_> = fired
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Send(send) => {
+                    match airgraph_wire::decode_verb(send.body.as_slice()).unwrap() {
+                        Verb::Register { shelf, .. } => Some(Shelf::from_placement(shelf)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shelves.len(),
+            1,
+            "one initial jitter spent another shelf's jobs"
+        );
+        assert!(
+            spent.insert(*shelves.iter().next().unwrap()),
+            "a different initial timer spent a pending retry"
+        );
+        let attempt = registrations(&fired)
+            .into_iter()
+            .find(|m| m.recipient == member)
+            .unwrap();
+        let rejected = answer(
+            &mut node,
+            &mut entropy,
+            attempt,
+            member,
+            Response::Refused { closer: vec![] },
+        );
+        assert!(registrations(&rejected).is_empty());
+        assert!(
+            node.deadline(token, &mut entropy, &mut |_| None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn b19_calendar_release_retires_current_shelf_before_jitter() {
+    let at = Node::ttl() + Duration::from_secs(10);
+    let (mut node, mut entropy, key, shelf, _, effects) = registration_fixture_at(4, at);
+    let deadline = jitter_deadlines(&node, &effects)[0];
+    node.state.census.records[0].received = WallTime(Duration::from_secs(11));
+    let clock = ClockSample {
+        wall: WallTime(at + Duration::from_secs(1)),
+        ..node.last_clock
+    };
+    assert_eq!(Node::network_epoch(clock), node.rings[&key].ring.epoch());
+    let expired = node
+        .step(Input::ClockAdvanced, clock, &mut entropy)
+        .unwrap();
+    assert!(
+        node.registrations
+            .jobs()
+            .iter()
+            .all(|job| job.context.ring != key || job.shelf != shelf),
+        "released shelf retained its obligation"
+    );
+    assert!(
+        expired
+            .iter()
+            .any(|effect| matches!(effect, Effect::CancelDeadline(token) if *token == deadline))
+    );
+    let fired = node
+        .deadline(deadline, &mut entropy, &mut |_| None)
+        .unwrap();
+    assert!(registrations(&fired).is_empty());
 }

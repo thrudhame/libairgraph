@@ -465,6 +465,15 @@ without assigning old IDs to them, and those probes share lookup width with
 learned hops. Self-refresh starts from current contacts and leaves Ready
 unchanged. A learned pointer keeps its exact namer for the existing reach path.
 
+Before LocalReady, the ring settles discovery and schedules initial work for
+the retained ladders. Remote REGISTER acceptance is not part of that fence.
+Initial jitter belongs only to the jobs it scheduled; only normal pull and
+wake opportunities spend pending retries. A current refusal can resolve bare
+closer IDs through ordinary same-ring FIND_NODE, and ordinary non-answer can
+start corrective discovery around a silent member. Current placement and
+stripe selection retire released or changed obligations, including their
+attempt owners, without delaying calendar erasure.
+
 Wire choices live only in `wire::v0` when C02 implements them; they are
 working M1 formats, not an interop freeze. SPEC's current BATCH is 32 and
 carrying allows six helpers, with final receipt still allowed at zero.
