@@ -671,6 +671,8 @@ struct Outbound {
     reply: bool,
     // A delivered request can still own a semantic reply or a carried receipt.
     outcome: Option<NetworkOutcome>,
+    // Refusal closes reply ownership even while delivery bookkeeping is kept.
+    reply_refused: bool,
     born: Duration,
 }
 
@@ -718,19 +720,23 @@ impl Outbound {
 struct Incoming {
     metadata: NetworkMetadata,
     open: MessageOpen,
-    reply: bool,
+    reply_to: Option<ReplyTo>,
     path: ReversePath,
     accepted: Option<bool>,
     body_delivered: bool,
     forward: bool,
-    carrier_refusal: Option<NetworkMetadata>,
 }
 
 struct IncomingOpen {
     metadata: NetworkMetadata,
     open: MessageOpen,
-    reply: bool,
-    carrier_refusal: Option<NetworkMetadata>,
+    reply_to: Option<ReplyTo>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReplyTo {
+    request: MessageKey,
+    from_carrier: bool,
 }
 
 #[derive(Debug)]
@@ -1585,7 +1591,7 @@ impl UdpMover {
         let reverse = metadata.reverse_path?;
         self.incoming.iter().find_map(|(key, incoming)| {
             (incoming.forward
-                && !incoming.reply
+                && !key.reply
                 && incoming.body_delivered
                 && incoming.metadata == metadata
                 && incoming.path.token() == reverse)
@@ -2079,8 +2085,7 @@ impl UdpMover {
                     IncomingOpen {
                         open: pending.open,
                         metadata: pending.metadata,
-                        reply: false,
-                        carrier_refusal: None,
+                        reply_to: None,
                     },
                     path,
                     now,
@@ -2139,8 +2144,7 @@ impl UdpMover {
             id: open.sender_id,
             pointer: open.forwarded_for.unwrap_or(authenticated.path().peer()),
         };
-        let mut carrier_refusal = None;
-        let metadata = if reply {
+        let (metadata, reply_to) = if reply {
             if open.forwarded_for.is_some() {
                 return Err(MoverError::Unvalidated);
             }
@@ -2148,7 +2152,7 @@ impl UdpMover {
                 context,
                 id: RequestId(frame.token),
             };
-            let owned = self
+            let (owner_key, owned) = self
                 .outgoing
                 .iter()
                 .find(|(key, outgoing)| {
@@ -2171,43 +2175,51 @@ impl UdpMover {
                         NetworkPath::Carried { .. } => from_recipient,
                     }
                 })
-                .map(|(_, outgoing)| outgoing)
                 .ok_or(MoverError::UnknownRequest)?;
+            if owned.reply_refused {
+                return Err(MoverError::UnknownRequest);
+            }
             // Unknown bootstrap id is resolved only at the exact dialled,
             // authenticated pointer. Preserve the original local generation.
-            if matches!(owned.metadata.path,NetworkPath::Carried{carrier}if carrier==remote) {
-                carrier_refusal = Some(owned.metadata);
-            }
-            NetworkMetadata {
-                origin: remote,
-                recipient: owned.metadata.origin,
-                path: NetworkPath::Direct,
-                ..owned.metadata
-            }
+            (
+                NetworkMetadata {
+                    origin: remote,
+                    recipient: owned.metadata.origin,
+                    path: NetworkPath::Direct,
+                    ..owned.metadata
+                },
+                Some(ReplyTo {
+                    request: *owner_key,
+                    from_carrier: matches!(owned.metadata.path, NetworkPath::Carried { carrier } if carrier == remote),
+                }),
+            )
         } else {
-            NetworkMetadata {
-                request: RequestToken {
-                    context,
-                    id: RequestId(frame.token),
+            (
+                NetworkMetadata {
+                    request: RequestToken {
+                        context,
+                        id: RequestId(frame.token),
+                    },
+                    origin: remote,
+                    recipient: Peer {
+                        id: local,
+                        pointer: self.bind,
+                    },
+                    path: if let Some(carrier_id) = open.carrier_id {
+                        NetworkPath::Carried {
+                            carrier: Peer {
+                                id: carrier_id,
+                                pointer: authenticated.path().peer(),
+                            },
+                        }
+                    } else {
+                        NetworkPath::Direct
+                    },
+                    origin_validation: OriginValidation::Unvalidated,
+                    reverse_path: None,
                 },
-                origin: remote,
-                recipient: Peer {
-                    id: local,
-                    pointer: self.bind,
-                },
-                path: if let Some(carrier_id) = open.carrier_id {
-                    NetworkPath::Carried {
-                        carrier: Peer {
-                            id: carrier_id,
-                            pointer: authenticated.path().peer(),
-                        },
-                    }
-                } else {
-                    NetworkPath::Direct
-                },
-                origin_validation: OriginValidation::Unvalidated,
-                reverse_path: None,
-            }
+                None,
+            )
         };
         if let Some(origin) = open.forwarded_for {
             if self.pending_origins.len() >= MAX_SESSION_MESSAGES {
@@ -2281,8 +2293,7 @@ impl UdpMover {
             IncomingOpen {
                 open,
                 metadata,
-                reply,
-                carrier_refusal,
+                reply_to,
             },
             path,
             now,
@@ -2298,8 +2309,7 @@ impl UdpMover {
         let IncomingOpen {
             open,
             mut metadata,
-            reply,
-            carrier_refusal,
+            reply_to,
         } = incoming;
         let active = self.assembly.active_messages();
         if active >= MAX_SESSION_MESSAGES * MAX_SESSIONS {
@@ -2326,9 +2336,16 @@ impl UdpMover {
             .sessions
             .get(&key.session)
             .ok_or(MoverError::Unvalidated)?;
-        let admission =
-            self.assembly
-                .admit(key, open.body_bytes, session.path(now)?, now, session.rtt())?;
+        let path_proof = session.path(now)?;
+        let admission = match reply_to {
+            Some(owner) => {
+                self.assembly
+                    .admit_reply(key, open.body_bytes, path_proof, now, owner.request)?
+            }
+            None => self
+                .assembly
+                .admit(key, open.body_bytes, path_proof, now, session.rtt())?,
+        };
         if admission != Admission::New && admission != Admission::Existing {
             return Err(MoverError::Replay);
         }
@@ -2349,12 +2366,11 @@ impl UdpMover {
             Incoming {
                 metadata,
                 open,
-                reply,
+                reply_to,
                 path,
                 accepted: None,
                 body_delivered: false,
                 forward: false,
-                carrier_refusal,
             },
         );
         let session = self
@@ -2364,7 +2380,7 @@ impl UdpMover {
         let frame = session.control(
             FrameKind::MessageAdmitted,
             key.token,
-            transfer_bytes(reply, key.round),
+            transfer_bytes(key.reply, key.round),
             now,
         )?;
         output.packet(session.peer(), frame)?;
@@ -2440,30 +2456,23 @@ impl UdpMover {
             }
             incoming.body_delivered = true;
             incoming.forward = forward;
-            if let Some(original) = incoming.carrier_refusal {
+            if let Some(owner) = incoming.reply_to.filter(|owner| owner.from_carrier) {
                 // A carrier's refusal is a mover outcome for the original ask,
                 // never a semantic answer impersonating the final recipient.
                 if !matches!(response, Some(Response::Refused { .. })) {
                     return Err(MoverError::WrongPeer);
                 }
+                incoming.reply_to = None;
+                let original = self
+                    .remove_outgoing(owner.request)
+                    .ok_or(MoverError::UnknownRequest)?
+                    .metadata;
                 output
                     .events
                     .push(MoverEvent::Completion(NetworkCompletion {
                         metadata: original,
                         outcome: NetworkOutcome::Refused,
                     }));
-                let retired = self
-                    .outgoing
-                    .iter()
-                    .filter_map(|(out_key, outgoing)| {
-                        (outgoing.metadata.request == original.request
-                            && out_key.round == key.round)
-                            .then_some(*out_key)
-                    })
-                    .collect::<Vec<_>>();
-                for retired in retired {
-                    self.remove_outgoing(retired);
-                }
             } else {
                 output.events.push(MoverEvent::Network(NetworkEnvelope {
                     metadata: incoming.metadata,
@@ -2493,32 +2502,19 @@ impl UdpMover {
             })
             .map(|(key, _)| *key)
             .ok_or(MoverError::UnknownRequest)?;
-        if self
+        let incoming = self
             .incoming
-            .get(&key)
-            .is_some_and(|incoming| incoming.reply)
-        {
+            .get_mut(&key)
+            .ok_or(MoverError::UnknownRequest)?;
+        if key.reply {
             // A real semantic reply closes mover retention for that ask. Core
             // separately accounts for every shared/waiting pull consumer.
-            let retired = self
-                .outgoing
-                .iter()
-                .filter_map(|(out_key, outgoing)| {
-                    (!outgoing.reply
-                        && outgoing.metadata.request == metadata.request
-                        && out_key.round == key.round)
-                        .then_some(*out_key)
-                })
-                .collect::<Vec<_>>();
-            for retired in retired {
-                self.remove_outgoing(retired);
+            if let Some(owner) = incoming.reply_to.take() {
+                self.remove_outgoing(owner.request);
             }
             return Ok(MoverOutput::default());
         }
-        self.incoming
-            .get_mut(&key)
-            .ok_or(MoverError::UnknownRequest)?
-            .accepted = Some(accepted);
+        incoming.accepted = Some(accepted);
         self.delivery_for(key, accepted, now)
     }
     fn delivery_for(
@@ -2619,12 +2615,18 @@ impl UdpMover {
             return Err(MoverError::InvalidState);
         }
         outgoing.outcome = Some(outcome);
+        if outcome == NetworkOutcome::Refused {
+            outgoing.reply_refused = true;
+        }
         let metadata = outgoing.metadata;
         // An authenticated delivery receipt (including an intermediate one)
         // proves the body arrived, independently of selective ACK ordering.
         // Keep only the bounded correlation until the semantic owner closes.
         let key = *key;
         self.release_outgoing_body(key);
+        if outcome == NetworkOutcome::Refused {
+            self.retire_partial_replies(key);
+        }
         Ok(MoverOutput {
             datagrams: vec![],
             events: vec![MoverEvent::Completion(NetworkCompletion {
@@ -3038,6 +3040,7 @@ impl UdpMover {
                     }),
                     reply: key.reply,
                     outcome: None,
+                    reply_refused: false,
                     born,
                 },
             );
@@ -3267,7 +3270,15 @@ impl UdpMover {
         if outgoing.send.is_some() {
             self.release_send_slot(key.session, outgoing.open.body_bytes);
         }
+        if !key.reply {
+            self.retire_partial_replies(key);
+        }
         Some(outgoing)
+    }
+    fn retire_partial_replies(&mut self, request: MessageKey) {
+        for reply in self.assembly.retire_replies_to(request) {
+            self.incoming.remove(&reply);
+        }
     }
     fn release_send_slot(&mut self, session: [u8; 16], bytes: usize) {
         self.outgoing_bytes -= bytes;
@@ -3560,6 +3571,63 @@ pub(crate) mod tests {
         assert_ne!(next, snapshot);
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn r1_reply_expiry_retires_exact_owner_and_returns_capacity() {
+        let (mut mover, _, session) = transfer_pair();
+        let path = mover.sessions[&session].path(NOW).unwrap();
+        // An independently validated return path need not be on the request
+        // session, and a later round with the same token is a different owner.
+        let owner = MessageKey {
+            session: [19; 16],
+            token: [21; 32],
+            reply: false,
+            round: 0,
+        };
+        let reply = MessageKey {
+            session,
+            reply: true,
+            ..owner
+        };
+        let next = MessageKey { round: 1, ..reply };
+        let other_owner = MessageKey { round: 1, ..owner };
+        let request = MessageKey {
+            session,
+            token: [31; 32],
+            ..owner
+        };
+        let assembly = &mut mover.assembly;
+        assembly
+            .admit_reply(reply, REASSEMBLY_BYTES - 1, path, NOW, owner)
+            .unwrap();
+        assembly
+            .admit_reply(next, 1, path, NOW, other_owner)
+            .unwrap();
+        assert_eq!(assembly.reserved_bytes(), REASSEMBLY_BYTES);
+        assert!(matches!(
+            assembly.admit(request, 1, path, NOW, Duration::ZERO),
+            Err(MoverError::Limit)
+        ));
+        let wrong_session = MessageKey { session, ..owner };
+        assert!(assembly.retire_replies_to(wrong_session).is_empty());
+        assert_eq!(assembly.reserved_bytes(), REASSEMBLY_BYTES);
+        assert_eq!(assembly.retire_replies_to(owner), [reply]);
+        assert_eq!(assembly.reserved_bytes(), 1);
+        assert!(assembly.retire_replies_to(owner).is_empty());
+        assert!(matches!(
+            assembly.admit_reply(reply, 1, path, NOW, other_owner),
+            Err(MoverError::Replay)
+        ));
+        assembly
+            .admit(request, REASSEMBLY_BYTES - 1, path, NOW, Duration::ZERO)
+            .unwrap();
+        assert_eq!(assembly.reserved_bytes(), REASSEMBLY_BYTES);
+        let at = assembly.next_deadline().unwrap();
+        assert_eq!(assembly.expire(at), [request]);
+        assert_eq!(assembly.reserved_bytes(), 1);
+        assert_eq!(assembly.retire_replies_to(other_owner), [next]);
+        assert_eq!(assembly.reserved_bytes(), 0);
+    }
+
     pub(crate) fn seed_reply_test(a: &mut UdpMover, now: Duration) -> (NetworkMetadata, [u8; 16]) {
         let (context, id) = a.owner.unwrap();
         let local = Peer {
@@ -3630,12 +3698,11 @@ pub(crate) mod tests {
                     body_bytes: 1,
                     round: 7,
                 },
-                reply: false,
+                reply_to: None,
                 path: reverse,
                 accepted: None,
                 body_delivered: true,
                 forward: false,
-                carrier_refusal: None,
             },
         );
         (metadata, session)

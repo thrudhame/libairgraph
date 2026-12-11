@@ -39,7 +39,23 @@ struct Partial {
     length: usize,
     chunks: Vec<Option<Vec<u8>>>,
     received: usize,
-    deadline: Duration,
+    lifetime: AssemblyLifetime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssemblyLifetime {
+    Request(Duration),
+    // The mover schedules the exact outbound request's existing deadline.
+    ReplyTo(MessageKey),
+}
+
+impl AssemblyLifetime {
+    fn deadline(self) -> Option<Duration> {
+        match self {
+            Self::Request(at) => Some(at),
+            Self::ReplyTo(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +85,10 @@ impl Reassembler {
         self.reserved
     }
     pub fn next_deadline(&self) -> Option<Duration> {
-        self.pending.values().map(|partial| partial.deadline).min()
+        self.pending
+            .values()
+            .filter_map(|p| p.lifetime.deadline())
+            .min()
     }
     pub(crate) fn pending(&self, key: &MessageKey) -> bool {
         self.pending.contains_key(key)
@@ -79,7 +98,7 @@ impl Reassembler {
     }
     #[cfg(test)]
     pub(crate) fn deadline_for_test(&self, key: &MessageKey) -> Option<Duration> {
-        self.pending.get(key).map(|partial| partial.deadline)
+        self.pending.get(key)?.lifetime.deadline()
     }
     pub fn admit(
         &mut self,
@@ -88,6 +107,34 @@ impl Reassembler {
         path: ValidatedPath,
         now: Duration,
         rtt: Duration,
+    ) -> Result<Admission, MoverError> {
+        self.admit_with_lifetime(key, length, path, now, |now| {
+            let timeout = retransmission_timeout(rtt).saturating_mul(u32::from(MOVER_RETRIES) + 2);
+            let deadline = now.checked_add(timeout).ok_or(MoverError::Exhausted)?;
+            Ok(AssemblyLifetime::Request(deadline))
+        })
+    }
+
+    pub(crate) fn admit_reply(
+        &mut self,
+        key: MessageKey,
+        length: usize,
+        path: ValidatedPath,
+        now: Duration,
+        request: MessageKey,
+    ) -> Result<Admission, MoverError> {
+        self.admit_with_lifetime(key, length, path, now, |_| {
+            Ok(AssemblyLifetime::ReplyTo(request))
+        })
+    }
+
+    fn admit_with_lifetime(
+        &mut self,
+        key: MessageKey,
+        length: usize,
+        path: ValidatedPath,
+        now: Duration,
+        lifetime: impl FnOnce(Duration) -> Result<AssemblyLifetime, MoverError>,
     ) -> Result<Admission, MoverError> {
         if key.session != path.session() {
             return Err(MoverError::WrongPeer);
@@ -129,8 +176,7 @@ impl Reassembler {
             return Err(MoverError::Limit);
         }
         let count = length.div_ceil(PART_PAYLOAD_BYTES);
-        let timeout = retransmission_timeout(rtt).saturating_mul(u32::from(MOVER_RETRIES) + 2);
-        let deadline = now.checked_add(timeout).ok_or(MoverError::Exhausted)?;
+        let lifetime = lifetime(now)?;
         self.pending.insert(
             key,
             Partial {
@@ -138,7 +184,7 @@ impl Reassembler {
                 length,
                 chunks: vec![None; count],
                 received: 0,
-                deadline,
+                lifetime,
             },
         );
         self.used.insert(key);
@@ -174,8 +220,7 @@ impl Reassembler {
         if partial.path != authenticated.path() {
             return Err(MoverError::WrongPeer);
         }
-        // The owning receive turn applies parts to retained state; only
-        // expire reclaims an incomplete assembly at its deadline.
+        // Apply readable parts to retained state without running maintenance.
         check_part(frame, partial.length)?;
         let slot = &mut partial.chunks[usize::from(frame.part_index)];
         if let Some(previous) = slot {
@@ -197,32 +242,33 @@ impl Reassembler {
         Ok(Assembly::Complete { bytes, ack })
     }
     pub fn expire(&mut self, now: Duration) -> Vec<MessageKey> {
-        let expired = self
-            .pending
-            .iter()
-            .filter_map(|(k, p)| (now >= p.deadline).then_some(*k))
-            .collect::<Vec<_>>();
-        for key in &expired {
-            if let Some(partial) = self.pending.remove(key) {
-                self.reserved -= partial.length;
-            }
-        }
-        expired
+        self.reclaim_partial(|_, p| p.lifetime.deadline().is_some_and(|at| now >= at))
+    }
+    pub(crate) fn retire_replies_to(&mut self, request: MessageKey) -> Vec<MessageKey> {
+        // Keep used keys until session retirement; cancellation cannot reopen
+        // a discarded prefix even if another route later matches the OPEN.
+        self.reclaim_partial(|_, p| p.lifetime == AssemblyLifetime::ReplyTo(request))
     }
     pub fn retire_session(&mut self, session: [u8; 16]) {
-        let keys = self
-            .pending
-            .keys()
-            .filter(|k| k.session == session)
-            .copied()
-            .collect::<Vec<_>>();
-        for key in keys {
-            if let Some(partial) = self.pending.remove(&key) {
-                self.reserved -= partial.length;
-            }
-        }
+        self.reclaim_partial(|k, _| k.session == session);
         self.finished.retain(|k, _| k.session != session);
         self.used.retain(|k| k.session != session);
+    }
+    fn reclaim_partial(
+        &mut self,
+        mut matches: impl FnMut(&MessageKey, &Partial) -> bool,
+    ) -> Vec<MessageKey> {
+        let mut removed = Vec::new();
+        self.pending.retain(|key, partial| {
+            if matches(key, partial) {
+                self.reserved -= partial.length;
+                removed.push(*key);
+                false
+            } else {
+                true
+            }
+        });
+        removed
     }
 }
 
