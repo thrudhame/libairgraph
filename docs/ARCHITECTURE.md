@@ -230,8 +230,13 @@ It shares that request's original give-up, including across same-ask GET
 rounds. Neither an OPEN retry nor part progress renews the lifetime. A
 completed reply releases its reservation; refusal, abandonment and session
 or generation retirement release any remaining parts owned by that transfer.
-Incoming requests keep their own fixed assembly timeout. Readable parts are
-applied to retained state before expiry maintenance, not after reclamation.
+An admitted incoming request has its own fixed 75-second assembly lifetime
+from the first authenticated OPEN for that transfer. Carried requests do not
+reserve assembly bytes until origin validation succeeds. Duplicate OPENs and
+part progress do not renew the deadline. Completion or session or generation
+cancellation releases the reservation early; the sender's original give-up
+is independent. Readable parts are applied to retained state before expiry
+maintenance, not after reclamation.
 
 For a carried GET recognition successor, the driver lends core the mover's
 authenticated inbound round and session. Core applies the existing helper

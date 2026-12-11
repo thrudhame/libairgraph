@@ -571,7 +571,7 @@ async fn r1_reply_expiry_setup(
 }
 
 fn r1_reply_expiry_ingest(
-    nodes: &mut [UdpMover; 3],
+    nodes: &mut [UdpMover],
     sender: usize,
     recipient: usize,
     datagram: Datagram,
@@ -864,6 +864,201 @@ async fn r1_reply_expiry_carrier_session_invalidation_releases_live_reverse_sess
     // UnknownRequest (not an authentication error) on the holder's OPEN
     // proves that its independent reverse session is still usable.
     r1_reply_expiry_assert_canceled(&mut nodes, 2, open, tail, at);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r1_request_assembly_delayed_admission_delivers_one_continued_get() {
+    let (reader, rp) = mover(1);
+    let (holder, hp) = mover(2);
+    let mut nodes = [reader, holder];
+    let ask = metadata(rp, hp, 23);
+    let shelf = Placement::new([0; 32], 4).unwrap();
+    let fingerprint = [1; 16];
+    let salt = [8; 16];
+    let promoted = Duration::from_secs(1);
+    let admitted_at = Duration::from_secs(2);
+    let lifetime = Duration::from_secs(REQUEST_LIFETIME_SECS);
+    let rto = retransmission_timeout(Duration::ZERO);
+    let old_cut = admitted_at + rto * (u32::from(MOVER_RETRIES) + 2);
+    let initial = Verb::Get {
+        shelf,
+        recognition: Recognition::Fingerprint(fingerprint),
+    };
+    nodes[0]
+        .queue(envelope(ask, initial.encode().unwrap()), promoted)
+        .unwrap();
+    let initial = deliver_get(&mut nodes, promoted, None, hp).await;
+    nodes[1]
+        .queue(
+            envelope(
+                initial.metadata,
+                Response::RecognitionChallenge { salt }.encode().unwrap(),
+            ),
+            promoted,
+        )
+        .unwrap();
+    let output = nodes[1].tick(promoted).unwrap();
+    let challenge = incoming(
+        drive(&mut nodes, vec![(1, output)], promoted, None).await,
+        0,
+    );
+    assert_eq!(challenge.metadata.request, ask.request);
+    assert_eq!(challenge.metadata.origin, hp);
+    assert_eq!(
+        Response::decode(challenge.body.as_slice()).unwrap(),
+        Response::RecognitionChallenge { salt }
+    );
+    let get = Verb::Get {
+        shelf,
+        recognition: Recognition::Bloom {
+            fingerprint,
+            bloom: Box::new(Bloom::empty(salt)),
+        },
+    };
+    let bytes = get.encode().unwrap();
+    nodes[0]
+        .queue(envelope(ask, bytes.clone()), admitted_at)
+        .unwrap();
+    let ack = nodes[0]
+        .finish_request(challenge.metadata, true, admitted_at)
+        .unwrap();
+    assert!(ack.datagrams.is_empty() && ack.events.is_empty());
+
+    let open = r1_reply_expiry_one(nodes[0].tick(admitted_at).unwrap());
+    let first = decode_frame(&open.bytes).unwrap();
+    assert_eq!(
+        (first.kind, first.token),
+        (FrameKind::RequestOpen, ask.request.id.0)
+    );
+    let decoded = MessageOpen::decode(&first.payload).unwrap();
+    assert_eq!((decoded.round, decoded.body_bytes), (1, bytes.len()));
+    assert_eq!(nodes[1].reassembly_bytes(), 0);
+    let admission =
+        r1_reply_expiry_one(r1_reply_expiry_ingest(&mut nodes, 0, 1, open, admitted_at).unwrap());
+    assert_eq!(
+        decode_frame(&admission.bytes).unwrap().kind,
+        FrameKind::MessageAdmitted
+    );
+    assert_eq!(nodes[1].reassembly_bytes(), bytes.len());
+    let deadline = nodes[1].next_deadline(admitted_at);
+
+    let before = admitted_at + rto;
+    let retry = r1_reply_expiry_one(nodes[0].tick(before).unwrap());
+    let frame = decode_frame(&retry.bytes).unwrap();
+    assert_eq!(
+        (frame.kind, frame.session, frame.token, &frame.payload),
+        (first.kind, first.session, first.token, &first.payload)
+    );
+    assert!(frame.sequence > first.sequence);
+    let repeated =
+        r1_reply_expiry_one(r1_reply_expiry_ingest(&mut nodes, 0, 1, retry, before).unwrap());
+    assert_eq!(
+        decode_frame(&repeated.bytes).unwrap().kind,
+        FrameKind::MessageAdmitted
+    );
+    assert_eq!(nodes[1].next_deadline(before), deadline);
+
+    let output = nodes[1].tick(old_cut).unwrap();
+    assert!(output.events.is_empty() && output.datagrams.is_empty());
+    assert_eq!(
+        nodes[1].reassembly_bytes(),
+        bytes.len(),
+        "maintenance at the old cut discarded the admitted GET"
+    );
+    assert_eq!(
+        nodes[1].next_deadline(old_cut),
+        Some(admitted_at + lifetime)
+    );
+
+    // At the old cut the sender also retries the same OPEN, as in the
+    // ordinary delayed-admission fixture. Keep its admission withheld too.
+    let retry = r1_reply_expiry_one(nodes[0].tick(old_cut).unwrap());
+    let retry_frame = decode_frame(&retry.bytes).unwrap();
+    assert_eq!(
+        (
+            retry_frame.kind,
+            retry_frame.session,
+            retry_frame.token,
+            &retry_frame.payload
+        ),
+        (first.kind, first.session, first.token, &first.payload)
+    );
+    assert!(retry_frame.sequence > frame.sequence);
+    let repeated =
+        r1_reply_expiry_one(r1_reply_expiry_ingest(&mut nodes, 0, 1, retry, old_cut).unwrap());
+    assert_eq!(
+        decode_frame(&repeated.bytes).unwrap().kind,
+        FrameKind::MessageAdmitted
+    );
+    assert_eq!(nodes[1].next_deadline(old_cut), deadline);
+
+    // Deliver the original admission, not the duplicate, after that tick.
+    let part =
+        r1_reply_expiry_one(r1_reply_expiry_ingest(&mut nodes, 1, 0, admission, old_cut).unwrap());
+    let frame = decode_frame(&part.bytes).unwrap();
+    assert_eq!(
+        (
+            frame.kind,
+            frame.session,
+            frame.token,
+            airgraph_transport::parts::part_round(&frame).unwrap(),
+            frame.part_index,
+            frame.part_count
+        ),
+        (FrameKind::RequestPart, first.session, first.token, 1, 0, 1)
+    );
+    let mut output = r1_reply_expiry_ingest(&mut nodes, 0, 1, part, old_cut).unwrap();
+    let [MoverEvent::Network(request)] = output.events.as_slice() else {
+        panic!("expected exactly one validated GET")
+    };
+    assert_eq!(request.metadata.request.id, ask.request.id);
+    assert_eq!(
+        (
+            request.metadata.origin,
+            request.metadata.recipient,
+            request.metadata.path,
+            request.metadata.origin_validation
+        ),
+        (
+            rp,
+            hp,
+            NetworkPath::Direct,
+            OriginValidation::ReturnRoutable
+        )
+    );
+    assert_eq!(request.body.as_slice(), bytes);
+    assert_eq!(
+        airgraph_wire::decode_verb(request.body.as_slice()).unwrap(),
+        get
+    );
+    assert_eq!(nodes[1].reassembly_bytes(), 0);
+
+    let receipt = r1_reply_expiry_one(
+        nodes[1]
+            .finish_request(request.metadata, true, old_cut)
+            .unwrap(),
+    );
+    assert_eq!(
+        decode_frame(&receipt.bytes).unwrap().kind,
+        FrameKind::FinalDelivered
+    );
+    assert_eq!(output.datagrams.len(), 1);
+    let ack = output.datagrams.pop().unwrap();
+    assert_eq!(
+        decode_frame(&ack.bytes).unwrap().kind,
+        FrameKind::SelectiveAck
+    );
+    let output = r1_reply_expiry_ingest(&mut nodes, 1, 0, ack, old_cut).unwrap();
+    assert!(output.events.is_empty() && output.datagrams.is_empty());
+    let output = r1_reply_expiry_ingest(&mut nodes, 1, 0, receipt, old_cut).unwrap();
+    assert!(
+        matches!(output.events.as_slice(), [MoverEvent::Completion(NetworkCompletion { metadata, outcome: NetworkOutcome::FinalDelivered })] if *metadata == ask)
+    );
+    assert!(output.datagrams.is_empty());
+    let give_up = promoted + lifetime;
+    assert!(gave_up(&nodes[0].tick(give_up - Duration::from_millis(1)).unwrap()).is_empty());
+    assert_eq!(gave_up(&nodes[0].tick(give_up).unwrap()), [ask]);
+    assert!(gave_up(&nodes[0].tick(give_up).unwrap()).is_empty());
 }
 
 fn gave_up(output: &MoverOutput) -> Vec<NetworkMetadata> {
@@ -1219,6 +1414,49 @@ async fn carried_origin_is_observed_validated_and_final_delivery_comes_from_targ
     nodes[1]
         .queue(envelope(carried, Verb::Ping.encode().unwrap()), now)
         .unwrap();
+    let opened_at = now;
+    let rto = retransmission_timeout(Duration::ZERO);
+    let output = nodes[1].tick(opened_at).unwrap();
+    let events = drive(
+        &mut nodes,
+        vec![(1, output)],
+        opened_at,
+        Some(FrameKind::OriginProof),
+    )
+    .await;
+    assert!(
+        !events
+            .iter()
+            .any(|(_, event)| matches!(event, MoverEvent::Network(_)))
+    );
+    assert_eq!(
+        nodes[2].reassembly_bytes(),
+        0,
+        "unproved origin must not reserve bytes"
+    );
+    now += rto;
+    let challenge = nodes[2].tick(now).unwrap();
+    let events = drive(
+        &mut nodes,
+        vec![(2, challenge)],
+        now,
+        Some(FrameKind::RequestPart),
+    )
+    .await;
+    assert!(
+        !events
+            .iter()
+            .any(|(_, event)| matches!(event, MoverEvent::Network(_)))
+    );
+    assert_eq!(
+        nodes[2].reassembly_bytes(),
+        Verb::Ping.encode().unwrap().len()
+    );
+    assert_eq!(
+        nodes[2].next_deadline(now),
+        Some(opened_at + Duration::from_secs(REQUEST_LIFETIME_SECS))
+    );
+    now += rto;
     let output = nodes[1].tick(now).unwrap();
     let target = incoming(drive(&mut nodes, vec![(1, output)], now, None).await, 2);
     assert_eq!(target.metadata.origin, rp);

@@ -731,6 +731,7 @@ struct IncomingOpen {
     metadata: NetworkMetadata,
     open: MessageOpen,
     reply_to: Option<ReplyTo>,
+    opened_at: Duration,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -742,6 +743,7 @@ struct ReplyTo {
 #[derive(Debug)]
 struct PendingOrigin {
     open: MessageOpen,
+    opened_at: Duration,
     key: MessageKey,
     metadata: NetworkMetadata,
     probe: OriginProbe,
@@ -2086,6 +2088,7 @@ impl UdpMover {
                         open: pending.open,
                         metadata: pending.metadata,
                         reply_to: None,
+                        opened_at: pending.opened_at,
                     },
                     path,
                     now,
@@ -2274,6 +2277,7 @@ impl UdpMover {
                 key,
                 PendingOrigin {
                     open,
+                    opened_at: now,
                     key,
                     metadata,
                     probe,
@@ -2294,6 +2298,7 @@ impl UdpMover {
                 open,
                 metadata,
                 reply_to,
+                opened_at: now,
             },
             path,
             now,
@@ -2310,6 +2315,7 @@ impl UdpMover {
             open,
             mut metadata,
             reply_to,
+            opened_at,
         } = incoming;
         let active = self.assembly.active_messages();
         if active >= MAX_SESSION_MESSAGES * MAX_SESSIONS {
@@ -2342,9 +2348,10 @@ impl UdpMover {
                 self.assembly
                     .admit_reply(key, open.body_bytes, path_proof, now, owner.request)?
             }
-            None => self
-                .assembly
-                .admit(key, open.body_bytes, path_proof, now, session.rtt())?,
+            None => {
+                self.assembly
+                    .admit_request(key, open.body_bytes, path_proof, now, opened_at)?
+            }
         };
         if admission != Admission::New && admission != Admission::Existing {
             return Err(MoverError::Replay);
@@ -2670,8 +2677,13 @@ impl UdpMover {
                 responder.candidate.is_some() || responder.proven.is_some()
             });
             self.assembly.retire_session(id);
-            self.incoming
-                .retain(|key, incoming| key.session != id && incoming.path.path().session() != id);
+            self.incoming.retain(|key, incoming| {
+                let reverse_retired = incoming.path.path().session() == id;
+                if reverse_retired && !key.reply && key.session != id {
+                    self.assembly.cancel_request(*key);
+                }
+                key.session != id && !reverse_retired
+            });
             self.pending_origins.retain(|key, _| key.session != id);
             let keys = self
                 .outgoing
@@ -3626,6 +3638,85 @@ pub(crate) mod tests {
         assert_eq!(assembly.reserved_bytes(), 1);
         assert_eq!(assembly.retire_replies_to(other_owner), [next]);
         assert_eq!(assembly.reserved_bytes(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn r1_request_assembly_releases_exact_session_and_generation_cancellations() {
+        let (mut mover, outgoing, ingress) = transfer_pair();
+        let old = [27; 16];
+        let peer = Peer {
+            id: [8; 32],
+            pointer: "127.0.0.1:1701".parse().unwrap(),
+        };
+        mover.sessions.insert(
+            old,
+            Session::slot_fixture(old, peer.pointer, Duration::ZERO),
+        );
+        let context = outgoing.request.context;
+        let request = RequestToken {
+            context,
+            id: RequestId([9; 32]),
+        };
+        let size = Verb::Ping.encode().unwrap().len();
+        let at = Duration::from_secs(SESSION_LIFETIME_SECS);
+        let now = at - Duration::from_secs(1);
+        let first = MessageKey {
+            session: ingress,
+            token: request.id.0,
+            reply: false,
+            round: 0,
+        };
+        let other = MessageKey { round: 1, ..first };
+        // Exercise the ownership bookkeeping with two different validated
+        // reverse-session IDs. The carried socket test covers actual origin proof.
+        for (key, reverse) in [(first, old), (other, ingress)] {
+            let session = &mover.sessions[&reverse];
+            let origin = Peer {
+                pointer: session.peer(),
+                ..peer
+            };
+            let path = ReversePath::direct(request, origin, session, now).unwrap();
+            let incoming = IncomingOpen {
+                metadata: NetworkMetadata {
+                    request,
+                    origin,
+                    recipient: outgoing.origin,
+                    path: NetworkPath::Direct,
+                    origin_validation: OriginValidation::Unvalidated,
+                    reverse_path: None,
+                },
+                open: MessageOpen {
+                    sender_id: origin.id,
+                    recipient_id: outgoing.origin.id,
+                    body_bytes: size,
+                    forwarded_for: None,
+                    carrier_id: None,
+                    round: key.round,
+                },
+                reply_to: None,
+                opened_at: now,
+            };
+            mover.admit_incoming(key, incoming, path, now).unwrap();
+        }
+        assert_eq!(mover.reassembly_bytes(), size * 2);
+        mover.tick(at).unwrap();
+        assert!(!mover.sessions.contains_key(&old));
+        assert!(mover.sessions.contains_key(&ingress));
+        assert!(!mover.incoming.contains_key(&first));
+        assert!(mover.incoming.contains_key(&other));
+        assert_eq!(mover.reassembly_bytes(), size);
+        let path = mover.sessions[&ingress].path(at).unwrap();
+        assert!(matches!(
+            mover.assembly.admit(first, size, path, at, Duration::ZERO),
+            Err(MoverError::Replay)
+        ));
+        let next = GenerationContext {
+            generation: Generation(context.generation.0 + 1),
+            ..context
+        };
+        mover.activate(next, outgoing.origin.id).unwrap();
+        assert!(mover.incoming.is_empty());
+        assert_eq!(mover.reassembly_bytes(), 0);
     }
 
     pub(crate) fn seed_reply_test(a: &mut UdpMover, now: Duration) -> (NetworkMetadata, [u8; 16]) {
