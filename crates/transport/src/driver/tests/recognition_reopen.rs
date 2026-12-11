@@ -97,11 +97,25 @@ fn history_options(path: &Path, rings: &[RingKey]) -> OpenOptions {
 
 async fn start_history_node(node: &mut Node, rings: &[RingKey]) {
     node.start().await.unwrap();
+    let mut pending: std::collections::HashSet<_> = rings.iter().copied().collect();
+    assert_eq!(pending.len(), rings.len(), "duplicate ring in fixture");
+    // A service turn can make multiple rings ready, in either order.
     for &ring in rings {
         make_join_due(node, ring);
+    }
+    for _ in rings {
+        let event = node
+            .poll_event(Duration::ZERO)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing LocalReady for {pending:?}"))
+            .event;
+        let NodeEvent::LocalReady { ring, .. } = event else {
+            panic!("expected LocalReady for {pending:?}, got {event:?}");
+        };
         assert!(
-            matches!(node.poll_event(Duration::ZERO).await.unwrap().unwrap().event,
-            NodeEvent::LocalReady { ring: key, .. } if key == ring)
+            pending.remove(&ring),
+            "unexpected or duplicate LocalReady for {ring:?}"
         );
     }
 }
