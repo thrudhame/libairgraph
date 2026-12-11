@@ -797,15 +797,10 @@ struct WakeIntent {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum WakeDial {
-    Cached,
-    Resolved,
-}
-
-#[derive(Debug, Clone, Copy)]
 enum ResolutionConsumer {
     Reader(ResolutionWaiter),
     Wake(WakeIntent),
+    Recover(RequestToken),
 }
 
 #[derive(Debug)]
@@ -813,6 +808,7 @@ struct ContactResolution {
     lookup: Lookup,
     namers: HashMap<Peer, Peer>,
     consumers: Vec<ResolutionConsumer>,
+    excluded: HashSet<Peer>,
     // A matching NODES reply can supply a path even if the old-wins book
     // has no room. Keep it for current consumers until reserved, not as a
     // second long-lived book.
@@ -842,7 +838,6 @@ enum Pending {
     Carry,
     Wake {
         intent: WakeIntent,
-        dial: WakeDial,
     },
     Forward {
         upstream: Box<NetworkMetadata>,
@@ -882,6 +877,9 @@ struct Attempt {
     namer: Option<Peer>,
     via: Option<(Peer, u8)>,
     foreground: bool,
+    delivered: bool,
+    resolving: bool,
+    failed_paths: HashSet<Peer>,
     // Only an empty-fingerprint ask can be shared by an ancestor copy
     // check. If inventory grew during negotiation, resolve that check over
     // the whole finite answer instead of declaring absence in a prefix.
@@ -910,7 +908,7 @@ impl Attempt {
         matches!(&self.verb, Verb::Get { recognition, .. } if high_risk_salt(recognition).is_some())
     }
 
-    fn repeat_recognition_get(&self) -> Result<Effect, StepError> {
+    fn send_current_round(&self) -> Result<Effect, StepError> {
         let (verb, metadata) = if let Some((via, hops_left)) = self.via {
             (
                 Verb::Forward {
@@ -1888,6 +1886,9 @@ impl Node {
                 namer,
                 via: None,
                 foreground: true,
+                delivered: false,
+                resolving: false,
+                failed_paths: HashSet::new(),
                 finite_copy_seen: None,
                 relay_predecessor: None,
             },
@@ -2746,7 +2747,12 @@ impl Node {
                     origin_validation: OriginValidation::Unvalidated,
                     reverse_path: None,
                 };
-                effects.push(self.send_attempt(metadata, verb, Pending::Reader, route.namer)?);
+                effects.push(self.send_attempt(
+                    metadata,
+                    verb,
+                    Pending::Reader,
+                    route.independent_namer(own),
+                )?);
                 self.mark_ask_issued(id, ask, token, pause, effects)?;
             }
             Reservation::Shared(_) => unreachable!("exact shares are admitted before routing"),
@@ -2870,31 +2876,84 @@ impl Node {
         consumer: ResolutionConsumer,
         entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
+        let excluded = match consumer {
+            ResolutionConsumer::Recover(token) => self.attempts[&token].failed_paths.clone(),
+            _ => HashSet::new(),
+        };
         if let Some(resolution) = self.contact_resolutions.get_mut(&key) {
             if !matches!(consumer, ResolutionConsumer::Reader(waiter) if resolution.has_reader(waiter))
             {
                 resolution.consumers.push(consumer);
             }
-            return self.send_resolved_wakes(key, entropy);
+            let restart = resolution
+                .resolved
+                .is_some_and(|contact| excluded.contains(&contact.peer));
+            for peer in &excluded {
+                resolution.lookup.forget_peer(*peer);
+            }
+            resolution.excluded.extend(excluded.iter().copied());
+            if !excluded.is_empty() {
+                self.attempts.retain(|token, attempt| {
+                    token.context != context
+                        || !matches!(attempt.purpose, Pending::ResolveContact(id) if id == target)
+                        || !excluded.contains(&attempt.metadata.recipient)
+                });
+            }
+            if restart {
+                self.restart_contact_walk(key);
+            }
+            if self.contact_resolutions[&key].resolved.is_some() {
+                return self.send_resolved_contacts(key, entropy);
+            }
+            return self.advance_contact_resolution(key, entropy);
         }
-        let book = self.rings[&context.ring].ring.book();
-        let seeds = book.nearest(&target, v0::K_REPLY);
-        let namers = book
-            .contacts()
-            .into_iter()
-            .filter(|contact| seeds.contains(&contact.peer))
-            .filter_map(|contact| Some((contact.peer, contact.namer?)))
-            .collect();
+        let (lookup, namers) = self.contact_frontier(key, &excluded);
         self.contact_resolutions.insert(
             key,
             ContactResolution {
-                lookup: Lookup::new(target, seeds),
+                lookup,
                 namers,
                 consumers: vec![consumer],
+                excluded,
                 resolved: None,
             },
         );
         self.advance_contact_resolution(key, entropy)
+    }
+
+    fn contact_frontier(
+        &self,
+        (context, target): (GenerationContext, NodeId),
+        excluded: &HashSet<Peer>,
+    ) -> (Lookup, HashMap<Peer, Peer>) {
+        let ring = &self.rings[&context.ring].ring;
+        let book = ring.book();
+        let seeds = book
+            .nearest(&target, usize::MAX)
+            .into_iter()
+            .filter(|peer| !excluded.contains(peer))
+            .take(v0::K_REPLY)
+            .collect::<Vec<_>>();
+        let namers = book
+            .contacts()
+            .into_iter()
+            .filter(|contact| seeds.contains(&contact.peer))
+            .filter_map(|contact| Some((contact.peer, contact.independent_namer(ring.peer())?)))
+            .collect();
+        (Lookup::new(target, seeds), namers)
+    }
+
+    fn restart_contact_walk(&mut self, key: (GenerationContext, NodeId)) {
+        // Resolving a pointer canceled all outstanding queries. On retiring
+        // that temporary route, none of the old pending slots can answer.
+        let (lookup, namers) = self.contact_frontier(key, &self.contact_resolutions[&key].excluded);
+        let resolution = self
+            .contact_resolutions
+            .get_mut(&key)
+            .expect("live resolution");
+        resolution.resolved = None;
+        resolution.lookup = lookup;
+        resolution.namers = namers;
     }
 
     fn advance_contact_resolution(
@@ -2961,6 +3020,14 @@ impl Node {
             return;
         };
         for consumer in resolution.consumers {
+            if let ResolutionConsumer::Recover(token) = consumer {
+                if let Some(attempt) = self.attempts.remove(&token)
+                    && matches!(attempt.purpose, Pending::Reader)
+                {
+                    self.close_failed_reader(token);
+                }
+                continue;
+            }
             let ResolutionConsumer::Reader(waiter) = consumer else {
                 continue; // WAKE has no semantic caller to notify about a non-answer.
             };
@@ -3600,13 +3667,7 @@ impl Node {
             if let Some(contact) =
                 contact.filter(|_| !self.contact_resolutions.contains_key(&resolution))
             {
-                effects.extend(self.dial_wake(
-                    context,
-                    intent,
-                    contact,
-                    WakeDial::Cached,
-                    entropy,
-                )?);
+                effects.extend(self.dial_wake(context, intent, contact, entropy)?);
             } else {
                 effects.extend(self.resolve_contact(
                     resolution,
@@ -3646,7 +3707,6 @@ impl Node {
         context: GenerationContext,
         intent: WakeIntent,
         contact: Contact,
-        dial: WakeDial,
         entropy: &mut dyn Entropy,
     ) -> Result<Option<Effect>, StepError> {
         let Some(work) = self
@@ -3660,13 +3720,6 @@ impl Node {
             return Ok(None);
         }
         let own = work.ring.peer();
-        let namer = contact.namer.filter(|namer| {
-            namer.id != own.id
-                && namer.pointer != own.pointer
-                && namer.id != contact.peer.id
-                && namer.pointer != contact.peer.pointer
-                && namer.pointer.is_ipv4() == contact.peer.pointer.is_ipv4()
-        });
         self.send_request(
             context.ring,
             contact.peer,
@@ -3674,14 +3727,14 @@ impl Node {
                 shelf: intent.recipient.placement(),
                 fingerprint: intent.fingerprint,
             },
-            Pending::Wake { intent, dial },
-            namer,
+            Pending::Wake { intent },
+            contact.independent_namer(own),
             entropy,
         )
         .map(Some)
     }
 
-    fn send_resolved_wakes(
+    fn send_resolved_contacts(
         &mut self,
         key: (GenerationContext, NodeId),
         entropy: &mut dyn Entropy,
@@ -3694,10 +3747,15 @@ impl Node {
             return Ok(Vec::new());
         };
         let mut wakes = Vec::new();
+        let mut recoveries = Vec::new();
         resolution.consumers.retain(|consumer| match consumer {
             ResolutionConsumer::Reader(_) => true,
             ResolutionConsumer::Wake(intent) => {
                 wakes.push(*intent);
+                false
+            }
+            ResolutionConsumer::Recover(token) => {
+                recoveries.push(*token);
                 false
             }
         });
@@ -3706,7 +3764,21 @@ impl Node {
         }
         let mut effects = Vec::new();
         for intent in wakes {
-            effects.extend(self.dial_wake(key.0, intent, contact, WakeDial::Resolved, entropy)?);
+            effects.extend(self.dial_wake(key.0, intent, contact, entropy)?);
+        }
+        let own = self.rings[&key.0.ring].ring.peer();
+        for token in recoveries {
+            if let Some(attempt) = self
+                .attempts
+                .get_mut(&token)
+                .filter(|attempt| attempt.resolving)
+            {
+                attempt.resolving = false;
+                attempt.metadata.recipient = contact.peer;
+                attempt.namer = contact.independent_namer(own);
+                attempt.via = None;
+                effects.push(attempt.send_current_round()?);
+            }
         }
         Ok(effects)
     }
@@ -3718,8 +3790,10 @@ impl Node {
         });
         let mut empty = Vec::new();
         for (key, resolution) in &mut self.contact_resolutions {
-            resolution.consumers.retain(|consumer| {
-                !matches!(consumer, ResolutionConsumer::Wake(intent) if !held.contains_key(&intent.held))
+            resolution.consumers.retain(|consumer| match consumer {
+                ResolutionConsumer::Wake(intent) => held.contains_key(&intent.held),
+                ResolutionConsumer::Recover(token) => self.attempts.contains_key(token),
+                ResolutionConsumer::Reader(_) => true,
             });
             if resolution.consumers.is_empty() {
                 empty.push(*key);
@@ -3921,7 +3995,8 @@ impl Node {
                 return self.dispatch_request(metadata, verb, Some(round), true, entropy, read);
             }
             let peer = attempt.metadata.recipient;
-            if metadata.origin.pointer != peer.pointer
+            if attempt.resolving
+                || metadata.origin.pointer != peer.pointer
                 || (peer.id != [0; 32] && metadata.origin.id != peer.id)
             {
                 return Ok(Vec::new());
@@ -4648,7 +4723,8 @@ impl Node {
                 let continues = finite_get && nonempty && all_admitted;
                 if continues {
                     attempt.purpose = Pending::Reader;
-                    effects.push(attempt.repeat_recognition_get()?);
+                    attempt.delivered = false;
+                    effects.push(attempt.send_current_round()?);
                     self.attempts.insert(token, attempt);
                 } else {
                     self.finish_reader_data(token, ask, &consumers, all_valid);
@@ -4749,7 +4825,13 @@ impl Node {
         let nodes: Vec<_> = nodes
             .iter()
             .copied()
-            .filter(|node| node.pointer != own.pointer)
+            .filter(|node| {
+                node.pointer != own.pointer
+                    && !self.contact_resolutions[&key].excluded.contains(&Peer {
+                        id: node.id,
+                        pointer: node.pointer,
+                    })
+            })
             .collect();
         let peers = self.file_nodes(context.ring, namer, &nodes);
         let resolution = self
@@ -4771,7 +4853,7 @@ impl Node {
                 }
             }
             self.cancel_contact_queries(key);
-            return self.send_resolved_wakes(key, entropy);
+            return self.send_resolved_contacts(key, entropy);
         }
         resolution.lookup.observe_reply(namer.id, &peers);
         for peer in peers {
@@ -5059,7 +5141,8 @@ impl Node {
                 bloom: Box::new(bloom),
             },
         };
-        Ok(vec![attempt.repeat_recognition_get()?])
+        attempt.delivered = false;
+        Ok(vec![attempt.send_current_round()?])
     }
     fn queue_received_box(&mut self, boxed: &VerifiedBox, consumers: &[PullId], holder: NodeId) {
         let wall = self.current_wall();
@@ -7339,10 +7422,15 @@ impl Node {
     }
 
     fn owns_live_send(&self, envelope: &NetworkEnvelope) -> bool {
-        if envelope.metadata.reverse_path.is_some()
-            || self.attempts.contains_key(&envelope.metadata.request)
-        {
+        if envelope.metadata.reverse_path.is_some() {
             return true;
+        }
+        if let Some(attempt) = self.attempts.get(&envelope.metadata.request) {
+            return !attempt.resolving
+                && envelope.metadata.recipient
+                    == attempt
+                        .via
+                        .map_or(attempt.metadata.recipient, |(peer, _)| peer);
         }
         // A deferred send must not revive a retired query, signal or GET
         // continuation when its holding write becomes durable.
@@ -7362,32 +7450,55 @@ impl Node {
                 | Verb::FindNode { .. }
         )
     }
-    fn fail_wake_reach(
-        &mut self,
-        attempt: &Attempt,
-        outcome: NetworkOutcome,
-        entropy: &mut dyn Entropy,
-    ) -> Result<Effects, StepError> {
-        let Pending::Wake { intent, dial } = attempt.purpose else {
-            unreachable!("only a WAKE attempt owns a WAKE reach");
-        };
-        if outcome == NetworkOutcome::DirectUnreachable
-            && attempt.via.is_none()
-            && matches!(dial, WakeDial::Cached)
-            && self.tenants.contains_key(&intent.held)
+    fn forget_reader_route(&mut self, context: GenerationContext, peer: Peer) {
+        self.rings
+            .get_mut(&context.ring)
+            .expect("ring")
+            .ring
+            .forget_contact(context, peer);
+        for discovery in self
+            .pulls
+            .values_mut()
+            .filter(|work| work.pull.context == context)
         {
-            // A failed cached dial with no carry path enters the ordinary
-            // finite lookup. A dial from that lookup cannot start a new one.
-            return self.resolve_contact(
-                (
-                    attempt.metadata.request.context,
-                    attempt.metadata.recipient.id,
-                ),
-                ResolutionConsumer::Wake(intent),
-                entropy,
-            );
+            discovery.lookup.forget_peer(peer);
         }
-        Ok(Vec::new())
+        let key = (context, peer.id);
+        if let Some(resolution) = self.contact_resolutions.get_mut(&key)
+            && resolution
+                .resolved
+                .is_some_and(|contact| contact.peer == peer)
+        {
+            resolution.excluded.insert(peer);
+            self.restart_contact_walk(key);
+        }
+    }
+
+    fn cancel_reach_resolution(&mut self, token: RequestToken, target: NodeId) {
+        let key = (token.context, target);
+        if let Some(resolution) = self.contact_resolutions.get_mut(&key) {
+            resolution.consumers.retain(|consumer| !matches!(consumer, ResolutionConsumer::Recover(owner) if *owner == token));
+            if resolution.consumers.is_empty() {
+                self.retire_contact_resolution(key);
+            }
+        }
+    }
+
+    fn release_attempt_foreground(&mut self, token: RequestToken, outcome: NetworkOutcome) {
+        let progress = self.asks.offer_reach_event(token, outcome);
+        if matches!(
+            progress,
+            ReachProgress::Advance | ReachProgress::CarryAndAdvance
+        ) && let Some(ask) = self.asks.ask(token)
+            && matches!(ask.kind, AskKind::Get { .. })
+        {
+            for consumer in self.asks.consumers(token) {
+                if let Some(discovery) = self.pulls.get_mut(&consumer) {
+                    discovery.pull.holder_moved_background(ask.remote);
+                }
+            }
+        }
+        self.attempts.get_mut(&token).expect("attempt").foreground = false;
     }
 
     fn completion(
@@ -7415,104 +7526,97 @@ impl Node {
             }
             return Ok(Vec::new());
         }
-        let handshake_failed = completion.outcome == NetworkOutcome::DirectUnreachable;
-        let fallback = if handshake_failed {
+        let outcome = completion.outcome;
+        let path_failed = outcome == NetworkOutcome::DirectUnreachable;
+        let carrier_refused = if let NetworkOutcome::CarrierRefused { by } = outcome {
+            if !matches!(completion.metadata.path, NetworkPath::Carried { carrier } if carrier == by)
+            {
+                return Ok(Vec::new());
+            }
+            true
+        } else {
+            false
+        };
+        if (attempt.resolving && outcome != NetworkOutcome::GaveUp)
+            || (attempt.delivered && path_failed)
+        {
+            return Ok(Vec::new());
+        }
+        let fallback = if path_failed {
             attempt.fallback()
         } else {
             None
         };
         let wake = matches!(attempt.purpose, Pending::Wake { .. });
-        if wake && attempt.via.is_none() {
-            let recipient = attempt.metadata.recipient;
-            let ring = &mut self.rings.get_mut(&token.context.ring).expect("ring").ring;
-            if handshake_failed {
-                ring.forget_contact(token.context, recipient);
-            } else if completion.outcome == NetworkOutcome::FinalDelivered {
-                ring.observe_contact(
-                    token.context,
-                    Contact {
-                        peer: recipient,
-                        namer: None,
-                        first_hand: true,
-                    },
-                );
-            }
-        }
-        let ask = self.asks.ask(token);
-        if handshake_failed
-            && attempt.via.is_none()
-            && let Some(ask) = ask
-        {
-            let key = (ask.context, ask.remote);
-            if self
-                .contact_resolutions
-                .get(&key)
-                .and_then(|work| work.resolved)
-                .is_some_and(|route| route.peer == attempt.metadata.recipient)
-            {
-                // Invalidate the temporary resolution path for waiting
-                // consumers, not an ask that can still be carried.
-                self.fail_contact_resolution(key);
-            }
-        }
+        let purpose = &attempt.purpose;
+        let reach = wake || matches!(purpose, Pending::Reader);
+        let recipient = attempt.metadata.recipient;
+        let hop = attempt.via.map_or(recipient, |(peer, _)| peer);
+        let recover =
+            reach && !attempt.delivered && fallback.is_none() && (path_failed || carrier_refused);
+        let retire_path = path_failed
+            && (reach || matches!(purpose, Pending::ResolveContact(_) | Pending::Discover(_)));
         let mut effects = Vec::new();
-        if wake && completion.outcome == NetworkOutcome::FinalDelivered {
+        if retire_path {
+            self.forget_reader_route(token.context, hop);
+            if reach {
+                self.attempts
+                    .get_mut(&token)
+                    .expect("attempt")
+                    .failed_paths
+                    .insert(hop);
+            }
+        }
+        if wake && outcome == NetworkOutcome::FinalDelivered {
+            if hop == recipient {
+                self.rings
+                    .get_mut(&token.context.ring)
+                    .expect("ring")
+                    .ring
+                    .observe_contact(
+                        token.context,
+                        Contact {
+                            peer: recipient,
+                            namer: None,
+                            first_hand: true,
+                        },
+                    );
+            }
             self.attempts.remove(&token);
-        } else if (handshake_failed && fallback.is_none())
-            || matches!(
-                completion.outcome,
-                NetworkOutcome::Refused | NetworkOutcome::GaveUp
-            )
+        } else if recover {
+            self.release_attempt_foreground(token, NetworkOutcome::DirectUnreachable);
+            self.attempts.get_mut(&token).expect("attempt").resolving = true;
+            effects.extend(self.resolve_contact(
+                (token.context, recipient.id),
+                ResolutionConsumer::Recover(token),
+                entropy,
+            )?);
+        } else if (path_failed && fallback.is_none())
+            || carrier_refused
+            || matches!(outcome, NetworkOutcome::Refused | NetworkOutcome::GaveUp)
         {
             // Close via the owning purpose while the reader ask and all its
             // consumers are still available to the failure transition.
             let mut attempt = self.attempts.remove(&token).expect("attempt");
-            if wake {
-                effects.extend(self.fail_wake_reach(&attempt, completion.outcome, entropy)?);
-            } else {
-                effects.extend(self.fail_purpose(attempt.purpose, attempt.metadata, entropy)?);
+            if attempt.resolving {
+                self.cancel_reach_resolution(token, recipient.id);
             }
+            effects.extend(self.fail_purpose(attempt.purpose, attempt.metadata, entropy)?);
             if let Some(previous) = attempt.relay_predecessor.take() {
                 // The mover declined this enqueue; only its ordinary failure
                 // is reported upstream. The old transfer was not replaced.
                 self.attempts.insert(token, *previous);
             }
         } else {
-            let progress = self.asks.offer_reach_event(token, completion.outcome);
-            if matches!(
-                progress,
-                ReachProgress::Advance | ReachProgress::CarryAndAdvance
-            ) && let Some(ask) = ask
-                && matches!(ask.kind, AskKind::Get { .. })
-            {
-                for consumer in self.asks.consumers(token) {
-                    if let Some(discovery) = self.pulls.get_mut(&consumer) {
-                        discovery.pull.holder_moved_background(ask.remote);
-                    }
-                }
+            if path_failed || outcome == NetworkOutcome::FinalDelivered {
+                self.release_attempt_foreground(token, outcome);
             }
             let attempt = self.attempts.get_mut(&token).expect("attempt");
-            if handshake_failed || completion.outcome == NetworkOutcome::FinalDelivered {
-                attempt.foreground = false;
-            }
+            attempt.delivered |= outcome == NetworkOutcome::FinalDelivered;
             if let Some((namer, hops_left)) = fallback {
-                let verb = Verb::Forward {
-                    to: attempt.metadata.recipient.pointer,
-                    hops_left,
-                    message: Box::new(attempt.verb.clone()),
-                };
-                let bytes = verb.encode().map_err(|_| StepError::InvalidInput)?;
-                let limit = bytes.len();
                 attempt.namer = None;
                 attempt.via = Some((namer, hops_left));
-                effects.push(Effect::Send(Box::new(NetworkEnvelope {
-                    metadata: NetworkMetadata {
-                        recipient: namer,
-                        ..attempt.metadata
-                    },
-                    body: BoundedBytes::new(bytes, ByteLimit(limit))
-                        .map_err(|_| StepError::InvalidInput)?,
-                })));
+                effects.push(attempt.send_current_round()?);
             }
         }
         effects.extend(self.advance_pulls(entropy)?);
@@ -9971,7 +10075,7 @@ mod observation_tests {
         let found = receive_answer(&mut node, query, b03_nodes(target), &mut entropy);
         let retry = only_send(&found);
         assert_eq!(retry.metadata.recipient, target);
-        assert_ne!(retry.metadata.request, direct.request);
+        assert_eq!(retry.metadata.request, direct.request);
         assert_eq!(retry.metadata.request.context, direct.request.context);
         assert_eq!(
             airgraph_wire::decode_verb(retry.body.as_slice()).unwrap(),
@@ -11874,6 +11978,177 @@ mod observation_tests {
         .unwrap()
     }
 
+    #[test]
+    fn p2_reach_carried_index_resolves_alternate_for_the_owning_reader() {
+        let carrier = holder_peer(2);
+        let seed = holder_peer(3);
+        let (mut node, mut entropy, pull, _, direct, verb) = index_with_namer(carrier);
+        let old = direct.recipient;
+        let mut replacement = old;
+        replacement.pointer.set_port(9001);
+        wake_contact(&mut node, direct.request.context.ring, seed);
+
+        let forwarded = b03_complete(
+            &mut node,
+            &mut entropy,
+            direct,
+            NetworkOutcome::DirectUnreachable,
+        );
+        let send = only_send(&forwarded);
+        assert_eq!(send.metadata.recipient, carrier);
+        assert_eq!(send.metadata.request, direct.request);
+        assert_eq!(
+            airgraph_wire::decode_verb(send.body.as_slice()).unwrap(),
+            Verb::Forward {
+                to: old.pointer,
+                hops_left: v0::MAX_HELPERS,
+                message: Box::new(verb.clone()),
+            }
+        );
+        let contacts = || {
+            node.rings[&direct.request.context.ring]
+                .ring
+                .book()
+                .contacts()
+        };
+        let old_still_filed = contacts().iter().any(|entry| entry.peer == old);
+        let carried = NetworkMetadata {
+            path: NetworkPath::Carried { carrier },
+            ..direct
+        };
+        let lookup = b03_complete(
+            &mut node,
+            &mut entropy,
+            carried,
+            NetworkOutcome::DirectUnreachable,
+        );
+        let destinations: Vec<_> = wake_requests(&lookup)
+            .map(|(send, verb)| (send.metadata.recipient, verb))
+            .collect();
+        assert_eq!(
+            (old_still_filed, destinations),
+            (false, vec![(seed, Verb::FindNode { target: old.id })]),
+            "the direct failure must retire the old pair, and the failed carrier must send point resolution to the independent live peer"
+        );
+        assert!(node.asks.owns(pull));
+        let query = holder_query(&lookup, seed, old);
+        // A new NODES response which names the failed pair alongside the
+        // replacement may not redirect the current reach back to the old path.
+        let found = receive_answer(
+            &mut node,
+            query,
+            Response::Nodes(vec![
+                NodeInfo {
+                    id: old.id,
+                    pointer: old.pointer,
+                },
+                NodeInfo {
+                    id: replacement.id,
+                    pointer: replacement.pointer,
+                },
+            ]),
+            &mut entropy,
+        );
+        let retry = only_send(&found);
+        assert_eq!(retry.metadata.recipient, replacement);
+        assert_eq!(
+            retry.metadata.request, direct.request,
+            "recovery must keep the owning ask"
+        );
+        assert_eq!(
+            airgraph_wire::decode_verb(retry.body.as_slice()).unwrap(),
+            verb
+        );
+        assert!(
+            b03_complete(
+                &mut node,
+                &mut entropy,
+                carried,
+                NetworkOutcome::DirectUnreachable
+            )
+            .is_empty()
+        );
+        assert!(
+            receive_answer(
+                &mut node,
+                direct,
+                Response::Listing {
+                    entries: vec![],
+                    holder: None
+                },
+                &mut entropy
+            )
+            .is_empty()
+        );
+        assert!(node.asks.owns(pull));
+        receive_answer(
+            &mut node,
+            retry.metadata,
+            Response::Listing {
+                entries: vec![],
+                holder: None,
+            },
+            &mut entropy,
+        );
+        assert!(!node.asks.owns(pull));
+    }
+
+    #[test]
+    fn p2_reach_distinguishes_the_exact_carrier_refusal_and_original_give_up() {
+        for carrier_refused in [false, true] {
+            let carrier = holder_peer(2);
+            let seed = holder_peer(3);
+            let (mut node, mut entropy, pull, _, direct, _) = index_with_namer(carrier);
+            wake_contact(&mut node, direct.request.context.ring, seed);
+            let carry = b03_complete(
+                &mut node,
+                &mut entropy,
+                direct,
+                NetworkOutcome::DirectUnreachable,
+            );
+            assert_eq!(only_send(&carry).metadata.recipient, carrier);
+            let carried = NetworkMetadata {
+                path: NetworkPath::Carried { carrier },
+                ..direct
+            };
+            assert!(
+                b03_complete(
+                    &mut node,
+                    &mut entropy,
+                    carried,
+                    NetworkOutcome::CarrierRefused { by: seed }
+                )
+                .is_empty()
+            );
+            assert!(node.asks.owns(pull));
+            let outcome = if carrier_refused {
+                NetworkOutcome::CarrierRefused { by: carrier }
+            } else {
+                NetworkOutcome::Refused
+            };
+            let effects = b03_complete(&mut node, &mut entropy, carried, outcome);
+            if carrier_refused {
+                let query = holder_query(&effects, seed, direct.recipient);
+                assert!(node.asks.owns(pull));
+                assert!(
+                    b03_complete(&mut node, &mut entropy, carried, NetworkOutcome::GaveUp)
+                        .is_empty()
+                );
+                assert!(
+                    receive_answer(&mut node, query, b03_nodes(direct.recipient), &mut entropy)
+                        .is_empty()
+                );
+            } else {
+                assert!(effects.is_empty());
+            }
+            assert!(!node.asks.owns(pull));
+            assert!(node.contact_resolutions.is_empty());
+            assert!(
+                b03_complete(&mut node, &mut entropy, carried, NetworkOutcome::GaveUp).is_empty()
+            );
+        }
+    }
+
     mod p2_reader_walk {
         use super::*;
 
@@ -13249,6 +13524,13 @@ mod observation_tests {
         );
         assert!(!node.attempts.contains_key(&token));
         assert!(!node.pulls.contains_key(&pull));
+        assert!(node.contact_resolutions.is_empty());
+
+        // The failed pair cannot seed a later pass. Model a subsequent
+        // independent observation of the same ID at its new pointer.
+        let mut target = target;
+        target.pointer.set_port(9001);
+        wake_contact(&mut node, index.request.context.ring, target);
 
         let Effect::ArmDeadline(cadence) = node.arm_pull_cadence(Duration::ZERO).unwrap() else {
             panic!("expected pull cadence");

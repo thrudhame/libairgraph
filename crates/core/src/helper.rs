@@ -278,7 +278,7 @@ impl Resolution {
             NetworkOutcome::IntermediateAccepted { .. } | NetworkOutcome::FinalDelivered => {
                 ReachAction::AwaitReply
             }
-            NetworkOutcome::Refused => {
+            NetworkOutcome::CarrierRefused { .. } | NetworkOutcome::Refused => {
                 self.peer = None;
                 self.namer = None;
                 ReachAction::Resolve(self.target)

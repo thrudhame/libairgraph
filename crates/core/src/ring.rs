@@ -56,6 +56,12 @@ impl Lookup {
         self.pending.remove(&from);
         self.known.retain(|peer| peer.id != from);
     }
+    pub(crate) fn forget_peer(&mut self, peer: Peer) {
+        if self.known.contains(&peer) {
+            self.known.retain(|known| *known != peer);
+            self.pending.remove(&peer.id);
+        }
+    }
     /// A round settles only with neither a closer node NOR a new member.
     /// The candidate set is not truncated to a single bounded nodes response.
     pub fn advance_lookup(&mut self, alpha: usize) -> Vec<Peer> {

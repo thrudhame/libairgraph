@@ -115,6 +115,7 @@ pub(crate) fn outcome_reason(outcome: NetworkOutcome) -> &'static str {
         NetworkOutcome::IntermediateAccepted { .. } => "intermediate_accepted",
         NetworkOutcome::RelayHopHandedOff => "relay_hop_handed_off",
         NetworkOutcome::FinalDelivered => "final_delivered",
+        NetworkOutcome::CarrierRefused { .. } => "refused",
         NetworkOutcome::Refused => "refused",
         NetworkOutcome::GaveUp => "gave_up",
     }

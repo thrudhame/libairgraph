@@ -201,6 +201,7 @@ pub enum NetworkOutcome {
     IntermediateAccepted { by: Peer },
     RelayHopHandedOff,
     FinalDelivered,
+    CarrierRefused { by: Peer },
     Refused,
     GaveUp,
 }
@@ -227,6 +228,21 @@ the owning token. Direct-unreachable/final-delivered-without-reply can
 release foreground slots but must retain background reply ownership. No
 new core acknowledgement verb, reader fast-fail timer or retry timer is
 introduced by this seam.
+
+`DirectUnreachable` is a verdict on the exact undelivered outbound path:
+the direct recipient, or the attempted carrier when metadata identifies one.
+Established mover retry exhaustion can provide that verdict after any viable
+unadmitted reconnect; local slot refusal and ordinary expiry cannot. Core
+retires matching ring-local route evidence, tries the existing independent
+namer once for that route, or resolves a different pointer with ordinary
+same-ring `FIND_NODE`. An owning reader or WAKE keeps its request token across
+that recovery; the mover keeps the original concrete promotion deadline even
+while no transfer is sending. Non-answers do not restart that deadline.
+Both mover refusal paths retain the refusing peer's provenance for core:
+`CarrierRefused` can recover the failed reach, `Refused` from the final
+recipient closes it once. Standalone mover ingress still reports `Refused`.
+An already admitted independent final reply retains exact custody; existing
+same-session send abandonment still cancels its reply with `GaveUp`.
 
 The mover binds a partial reply to the exact outbound transfer matched by
 authenticated OPEN, even when a carried reply uses a different session.

@@ -286,6 +286,10 @@ pub enum NetworkOutcome {
     /// Only the helper's local send ended; this says nothing about the ask.
     RelayHopHandedOff,
     FinalDelivered,
+    /// A validated refusal by the active carrier, not by the final recipient.
+    CarrierRefused {
+        by: Peer,
+    },
     Refused,
     GaveUp,
 }

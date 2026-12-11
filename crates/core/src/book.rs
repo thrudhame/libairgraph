@@ -9,6 +9,18 @@ pub struct Contact {
     pub first_hand: bool,
 }
 
+impl Contact {
+    pub(crate) fn independent_namer(self, own: Peer) -> Option<Peer> {
+        self.namer.filter(|namer| {
+            namer.id != own.id
+                && namer.pointer != own.pointer
+                && namer.id != self.peer.id
+                && namer.pointer != self.peer.pointer
+                && namer.pointer.is_ipv4() == self.peer.pointer.is_ipv4()
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Observation {
     Filed,
