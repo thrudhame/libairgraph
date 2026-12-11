@@ -176,6 +176,7 @@ impl AskPool {
             return ReachProgress::Stale;
         };
         match outcome {
+            NetworkOutcome::RelayHopHandedOff => ReachProgress::Stale,
             NetworkOutcome::DirectUnreachable => {
                 open.foreground = false;
                 ReachProgress::CarryAndAdvance

@@ -263,6 +263,7 @@ impl Resolution {
             return ReachAction::Ignore;
         }
         match outcome {
+            NetworkOutcome::RelayHopHandedOff => ReachAction::Ignore,
             NetworkOutcome::DirectUnreachable => {
                 let target = self.peer.take();
                 match (target, self.namer.take()) {

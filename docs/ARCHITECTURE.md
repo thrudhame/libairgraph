@@ -199,6 +199,7 @@ pub struct NetworkCompletion {
 pub enum NetworkOutcome {
     DirectUnreachable,
     IntermediateAccepted { by: Peer },
+    RelayHopHandedOff,
     FinalDelivered,
     Refused,
     GaveUp,
@@ -217,6 +218,9 @@ match the driver-owned attempt; metadata is not a public validation bypass.
 The envelope itself is a representation, not enforcement of those checks.
 
 Intermediate helper acceptance and part ACKs are not final delivery.
+`RelayHopHandedOff` releases only the helper's fully ACKed send and the
+exact local forward attempt. It neither affects the requester's ask nor
+sends a wire result or changes reach evidence.
 `FinalDelivered` means the final recipient accepted the complete request;
 it is still not a semantic reply. A reply arrives as `Input::Network` with
 the owning token. Direct-unreachable/final-delivered-without-reply can

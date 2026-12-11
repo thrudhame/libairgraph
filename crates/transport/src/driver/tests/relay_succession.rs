@@ -1,6 +1,7 @@
 use super::*;
 use airgraph_core::{census::make_heartbeat, tenant::Shelf};
 use airgraph_wire::{
+    mover_frame::{FrameKind, decode_frame},
     recognition::{Bloom, Recognition},
     schema::{Response, Verb, decode_verb},
     v0,
@@ -41,6 +42,16 @@ async fn exchange(
     recipient: usize,
     token: RequestId,
 ) -> NetworkEnvelope {
+    exchange_with_ack_cut(relay, peers, recipient, token, false).await
+}
+
+async fn exchange_with_ack_cut(
+    relay: &mut Node,
+    peers: &mut [UdpMover; 2],
+    recipient: usize,
+    token: RequestId,
+    keep_old_slot: bool,
+) -> NetworkEnvelope {
     let ring = context(0).ring;
     for _ in 0..128 {
         relay.flush_movers().await.unwrap();
@@ -50,12 +61,20 @@ async fn exchange(
             mover.dispatch(&outgoing.datagrams).await.unwrap();
             while let Some(DatagramRead::Received(bytes, observed)) = mover.try_datagram().unwrap()
             {
-                let output =
+                let mut output =
                     match mover.ingest(&bytes, observed, now.wall.0.as_secs(), now.monotonic.0) {
                         Ok(output) => output,
                         Err(error) if peer_rejection(&error) => continue,
                         Err(error) => panic!("loopback mover failed: {error:?}"),
                     };
+                if keep_old_slot && at == recipient {
+                    // Keep the live-predecessor cut by withholding the normal
+                    // holder-to-helper ACK. Neither alter nor replay a packet.
+                    output.datagrams.retain(|datagram| {
+                        let frame = decode_frame(&datagram.bytes).unwrap();
+                        frame.kind != FrameKind::SelectiveAck || frame.token != token.0
+                    });
+                }
                 mover.dispatch(&output.datagrams).await.unwrap();
                 for event in output.events {
                     if let MoverEvent::Network(envelope) = event {
@@ -115,6 +134,15 @@ async fn admit_at_the_occupied_limit(relay: &mut Node, reader: &mut UdpMover, as
 
 #[tokio::test(flavor = "current_thread")]
 async fn r1_relay_driver_supersedes_the_active_slot_and_returns_holder_data() {
+    relay_succession(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r1_relay_driver_continues_after_hop_handoff() {
+    relay_succession(false).await;
+}
+
+async fn relay_succession(keep_old_slot: bool) {
     let root = tempfile::tempdir().unwrap();
     let ring = context(0).ring;
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -219,7 +247,8 @@ async fn r1_relay_driver_supersedes_the_active_slot_and_returns_holder_data() {
         ..ask
     };
     enqueue(&relay, &mut peers[0], via, wrap(direct).encode().unwrap());
-    let first = exchange(&mut relay, &mut peers, 1, ask.request.id).await;
+    let first =
+        exchange_with_ack_cut(&mut relay, &mut peers, 1, ask.request.id, keep_old_slot).await;
     assert_eq!(first.metadata.path, NetworkPath::Carried { carrier });
     assert_eq!(
         first.metadata.origin_validation,
@@ -240,8 +269,8 @@ async fn r1_relay_driver_supersedes_the_active_slot_and_returns_holder_data() {
     );
     assert_eq!(
         relay.movers[&ring].outbound_transfers(),
-        1,
-        "old forwarded send still owns its slot"
+        usize::from(keep_old_slot),
+        "only an unacknowledged predecessor still owns a slot"
     );
     for slot in 1..v0::MAX_SESSION_MESSAGES {
         let unrelated = metadata(ctx, carrier, target, u8::try_from(slot + 16).unwrap());
@@ -255,7 +284,7 @@ async fn r1_relay_driver_supersedes_the_active_slot_and_returns_holder_data() {
     }
     assert_eq!(
         relay.movers[&ring].outbound_transfers(),
-        v0::MAX_SESSION_MESSAGES
+        v0::MAX_SESSION_MESSAGES - usize::from(!keep_old_slot)
     );
 
     let get = Verb::Get {
@@ -271,7 +300,18 @@ async fn r1_relay_driver_supersedes_the_active_slot_and_returns_holder_data() {
         via,
         wrap(get.clone()).encode().unwrap(),
     );
+    let transfer_facts = |relay: &Node, stage| {
+        request_path_facts(relay)
+            .into_iter()
+            .filter(|fact| fact.token == Some(ask.request.id.0) && fact.stage == stage)
+            .collect::<Vec<_>>()
+    };
+    let reservations = transfer_facts(&relay, "transfer_reserved").len();
     admit_at_the_occupied_limit(&mut relay, &mut peers[0], ask.request).await;
+    assert_eq!(
+        transfer_facts(&relay, "transfer_reserved").len(),
+        reservations
+    );
     assert_eq!(
         relay.movers[&ring].outbound_transfers(),
         v0::MAX_SESSION_MESSAGES,
@@ -285,10 +325,12 @@ async fn r1_relay_driver_supersedes_the_active_slot_and_returns_holder_data() {
     );
     assert_ne!(next.metadata.reverse_path, first.metadata.reverse_path);
     assert_eq!(decode_verb(next.body.as_slice()).unwrap(), get);
+    let completions = transfer_facts(&relay, "completion");
+    assert_eq!(completions.len(), usize::from(!keep_old_slot));
     assert!(
-        !request_path_facts(&relay)
+        completions
             .iter()
-            .any(|f| f.token == Some(ask.request.id.0) && f.stage == "completion")
+            .all(|fact| fact.reason == "relay_hop_handed_off")
     );
     let body = make_heartbeat(0, 1, &mut OsEntropy).unwrap();
     let reply = Response::Data(Verb::Data {
