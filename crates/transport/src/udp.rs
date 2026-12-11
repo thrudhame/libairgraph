@@ -4,13 +4,14 @@
 //! Tokio 1 UdpSocket::from_std/send_to/recv_from (including its UDP echo example).
 //! Source pass only: real socket tests are written, not run.
 
+use self::ingress::Ingress;
 use crate::parts::{
     Admission, Assembly, MessageKey, Reassembler, SendWindow, part_round, retransmission_timeout,
 };
 use crate::provenance::{AdmissionOutcome, Enqueuer, Producer, TransferAdmission};
 use crate::session::{
-    AuthenticatedFrame, CookieJar, Initiator, OriginProbe, ReversePath, Session, ValidatedPath,
-    accept_confirm, classify_delivery, validate_reverse_path,
+    AuthenticatedFrame, CookieJar, Initiator, OriginProbe, ResultContext, ReversePath, Session,
+    ValidatedPath, accept_confirm, classify_delivery, validate_reverse_path,
 };
 use crate::trace::RequestObservation;
 use crate::{IoDetail, MoverError};
@@ -18,7 +19,9 @@ use airgraph_core::contract::*;
 use airgraph_core::events::ForwardRound;
 use airgraph_crypto::digest::hash_raw;
 use airgraph_wire::codec::{Value, decode_strict, encode_canonical};
-use airgraph_wire::mover_frame::{Frame, FrameKind, MessageOpen, SelectiveAck, decode_frame};
+use airgraph_wire::mover_frame::{
+    CarriedResultProof, Frame, FrameKind, MessageOpen, SelectiveAck, decode_frame,
+};
 use airgraph_wire::schema::{Digest, Placement, Response, Verb, b, decode_verb, tuple};
 use airgraph_wire::v0::*;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -539,12 +542,24 @@ struct Queued {
     body: BoundedBytes,
     wire: PendingKey,
     reply_path: Option<ValidatedPath>,
+    result_proof: Option<CarriedResultProof>,
+    relay: Option<RelayReturn>,
     open: MessageOpen,
     origin: EnqueueOrigin,
     // Only a locally owned GET (direct or carried) can share its ask's birth.
     get_shelf: Option<Placement>,
     // A moved request keeps the lifetime of the first concrete reservation.
     retry_born: Option<Duration>,
+}
+
+/// A relay's egress is a send and a bounded reply owner. The upstream
+/// capability is assigned only from the incoming authenticated request.
+#[derive(Clone, Copy, Debug)]
+struct RelayReturn {
+    ingress: MessageKey,
+    upstream: ValidatedPath,
+    final_peer: Peer,
+    birth: RelayBirth,
 }
 
 #[derive(Clone, Copy)]
@@ -673,6 +688,9 @@ struct Outbound {
     outcome: Option<NetworkOutcome>,
     // Refusal closes reply ownership even while delivery bookkeeping is kept.
     reply_refused: bool,
+    result_proof: Option<CarriedResultProof>,
+    relay: Option<RelayReturn>,
+    endpoint_paths: Vec<ValidatedPath>,
     born: Duration,
 }
 
@@ -748,6 +766,103 @@ struct Incoming {
     accepted: Option<bool>,
     body_delivered: bool,
     forward: bool,
+    result_proof: Option<CarriedResultProof>,
+    result_digest: Option<Digest>,
+    relay_birth: Option<RelayBirth>,
+    opened_at: Duration,
+    relay_closed: bool,
+}
+
+mod ingress {
+    use super::{HashMap, Incoming, MessageKey, MoverError, ReversePathToken};
+
+    #[derive(Debug, Default)]
+    pub(super) struct Ingress {
+        by_key: HashMap<MessageKey, Incoming>,
+        by_reverse: HashMap<ReversePathToken, MessageKey>,
+    }
+
+    impl Ingress {
+        // This is correlation, not validation. Callers still check request,
+        // metadata, and ownership as required by the action they are taking.
+        pub(super) fn resolve(
+            &self,
+            reverse: ReversePathToken,
+        ) -> Option<(&MessageKey, &Incoming)> {
+            let key = self.by_reverse.get(&reverse)?;
+            let record = self.by_key.get(key)?;
+            (record.path.token() == reverse).then_some((key, record))
+        }
+
+        pub(super) fn check_reverse(
+            &self,
+            key: MessageKey,
+            reverse: ReversePathToken,
+        ) -> Result<(), MoverError> {
+            if self
+                .by_reverse
+                .get(&reverse)
+                .is_some_and(|owner| *owner != key)
+            {
+                return Err(MoverError::Conflict);
+            }
+            Ok(())
+        }
+
+        pub(super) fn insert(
+            &mut self,
+            key: MessageKey,
+            record: Incoming,
+        ) -> Result<(), MoverError> {
+            let reverse = record.path.token();
+            self.check_reverse(key, reverse)?;
+            if let Some(old) = self.by_key.insert(key, record) {
+                self.by_reverse.remove(&old.path.token());
+            }
+            self.by_reverse.insert(reverse, key);
+            Ok(())
+        }
+
+        pub(super) fn remove(&mut self, key: &MessageKey) {
+            if let Some(record) = self.by_key.remove(key) {
+                self.by_reverse.remove(&record.path.token());
+            }
+        }
+
+        pub(super) fn clear(&mut self) {
+            self.by_key.clear();
+            self.by_reverse.clear();
+        }
+
+        pub(super) fn get(&self, key: &MessageKey) -> Option<&Incoming> {
+            self.by_key.get(key)
+        }
+
+        #[cfg(test)]
+        pub(super) fn contains_key(&self, key: &MessageKey) -> bool {
+            self.by_key.contains_key(key)
+        }
+
+        // Mutate progress only; replace admitted identity through insert.
+        pub(super) fn get_mut(&mut self, key: &MessageKey) -> Option<&mut Incoming> {
+            self.by_key.get_mut(key)
+        }
+
+        pub(super) fn iter(&self) -> impl Iterator<Item = (&MessageKey, &Incoming)> {
+            self.by_key.iter()
+        }
+
+        pub(super) fn values(&self) -> impl Iterator<Item = &Incoming> {
+            self.by_key.values()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RelayBirth {
+    at: Duration,
+    shelf: Option<Placement>,
+    final_peer: Peer,
 }
 
 struct IncomingOpen {
@@ -755,6 +870,7 @@ struct IncomingOpen {
     open: MessageOpen,
     reply_to: Option<ReplyTo>,
     opened_at: Duration,
+    result_proof: Option<CarriedResultProof>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -882,7 +998,9 @@ pub struct UdpMover {
     outgoing_bytes: usize,
     outgoing_active: usize,
     outgoing: HashMap<MessageKey, Outbound>,
-    incoming: HashMap<MessageKey, Incoming>,
+    incoming: Ingress,
+    #[cfg(test)]
+    dispatch_inspections: std::cell::Cell<usize>,
     pending_origins: HashMap<MessageKey, PendingOrigin>,
     rounds: HashMap<RequestToken, (u64, Duration)>,
     // Counts live Outbound.send owners only, not correlation receipts.
@@ -896,6 +1014,10 @@ pub struct UdpMover {
     observations: Option<Vec<RequestObservation>>,
     slot_refusal_snapshot: Option<SessionSlotsSnapshot>,
     traced_full_slots: bool,
+    #[cfg(test)]
+    result_fixture: Option<RequestToken>,
+    #[cfg(test)]
+    rejected_fixture_birth: Option<Duration>,
 }
 
 impl UdpMover {
@@ -916,7 +1038,9 @@ impl UdpMover {
             outgoing_bytes: 0,
             outgoing_active: 0,
             outgoing: HashMap::new(),
-            incoming: HashMap::new(),
+            incoming: Ingress::default(),
+            #[cfg(test)]
+            dispatch_inspections: std::cell::Cell::new(0),
             pending_origins: HashMap::new(),
             rounds: HashMap::new(),
             session_sent: HashMap::new(),
@@ -928,7 +1052,29 @@ impl UdpMover {
             observations: None,
             slot_refusal_snapshot: None,
             traced_full_slots: false,
+            #[cfg(test)]
+            result_fixture: None,
+            #[cfg(test)]
+            rejected_fixture_birth: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_altered_result_in_fixture(&mut self, request: RequestToken) {
+        self.result_fixture = Some(request);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_result_births(
+        &self,
+        request: RequestToken,
+    ) -> Option<(Duration, Duration)> {
+        let audited = self.rejected_fixture_birth?;
+        let retained = self
+            .outgoing
+            .values()
+            .find(|owner| !owner.reply && owner.metadata.request == request)?;
+        Some((audited, retained.born))
     }
     pub(crate) fn enable_observations(&mut self) {
         self.observations.get_or_insert_with(Vec::new);
@@ -1339,6 +1485,17 @@ impl UdpMover {
         producer: Producer,
         predecessor: Option<ReversePathToken>,
     ) -> Result<QueueAdmission, MoverError> {
+        self.queue_owned_effect(envelope, now, producer, predecessor, None)
+    }
+
+    pub(crate) fn queue_owned_effect(
+        &mut self,
+        envelope: NetworkEnvelope,
+        now: Duration,
+        producer: Producer,
+        predecessor: Option<ReversePathToken>,
+        final_peer: Option<Peer>,
+    ) -> Result<QueueAdmission, MoverError> {
         if self.socket.is_none() {
             return Err(MoverError::Offline);
         }
@@ -1401,18 +1558,19 @@ impl UdpMover {
                 abandoned_send(metadata, reply).map(Box::new),
             ));
         }
-        let (round, next_round) = if reply || metadata.origin.id != local {
+        let ingress = if reply || metadata.origin.id != local {
             let reverse = metadata.reverse_path.ok_or(MoverError::Unvalidated)?;
-            let round = self
-                .incoming
-                .iter()
-                .find(|(_, incoming)| {
-                    incoming.path.token() == reverse
-                        && incoming.metadata.request == metadata.request
-                })
-                .map(|(key, _)| key.round)
-                .ok_or(MoverError::UnknownRequest)?;
-            (round, None)
+            Some(
+                self.incoming
+                    .resolve(reverse)
+                    .filter(|(_, incoming)| incoming.metadata.request == metadata.request)
+                    .ok_or(MoverError::UnknownRequest)?,
+            )
+        } else {
+            None
+        };
+        let (round, next_round) = if let Some((key, _)) = ingress {
+            (key.round, None)
         } else {
             let round = self
                 .rounds
@@ -1424,37 +1582,92 @@ impl UdpMover {
                 Some(round.checked_add(1).ok_or(MoverError::Exhausted)?),
             )
         };
+        let mut result_proof = None;
+        let mut relay = None;
+        let mut result_sender = local;
+        let mut relay_ingress = None;
+        let mut close_ingress = None;
         let (forwarded_for, reply_path) = if reply {
-            let reverse = metadata.reverse_path.ok_or(MoverError::Unvalidated)?;
-            let incoming = self
-                .incoming
-                .values()
-                .find(|incoming| {
-                    incoming.path.token() == reverse
-                        && incoming.metadata.request == metadata.request
-                })
+            let (ingress, incoming) = ingress
+                .filter(|(key, _)| !key.reply)
                 .ok_or(MoverError::UnknownRequest)?;
+            let route = if incoming.path.carrier().is_none() {
+                incoming.path.path()
+            } else if let Some(route) = self
+                .sessions
+                .get(&ingress.session)
+                .and_then(|session| session.path(now).ok())
+            {
+                route
+            } else {
+                return Ok(QueueAdmission::AtCapacity(None));
+            };
+            let digest = hash_raw(envelope.body.as_slice());
+            if incoming.forward {
+                close_ingress = Some(*ingress);
+                if let Some((peer, proof)) =
+                    self.relay_result(metadata.request, incoming.path.token(), digest)
+                {
+                    result_sender = peer.id;
+                    result_proof = Some(proof);
+                }
+            } else if incoming.path.carrier().is_some() {
+                let endpoint = self
+                    .sessions
+                    .get(&incoming.path.path().session())
+                    .ok_or(MoverError::Expired)?;
+                result_proof = Some(endpoint.seal_result(
+                    ResultContext {
+                        origin: incoming.metadata.origin.id,
+                        final_peer: local,
+                        token: ingress.token,
+                        round: ingress.round,
+                        body_digest: digest,
+                    },
+                    now,
+                )?);
+            }
             // Replies use the validated origin path, never an effect-supplied
             // reverse pointer. Keep the original ask's local correlation.
             metadata.origin = Peer {
                 id: local,
                 pointer: self.bind,
             };
-            metadata.recipient = incoming.path.origin();
+            metadata.recipient = incoming
+                .path
+                .carrier()
+                .unwrap_or_else(|| incoming.path.origin());
             metadata.path = NetworkPath::Direct;
-            (None, Some(incoming.path.path()))
+            (None, Some(route))
         } else if metadata.origin.id != local {
-            let reverse = metadata.reverse_path.ok_or(MoverError::Unvalidated)?;
-            let inbound = self
-                .incoming
-                .values()
-                .find(|incoming| {
-                    incoming.path.token() == reverse
-                        && incoming.metadata.request == metadata.request
-                })
+            let (ingress, inbound) = ingress
+                .filter(|(key, _)| !key.reply)
                 .ok_or(MoverError::Unvalidated)?;
             if inbound.path.origin() != metadata.origin {
                 return Err(MoverError::WrongPeer);
+            }
+            if inbound.relay_closed {
+                return Ok(QueueAdmission::AtCapacity(
+                    abandoned_send(metadata, false).map(Box::new),
+                ));
+            }
+            if !matches!(verb, Some(Verb::Wake { .. })) {
+                let target = final_peer.unwrap_or(metadata.recipient);
+                let shelf = verb.as_ref().and_then(local_get_shelf);
+                let birth = self.relay_birth(*ingress, inbound, target, shelf, now);
+                relay_ingress = Some(*ingress);
+                relay = Some(RelayReturn {
+                    ingress: *ingress,
+                    upstream: self
+                        .sessions
+                        .get(&ingress.session)
+                        .ok_or(MoverError::Expired)?
+                        .path(now)?,
+                    final_peer: target,
+                    birth,
+                });
+            } else {
+                close_ingress = Some(*ingress);
             }
             // forwarded_for comes from the validated observed inbound path.
             (Some(inbound.path.origin().pointer), None)
@@ -1486,8 +1699,14 @@ impl UdpMover {
                 round,
             },
             reply_path,
+            result_proof,
+            relay,
             open: MessageOpen {
-                sender_id: metadata.origin.id,
+                sender_id: if reply {
+                    result_sender
+                } else {
+                    metadata.origin.id
+                },
                 recipient_id: match metadata.path {
                     NetworkPath::Carried { carrier } if !reply && forwarded_for.is_none() => {
                         carrier.id
@@ -1545,6 +1764,13 @@ impl UdpMover {
                 events.push(candidate.observe("mover_reused", reason, None));
             }
             return Ok(QueueAdmission::Reused(admission));
+        }
+        if let Some(relay) = relay
+            && self.relay_successor(relay.ingress).is_some()
+        {
+            // Distinct work may replace only through the authorized
+            // predecessor cut. This exact ingress already owns a successor.
+            return Err(MoverError::Conflict);
         }
         // Validate first, then admit all resources before changing request state.
         let tracking_limit = MAX_SESSION_MESSAGES * MAX_SESSIONS;
@@ -1605,7 +1831,30 @@ impl UdpMover {
         // The new round owns an admitted slot now. This is not a delivery or
         // a failure of the replaced work; retain the inbound replay records.
         if let Some(slot) = replaced {
+            let old = match slot {
+                RelaySlot::Queued(index) => self.queued[index].relay,
+                RelaySlot::Outgoing(key) => self.outgoing[&key].relay,
+            };
             self.retire_relay_slot(slot);
+            if let Some(old) = old {
+                self.close_relay_ingress(old.ingress);
+            }
+        }
+        if let Some(key) = close_ingress {
+            self.close_relay_ingress(key);
+        }
+        if let (Some(key), Some(relay)) = (relay_ingress, relay) {
+            let inbound = self.incoming.get_mut(&key).expect("admitted relay ingress");
+            inbound.relay_birth = Some(relay.birth);
+            if inbound.forward {
+                self.assembly.retain_request(
+                    key,
+                    relay
+                        .birth
+                        .at
+                        .saturating_add(Duration::from_secs(REQUEST_LIFETIME_SECS)),
+                );
+            }
         }
         if track_owner {
             let previous = self.attempt_owners.get(&metadata.request);
@@ -1675,22 +1924,73 @@ impl UdpMover {
         Ok(QueueAdmission::Queued)
     }
 
+    fn relay_result(
+        &self,
+        request: RequestToken,
+        reverse: ReversePathToken,
+        digest: Digest,
+    ) -> Option<(Peer, CarriedResultProof)> {
+        self.incoming.values().find_map(|incoming| {
+            let owner = self.outgoing.get(&incoming.reply_to?.request)?;
+            let relay = owner.relay?;
+            (owner.metadata.request == request
+                && owner.metadata.reverse_path == Some(reverse)
+                && incoming.result_digest == Some(digest))
+            .then_some((relay.final_peer, incoming.result_proof?))
+        })
+    }
+
+    fn relay_birth(
+        &self,
+        key: MessageKey,
+        inbound: &Incoming,
+        final_peer: Peer,
+        shelf: Option<Placement>,
+        now: Duration,
+    ) -> RelayBirth {
+        if let Some(birth) = inbound.relay_birth {
+            return birth;
+        }
+        let previous = shelf.and_then(|shelf| {
+            self.incoming
+                .iter()
+                .filter_map(|(earlier, incoming)| {
+                    let birth = incoming.relay_birth?;
+                    (!earlier.reply
+                        && earlier.session == key.session
+                        && earlier.token == key.token
+                        && earlier.round < key.round
+                        && incoming.metadata.request == inbound.metadata.request
+                        && incoming.metadata.origin == inbound.metadata.origin
+                        && incoming.metadata.path == inbound.metadata.path
+                        && birth.shelf == Some(shelf)
+                        && birth.final_peer == final_peer)
+                        .then_some(birth)
+                })
+                .min_by_key(|birth| birth.at)
+        });
+        previous.unwrap_or(RelayBirth {
+            at: inbound.opened_at.min(now),
+            shelf,
+            final_peer,
+        })
+    }
+
     pub(crate) fn authenticated_forward_round(
         &self,
         metadata: NetworkMetadata,
     ) -> Option<ForwardRound> {
-        let reverse = metadata.reverse_path?;
-        self.incoming.iter().find_map(|(key, incoming)| {
-            (incoming.forward
-                && !key.reply
-                && incoming.body_delivered
-                && incoming.metadata == metadata
-                && incoming.path.token() == reverse)
-                .then_some(ForwardRound {
-                    number: key.round,
-                    session: key.session,
-                })
-        })
+        let (key, incoming) = self.incoming.resolve(metadata.reverse_path?)?;
+        (!key.reply && incoming.body_delivered && incoming.metadata == metadata).then_some(
+            ForwardRound {
+                number: key.round,
+                session: if incoming.forward {
+                    key.session
+                } else {
+                    incoming.path.path().session()
+                },
+            },
+        )
     }
 
     fn relay_slot(&self, next: &Queued, reverse: ReversePathToken) -> Option<RelaySlot> {
@@ -1715,6 +2015,107 @@ impl UdpMover {
             prior(outgoing.metadata, &outgoing.open, outgoing.reply)
                 .then_some(RelaySlot::Outgoing(*key))
         })
+    }
+
+    fn relay_successor(&self, ingress: MessageKey) -> Option<RelaySlot> {
+        if let Some(index) = self
+            .queued
+            .iter()
+            .position(|queued| queued.relay.is_some_and(|relay| relay.ingress == ingress))
+        {
+            return Some(RelaySlot::Queued(index));
+        }
+        self.outgoing.iter().find_map(|(key, outgoing)| {
+            outgoing
+                .relay
+                .is_some_and(|relay| relay.ingress == ingress)
+                .then_some(RelaySlot::Outgoing(*key))
+        })
+    }
+
+    fn close_relay_ingress(&mut self, key: MessageKey) {
+        self.assembly.release_request(key);
+        if let Some(successor) = self.relay_successor(key) {
+            self.retire_relay_slot(successor);
+        }
+        if let Some(incoming) = self.incoming.get_mut(&key) {
+            incoming.relay_closed = true;
+        }
+    }
+
+    pub(crate) fn names_live_session(&self, session: [u8; 16]) -> bool {
+        self.sessions.contains_key(&session)
+    }
+
+    pub(crate) fn relay_ingress_present(&self, metadata: NetworkMetadata) -> bool {
+        metadata
+            .reverse_path
+            .and_then(|reverse| self.incoming.resolve(reverse))
+            .is_some_and(|(_, incoming)| {
+                !incoming.relay_closed && incoming.metadata.request == metadata.request
+            })
+    }
+
+    pub(crate) fn closed_result_dispatch(&self, metadata: NetworkMetadata) -> bool {
+        let Some((_, incoming)) = metadata
+            .reverse_path
+            .and_then(|reverse| self.incoming.resolve(reverse))
+        else {
+            return false;
+        };
+        #[cfg(test)]
+        self.dispatch_inspections
+            .set(self.dispatch_inspections.get() + 1);
+        incoming.metadata == metadata
+            && incoming.result_proof.is_some()
+            && incoming
+                .reply_to
+                .is_some_and(|owner| !self.outgoing.contains_key(&owner.request))
+    }
+
+    pub(crate) fn owns_prepared_datagram(&self, datagram: &Datagram) -> bool {
+        let Ok(frame) = decode_frame(&datagram.bytes) else {
+            return true;
+        };
+        let (reply, round) = match frame.kind {
+            FrameKind::RequestOpen => (
+                false,
+                MessageOpen::decode(&frame.payload)
+                    .ok()
+                    .map(|open| open.round),
+            ),
+            FrameKind::ReplyOpen => (
+                true,
+                MessageOpen::decode_reply(&frame.payload)
+                    .ok()
+                    .map(|(open, _)| open.round),
+            ),
+            FrameKind::RequestPart => (false, part_round(&frame).ok()),
+            FrameKind::ReplyPart => (true, part_round(&frame).ok()),
+            _ => return true,
+        };
+        round.is_some_and(|round| {
+            self.outgoing
+                .get(&MessageKey {
+                    session: frame.session,
+                    token: frame.token,
+                    reply,
+                    round,
+                })
+                .is_some_and(|outgoing| outgoing.target == datagram.to && outgoing.send.is_some())
+        })
+    }
+
+    pub(crate) fn retire_scope_ingress(&mut self, metadata: NetworkMetadata) {
+        let key = metadata
+            .reverse_path
+            .and_then(|reverse| self.incoming.resolve(reverse))
+            .filter(|(key, incoming)| !key.reply && incoming.metadata.request == metadata.request)
+            .map(|(key, _)| *key);
+        if let Some(key) = key {
+            self.assembly.cancel_request(key);
+            self.remove_ingress(key);
+        }
     }
 
     fn relay_slot_credit(
@@ -1758,6 +2159,13 @@ impl UdpMover {
             return None;
         }
         Some(queued.wire.resolve(path.session()))
+    }
+
+    fn is_live_path(&self, path: ValidatedPath, now: Duration) -> bool {
+        self.sessions
+            .get(&path.session())
+            .and_then(|session| session.path(now).ok())
+            == Some(path)
     }
 
     fn queued_key(&self, queued: &Queued, now: Duration) -> Option<MessageKey> {
@@ -1948,7 +2356,7 @@ impl UdpMover {
         {
             // Exact ACK-driven completion is not timer maintenance. In
             // particular, release relay custody before the next core input.
-            self.retire_send(key, Some(reason), outcome, &mut output);
+            self.finish_acknowledged(key, reason, outcome, &mut output);
         }
         Ok(output)
     }
@@ -2188,7 +2596,7 @@ impl UdpMover {
                 let token: Digest = fields[0].fixed()?;
                 let id: Digest = fields[1].fixed()?;
                 fields[2].fixed::<32>()?;
-                fields[3].uint()?;
+                let round = fields[3].uint()?;
                 if token != frame.token || self.owner.is_none_or(|(_, local)| id != local) {
                     return Err(MoverError::WrongPeer);
                 }
@@ -2197,6 +2605,27 @@ impl UdpMover {
                     .get_mut(&frame.session)
                     .ok_or(MoverError::Unvalidated)?
                     .control(FrameKind::OriginProof, frame.token, frame.payload, now)?;
+                // Only an exact carried ask authorizes an endpoint to
+                // authenticate its result here; a challenge on a different
+                // peer's session does not change the ask's proof context.
+                let sessions = &self.sessions;
+                for (key, outgoing) in &mut self.outgoing {
+                    if !key.reply
+                        && key.token == token
+                        && key.round == round
+                        && outgoing.metadata.origin.id == id
+                        && outgoing.relay.is_none()
+                        && matches!(outgoing.metadata.path, NetworkPath::Carried { .. })
+                        && outgoing.metadata.recipient.pointer == observed
+                        && !request_expired(outgoing.born, now)
+                        && !outgoing.endpoint_paths.contains(&authenticated.path())
+                    {
+                        outgoing
+                            .endpoint_paths
+                            .retain(|path| sessions.contains_key(&path.session()));
+                        outgoing.endpoint_paths.push(authenticated.path());
+                    }
+                }
                 output.packet(observed, response)?;
                 Ok(output)
             }
@@ -2206,9 +2635,14 @@ impl UdpMover {
                 let round = fields[3].uint()?;
                 let key = self
                     .pending_origins
-                    .keys()
-                    .find(|key| key.token == frame.token && key.round == round)
-                    .copied()
+                    .iter()
+                    .find_map(|(key, pending)| {
+                        (key.token == frame.token
+                            && key.round == round
+                            && pending.probe.origin().pointer == observed
+                            && pending.probe.payload() == frame.payload)
+                            .then_some(*key)
+                    })
                     .ok_or(MoverError::UnknownRequest)?;
                 let pending = self
                     .pending_origins
@@ -2230,6 +2664,7 @@ impl UdpMover {
                         metadata: pending.metadata,
                         reply_to: None,
                         opened_at: pending.opened_at,
+                        result_proof: None,
                     },
                     path,
                     now,
@@ -2249,8 +2684,12 @@ impl UdpMover {
         send_progress: &mut IngressSend,
     ) -> Result<MoverOutput, MoverError> {
         let frame = authenticated.frame();
-        let open = MessageOpen::decode(&frame.payload)?;
         let reply = frame.kind == FrameKind::ReplyOpen;
+        let (open, result_proof) = if reply {
+            MessageOpen::decode_reply(&frame.payload)?
+        } else {
+            (MessageOpen::decode(&frame.payload)?, None)
+        };
         let key = MessageKey {
             session: frame.session,
             token: frame.token,
@@ -2265,7 +2704,7 @@ impl UdpMover {
             return Err(MoverError::WrongPeer);
         }
         if let Some(incoming) = self.incoming.get(&key) {
-            if incoming.open != open {
+            if incoming.open != open || incoming.result_proof != result_proof {
                 return Err(MoverError::Conflict);
             }
             let mut output = MoverOutput::default();
@@ -2289,7 +2728,7 @@ impl UdpMover {
             id: open.sender_id,
             pointer: open.forwarded_for.unwrap_or(authenticated.path().peer()),
         };
-        let (metadata, reply_to) = if reply {
+        let (metadata, reply_to, observed_peer) = if reply {
             if open.forwarded_for.is_some() {
                 return Err(MoverError::Unvalidated);
             }
@@ -2304,39 +2743,89 @@ impl UdpMover {
                     if key.round != open.round
                         || outgoing.reply
                         || outgoing.metadata.request != request
+                        || key.session != frame.session
                     {
                         return false;
                     }
                     let recipient = outgoing.metadata.recipient;
                     let from_recipient = recipient.pointer == remote.pointer
                         && (recipient.id == remote.id || recipient.id == [0; 32]);
-                    match outgoing.metadata.path {
-                        NetworkPath::Direct => key.session == frame.session && from_recipient,
-                        NetworkPath::Carried { carrier } if carrier == remote => {
-                            key.session == frame.session
+                    let final_peer = outgoing.relay.map_or(recipient, |relay| relay.final_peer);
+                    if let Some(proof) = result_proof {
+                        !request_expired(outgoing.born, now)
+                            && matches!(outgoing.metadata.path, NetworkPath::Carried { .. })
+                            && remote.pointer == outgoing.target
+                            && (remote.id == final_peer.id
+                                || (final_peer.id == [0; 32]
+                                    && outgoing.relay.is_none()
+                                    && remote.id != [0; 32]))
+                            && outgoing.relay.map_or_else(
+                                || {
+                                    outgoing.endpoint_paths.iter().any(|path| {
+                                        path.session() == proof.session
+                                            && self.is_live_path(*path, now)
+                                    })
+                                },
+                                |relay| self.is_live_path(relay.upstream, now),
+                            )
+                    } else {
+                        match outgoing.metadata.path {
+                            NetworkPath::Direct => from_recipient,
+                            NetworkPath::Carried { .. } => {
+                                remote.pointer == outgoing.target
+                                    && remote.id == outgoing.open.recipient_id
+                                    && remote != final_peer
+                            }
                         }
-                        // The carried recipient responds over the independently
-                        // validated origin path, not the session to the carrier.
-                        NetworkPath::Carried { .. } => from_recipient,
                     }
                 })
                 .ok_or(MoverError::UnknownRequest)?;
             if owned.reply_refused {
                 return Err(MoverError::UnknownRequest);
             }
-            // Unknown bootstrap id is resolved only at the exact dialled,
-            // authenticated pointer. Preserve the original local generation.
+            let mut result_peer = owned
+                .relay
+                .map_or(owned.metadata.recipient, |relay| relay.final_peer);
+            // A carried bootstrap knows the final pointer but not its name.
+            // Keep the declaration provisional until the exact independently
+            // selected endpoint key proves the body with that name.
+            if result_peer.id == [0; 32] && result_proof.is_some() {
+                result_peer.id = remote.id;
+            }
+            let from_carrier = result_proof.is_none()
+                && matches!(owned.metadata.path, NetworkPath::Carried { .. });
+            let observed_peer = Peer {
+                id: owned.open.recipient_id,
+                pointer: remote.pointer,
+            };
+            // Final attribution comes from the exact owning request, not the
+            // immediate hop's asserted source. Keep its path distinct.
             (
                 NetworkMetadata {
-                    origin: remote,
+                    origin: if result_proof.is_some() {
+                        result_peer
+                    } else {
+                        remote
+                    },
                     recipient: owned.metadata.origin,
-                    path: NetworkPath::Direct,
+                    path: if result_proof.is_some() {
+                        NetworkPath::Carried {
+                            carrier: observed_peer,
+                        }
+                    } else {
+                        NetworkPath::Direct
+                    },
                     ..owned.metadata
                 },
                 Some(ReplyTo {
                     request: *owner_key,
-                    from_carrier: matches!(owned.metadata.path, NetworkPath::Carried { carrier } if carrier == remote),
+                    from_carrier,
                 }),
+                if result_proof.is_some() {
+                    observed_peer
+                } else {
+                    remote
+                },
             )
         } else {
             (
@@ -2364,6 +2853,7 @@ impl UdpMover {
                     reverse_path: None,
                 },
                 None,
+                remote,
             )
         };
         if let Some(origin) = open.forwarded_for {
@@ -2434,7 +2924,7 @@ impl UdpMover {
             .sessions
             .get(&frame.session)
             .ok_or(MoverError::Unvalidated)?;
-        let path = ReversePath::direct(metadata.request, remote, session, now)?;
+        let path = ReversePath::direct(metadata.request, observed_peer, session, now)?;
         self.admit_incoming(
             key,
             IncomingOpen {
@@ -2442,6 +2932,7 @@ impl UdpMover {
                 metadata,
                 reply_to,
                 opened_at: now,
+                result_proof,
             },
             path,
             now,
@@ -2459,6 +2950,7 @@ impl UdpMover {
             mut metadata,
             reply_to,
             opened_at,
+            result_proof,
         } = incoming;
         let active = self.assembly.active_messages();
         if active >= MAX_SESSION_MESSAGES * MAX_SESSIONS {
@@ -2486,6 +2978,9 @@ impl UdpMover {
             .get(&key.session)
             .ok_or(MoverError::Unvalidated)?;
         let path_proof = session.path(now)?;
+        // A locally minted handle must not overwrite another ingress owner.
+        // Check before changing either the assembly reservation or the table.
+        self.incoming.check_reverse(key, path.token())?;
         let admission = match reply_to {
             Some(owner) => {
                 self.assembly
@@ -2521,8 +3016,13 @@ impl UdpMover {
                 accepted: None,
                 body_delivered: false,
                 forward: false,
+                result_proof,
+                result_digest: None,
+                relay_birth: None,
+                opened_at,
+                relay_closed: false,
             },
-        );
+        )?;
         let session = self
             .sessions
             .get_mut(&key.session)
@@ -2568,7 +3068,33 @@ impl UdpMover {
             Assembly::Pending(ack) | Assembly::Duplicate(ack) => (ack, None),
             Assembly::Complete { bytes, ack } => (ack, Some(bytes)),
         };
+        #[cfg(test)]
+        let bytes = bytes.map(|bytes| {
+            let Some(incoming) = self.incoming.get(&key) else {
+                return bytes;
+            };
+            if incoming.result_proof.is_some()
+                && self.result_fixture == Some(incoming.metadata.request)
+            {
+                self.result_fixture = None;
+                self.rejected_fixture_birth = incoming
+                    .reply_to
+                    .and_then(|r| self.outgoing.get(&r.request))
+                    .map(|owner| owner.born);
+                // Local codec boundary only: represent different valid
+                // semantic bytes beneath the unchanged fixture's proof.
+                return Response::Pong.encode().expect("fixture response");
+            }
+            bytes
+        });
         let mut output = MoverOutput::default();
+        if let Some(bytes) = &bytes
+            && !self.accept_result_bytes(key, bytes, now)
+        {
+            self.incoming.remove(&key);
+            self.assembly.reject_completed_reply(key);
+            return Ok(output);
+        }
         let mut payload = transfer_bytes(reply, key.round);
         payload.extend(ack.encode());
         let session = self
@@ -2606,6 +3132,14 @@ impl UdpMover {
             }
             incoming.body_delivered = true;
             incoming.forward = forward;
+            if forward {
+                self.assembly.retain_request(
+                    key,
+                    incoming
+                        .opened_at
+                        .saturating_add(Duration::from_secs(REQUEST_LIFETIME_SECS)),
+                );
+            }
             if let Some(owner) = incoming.reply_to.filter(|owner| owner.from_carrier) {
                 // A carrier's refusal is a mover outcome for the original ask,
                 // never a semantic answer impersonating the final recipient.
@@ -2650,6 +3184,51 @@ impl UdpMover {
         }
         Ok(output)
     }
+
+    fn accept_result_bytes(&mut self, key: MessageKey, bytes: &[u8], now: Duration) -> bool {
+        let Some(incoming) = self.incoming.get(&key) else {
+            return false;
+        };
+        let Some(proof) = incoming.result_proof else {
+            return true;
+        };
+        let Some(outgoing) = incoming
+            .reply_to
+            .and_then(|reply| self.outgoing.get(&reply.request))
+        else {
+            return false;
+        };
+        let digest = hash_raw(bytes);
+        if request_expired(outgoing.born, now)
+            || outgoing.relay.map_or_else(
+                || {
+                    !outgoing.endpoint_paths.iter().any(|path| {
+                        path.session() == proof.session
+                            && self.is_live_path(*path, now)
+                            && self.sessions[&proof.session].verifies_result(
+                                ResultContext {
+                                    origin: outgoing.metadata.origin.id,
+                                    final_peer: incoming.metadata.origin.id,
+                                    token: key.token,
+                                    round: key.round,
+                                    body_digest: digest,
+                                },
+                                proof,
+                                now,
+                            )
+                    })
+                },
+                |relay| !self.is_live_path(relay.upstream, now),
+            )
+        {
+            return false;
+        }
+        self.incoming
+            .get_mut(&key)
+            .expect("checked reply")
+            .result_digest = Some(digest);
+        true
+    }
     /// Driver calls only after the real core accepts the complete request input.
     /// Intermediate helper handling never emits FinalDelivered.
     pub fn finish_request(
@@ -2661,12 +3240,8 @@ impl UdpMover {
         let reverse = metadata.reverse_path.ok_or(MoverError::Unvalidated)?;
         let key = self
             .incoming
-            .iter()
-            .find(|(_, incoming)| {
-                incoming.path.token() == reverse
-                    && incoming.metadata == metadata
-                    && incoming.body_delivered
-            })
+            .resolve(reverse)
+            .filter(|(_, incoming)| incoming.metadata == metadata && incoming.body_delivered)
             .map(|(key, _)| *key)
             .ok_or(MoverError::UnknownRequest)?;
         let incoming = self
@@ -2682,6 +3257,9 @@ impl UdpMover {
             return Ok(MoverOutput::default());
         }
         incoming.accepted = Some(accepted);
+        if !accepted {
+            self.close_relay_ingress(key);
+        }
         self.delivery_for(key, accepted, now)
     }
     fn delivery_for(
@@ -2702,7 +3280,13 @@ impl UdpMover {
         } else {
             FrameKind::FinalDelivered
         };
-        let session_id = incoming.path.path().session();
+        // Intermediate admission belongs to the transport peer that handed
+        // this particular leg off. Only the final receipt uses origin proof.
+        let session_id = if intermediate {
+            key.session
+        } else {
+            incoming.path.path().session()
+        };
         let payload = encode_canonical(&Value::Array(vec![
             b(&local),
             b(&incoming.metadata.origin.id),
@@ -2762,9 +3346,22 @@ impl UdpMover {
                     && outgoing.metadata.request.id.0 == frame.token
                     && outgoing.metadata.request.context == context
                     && outgoing.metadata.origin.id == origin
+                    && (key.session == frame.session
+                        || outgoing.metadata.recipient.pointer == by.pointer)
             })
             .ok_or(MoverError::UnknownRequest)?;
-        let checked_metadata = if outgoing.metadata.recipient.id == [0; 32]
+        let downstream_helper = outgoing.relay.is_some_and(|relay| {
+            relay.final_peer != outgoing.metadata.recipient
+                && outgoing.metadata.recipient == by
+                && key.session == frame.session
+        });
+        let checked_metadata = if downstream_helper {
+            NetworkMetadata {
+                recipient: outgoing.relay.expect("downstream relay").final_peer,
+                path: NetworkPath::Carried { carrier: by },
+                ..outgoing.metadata
+            }
+        } else if outgoing.metadata.recipient.id == [0; 32]
             && outgoing.metadata.recipient.pointer == by.pointer
         {
             NetworkMetadata {
@@ -2847,30 +3444,19 @@ impl UdpMover {
         let NetworkPath::Carried { carrier } = outgoing.metadata.path else {
             unreachable!()
         };
-        let final_reply_admitted = self
-            .sessions
-            .values()
-            .filter(|session| session.peer() == recipient.pointer)
-            .any(|session| {
-                let reply = MessageKey {
-                    session: session.id(),
-                    reply: true,
-                    ..request
-                };
-                let Some(incoming) = self.incoming.get(&reply) else {
-                    return false;
-                };
-                let path = incoming.path.path();
-                let origin = incoming.path.origin();
-                incoming
-                    .reply_to
-                    .is_some_and(|owner| owner.request == request && !owner.from_carrier)
-                    && incoming.path.request() == outgoing.metadata.request
-                    && origin.pointer == recipient.pointer
-                    && (origin.id == recipient.id || recipient.id == [0; 32])
-                    && session.path(now).ok() == Some(path)
-                    && self.assembly.owns_pending_reply(reply, path, request)
-            });
+        let final_reply_admitted = self.incoming.iter().any(|(reply, incoming)| {
+            if reply.token != request.token || reply.round != request.round || !reply.reply {
+                return false;
+            }
+            let path = incoming.path.path();
+            incoming
+                .reply_to
+                .is_some_and(|owner| owner.request == request && !owner.from_carrier)
+                && incoming.path.request() == outgoing.metadata.request
+                && (incoming.result_proof.is_some() || incoming.path.origin() == recipient)
+                && self.is_live_path(path, now)
+                && self.assembly.owns_pending_reply(*reply, path, request)
+        });
         (!final_reply_admitted).then_some(NetworkOutcome::CarrierRefused { by: carrier })
     }
     fn reclaim_sessions(&mut self, now: Duration) {
@@ -2897,6 +3483,9 @@ impl UdpMover {
             if let Some(session) = self.sessions.remove(&id) {
                 self.stale_request_paths.remove(&(id, session.peer()));
             }
+            for outgoing in self.outgoing.values_mut() {
+                outgoing.endpoint_paths.retain(|path| path.session() != id);
+            }
             self.peers.retain(|_, value| *value != id);
             self.responder.retain(|_, responder| {
                 if responder.candidate == Some(id) {
@@ -2908,13 +3497,21 @@ impl UdpMover {
                 responder.candidate.is_some() || responder.proven.is_some()
             });
             self.assembly.retire_session(id);
-            self.incoming.retain(|key, incoming| {
-                let reverse_retired = incoming.path.path().session() == id;
-                if reverse_retired && !key.reply && key.session != id {
-                    self.assembly.cancel_request(*key);
+            let retired_ingress: Vec<_> = self
+                .incoming
+                .iter()
+                .filter_map(|(key, incoming)| {
+                    (key.session == id || incoming.path.path().session() == id).then_some(*key)
+                })
+                .collect();
+            for key in retired_ingress {
+                if !key.reply {
+                    self.assembly.cancel_request(key);
                 }
-                key.session != id && !reverse_retired
-            });
+                if let Some(completion) = self.remove_ingress(key) {
+                    self.retired_completions.push(completion);
+                }
+            }
             self.pending_origins.retain(|key, _| key.session != id);
             let keys = self
                 .outgoing
@@ -3007,6 +3604,9 @@ impl UdpMover {
     }
 
     fn queued_lifetime_born(&self, queued: &Queued) -> Option<Duration> {
+        if let Some(relay) = queued.relay {
+            return Some(relay.birth.at);
+        }
         let owner = self.attempt_owners.get(&queued.metadata.request)?;
         if queued.wire.reply || !owner.owns_route(queued.metadata) {
             return None;
@@ -3075,6 +3675,8 @@ impl UdpMover {
                 round: key.round,
             },
             reply_path: None,
+            result_proof: outgoing.result_proof,
+            relay: outgoing.relay,
             origin: outgoing.origin,
             get_shelf: self
                 .attempt_owners
@@ -3088,11 +3690,28 @@ impl UdpMover {
 
     /// Explicit maintenance, after a driver drain or by a standalone caller.
     pub fn tick(&mut self, now: Duration) -> Result<MoverOutput, MoverError> {
-        let output = self.progress_sends(now)?;
+        let mut expired_relays = Vec::new();
         for expired in self.assembly.expire(now) {
-            self.incoming.remove(&expired);
+            expired_relays.extend(self.remove_ingress(expired));
         }
+        let mut output = self.progress_sends(now)?;
+        output
+            .events
+            .splice(0..0, expired_relays.into_iter().map(MoverEvent::Completion));
         Ok(output)
+    }
+
+    fn remove_ingress(&mut self, key: MessageKey) -> Option<NetworkCompletion> {
+        let abandoned = self.relay_successor(key).and_then(|slot| {
+            let metadata = match slot {
+                RelaySlot::Queued(index) => self.queued[index].metadata,
+                RelaySlot::Outgoing(outbound) => self.outgoing[&outbound].metadata,
+            };
+            self.retire_relay_slot(slot);
+            abandoned_send(metadata, false)
+        });
+        self.incoming.remove(&key);
+        abandoned
     }
 
     // Called by tick, or by standalone ingest to respond promptly. The
@@ -3362,6 +3981,9 @@ impl UdpMover {
                     reply: key.reply,
                     outcome: None,
                     reply_refused: false,
+                    result_proof: queued.result_proof,
+                    relay: queued.relay,
+                    endpoint_paths: Vec::new(),
                     born,
                 },
             );
@@ -3409,7 +4031,12 @@ impl UdpMover {
                 } else {
                     FrameKind::RequestOpen
                 };
-                let frame = session.control(kind, key.token, outgoing.open.encode()?, now)?;
+                let frame = session.control(
+                    kind,
+                    key.token,
+                    outgoing.open.encode_reply(outgoing.result_proof)?,
+                    now,
+                )?;
                 output.packet(session.peer(), frame)?;
                 send.open_attempts += 1;
                 send.open_last = Some(now);
@@ -3459,7 +4086,12 @@ impl UdpMover {
                     } else {
                         FrameKind::RequestOpen
                     };
-                    let frame = session.control(kind, key.token, outgoing.open.encode()?, now)?;
+                    let frame = session.control(
+                        kind,
+                        key.token,
+                        outgoing.open.encode_reply(outgoing.result_proof)?,
+                        now,
+                    )?;
                     output.packet(session.peer(), frame)?;
                     send.open_attempts += 1;
                     send.open_last = Some(now);
@@ -3487,7 +4119,9 @@ impl UdpMover {
         }
         for (index, (key, outcome)) in retired.into_iter().enumerate() {
             let reason = retire_reasons.as_ref().map(|reasons| reasons[index]);
-            if outcome == NetworkOutcome::DirectUnreachable {
+            if outcome == NetworkOutcome::RelayHopHandedOff {
+                self.finish_acknowledged(key, "relay_hop_handed_off", outcome, &mut output);
+            } else if outcome == NetworkOutcome::DirectUnreachable {
                 self.retire_failed_send(key, reason, now, &mut output);
             } else {
                 self.retire_send(key, reason, outcome, &mut output);
@@ -3592,6 +4226,35 @@ impl UdpMover {
                         outcome,
                     }));
             }
+        }
+    }
+
+    fn finish_acknowledged(
+        &mut self,
+        key: MessageKey,
+        reason: &'static str,
+        outcome: NetworkOutcome,
+        output: &mut MoverOutput,
+    ) {
+        if self
+            .outgoing
+            .get(&key)
+            .is_some_and(|outgoing| outgoing.relay.is_some())
+        {
+            let outgoing = &self.outgoing[&key];
+            let metadata = outgoing.metadata;
+            if let Some(events) = &mut self.observations {
+                events.push(outgoing.observe(key, "mover_send_released", reason));
+            }
+            self.release_outgoing_body(key);
+            output
+                .events
+                .push(MoverEvent::Completion(NetworkCompletion {
+                    metadata,
+                    outcome,
+                }));
+        } else {
+            self.retire_send(key, Some(reason), outcome, output);
         }
     }
 
@@ -3784,6 +4447,8 @@ mod reader_continuation_slot;
 
 #[cfg(test)]
 mod requester_custody;
+#[cfg(test)]
+mod routed_chain;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -4063,6 +4728,7 @@ pub(crate) mod tests {
                 },
                 reply_to: None,
                 opened_at: now,
+                result_proof: None,
             };
             mover.admit_incoming(key, incoming, path, now).unwrap();
         }
@@ -4083,7 +4749,7 @@ pub(crate) mod tests {
             ..context
         };
         mover.activate(next, outgoing.origin.id).unwrap();
-        assert!(mover.incoming.is_empty());
+        assert!(mover.incoming.iter().next().is_none());
         assert_eq!(mover.reassembly_bytes(), 0);
     }
 
@@ -4140,31 +4806,156 @@ pub(crate) mod tests {
             origin_validation: OriginValidation::ReturnRoutable,
             reverse_path: Some(reverse.token()),
         };
-        a.incoming.insert(
-            MessageKey {
-                session,
-                token: request.id.0,
-                reply: false,
-                round: 7,
-            },
-            Incoming {
-                metadata,
-                open: MessageOpen {
-                    sender_id: remote.id,
-                    recipient_id: local.id,
-                    forwarded_for: None,
-                    carrier_id: None,
-                    body_bytes: 1,
+        a.incoming
+            .insert(
+                MessageKey {
+                    session,
+                    token: request.id.0,
+                    reply: false,
                     round: 7,
                 },
-                reply_to: None,
-                path: reverse,
-                accepted: None,
-                body_delivered: true,
-                forward: false,
-            },
-        );
+                delivered_request(metadata, reverse, 7, now),
+            )
+            .unwrap();
         (metadata, session)
+    }
+
+    fn delivered_request(
+        metadata: NetworkMetadata,
+        path: ReversePath,
+        round: u64,
+        now: Duration,
+    ) -> Incoming {
+        Incoming {
+            metadata,
+            open: MessageOpen {
+                sender_id: metadata.origin.id,
+                recipient_id: metadata.recipient.id,
+                forwarded_for: None,
+                carrier_id: None,
+                body_bytes: 1,
+                round,
+            },
+            reply_to: None,
+            path,
+            accepted: None,
+            body_delivered: true,
+            forward: false,
+            result_proof: None,
+            result_digest: None,
+            relay_birth: None,
+            opened_at: now,
+            relay_closed: false,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reverse_handles_follow_exact_ingress_lifetime() {
+        let (mut mover, original, session) = transfer_pair();
+        let handle = original.reverse_path.unwrap();
+        let (key, _) = mover.incoming.resolve(handle).unwrap();
+        let key = *key;
+        let other = MessageKey {
+            round: key.round + 1,
+            ..key
+        };
+        let new_path = || {
+            ReversePath::direct(
+                original.request,
+                original.origin,
+                &mover.sessions[&session],
+                NOW,
+            )
+            .unwrap()
+        };
+        let mut collision = new_path();
+        collision.reverse = handle;
+        assert!(matches!(
+            mover.incoming.insert(
+                other,
+                delivered_request(original, collision, other.round, NOW)
+            ),
+            Err(MoverError::Conflict)
+        ));
+        assert!(mover.incoming.get(&other).is_none());
+        assert_eq!(mover.incoming.resolve(handle).unwrap().0, &key);
+
+        let replacement = new_path();
+        let new_handle = replacement.token();
+        let current = NetworkMetadata {
+            reverse_path: Some(new_handle),
+            ..original
+        };
+        mover
+            .incoming
+            .insert(key, delivered_request(current, replacement, key.round, NOW))
+            .unwrap();
+        assert!(mover.incoming.resolve(handle).is_none());
+        assert_eq!(mover.incoming.resolve(new_handle).unwrap().0, &key);
+        assert!(mover.relay_ingress_present(current));
+        assert_eq!(
+            mover.authenticated_forward_round(current).unwrap().number,
+            key.round
+        );
+
+        let wrong_request = NetworkMetadata {
+            request: RequestToken {
+                id: RequestId([0x91; 32]),
+                ..current.request
+            },
+            ..current
+        };
+        assert!(!mover.relay_ingress_present(wrong_request));
+        mover.retire_scope_ingress(wrong_request);
+        assert!(mover.relay_ingress_present(current));
+        assert!(mover.authenticated_forward_round(wrong_request).is_none());
+        for wrong in [
+            original,
+            wrong_request,
+            NetworkMetadata {
+                origin_validation: OriginValidation::Unvalidated,
+                ..current
+            },
+        ] {
+            assert!(matches!(
+                mover.finish_request(wrong, true, NOW),
+                Err(MoverError::UnknownRequest)
+            ));
+        }
+
+        mover.retire_scope_ingress(current);
+        assert!(mover.incoming.resolve(new_handle).is_none());
+        assert!(mover.incoming.get(&key).is_none());
+        // Reuse the removed handle at the storage boundary to catch even a
+        // stale index entry that resolve() would otherwise fail closed on.
+        let mut reused = ReversePath::direct(
+            original.request,
+            original.origin,
+            &mover.sessions[&session],
+            NOW,
+        )
+        .unwrap();
+        reused.reverse = new_handle;
+        mover
+            .incoming
+            .insert(other, delivered_request(current, reused, other.round, NOW))
+            .unwrap();
+        mover.incoming.clear();
+        assert!(mover.incoming.resolve(new_handle).is_none());
+        assert!(mover.incoming.iter().next().is_none());
+        let mut after_clear = ReversePath::direct(
+            original.request,
+            original.origin,
+            &mover.sessions[&session],
+            NOW,
+        )
+        .unwrap();
+        after_clear.reverse = new_handle;
+        mover
+            .incoming
+            .insert(key, delivered_request(current, after_clear, key.round, NOW))
+            .unwrap();
+        assert_eq!(mover.incoming.resolve(new_handle).unwrap().0, &key);
     }
 
     pub(crate) fn response(metadata: NetworkMetadata, response: Response) -> NetworkEnvelope {
@@ -4331,8 +5122,12 @@ pub(crate) mod tests {
         ack(&mut mover, relay, (1 << parts) - 1);
         let done = mover.progress_sends(NOW).unwrap();
         assert!(
-            !mover.outgoing.contains_key(&relay),
+            mover.outgoing[&relay].send.is_none(),
             "the fully ACKed helper send still occupies its slot"
+        );
+        assert!(
+            mover.outgoing[&relay].relay.is_some(),
+            "the semantic reply still needs its exact owner"
         );
         assert!(
             matches!(done.events.as_slice(), [MoverEvent::Completion(completion)]
@@ -4355,7 +5150,7 @@ pub(crate) mod tests {
                 .attempt_owners
                 .contains_key(&requester_originated.request)
         );
-        assert!(mover.incoming[&upstream_key].body_delivered);
+        assert!(mover.incoming.get(&upstream_key).unwrap().body_delivered);
         assert!(mover.progress_sends(NOW).unwrap().events.is_empty());
     }
 
@@ -4521,7 +5316,15 @@ pub(crate) mod tests {
         let (mut mover, ask, session) = transfer_pair();
         mover.queue(response(ask, Response::Pong), NOW).unwrap();
         mover.tick(NOW).unwrap();
-        let inbound = mover.incoming.values_mut().next().unwrap();
+        let inbound = mover
+            .incoming
+            .get_mut(&MessageKey {
+                session,
+                token: ask.request.id.0,
+                reply: false,
+                round: 7,
+            })
+            .unwrap();
         // Simulate a competing origin identity on the same validated target.
         inbound.path.origin.id = [0x55; 32];
         let QueueAdmission::Reused(fact) = mover

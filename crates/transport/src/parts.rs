@@ -76,6 +76,7 @@ pub enum Assembly {
 pub struct Reassembler {
     pending: HashMap<MessageKey, Partial>,
     finished: HashMap<MessageKey, (usize, ValidatedPath)>,
+    retained_requests: HashMap<MessageKey, Duration>,
     used: HashSet<MessageKey>,
     reserved: usize,
 }
@@ -88,6 +89,7 @@ impl Reassembler {
         self.pending
             .values()
             .filter_map(|p| p.lifetime.deadline())
+            .chain(self.retained_requests.values().copied())
             .min()
     }
     pub(crate) fn pending(&self, key: &MessageKey) -> bool {
@@ -104,7 +106,18 @@ impl Reassembler {
         })
     }
     pub(crate) fn active_messages(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.retained_requests.len()
+    }
+
+    /// Move a just-completed request's existing admission to its carrier
+    /// owner. Assembly bytes have already been released.
+    pub(crate) fn retain_request(&mut self, key: MessageKey, deadline: Duration) {
+        debug_assert!(!key.reply && !self.pending.contains_key(&key));
+        self.retained_requests.insert(key, deadline);
+    }
+
+    pub(crate) fn release_request(&mut self, key: MessageKey) {
+        self.retained_requests.remove(&key);
     }
     #[cfg(test)]
     pub(crate) fn deadline_for_test(&self, key: &MessageKey) -> Option<Duration> {
@@ -189,6 +202,7 @@ impl Reassembler {
         let session_count = self
             .pending
             .keys()
+            .chain(self.retained_requests.keys())
             .filter(|k| k.session == key.session)
             .count();
         if session_count >= MAX_SESSION_MESSAGES
@@ -266,22 +280,41 @@ impl Reassembler {
         Ok(Assembly::Complete { bytes, ack })
     }
     pub fn expire(&mut self, now: Duration) -> Vec<MessageKey> {
-        self.reclaim_partial(|_, p| p.lifetime.deadline().is_some_and(|at| now >= at))
+        let mut expired =
+            self.reclaim_partial(|_, p| p.lifetime.deadline().is_some_and(|at| now >= at));
+        self.retained_requests.retain(|key, at| {
+            if now >= *at {
+                expired.push(*key);
+                false
+            } else {
+                true
+            }
+        });
+        expired
     }
     pub(crate) fn retire_replies_to(&mut self, request: MessageKey) -> Vec<MessageKey> {
         // Keep used keys until session retirement; cancellation cannot reopen
         // a discarded prefix even if another route later matches the OPEN.
         self.reclaim_partial(|_, p| p.lifetime == AssemblyLifetime::ReplyTo(request))
     }
+    pub(crate) fn reject_completed_reply(&mut self, reply: MessageKey) {
+        debug_assert!(reply.reply);
+        // The bytes did not authenticate the semantic result. Keep the ask
+        // and its deadline, but allow the valid transfer to arrive afresh.
+        self.finished.remove(&reply);
+        self.used.remove(&reply);
+    }
     pub fn retire_session(&mut self, session: [u8; 16]) {
         self.reclaim_partial(|k, _| k.session == session);
         self.finished.retain(|k, _| k.session != session);
+        self.retained_requests.retain(|k, _| k.session != session);
         self.used.retain(|k| k.session != session);
     }
     pub(crate) fn cancel_request(&mut self, key: MessageKey) {
         // The ingress session can outlive a carried request's reverse path.
         // Release only the pending bytes, keeping the ingress replay fence.
         debug_assert!(!key.reply);
+        self.release_request(key);
         if let Some(partial) = self.pending.remove(&key) {
             self.reserved -= partial.length;
         }

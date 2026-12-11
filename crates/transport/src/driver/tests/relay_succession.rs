@@ -38,7 +38,7 @@ fn metadata(
 // are available, not by waiting for a retry or asserting an elapsed time.
 async fn exchange(
     relay: &mut Node,
-    peers: &mut [UdpMover; 2],
+    peers: &mut [UdpMover],
     recipient: usize,
     token: RequestId,
 ) -> NetworkEnvelope {
@@ -47,11 +47,24 @@ async fn exchange(
 
 async fn exchange_with_ack_cut(
     relay: &mut Node,
-    peers: &mut [UdpMover; 2],
+    peers: &mut [UdpMover],
     recipient: usize,
     token: RequestId,
     keep_old_slot: bool,
 ) -> NetworkEnvelope {
+    exchange_until(relay, peers, recipient, token, keep_old_slot, false)
+        .await
+        .unwrap()
+}
+
+async fn exchange_until(
+    relay: &mut Node,
+    peers: &mut [UdpMover],
+    recipient: usize,
+    token: RequestId,
+    keep_old_slot: bool,
+    expect_rejection: bool,
+) -> Option<NetworkEnvelope> {
     let ring = context(0).ring;
     for _ in 0..128 {
         relay.flush_movers().await.unwrap();
@@ -77,15 +90,29 @@ async fn exchange_with_ack_cut(
                 }
                 mover.dispatch(&output.datagrams).await.unwrap();
                 for event in output.events {
+                    if expect_rejection && at == recipient {
+                        assert!(!matches!(&event, MoverEvent::Completion(c)
+                            if c.metadata.request.id == token && matches!(c.outcome, NetworkOutcome::Refused | NetworkOutcome::CarrierRefused { .. } | NetworkOutcome::GaveUp)));
+                    }
                     if let MoverEvent::Network(envelope) = event {
                         let done = mover
                             .finish_request(envelope.metadata, true, now.monotonic.0)
                             .unwrap();
                         mover.dispatch(&done.datagrams).await.unwrap();
                         if at == recipient && envelope.metadata.request.id == token {
-                            return envelope;
+                            return Some(envelope);
                         }
                     }
+                }
+            }
+            if expect_rejection && at == recipient {
+                let request = RequestToken {
+                    context: relay.core.context_for(ring).unwrap(),
+                    id: token,
+                };
+                if let Some((before, after)) = mover.fixture_result_births(request) {
+                    assert_eq!(before, after, "altered result renewed request lifetime");
+                    return None;
                 }
             }
         }
@@ -267,6 +294,13 @@ async fn relay_succession(keep_old_slot: bool) {
         Response::decode(challenge.body.as_slice()).unwrap(),
         Response::RecognitionChallenge { salt }
     );
+    if !keep_old_slot {
+        // The routed challenge itself now has an upstream send slot. Drain
+        // its ordinary ACK before counting the remaining relay reservations.
+        while let Some(packet) = relay.movers[&ring].try_datagram().unwrap() {
+            relay.ingest_received(ring, Ok(packet)).await.unwrap();
+        }
+    }
     assert_eq!(
         relay.movers[&ring].outbound_transfers(),
         usize::from(keep_old_slot),
@@ -347,4 +381,247 @@ async fn relay_succession(keep_old_slot: bool) {
     let received = exchange(&mut relay, &mut peers, 0, ask.request.id).await;
     assert_eq!(received.metadata.origin, target);
     assert_eq!(Response::decode(received.body.as_slice()).unwrap(), reply);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn p2_helper_scope_carried_find_node_returns_through_namer() {
+    carried_find_node(false, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn p2_helper_scope_rejects_altered_fixture_result_without_consuming_ask() {
+    carried_find_node(true, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn p2_helper_scope_preserves_final_semantic_refusal() {
+    carried_find_node(false, true).await;
+}
+
+async fn carried_find_node(alter: bool, final_refusal: bool) {
+    use airgraph_wire::schema::NodeInfo;
+
+    let root = tempfile::tempdir().unwrap();
+    let ring = context(0).ring;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let pointer = socket.local_addr().unwrap();
+    drop(socket);
+    let mut relay = network_node(
+        root.path().join("relay"),
+        RingConfig {
+            key: ring,
+            pointer,
+            seeds: vec![],
+        },
+    );
+    relay.clock.origin = Instant::now() - Duration::from_secs(2);
+    relay.start().await.unwrap();
+    make_join_due(&mut relay, ring);
+    assert!(matches!(
+        relay
+            .poll_event(Duration::ZERO)
+            .await
+            .unwrap()
+            .unwrap()
+            .event,
+        NodeEvent::LocalReady { .. }
+    ));
+    relay.enable_observations();
+    let ctx = relay.core.context_for(ring).unwrap();
+    let carrier = relay.core.peer_for(ring).unwrap();
+    let remote = |id| {
+        let mut mover = UdpMover::offline("127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer = Peer {
+            id: [id; 32],
+            pointer: mover.start().unwrap(),
+        };
+        mover.activate(ctx, peer.id).unwrap();
+        (mover, peer)
+    };
+    let (reader_mover, reader) = remote(4);
+    let (target_mover, target) = remote(7);
+    let (named_mover, named) = remote(9);
+    let mut peers = [reader_mover, target_mover, named_mover];
+    let enqueue = |relay: &Node, mover: &mut UdpMover, meta: NetworkMetadata, body: Vec<u8>| {
+        mover
+            .queue(send(meta, body), relay.clock.sample().unwrap().monotonic.0)
+            .unwrap();
+    };
+    let ask = metadata(ctx, reader, target, 3);
+    let inner = Verb::FindNode { target: named.id };
+    peers[0]
+        .queue(send(ask, inner.encode().unwrap()), Duration::ZERO)
+        .unwrap();
+    let mut unreachable = false;
+    for tick in 0..=7 {
+        let output = peers[0].tick(Duration::from_millis(tick * 200)).unwrap();
+        assert!(
+            output
+                .datagrams
+                .iter()
+                .all(|packet| packet.to == target.pointer)
+        );
+        unreachable |= output.events.iter().any(|event| {
+            matches!(event,
+            MoverEvent::Completion(c) if c.metadata == ask
+                && c.outcome == NetworkOutcome::DirectUnreachable)
+        });
+    }
+    assert!(unreachable);
+
+    let ping = metadata(ctx, target, carrier, 1);
+    enqueue(&relay, &mut peers[1], ping, Verb::Ping.encode().unwrap());
+    let pong = exchange(&mut relay, &mut peers, 1, ping.request.id).await;
+    assert_eq!(
+        Response::decode(pong.body.as_slice()).unwrap(),
+        Response::Pong
+    );
+    let root_query = metadata(ctx, reader, carrier, 2);
+    enqueue(
+        &relay,
+        &mut peers[0],
+        root_query,
+        Verb::FindNode { target: target.id }.encode().unwrap(),
+    );
+    let root_result = exchange(&mut relay, &mut peers, 0, root_query.request.id).await;
+    assert!(
+        matches!(Response::decode(root_result.body.as_slice()).unwrap(),
+        Response::Nodes(nodes) if nodes.iter().any(|node| node.id == target.id && node.pointer == target.pointer))
+    );
+    enqueue(
+        &relay,
+        &mut peers[0],
+        NetworkMetadata {
+            recipient: carrier,
+            ..ask
+        },
+        Verb::Forward {
+            to: target.pointer,
+            hops_left: v0::MAX_HELPERS,
+            message: Box::new(inner.clone()),
+        }
+        .encode()
+        .unwrap(),
+    );
+    let delivered = exchange(&mut relay, &mut peers, 1, ask.request.id).await;
+    assert_eq!(delivered.metadata.path, NetworkPath::Carried { carrier });
+    assert_eq!(
+        delivered.metadata.origin_validation,
+        OriginValidation::ReturnRoutable
+    );
+    assert_eq!(decode_verb(delivered.body.as_slice()).unwrap(), inner);
+    let result = Response::Nodes(vec![NodeInfo {
+        id: named.id,
+        pointer: named.pointer,
+    }]);
+    enqueue(
+        &relay,
+        &mut peers[1],
+        delivered.metadata,
+        result.encode().unwrap(),
+    );
+    if alter {
+        peers[0].check_altered_result_in_fixture(ask.request);
+        assert!(
+            exchange_until(&mut relay, &mut peers, 0, ask.request.id, false, true)
+                .await
+                .is_none()
+        );
+        return;
+    }
+    let received = exchange(&mut relay, &mut peers, 0, ask.request.id).await;
+    assert_eq!(Response::decode(received.body.as_slice()).unwrap(), result);
+    assert_eq!(received.metadata.origin, target);
+    assert!(
+        relay.events.iter().any(|event| matches!(event,
+        Output::Observation(Trace::UdpReceived { token, from })
+        if *token == ask.request && *from == target.pointer)),
+        "the final answer must transit the helper that named the target"
+    );
+
+    // The returned pair was never in the relay's book. A subsequent ordinary
+    // dial failure can use it via this same helper's exact scope.
+    let (verb, response) = if final_refusal {
+        (
+            Verb::Register {
+                shelf: Shelf::cut(0, [0; 32]).unwrap().placement(),
+                write_depth: 0,
+                epoch: 0,
+            },
+            Response::Refused {
+                closer: vec![[11; 32]],
+            },
+        )
+    } else {
+        (Verb::Ping, Response::Pong)
+    };
+    let follow = metadata(ctx, reader, named, 4);
+    queue_named_fallback(&relay, &mut peers[0], follow, carrier, verb.clone());
+    let arrived = exchange(&mut relay, &mut peers, 2, follow.request.id).await;
+    assert_eq!(decode_verb(arrived.body.as_slice()).unwrap(), verb);
+    assert_eq!(arrived.metadata.origin, reader);
+    assert_eq!(
+        arrived.metadata.origin_validation,
+        OriginValidation::ReturnRoutable
+    );
+    enqueue(
+        &relay,
+        &mut peers[2],
+        arrived.metadata,
+        response.encode().unwrap(),
+    );
+    let result = exchange(&mut relay, &mut peers, 0, follow.request.id).await;
+    assert_eq!(result.metadata.origin, named);
+    assert_eq!(result.metadata.path, NetworkPath::Carried { carrier });
+    assert_eq!(Response::decode(result.body.as_slice()).unwrap(), response);
+}
+
+fn queue_named_fallback(
+    relay: &Node,
+    requester: &mut UdpMover,
+    follow: NetworkMetadata,
+    carrier: Peer,
+    verb: Verb,
+) {
+    let now = relay.clock.sample().unwrap().monotonic.0;
+    // Preserve the fixture's original non-answer on the direct path without
+    // introducing a new wire request or overriding a live send owner.
+    requester
+        .queue(send(follow, verb.encode().unwrap()), now)
+        .unwrap();
+    let mut missed = false;
+    for tick in 0..=7 {
+        let packets = requester
+            .tick(now + Duration::from_millis(tick * 200))
+            .unwrap();
+        assert!(
+            packets
+                .datagrams
+                .iter()
+                .all(|packet| packet.to == follow.recipient.pointer)
+        );
+        missed |= packets.events.iter().any(|event| {
+            matches!(event,
+            MoverEvent::Completion(c) if c.metadata == follow
+                && c.outcome == NetworkOutcome::DirectUnreachable)
+        });
+    }
+    assert!(missed);
+    let forward = Verb::Forward {
+        to: follow.recipient.pointer,
+        hops_left: v0::MAX_HELPERS,
+        message: Box::new(verb),
+    };
+    requester
+        .queue(
+            send(
+                NetworkMetadata {
+                    recipient: carrier,
+                    ..follow
+                },
+                forward.encode().unwrap(),
+            ),
+            now,
+        )
+        .unwrap();
 }

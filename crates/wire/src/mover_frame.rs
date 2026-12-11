@@ -243,26 +243,73 @@ pub struct MessageOpen {
     pub round: u64,
 }
 
+/// Endpoint authentication accompanying a carried semantic result. Neither
+/// field establishes authority until checked against the open local ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarriedResultProof {
+    pub session: [u8; SESSION_ID_BYTES],
+    pub tag: [u8; FRAME_MAC_BYTES],
+}
+
 impl MessageOpen {
     pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        Ok(encode_canonical(&Value::Array(self.fields()?)))
+    }
+
+    pub fn encode_reply(&self, proof: Option<CarriedResultProof>) -> Result<Vec<u8>, WireError> {
+        let mut fields = self.fields()?;
+        if let Some(proof) = proof {
+            if self.forwarded_for.is_some() {
+                return Err(WireError::Schema("forwarded reply origin"));
+            }
+            fields.push(Value::Array(vec![b(&proof.session), b(&proof.tag)]));
+        }
+        Ok(encode_canonical(&Value::Array(fields)))
+    }
+
+    fn fields(&self) -> Result<Vec<Value>, WireError> {
         if self.body_bytes == 0 || self.body_bytes > REASSEMBLY_BYTES {
             return Err(WireError::ResourceLimit);
         }
         if self.forwarded_for.is_some() != self.carrier_id.is_some() {
             return Err(WireError::Schema("carrier/origin pair"));
         }
-        Ok(encode_canonical(&Value::Array(vec![
+        Ok(vec![
             b(&self.sender_id),
             b(&self.recipient_id),
             self.forwarded_for.map(pointer_value).unwrap_or(Value::Null),
             self.carrier_id.map(|id| b(&id)).unwrap_or(Value::Null),
             Value::Uint(self.body_bytes as u64),
             Value::Uint(self.round),
-        ])))
+        ])
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         let value = decode_strict(bytes)?;
-        let a = tuple(&value, 6)?;
+        Self::from_fields(tuple(&value, 6)?)
+    }
+
+    pub fn decode_reply(bytes: &[u8]) -> Result<(Self, Option<CarriedResultProof>), WireError> {
+        let value = decode_strict(bytes)?;
+        let fields = value.array()?;
+        if fields.len() == 6 {
+            return Ok((Self::from_fields(fields)?, None));
+        }
+        let fields = tuple(&value, 7)?;
+        let open = Self::from_fields(&fields[..6])?;
+        if open.forwarded_for.is_some() {
+            return Err(WireError::Schema("forwarded reply origin"));
+        }
+        let proof = tuple(&fields[6], 2)?;
+        Ok((
+            open,
+            Some(CarriedResultProof {
+                session: proof[0].fixed()?,
+                tag: proof[1].fixed()?,
+            }),
+        ))
+    }
+
+    fn from_fields(a: &[Value]) -> Result<Self, WireError> {
         let body_bytes = usize::try_from(a[4].uint()?).map_err(|_| WireError::ResourceLimit)?;
         let open = Self {
             sender_id: a[0].fixed()?,
@@ -280,7 +327,39 @@ impl MessageOpen {
             body_bytes,
             round: a[5].uint()?,
         };
-        open.encode()?;
+        open.fields()?;
         Ok(open)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p2_helper_scope_result_extension_is_reply_only_and_preserves_body_limit() {
+        let mut open = MessageOpen {
+            sender_id: [1; 32],
+            recipient_id: [2; 32],
+            forwarded_for: None,
+            carrier_id: None,
+            body_bytes: REASSEMBLY_BYTES,
+            round: 19,
+        };
+        let proof = CarriedResultProof {
+            session: [3; SESSION_ID_BYTES],
+            tag: [4; FRAME_MAC_BYTES],
+        };
+        let ordinary = open.encode().unwrap();
+        assert_eq!(open.encode_reply(None).unwrap(), ordinary);
+        let carried = open.encode_reply(Some(proof)).unwrap();
+        assert!(MessageOpen::decode(&carried).is_err());
+        assert_eq!(
+            MessageOpen::decode_reply(&carried).unwrap(),
+            (open.clone(), Some(proof))
+        );
+        open.forwarded_for = Some("127.0.0.1:1700".parse().unwrap());
+        open.carrier_id = Some([5; 32]);
+        assert!(open.encode_reply(Some(proof)).is_err());
     }
 }

@@ -9,7 +9,7 @@ use airgraph_crypto::agreement::{EphemeralPublic, EphemeralSecret};
 use airgraph_crypto::digest::{hash_canonical, hkdf_sha256, mac_raw, verify_mac_raw};
 use airgraph_crypto::{Secret, fill_random};
 use airgraph_wire::codec::{Value, decode_strict, encode_canonical};
-use airgraph_wire::mover_frame::{Frame, FrameKind};
+use airgraph_wire::mover_frame::{CarriedResultProof, Frame, FrameKind};
 use airgraph_wire::schema::{Digest, b, parse_pointer, pointer_value, tuple};
 use airgraph_wire::v0::*;
 use std::net::SocketAddr;
@@ -436,6 +436,57 @@ impl Session {
                 .born
                 .saturating_add(Duration::from_secs(SESSION_LIFETIME_SECS)),
         })
+    }
+
+    pub(crate) fn seal_result(
+        &self,
+        result: ResultContext,
+        now: Duration,
+    ) -> Result<CarriedResultProof, MoverError> {
+        self.path(now)?;
+        Ok(CarriedResultProof {
+            session: self.id,
+            tag: mac_raw(self.send_key.as_bytes(), &result.preimage(self.id)),
+        })
+    }
+
+    pub(crate) fn verifies_result(
+        &self,
+        result: ResultContext,
+        proof: CarriedResultProof,
+        now: Duration,
+    ) -> bool {
+        proof.session == self.id
+            && self.is_current(now)
+            && verify_mac_raw(
+                self.receive_key.as_bytes(),
+                &result.preimage(self.id),
+                &proof.tag,
+            )
+            .is_ok()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ResultContext {
+    pub origin: Digest,
+    pub final_peer: Digest,
+    pub token: Digest,
+    pub round: u64,
+    pub body_digest: Digest,
+}
+
+impl ResultContext {
+    fn preimage(self, session: [u8; SESSION_ID_BYTES]) -> Vec<u8> {
+        encode_canonical(&Value::Array(vec![
+            Value::Text("airgraph:carried-result:v0".into()),
+            b(&session),
+            b(&self.origin),
+            b(&self.final_peer),
+            b(&self.token),
+            Value::Uint(self.round),
+            b(&self.body_digest),
+        ]))
     }
 }
 

@@ -7,7 +7,7 @@ use crate::contract::*;
 use crate::directory::{
     Admission, CopyCheck, Directory, Listing, ListingEntry, finish_copy_check, plan_ancestor_copies,
 };
-use crate::helper::{Helper, RequesterSession};
+use crate::helper::{Helper, RequesterSession, ScopeOffer, ScopeOwner};
 use crate::identity::{IdentityError, verify_import_bundle};
 use crate::inventory_selection::InventoryCursor;
 use crate::piece_history::{PieceId, PieceSighting};
@@ -846,12 +846,14 @@ enum Pending {
     Reader,
     Probe(Box<crate::book::Probe>),
     BookMaintenance(ProbeWitness),
+    HelperProbe(ScopeOwner, Peer),
     Carry,
     Wake {
         intent: WakeIntent,
     },
     Forward {
         upstream: Box<NetworkMetadata>,
+        scope: Option<ScopeOwner>,
         hops_left: u8,
         round: Option<u64>,
     },
@@ -965,9 +967,15 @@ impl Attempt {
         metadata.recipient == recipient && metadata.path == path
     }
 
-    fn is_relay_predecessor(&self, incoming: NetworkMetadata, verb: &Verb, round: u64) -> bool {
+    fn is_relay_predecessor(
+        &self,
+        incoming: NetworkMetadata,
+        verb: &Verb,
+        round: ForwardRound,
+    ) -> bool {
         let Pending::Forward {
             upstream,
+            scope: Some(scope),
             round: Some(previous),
             ..
         } = &self.purpose
@@ -988,7 +996,8 @@ impl Attempt {
             return false;
         };
         self.relay_predecessor.is_none()
-            && round > *previous
+            && scope.matches_session(round.session)
+            && round.number > *previous
             && incoming.request == upstream.request
             && incoming.origin == upstream.origin
             && incoming.recipient == upstream.recipient
@@ -1279,6 +1288,8 @@ pub struct Node {
     archive_fact_delta: Option<(TransactionId, crate::recovery::ReferenceFactDelta)>,
     store_room: Option<(u64, u64)>,
     validated_sessions: HashMap<(GenerationContext, Peer), [u8; 16]>,
+    driver_settles_scopes: bool,
+    offered_scopes: HashMap<(RequestToken, ReversePathToken), ScopeOffer>,
     pending_open: BTreeMap<OpenKey, PendingOpen>,
     reconnect_inventory: Option<ReconnectInventory>,
     closed_reconnects: VecDeque<VecDeque<BodyWork>>,
@@ -1355,6 +1366,8 @@ impl Node {
             archive_fact_delta: None,
             store_room: None,
             validated_sessions: HashMap::new(),
+            driver_settles_scopes: false,
+            offered_scopes: HashMap::new(),
             pending_open: BTreeMap::new(),
             reconnect_inventory: None,
             closed_reconnects: VecDeque::new(),
@@ -4203,7 +4216,7 @@ impl Node {
         if let Some(attempt) = self.attempts.get(&metadata.request) {
             if let Some(round) = forward_round
                 && let Ok(verb) = airgraph_wire::schema::decode_verb(envelope.body.as_slice())
-                && attempt.is_relay_predecessor(metadata, &verb, round.number)
+                && attempt.is_relay_predecessor(metadata, &verb, round)
             {
                 return self.dispatch_request(metadata, verb, Some(round), true, entropy, read);
             }
@@ -4214,7 +4227,7 @@ impl Node {
                     && metadata.origin.id != peer.id)
                 || (matches!(
                     attempt.purpose,
-                    Pending::Probe(_) | Pending::BookMaintenance(_)
+                    Pending::Probe(_) | Pending::BookMaintenance(_) | Pending::HelperProbe(..)
                 ) && (metadata.path != NetworkPath::Direct
                     || metadata.recipient != attempt.metadata.origin))
             {
@@ -4223,6 +4236,9 @@ impl Node {
             if let Ok(response) = Response::decode(envelope.body.as_slice()) {
                 if matches!(attempt.purpose, Pending::Wake { .. }) {
                     return Ok(Vec::new()); // WAKE has only mover outcomes.
+                }
+                if matches!(attempt.purpose, Pending::Forward { .. }) {
+                    return self.relay_response(metadata, response, envelope.body, entropy);
                 }
                 return self.network_response(metadata, response, entropy, read);
             }
@@ -4347,22 +4363,33 @@ impl Node {
         }
         match verb {
             Verb::FindNode { target } => {
-                let work = self.rings.get_mut(&key).expect("ring");
-                let nodes = work.ring.book().nearest(&target, v0::K_REPLY);
-                if let Some(session) = self
-                    .validated_sessions
-                    .get(&(metadata.request.context, metadata.origin))
-                {
-                    work.helper.observe_find_node(
-                        RequesterSession {
-                            requester: metadata.origin,
-                            session: *session,
-                        },
-                        metadata.origin_validation,
-                        target,
-                        &nodes,
-                        self.last_clock.wall,
-                    );
+                let nodes = self.rings[&key].ring.book().nearest(&target, v0::K_REPLY);
+                if let Some(session) = forward_round.map(|round| round.session).or_else(|| {
+                    self.validated_sessions
+                        .get(&(metadata.request.context, metadata.origin))
+                        .copied()
+                }) {
+                    let offer = self
+                        .rings
+                        .get_mut(&key)
+                        .expect("ring")
+                        .helper
+                        .prepare_find_node(
+                            RequesterSession {
+                                requester: metadata.origin,
+                                session,
+                            },
+                            target,
+                            &nodes,
+                            self.last_clock.wall,
+                        );
+                    if !self.offer_scope(metadata, offer, entropy, &mut effects)? {
+                        effects.push(self.reply(metadata, Response::Refused { closer: vec![] })?);
+                        return Ok(effects);
+                    }
+                } else if self.driver_settles_scopes && metadata.origin != own {
+                    effects.push(self.reply(metadata, Response::Refused { closer: vec![] })?);
+                    return Ok(effects);
                 }
                 effects.push(
                     self.reply(
@@ -4505,15 +4532,11 @@ impl Node {
                     NetworkPath::Direct => metadata.origin,
                     NetworkPath::Carried { carrier } => carrier,
                 };
-                let Some(session) = self
-                    .validated_sessions
-                    .get(&(metadata.request.context, scoped_requester))
-                    .copied()
-                    .filter(|session| {
-                        !replacing_relay
-                            || forward_round.is_some_and(|round| round.session == *session)
-                    })
-                else {
+                let Some(session) = forward_round.map(|round| round.session).or_else(|| {
+                    self.validated_sessions
+                        .get(&(metadata.request.context, scoped_requester))
+                        .copied()
+                }) else {
                     effects.push(self.reply(metadata, Response::Refused { closer: Vec::new() })?);
                     return Ok(effects);
                 };
@@ -4541,8 +4564,15 @@ impl Node {
                     );
                 if let Ok(admission) = admission
                     && (!replacing_relay
-                        || self.attempts[&metadata.request].metadata.recipient == admission.target)
+                        || (self.attempts[&metadata.request].metadata.recipient
+                            == admission.target
+                            && matches!(self.attempts[&metadata.request].purpose, Pending::Forward { scope, .. }
+                                if scope == self.rings[&key].helper.scope_owner(session))))
                 {
+                    let scope = self.rings[&key]
+                        .helper
+                        .scope_owner(session)
+                        .expect("admitted scope");
                     // One flat carrying hop; the mover preserves original origin,
                     // validates forwarded_for and reports final receipt, not ACK.
                     let carried = NetworkMetadata {
@@ -4571,6 +4601,7 @@ impl Node {
                         *message,
                         Pending::Forward {
                             upstream: Box::new(metadata),
+                            scope: Some(scope),
                             hops_left: admission.hops_left,
                             round: forward_round
                                 .filter(|round| round.session == session.session)
@@ -4597,6 +4628,156 @@ impl Node {
         }
         Ok(effects)
     }
+    fn relay_response(
+        &mut self,
+        metadata: NetworkMetadata,
+        response: Response,
+        body: BoundedBytes,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let token = metadata.request;
+        let attempt = self.attempts.remove(&token).expect("matched relay owner");
+        let Pending::Forward {
+            upstream, scope, ..
+        } = attempt.purpose
+        else {
+            unreachable!()
+        };
+        if self.driver_settles_scopes {
+            let helper = &mut self
+                .rings
+                .get_mut(&token.context.ring)
+                .expect("live relay ring")
+                .helper;
+            helper.expire(self.last_clock.wall);
+            if !scope.is_some_and(|owner| helper.owns(owner)) {
+                return Ok(Vec::new());
+            }
+        }
+        // Ordinary semantic results transit unchanged. Only a valid FIND_NODE
+        // result can name pairs for the precise scope that carried it.
+        if let Response::Nodes(nodes) = response {
+            let peers: Vec<_> = nodes
+                .into_iter()
+                .map(|node| Peer {
+                    id: node.id,
+                    pointer: node.pointer,
+                })
+                .collect();
+            let offer = if matches!(attempt.verb, Verb::FindNode { .. }) {
+                scope.map_or(Err(None), |owner| {
+                    self.rings
+                        .get_mut(&token.context.ring)
+                        .expect("live relay ring")
+                        .helper
+                        .prepare_carried_nodes(owner, &peers, self.last_clock.wall)
+                })
+            } else {
+                Err(None)
+            };
+            let mut effects = Vec::new();
+            if !self.offer_scope(*upstream, offer, entropy, &mut effects)? {
+                effects.push(self.reply(*upstream, Response::Refused { closer: vec![] })?);
+                return Ok(effects);
+            }
+        }
+        let reply = Effect::Send(Box::new(NetworkEnvelope {
+            metadata: NetworkMetadata {
+                origin: upstream.recipient,
+                recipient: upstream.origin,
+                ..*upstream
+            },
+            body,
+        }));
+        let mut effects = vec![reply];
+        effects.extend(self.advance_copies(token.context.ring, entropy)?);
+        Ok(effects)
+    }
+
+    fn offer_scope(
+        &mut self,
+        ingress: NetworkMetadata,
+        offer: Result<ScopeOffer, Option<ScopeOwner>>,
+        entropy: &mut dyn Entropy,
+        effects: &mut Effects,
+    ) -> Result<bool, StepError> {
+        let ring = ingress.request.context.ring;
+        match offer {
+            Ok(offer) => {
+                if self.driver_settles_scopes {
+                    let Some(reverse) = ingress.reverse_path else {
+                        return Ok(false);
+                    };
+                    self.offered_scopes
+                        .insert((ingress.request, reverse), offer);
+                } else {
+                    self.rings
+                        .get_mut(&ring)
+                        .expect("ring")
+                        .helper
+                        .settle_offer(offer);
+                }
+                Ok(true)
+            }
+            Err(Some(owner)) => {
+                if !self.attempts.values().any(|attempt| attempt.metadata.request.context == ingress.request.context
+                    && matches!(attempt.purpose, Pending::HelperProbe(scope, _) if scope == owner))
+                    && let Some(peer) = self.rings[&ring].helper.oldest_incumbent(owner) {
+                    effects.push(self.send_request(ring, peer, Verb::Ping, Pending::HelperProbe(owner, peer), None, entropy)?);
+                }
+                Ok(false)
+            }
+            Err(None) => Ok(false),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn defer_scope_settlement(&mut self) {
+        self.driver_settles_scopes = true;
+    }
+
+    #[doc(hidden)]
+    pub fn settle_named_scope(&mut self, send: NetworkMetadata, admitted: bool) {
+        let Some(reverse) = send.reverse_path else {
+            return;
+        };
+        let Some(offer) = self.offered_scopes.remove(&(send.request, reverse)) else {
+            return;
+        };
+        if admitted
+            && let Some(work) = self
+                .rings
+                .get_mut(&send.request.context.ring)
+                .filter(|work| work.ring.accepts(send.request.context))
+        {
+            work.helper.settle_offer(offer);
+        }
+    }
+
+    /// The driver is draining an exact reply now. Recheck if earlier
+    /// effects from this same turn have already filled or replaced its root.
+    #[doc(hidden)]
+    pub fn guard_named_scope_send(&mut self, send: &mut NetworkEnvelope) -> Result<(), StepError> {
+        let Some(reverse) = send.metadata.reverse_path else {
+            return Ok(());
+        };
+        let key = (send.metadata.request, reverse);
+        if let Some(offer) = self.offered_scopes.get(&key)
+            && !self
+                .rings
+                .get(&send.metadata.request.context.ring)
+                .is_some_and(|work| work.helper.can_settle_offer(offer))
+        {
+            self.offered_scopes.remove(&key);
+            let bytes = Response::Refused { closer: vec![] }
+                .encode()
+                .map_err(|_| StepError::InvalidInput)?;
+            let length = bytes.len();
+            send.body =
+                BoundedBytes::new(bytes, ByteLimit(length)).map_err(|_| StepError::InvalidInput)?;
+        }
+        Ok(())
+    }
     fn network_response(
         &mut self,
         metadata: NetworkMetadata,
@@ -4611,12 +4792,16 @@ impl Node {
         };
         let book_probe = matches!(
             attempt.purpose,
-            Pending::Probe(_) | Pending::BookMaintenance(_)
+            Pending::Probe(_) | Pending::BookMaintenance(_) | Pending::HelperProbe(..)
         );
         let is_challenge = matches!(response, Response::RecognitionChallenge { .. })
             && !book_probe
             && !matches!(attempt.purpose, Pending::ResolveContact(_));
         let origin = metadata.origin;
+        let namer = match metadata.path {
+            NetworkPath::Direct => origin,
+            NetworkPath::Carried { carrier } => carrier,
+        };
         let mut effects = Vec::new();
         // A probe may only settle its own filed entry, never observe its
         // response as a fresh candidate after the entry has left the book.
@@ -4639,12 +4824,12 @@ impl Node {
         let finite_get = attempt.finite_get();
         match (attempt.purpose, response) {
             (Pending::Join { bootstrap }, Response::Nodes(nodes)) => {
-                let peers = self.file_nodes(key, origin, &nodes);
+                let peers = self.file_nodes(key, namer, &nodes);
                 let work = self.rings.get_mut(&key).expect("ring");
                 let Some(walk) = &mut work.join else {
                     return Ok(effects);
                 };
-                walk.named.learn(&peers, origin);
+                walk.named.learn(&peers, namer);
                 if bootstrap {
                     walk.seed_result(attempt.metadata.recipient.pointer, &peers);
                 } else {
@@ -4664,7 +4849,7 @@ impl Node {
                 effects.extend(self.advance_join(key, entropy)?);
             }
             (Pending::Discover(id), Response::Nodes(nodes)) => {
-                let peers = self.file_nodes(key, origin, &nodes);
+                let peers = self.file_nodes(key, namer, &nodes);
                 if let Some(discovery) = self.pulls.get_mut(&id) {
                     discovery.lookup.observe_reply(origin.id, &peers);
                     discovery.lookup.add_candidates(&peers);
@@ -4675,6 +4860,7 @@ impl Node {
                 effects.extend(self.observe_resolution_nodes(
                     (token.context, target),
                     origin,
+                    namer,
                     &nodes,
                     entropy,
                 )?);
@@ -4685,19 +4871,19 @@ impl Node {
                 effects.extend(self.advance_pulls(entropy)?);
             }
             (Pending::RegDiscover(ladder), Response::Nodes(nodes)) => {
-                let peers = self.file_nodes(key, origin, &nodes);
+                let peers = self.file_nodes(key, namer, &nodes);
                 if let Some(work) = self.registration_lookups.get_mut(&(key, ladder)) {
                     let peers: Vec<_> = peers
                         .into_iter()
                         .filter(|peer| !work.excluded.contains(peer))
                         .collect();
                     work.walk.lookup.observe_reply(origin.id, &peers);
-                    work.walk.learn(&peers, origin);
+                    work.walk.learn(&peers, namer);
                 }
                 effects.extend(self.advance_registrations(key, entropy)?);
             }
             (Pending::CopyFind(copy, shelf), Response::Nodes(nodes)) => {
-                let peers = self.file_nodes(key, origin, &nodes);
+                let peers = self.file_nodes(key, namer, &nodes);
                 if let Some(work) = self.copy_work.get_mut(&copy)
                     && let Some(lookup) = work.lookups.get_mut(&shelf)
                 {
@@ -4736,6 +4922,7 @@ impl Node {
                 };
                 self.finish_book_maintenance(token.context, probe, result);
             }
+            (Pending::HelperProbe(..), _) => {}
             (Pending::Reader, Response::Listing { entries, holder }) => {
                 let Some(ask) = self.asks.ask(token) else {
                     return Ok(effects);
@@ -5013,37 +5200,8 @@ impl Node {
                 self.close_failed_reader(token);
                 effects.extend(self.advance_pulls(entropy)?);
             }
-            (Pending::Forward { upstream, .. }, response) => {
-                if let Response::Nodes(nodes) = &response {
-                    let requester = match upstream.path {
-                        NetworkPath::Direct => upstream.origin,
-                        NetworkPath::Carried { carrier } => carrier,
-                    };
-                    if let Some(session) = self
-                        .validated_sessions
-                        .get(&(upstream.request.context, requester))
-                        .copied()
-                    {
-                        let peers: Vec<_> = nodes
-                            .iter()
-                            .map(|node| Peer {
-                                id: node.id,
-                                pointer: node.pointer,
-                            })
-                            .collect();
-                        self.rings
-                            .get_mut(&key)
-                            .expect("ring")
-                            .helper
-                            .observe_carried_nodes(
-                                RequesterSession { requester, session },
-                                OriginValidation::ReturnRoutable,
-                                &peers,
-                                self.last_clock.wall,
-                            );
-                    }
-                }
-                effects.push(self.reply(*upstream, response)?);
+            (Pending::Forward { .. }, _) => {
+                unreachable!("relay response uses its exact wire bytes")
             }
             (purpose, _) => {
                 effects.extend(self.fail_purpose(purpose, attempt.metadata, entropy)?);
@@ -5055,6 +5213,7 @@ impl Node {
     fn observe_resolution_nodes(
         &mut self,
         key @ (context, target): (GenerationContext, NodeId),
+        respondent: Peer,
         namer: Peer,
         nodes: &[NodeInfo],
         entropy: &mut dyn Entropy,
@@ -5093,7 +5252,7 @@ impl Node {
             self.cancel_contact_queries(key);
             return self.send_resolved_contacts(key, entropy);
         }
-        resolution.lookup.observe_reply(namer.id, &peers);
+        resolution.lookup.observe_reply(respondent.id, &peers);
         for peer in peers {
             resolution.namers.entry(peer).or_insert(namer);
         }
@@ -5237,26 +5396,18 @@ impl Node {
                 probe,
                 MaintenanceResult::Inconclusive,
             ),
+            Pending::HelperProbe(..) => {}
             Pending::Reader => self.close_failed_reader(metadata.request),
             Pending::Carry | Pending::Wake { .. } => {}
-            Pending::Forward { upstream, .. } => {
-                let requester = match upstream.path {
-                    NetworkPath::Direct => upstream.origin,
-                    NetworkPath::Carried { carrier } => carrier,
-                };
-                if let Some(session) = self
-                    .validated_sessions
-                    .get(&(upstream.request.context, requester))
-                    .copied()
-                {
+            Pending::Forward {
+                upstream, scope, ..
+            } => {
+                if let Some(owner) = scope {
                     self.rings
                         .get_mut(&key)
                         .expect("ring")
                         .helper
-                        .retire_failed_pair(
-                            RequesterSession { requester, session },
-                            metadata.recipient,
-                        );
+                        .retire_failed_owned_pair(owner, metadata.recipient);
                 }
                 effects.push(self.reply(*upstream, Response::Refused { closer: Vec::new() })?);
             }
@@ -5330,17 +5481,6 @@ impl Node {
             return Ok(Vec::new());
         };
         let token = metadata.request;
-        if let Some(Attempt {
-            purpose: Pending::Forward { upstream, .. },
-            ..
-        }) = self.attempts.get(&token)
-        {
-            let upstream = **upstream;
-            self.attempts.remove(&token);
-            return Ok(vec![
-                self.reply(upstream, Response::RecognitionChallenge { salt })?,
-            ]);
-        }
         if !self.attempts.get(&token).is_some_and(|attempt| {
             matches!(
                 attempt.verb,
@@ -7371,7 +7511,10 @@ impl Node {
         if self.validated_sessions.get(&(context, peer)).copied() == session {
             return Ok(Vec::new());
         }
-        if let Some(previous) = self.validated_sessions.remove(&(context, peer)) {
+        if session.is_none()
+            && let Some(previous) = self.validated_sessions.remove(&(context, peer))
+            && !self.driver_settles_scopes
+        {
             self.rings
                 .get_mut(&context.ring)
                 .expect("ring")
@@ -7380,6 +7523,7 @@ impl Node {
                     requester: peer,
                     session: previous,
                 });
+            self.retire_unowned_relays(context);
         }
         if let Some(session) = session {
             self.validated_sessions.insert((context, peer), session);
@@ -7797,7 +7941,9 @@ impl Node {
             return Ok(Vec::new());
         }
         if completion.outcome == NetworkOutcome::RelayHopHandedOff {
-            if attempt.owns_relay_handoff(completion.metadata) {
+            if attempt.owns_relay_handoff(completion.metadata)
+                && matches!(attempt.verb, Verb::Wake { .. })
+            {
                 self.attempts.remove(&token);
             }
             return Ok(Vec::new());
@@ -7875,6 +8021,15 @@ impl Node {
                 self.cancel_reach_resolution(token, recipient.id);
             }
             match attempt.purpose {
+                Pending::HelperProbe(scope, peer) => {
+                    if path_failed || (attempt.delivered && outcome == NetworkOutcome::GaveUp) {
+                        let work = self.rings.get_mut(&token.context.ring).expect("ring");
+                        if work.helper.owns(scope) {
+                            work.helper.retire_failed_owned_pair(scope, peer);
+                            work.ring.forget_contact(token.context, peer);
+                        }
+                    }
+                }
                 Pending::BookMaintenance(probe) => {
                     // Queue refusal can also be GaveUp. It does not prove
                     // non-answer unless this PING actually reached its peer.
@@ -8186,6 +8341,71 @@ impl Node {
             return None;
         }
         attempt.relay_predecessor.as_ref()?.metadata.reverse_path
+    }
+
+    #[doc(hidden)]
+    pub fn relay_final_peer(&self, next: NetworkMetadata) -> Option<Peer> {
+        let attempt = self.attempts.get(&next.request)?;
+        (matches!(attempt.purpose, Pending::Forward { .. }) && attempt.owns_completion(next))
+            .then_some(attempt.metadata.recipient)
+    }
+
+    /// Driver supplies actual still-installed sessions, never send preference.
+    #[doc(hidden)]
+    pub fn retire_helper_owners(
+        &mut self,
+        context: GenerationContext,
+        live: impl Fn([u8; 16]) -> bool,
+    ) -> Vec<NetworkMetadata> {
+        let now = self.last_clock.wall;
+        let Some(work) = self
+            .rings
+            .get_mut(&context.ring)
+            .filter(|work| work.ring.accepts(context))
+        else {
+            return Vec::new();
+        };
+        work.helper.expire(now);
+        work.helper.retain_live_sessions(live);
+        self.retire_unowned_relays(context)
+    }
+
+    fn retire_unowned_relays(&mut self, context: GenerationContext) -> Vec<NetworkMetadata> {
+        let helper = &self.rings[&context.ring].helper;
+        let mut retired = Vec::new();
+        self.attempts.retain(|request, attempt| {
+            if request.context == context
+                && let Pending::Forward {
+                    scope: Some(scope),
+                    upstream,
+                    ..
+                } = &attempt.purpose
+                && !helper.owns(*scope)
+            {
+                retired.push(**upstream);
+                if let Some(previous) = &attempt.relay_predecessor {
+                    retired.push(previous.metadata);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        retired
+    }
+
+    #[doc(hidden)]
+    pub fn forget_closed_relay(&mut self, metadata: NetworkMetadata) -> bool {
+        if self.attempts.get(&metadata.request).is_some_and(|attempt| {
+            matches!(attempt.purpose, Pending::Forward { .. })
+                && attempt.metadata.reverse_path == metadata.reverse_path
+                && attempt.owns_completion(metadata)
+        }) {
+            self.attempts.remove(&metadata.request);
+            true
+        } else {
+            false
+        }
     }
 
     /// Settle local relay bookkeeping, without creating a reach event.
@@ -13643,7 +13863,7 @@ mod observation_tests {
     }
 
     #[test]
-    fn r1_hop_handoff_retires_only_the_exact_local_forward() {
+    fn r1_hop_handoff_keeps_exact_semantic_result_owner() {
         let (mut node, mut entropy, _, _) = pull_input();
         node.pulls.clear();
         let ring = node.config.rings[0].key;
@@ -13690,6 +13910,7 @@ mod observation_tests {
             Verb::Ping,
             Pending::Forward {
                 upstream: Box::new(upstream),
+                scope: None,
                 hops_left: 0,
                 round: Some(2),
             },
@@ -13717,8 +13938,8 @@ mod observation_tests {
         assert!(node.attempts.contains_key(&relayed.request));
         assert!(step(&mut node, &mut entropy, relayed).is_empty());
         assert!(
-            !node.attempts.contains_key(&relayed.request),
-            "the exact helper attempt was not retired"
+            node.attempts.contains_key(&relayed.request),
+            "hop handoff is not a semantic result"
         );
         assert!(node.attempts.contains_key(&ordinary.request));
         assert!(
@@ -13730,6 +13951,141 @@ mod observation_tests {
                 .any(|contact| contact.peer == target)
         );
         assert!(step(&mut node, &mut entropy, relayed).is_empty());
+    }
+
+    mod scope_admission {
+        use super::*;
+        include!("events_scope_tests.rs");
+    }
+
+    #[test]
+    fn p2_helper_scope_exact_live_session_and_root_own_carried_names() {
+        for replaced_root in [false, true] {
+            let (mut relay, mut entropy, ring) = wake_node(2);
+            let context = relay.context_for(ring).unwrap();
+            let carrier = relay.peer_for(ring).unwrap();
+            let requester = holder_peer(90);
+            let target = holder_peer(33);
+            let newly_named = holder_peer(44);
+            let original = [9; 16];
+            let successor = [10; 16];
+            wake_contact(&mut relay, ring, target);
+            let ingress =
+                |relay: &mut Node, entropy: &mut Sequence, session, serial, verb: Verb| {
+                    let bytes = verb.encode().unwrap();
+                    let len = bytes.len();
+                    relay
+                        .step_with_forward_round(
+                            Input::Network(NetworkEnvelope {
+                                metadata: NetworkMetadata {
+                                    request: RequestToken {
+                                        context,
+                                        id: RequestId([serial; 32]),
+                                    },
+                                    origin: requester,
+                                    recipient: carrier,
+                                    path: NetworkPath::Direct,
+                                    origin_validation: OriginValidation::ReturnRoutable,
+                                    reverse_path: Some(ReversePathToken([serial; 32])),
+                                },
+                                body: BoundedBytes::new(bytes, ByteLimit(len)).unwrap(),
+                            }),
+                            Some(ForwardRound { number: 0, session }),
+                            relay.last_clock,
+                            entropy,
+                            &mut |_| None,
+                        )
+                        .unwrap()
+                };
+            let select = |relay: &mut Node, entropy: &mut Sequence, session| {
+                relay
+                    .step(
+                        validated_session_input(context, requester, Some(session)).unwrap(),
+                        relay.last_clock,
+                        entropy,
+                    )
+                    .unwrap();
+            };
+            select(&mut relay, &mut entropy, original);
+            let named = ingress(
+                &mut relay,
+                &mut entropy,
+                original,
+                1,
+                Verb::FindNode { target: target.id },
+            );
+            assert!(
+                matches!(Response::decode(only_send(&named).body.as_slice()).unwrap(), Response::Nodes(nodes) if nodes.iter().any(|node| node.id == target.id && node.pointer == target.pointer))
+            );
+            let carried = ingress(
+                &mut relay,
+                &mut entropy,
+                original,
+                2,
+                Verb::Forward {
+                    to: target.pointer,
+                    hops_left: v0::MAX_HELPERS,
+                    message: Box::new(Verb::FindNode {
+                        target: newly_named.id,
+                    }),
+                },
+            );
+            assert_eq!(only_send(&carried).metadata.recipient, target);
+            select(&mut relay, &mut entropy, successor);
+            ingress(
+                &mut relay,
+                &mut entropy,
+                successor,
+                3,
+                Verb::FindNode { target: target.id },
+            );
+            if replaced_root {
+                ingress(
+                    &mut relay,
+                    &mut entropy,
+                    original,
+                    4,
+                    Verb::FindNode { target: [245; 32] },
+                );
+            }
+            let answer = Response::Nodes(vec![NodeInfo {
+                id: newly_named.id,
+                pointer: newly_named.pointer,
+            }]);
+            let returned = receive_answer(
+                &mut relay,
+                only_send(&carried).metadata,
+                answer.clone(),
+                &mut entropy,
+            );
+            let expected = if replaced_root {
+                Response::Refused { closer: vec![] }
+            } else {
+                answer
+            };
+            assert_eq!(
+                Response::decode(only_send(&returned).body.as_slice()).unwrap(),
+                expected
+            );
+            let admitted = |relay: &mut Node, session| {
+                relay
+                    .rings
+                    .get_mut(&ring)
+                    .unwrap()
+                    .helper
+                    .admit_forward(
+                        RequesterSession { requester, session },
+                        OriginValidation::ReturnRoutable,
+                        newly_named.pointer,
+                        1,
+                        true,
+                        relay.last_clock.wall,
+                    )
+                    .is_ok()
+            };
+            assert!(!admitted(&mut relay, successor));
+            assert_eq!(admitted(&mut relay, original), !replaced_root);
+        }
     }
 
     #[test]

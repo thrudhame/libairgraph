@@ -44,11 +44,37 @@ request the actual visible carrier session and the separately validated origin
 session are both reported, with distinct observed peers. The driver uses the
 core's named local adapter, not a shared-contract change or peer-claimed fact.
 
-The final target sends delivery and ordinary replies on its validated origin
-session. An intermediate carrier cannot emit final delivery. A carrier's actual
-semantic refusal is converted to a mover refusal for the original attempt;
-it is not a reply impersonating the final recipient. Core still owns named
-scope, six-helper reduction, forwarding policy and the actual response handling.
+An independently validated final target can send a delivery-only receipt on the
+origin session. An intermediate carrier cannot emit final delivery. A carried
+semantic result returns only via the exact authenticated carrier hop; direct
+requests and their replies retain the six-field open. A carried result uses
+`ReplyOpen` with a seventh field `[endpoint_session_id: bstr[16], tag: bstr[32]]`.
+The sender id is the original final peer, recipient id is the next upstream
+peer, and the two request-only origin fields are null. The tag uses the current
+directional session MAC over canonical CBOR
+`["airgraph:carried-result:v0", endpoint_session_id, original_sender_id,
+final_id, request_token, round, hash_raw(exact semantic body)]`.
+This is HMAC-SHA256 with the directional frame key; `hash_raw` is
+BLAKE2b-256 personalized with `airgraph:raw:v0\0`.
+This extension does not count against the existing semantic body limit.
+
+The final peer authenticates with the session that verified the small origin
+proof. The requester matches its exact carried ask and only a final endpoint
+session for which it sent that round's origin proof. Actual carrier provenance
+comes from the authenticated hop and stays distinct from the endpoint. A
+carrier releases its send slot on the exact hop ACK, retaining the bounded
+semantic-reply owner for the original lifetime. It forwards the exact result
+bytes and proof, recording the full NODES list before return or using ordinary
+carrier refusal if that exact scope cannot admit it. A carrier's existing
+admitted ingress owns at most one queued or live downstream successor and
+its original lifetime; a complete request returns assembly bytes but does
+not take a separate relay quota. Scope pairs become authority only after
+the matching named result is locally admitted. On exact scope or ingress
+retirement the corresponding queued send or partial result is released;
+other live session keys remain independent. Plain routing refusal is
+distinct from final semantic refusal protected by the carried result proof.
+Missing or bad proof cannot deliver a result or consume the ask. These working
+bytes remain subject to independent freeze review.
 
 Hello payload is exactly 189 raw bytes: nonce32, initiator X25519 public32,
 then OS-random padding, for 256 total datagram bytes. Challenge/confirm payload

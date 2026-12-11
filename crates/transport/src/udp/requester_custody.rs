@@ -87,6 +87,9 @@ impl Fixture {
                 reply: false,
                 outcome: None,
                 reply_refused: false,
+                result_proof: None,
+                relay: None,
+                endpoint_paths: Vec::new(),
                 born: BORN,
             },
         );
@@ -118,35 +121,43 @@ impl Fixture {
             .assembly
             .admit_reply(reply, SIZE, path.path(), NOW, owner)
             .unwrap();
-        self.mover.incoming.insert(
-            reply,
-            Incoming {
-                metadata: NetworkMetadata {
-                    origin,
-                    recipient: metadata.origin,
-                    path: NetworkPath::Direct,
-                    origin_validation: OriginValidation::ReturnRoutable,
-                    reverse_path: Some(path.token()),
-                    ..metadata
+        self.mover
+            .incoming
+            .insert(
+                reply,
+                Incoming {
+                    metadata: NetworkMetadata {
+                        origin,
+                        recipient: metadata.origin,
+                        path: NetworkPath::Direct,
+                        origin_validation: OriginValidation::ReturnRoutable,
+                        reverse_path: Some(path.token()),
+                        ..metadata
+                    },
+                    open: MessageOpen {
+                        sender_id: origin.id,
+                        recipient_id: metadata.origin.id,
+                        body_bytes: SIZE,
+                        forwarded_for: None,
+                        carrier_id: None,
+                        round: reply.round,
+                    },
+                    reply_to: Some(ReplyTo {
+                        request: owner,
+                        from_carrier,
+                    }),
+                    path,
+                    accepted: None,
+                    body_delivered: false,
+                    forward: false,
+                    result_proof: None,
+                    result_digest: None,
+                    relay_birth: None,
+                    opened_at: BORN,
+                    relay_closed: false,
                 },
-                open: MessageOpen {
-                    sender_id: origin.id,
-                    recipient_id: metadata.origin.id,
-                    body_bytes: SIZE,
-                    forwarded_for: None,
-                    carrier_id: None,
-                    round: reply.round,
-                },
-                reply_to: Some(ReplyTo {
-                    request: owner,
-                    from_carrier,
-                }),
-                path,
-                accepted: None,
-                body_delivered: false,
-                forward: false,
-            },
-        );
+            )
+            .unwrap();
         reply
     }
 
@@ -303,4 +314,47 @@ fn r1_requester_custody_requires_live_session_generation_peer_and_reservation() 
     assert_eq!(f.mover.assembly.retire_replies_to(f.request), [reply]);
     assert!(f.mover.incoming.contains_key(&reply));
     assert_eq!(f.refusal(true), apply);
+}
+
+#[test]
+fn carried_result_dispatch_uses_only_its_exact_owner() {
+    let mut f = Fixture::new();
+    let reply = f.admit(false, f.request);
+    let other_owner = MessageKey {
+        round: f.request.round + 1,
+        ..f.request
+    };
+    let mut other = Fixture::new();
+    other.mover.release_outgoing_body(other.request);
+    let mut other = other.mover.remove_outgoing(other.request).unwrap();
+    other.open.round = other_owner.round;
+    f.mover.outgoing.insert(other_owner, other);
+    let unrelated = f.admit(false, other_owner);
+    // Model completed records retained past their assembly reservation. The
+    // routed-chain test exercises actual proof validation before dispatch.
+    for (key, owner) in [(reply, f.request), (unrelated, other_owner)] {
+        assert_eq!(f.mover.assembly.retire_replies_to(owner), [key]);
+        let incoming = f.mover.incoming.get_mut(&key).unwrap();
+        incoming.body_delivered = true;
+        incoming.result_proof = Some(CarriedResultProof {
+            session: f.recipient_session,
+            tag: [0; FRAME_MAC_BYTES],
+        });
+    }
+    let exact = f.mover.incoming.get(&reply).unwrap().metadata;
+    let unrelated = f.mover.incoming.get(&unrelated).unwrap().metadata;
+    assert!(!f.mover.closed_result_dispatch(exact));
+    assert!(f.mover.remove_outgoing(f.request).is_some());
+    assert!(f.mover.outgoing.contains_key(&other_owner));
+    assert!(f.mover.closed_result_dispatch(exact));
+    assert!(!f.mover.closed_result_dispatch(unrelated));
+    let mismatched = NetworkMetadata {
+        origin_validation: OriginValidation::Unvalidated,
+        ..exact
+    };
+    assert!(matches!(
+        f.mover.finish_request(mismatched, true, NOW),
+        Err(MoverError::UnknownRequest)
+    ));
+    assert!(f.mover.closed_result_dispatch(exact));
 }
