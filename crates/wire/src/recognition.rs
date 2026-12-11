@@ -54,6 +54,19 @@ impl Bloom {
     pub fn bits(&self) -> &[u8; BLOOM_BYTES] {
         &self.bits
     }
+    /// Working estimate (not a wire commitment): at least one expected false
+    /// positive per `BATCH` independent missing-ID checks, assuming uniform
+    /// indices. Compare `BATCH * (occupied / BLOOM_BITS)^BLOOM_INDICES >= 1`
+    /// by cross-multiplication to avoid rounding.
+    pub fn has_high_false_positive_risk(&self) -> bool {
+        let occupied: u64 = self
+            .bits
+            .iter()
+            .map(|byte| u64::from(byte.count_ones()))
+            .sum();
+        BATCH as u64 * occupied.pow(BLOOM_INDICES as u32)
+            >= (BLOOM_BITS as u64).pow(BLOOM_INDICES as u32)
+    }
     pub fn insert_digest(&mut self, digest: &Digest) {
         for bit in bloom_indices(digest) {
             self.bits[bit / 8] |= 1 << (bit % 8);
@@ -261,6 +274,22 @@ impl RecognitionAsk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r1_local_selection_bloom_occupancy_boundary() {
+        fn with_occupancy(occupied: usize) -> Bloom {
+            let mut bits = [0; BLOOM_BYTES];
+            for bit in 0..occupied {
+                bits[bit / 8] |= 1 << (bit % 8);
+            }
+            Bloom::from_bits([0; BLOOM_SALT_BYTES], bits)
+        }
+
+        assert!(!with_occupancy(0).has_high_false_positive_risk());
+        assert!(!with_occupancy(1722).has_high_false_positive_risk());
+        assert!(with_occupancy(1723).has_high_false_positive_risk());
+        assert!(with_occupancy(BLOOM_BITS).has_high_false_positive_risk());
+    }
 
     #[test]
     fn matching_colliding_fingerprint_uses_same_ask_bloom() {

@@ -1,0 +1,308 @@
+use super::*;
+use airgraph_core::{census::make_heartbeat, tenant::Shelf};
+use airgraph_wire::{
+    recognition::{Bloom, Recognition},
+    schema::{Response, Verb, decode_verb},
+    v0,
+};
+
+fn send(metadata: NetworkMetadata, body: Vec<u8>) -> NetworkEnvelope {
+    let limit = ByteLimit(body.len());
+    NetworkEnvelope {
+        metadata,
+        body: BoundedBytes::new(body, limit).unwrap(),
+    }
+}
+
+fn metadata(
+    context: GenerationContext,
+    origin: Peer,
+    recipient: Peer,
+    serial: u8,
+) -> NetworkMetadata {
+    NetworkMetadata {
+        request: RequestToken {
+            context,
+            id: RequestId([serial; 32]),
+        },
+        origin,
+        recipient,
+        path: NetworkPath::Direct,
+        origin_validation: OriginValidation::Unvalidated,
+        reverse_path: None,
+    }
+}
+
+// Ordinary loopback packets only. Work advances when packets or queued sends
+// are available, not by waiting for a retry or asserting an elapsed time.
+async fn exchange(
+    relay: &mut Node,
+    peers: &mut [UdpMover; 2],
+    recipient: usize,
+    token: RequestId,
+) -> NetworkEnvelope {
+    let ring = context(0).ring;
+    for _ in 0..128 {
+        relay.flush_movers().await.unwrap();
+        for (at, mover) in peers.iter_mut().enumerate() {
+            let now = relay.clock.sample().unwrap();
+            let outgoing = mover.tick(now.monotonic.0).unwrap();
+            mover.dispatch(&outgoing.datagrams).await.unwrap();
+            while let Some(DatagramRead::Received(bytes, observed)) = mover.try_datagram().unwrap()
+            {
+                let output =
+                    match mover.ingest(&bytes, observed, now.wall.0.as_secs(), now.monotonic.0) {
+                        Ok(output) => output,
+                        Err(error) if peer_rejection(&error) => continue,
+                        Err(error) => panic!("loopback mover failed: {error:?}"),
+                    };
+                mover.dispatch(&output.datagrams).await.unwrap();
+                for event in output.events {
+                    if let MoverEvent::Network(envelope) = event {
+                        let done = mover
+                            .finish_request(envelope.metadata, true, now.monotonic.0)
+                            .unwrap();
+                        mover.dispatch(&done.datagrams).await.unwrap();
+                        if at == recipient && envelope.metadata.request.id == token {
+                            return envelope;
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(packet) = relay.movers[&ring].try_datagram().unwrap() {
+            relay.ingest_received(ring, Ok(packet)).await.unwrap();
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("ordinary loopback exchange did not reach its selected consumer");
+}
+
+async fn admit_at_the_occupied_limit(relay: &mut Node, reader: &mut UdpMover, ask: RequestToken) {
+    let ring = ask.context.ring;
+    let handoffs = |relay: &Node| {
+        request_path_facts(relay)
+            .iter()
+            .filter(|fact| fact.token == Some(ask.id.0) && fact.stage == "driver_handoff")
+            .count()
+    };
+    let baseline = handoffs(relay);
+    // Run only the already active reader/relay ingress through the enqueue
+    // cut; the unrelated queued work must still own its normal slots.
+    for _ in 0..128 {
+        let now = relay.clock.sample().unwrap();
+        let output = reader.tick(now.monotonic.0).unwrap();
+        reader.dispatch(&output.datagrams).await.unwrap();
+        while let Some(packet) = relay.movers[&ring].try_datagram().unwrap() {
+            relay.ingest_received(ring, Ok(packet)).await.unwrap();
+        }
+        if handoffs(relay) > baseline {
+            return;
+        }
+        while let Some(DatagramRead::Received(bytes, observed)) = reader.try_datagram().unwrap() {
+            let output =
+                match reader.ingest(&bytes, observed, now.wall.0.as_secs(), now.monotonic.0) {
+                    Ok(output) => output,
+                    Err(error) if peer_rejection(&error) => continue,
+                    Err(error) => panic!("loopback mover failed: {error:?}"),
+                };
+            reader.dispatch(&output.datagrams).await.unwrap();
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the real relay did not admit the continued GET");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r1_relay_driver_supersedes_the_active_slot_and_returns_holder_data() {
+    let root = tempfile::tempdir().unwrap();
+    let ring = context(0).ring;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let pointer = socket.local_addr().unwrap();
+    drop(socket);
+    let mut relay = network_node(
+        root.path().join("relay"),
+        RingConfig {
+            key: ring,
+            pointer,
+            seeds: vec![],
+        },
+    );
+    relay.clock.origin = Instant::now() - Duration::from_secs(2);
+    relay.start().await.unwrap();
+    make_join_due(&mut relay, ring);
+    assert!(matches!(
+        relay
+            .poll_event(Duration::ZERO)
+            .await
+            .unwrap()
+            .unwrap()
+            .event,
+        NodeEvent::LocalReady { .. }
+    ));
+    relay.enable_observations();
+    let ctx = relay.core.context_for(ring).unwrap();
+    let carrier = relay.core.peer_for(ring).unwrap();
+    let remote = |id| {
+        let mut mover = UdpMover::offline("127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer = Peer {
+            id: [id; 32],
+            pointer: mover.start().unwrap(),
+        };
+        mover.activate(ctx, peer.id).unwrap();
+        (mover, peer)
+    };
+    let (reader_mover, reader) = remote(4);
+    let (target_mover, target) = remote(7);
+    let mut peers = [reader_mover, target_mover];
+    let enqueue = |relay: &Node, mover: &mut UdpMover, meta: NetworkMetadata, body: Vec<u8>| {
+        mover
+            .queue(send(meta, body), relay.clock.sample().unwrap().monotonic.0)
+            .unwrap();
+    };
+    let ask = metadata(ctx, reader, target, 3);
+    let shelf = Shelf::cut(0, [0; 32]).unwrap();
+    let fingerprint = [1; 16];
+    let direct = Verb::Get {
+        shelf: shelf.placement(),
+        recognition: Recognition::Fingerprint(fingerprint),
+    };
+    peers[0]
+        .queue(send(ask, direct.encode().unwrap()), Duration::ZERO)
+        .unwrap();
+    let mut unreachable = false;
+    for tick in 0..=7 {
+        let output = peers[0].tick(Duration::from_millis(tick * 200)).unwrap();
+        // This direct route is unavailable. Do not deliver its dial traffic.
+        assert!(
+            output
+                .datagrams
+                .iter()
+                .all(|packet| packet.to == target.pointer)
+        );
+        unreachable |= output.events.iter().any(|event| {
+            matches!(event,
+            MoverEvent::Completion(completion) if completion.metadata == ask
+                && completion.outcome == NetworkOutcome::DirectUnreachable)
+        });
+    }
+    assert!(unreachable);
+    // The real relay learns the holder from a normal validated request, then
+    // names it to the requester in its genuine FIND_NODE reply.
+    let ping = metadata(ctx, target, carrier, 1);
+    enqueue(&relay, &mut peers[1], ping, Verb::Ping.encode().unwrap());
+    let pong = exchange(&mut relay, &mut peers, 1, ping.request.id).await;
+    assert_eq!(
+        Response::decode(pong.body.as_slice()).unwrap(),
+        Response::Pong
+    );
+    let find = metadata(ctx, reader, carrier, 2);
+    enqueue(
+        &relay,
+        &mut peers[0],
+        find,
+        Verb::FindNode { target: target.id }.encode().unwrap(),
+    );
+    let reply = exchange(&mut relay, &mut peers, 0, find.request.id).await;
+    assert!(
+        matches!(Response::decode(reply.body.as_slice()).unwrap(), Response::Nodes(nodes) if nodes.iter().any(|node| node.id == target.id))
+    );
+
+    // The same request continues through its now-established named scope.
+    let wrap = |message| Verb::Forward {
+        to: target.pointer,
+        hops_left: v0::MAX_HELPERS,
+        message: Box::new(message),
+    };
+    let via = NetworkMetadata {
+        recipient: carrier,
+        ..ask
+    };
+    enqueue(&relay, &mut peers[0], via, wrap(direct).encode().unwrap());
+    let first = exchange(&mut relay, &mut peers, 1, ask.request.id).await;
+    assert_eq!(first.metadata.path, NetworkPath::Carried { carrier });
+    assert_eq!(
+        first.metadata.origin_validation,
+        OriginValidation::ReturnRoutable
+    );
+    let salt = [8; 16];
+    enqueue(
+        &relay,
+        &mut peers[1],
+        first.metadata,
+        Response::RecognitionChallenge { salt }.encode().unwrap(),
+    );
+    let challenge = exchange(&mut relay, &mut peers, 0, ask.request.id).await;
+    assert_eq!(challenge.metadata.origin, target);
+    assert_eq!(
+        Response::decode(challenge.body.as_slice()).unwrap(),
+        Response::RecognitionChallenge { salt }
+    );
+    assert_eq!(
+        relay.movers[&ring].outbound_transfers(),
+        1,
+        "old forwarded send still owns its slot"
+    );
+    for slot in 1..v0::MAX_SESSION_MESSAGES {
+        let unrelated = metadata(ctx, carrier, target, u8::try_from(slot + 16).unwrap());
+        let now = relay.clock.sample().unwrap().monotonic.0;
+        relay
+            .movers
+            .get_mut(&ring)
+            .unwrap()
+            .queue(send(unrelated, Verb::Ping.encode().unwrap()), now)
+            .unwrap();
+    }
+    assert_eq!(
+        relay.movers[&ring].outbound_transfers(),
+        v0::MAX_SESSION_MESSAGES
+    );
+
+    let get = Verb::Get {
+        shelf: shelf.placement(),
+        recognition: Recognition::Bloom {
+            fingerprint,
+            bloom: Box::new(Bloom::empty(salt)),
+        },
+    };
+    enqueue(
+        &relay,
+        &mut peers[0],
+        via,
+        wrap(get.clone()).encode().unwrap(),
+    );
+    admit_at_the_occupied_limit(&mut relay, &mut peers[0], ask.request).await;
+    assert_eq!(
+        relay.movers[&ring].outbound_transfers(),
+        v0::MAX_SESSION_MESSAGES,
+        "the new round replaces one slot and keeps all unrelated slots"
+    );
+    let next = exchange(&mut relay, &mut peers, 1, ask.request.id).await;
+    assert_eq!(next.metadata.path, NetworkPath::Carried { carrier });
+    assert_eq!(
+        next.metadata.origin_validation,
+        OriginValidation::ReturnRoutable
+    );
+    assert_ne!(next.metadata.reverse_path, first.metadata.reverse_path);
+    assert_eq!(decode_verb(next.body.as_slice()).unwrap(), get);
+    assert!(
+        !request_path_facts(&relay)
+            .iter()
+            .any(|f| f.token == Some(ask.request.id.0) && f.stage == "completion")
+    );
+    let body = make_heartbeat(0, 1, &mut OsEntropy).unwrap();
+    let reply = Response::Data(Verb::Data {
+        shelf: shelf.placement(),
+        snapshot: [2; 16],
+        boxes: vec![body.bytes().to_vec()],
+    });
+    enqueue(
+        &relay,
+        &mut peers[1],
+        next.metadata,
+        reply.encode().unwrap(),
+    );
+    let received = exchange(&mut relay, &mut peers, 0, ask.request.id).await;
+    assert_eq!(received.metadata.origin, target);
+    assert_eq!(Response::decode(received.body.as_slice()).unwrap(), reply);
+}

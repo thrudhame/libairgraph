@@ -224,6 +224,13 @@ release foreground slots but must retain background reply ownership. No
 new core acknowledgement verb, reader fast-fail timer or retry timer is
 introduced by this seam.
 
+For a carried GET recognition successor, the driver lends core the mover's
+authenticated inbound round and session. Core applies the existing helper
+admission before offering the successor with its exact older reverse handle.
+The mover replaces the matching old transfer only when it admits the new one.
+This slot replacement is not delivery or failure. Old relay completions cannot
+close the new round, and the requester's original give-up is unchanged.
+
 C02 owns semantic objects, addresses and verbs in wire. C06-C09 and C10-C11
 adapt them into this one envelope, preserving typed metadata and bounds;
 they do not create rival request/effect envelopes. Only the semantic body

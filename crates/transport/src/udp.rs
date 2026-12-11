@@ -15,10 +15,11 @@ use crate::session::{
 use crate::trace::RequestObservation;
 use crate::{IoDetail, MoverError};
 use airgraph_core::contract::*;
+use airgraph_core::events::ForwardRound;
 use airgraph_crypto::digest::hash_raw;
 use airgraph_wire::codec::{Value, decode_strict, encode_canonical};
 use airgraph_wire::mover_frame::{Frame, FrameKind, MessageOpen, SelectiveAck, decode_frame};
-use airgraph_wire::schema::{Digest, Response, Verb, b, decode_verb, tuple};
+use airgraph_wire::schema::{Digest, Placement, Response, Verb, b, decode_verb, tuple};
 use airgraph_wire::v0::*;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -540,8 +541,16 @@ struct Queued {
     reply_path: Option<ValidatedPath>,
     open: MessageOpen,
     origin: EnqueueOrigin,
+    // Only a locally owned GET (direct or carried) can share its ask's birth.
+    get_shelf: Option<Placement>,
     // A moved request keeps the lifetime of the first concrete reservation.
     retry_born: Option<Duration>,
+}
+
+#[derive(Clone, Copy)]
+enum RelaySlot {
+    Queued(usize),
+    Outgoing(MessageKey),
 }
 
 impl Queued {
@@ -738,6 +747,36 @@ struct PendingOrigin {
 struct AttemptOwner {
     metadata: NetworkMetadata,
     last: Duration,
+    get: Option<GetLifetime>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GetLifetime {
+    shelf: Placement,
+    born: Option<Duration>,
+}
+
+impl AttemptOwner {
+    fn owns_get(&self, metadata: NetworkMetadata, shelf: Placement) -> bool {
+        self.metadata.origin == metadata.origin
+            && self.metadata.recipient == metadata.recipient
+            && self.get.is_some_and(|get| get.shelf == shelf)
+    }
+
+    fn get_born(&self) -> Option<Duration> {
+        self.get?.born
+    }
+}
+
+fn local_get_shelf(verb: &Verb) -> Option<Placement> {
+    let inner = match verb {
+        Verb::Forward { message, .. } => message.as_ref(),
+        verb => verb,
+    };
+    match inner {
+        Verb::Get { shelf, .. } => Some(*shelf),
+        _ => None,
+    }
 }
 
 fn request_expired(born: Duration, now: Duration) -> bool {
@@ -1224,6 +1263,16 @@ impl UdpMover {
         now: Duration,
         producer: Producer,
     ) -> Result<QueueAdmission, MoverError> {
+        self.queue_relay_effect(envelope, now, producer, None)
+    }
+
+    pub(crate) fn queue_relay_effect(
+        &mut self,
+        envelope: NetworkEnvelope,
+        now: Duration,
+        producer: Producer,
+        predecessor: Option<ReversePathToken>,
+    ) -> Result<QueueAdmission, MoverError> {
         if self.socket.is_none() {
             return Err(MoverError::Offline);
         }
@@ -1263,6 +1312,9 @@ impl UdpMover {
                 track_owner = true;
             }
         }
+        let get_shelf = (metadata.origin.id == local)
+            .then(|| verb.as_ref().and_then(local_get_shelf))
+            .flatten();
         let (round, next_round) = if reply || metadata.origin.id != local {
             let reverse = metadata.reverse_path.ok_or(MoverError::Unvalidated)?;
             let round = self
@@ -1366,15 +1418,38 @@ impl UdpMover {
                 verb: verb_name,
                 initial_request: track_owner,
             },
+            get_shelf,
             retry_born: None,
         };
+        // Effects can be drained before mover maintenance for this turn. An
+        // expired continuation must not reserve a route or refresh tracking.
+        if self.queued_get_expired(&candidate, now) {
+            return Ok(QueueAdmission::AtCapacity(
+                abandoned_send(metadata, reply).map(Box::new),
+            ));
+        }
+        let replaced = predecessor.and_then(|previous| {
+            (forwarded_for.is_some()
+                && matches!(
+                    &verb,
+                    Some(Verb::Get {
+                        recognition: airgraph_wire::recognition::Recognition::Bloom { .. },
+                        ..
+                    })
+                ))
+            .then(|| self.relay_slot(&candidate, previous))
+            .flatten()
+        });
+        let (released_bytes, released_slots, same_route) =
+            self.relay_slot_credit(replaced, target, now);
+        let occupied = self.outbound_transfers() - released_slots;
         let bytes = self
             .queued_bytes
             .checked_add(self.outgoing_bytes)
+            .and_then(|n| n.checked_sub(released_bytes))
             .and_then(|n| n.checked_add(body_len))
             .ok_or(MoverError::InvalidState)?;
-        let queue_full =
-            bytes > REASSEMBLY_BYTES || self.outbound_transfers() >= MAX_SESSION_MESSAGES;
+        let queue_full = bytes > REASSEMBLY_BYTES || occupied >= MAX_SESSION_MESSAGES;
         if let Some(admission) = self.queued_collision(&candidate, now, queue_full) {
             if let Some(events) = &mut self.observations {
                 let reason = match admission.outcome {
@@ -1403,18 +1478,14 @@ impl UdpMover {
                 self.queued_bytes + self.outgoing_bytes,
                 REASSEMBLY_BYTES,
             ))
-        } else if self.outbound_transfers() >= MAX_SESSION_MESSAGES
+        } else if occupied >= MAX_SESSION_MESSAGES
             && candidate
                 .reply_path
                 .is_none_or(|path| self.has_session_budget(path.session()))
         {
             // Preserve the aggregate guard except for replies waiting on a
             // full bound session. They still count toward the byte budget.
-            Some((
-                "queue_count",
-                self.outbound_transfers(),
-                MAX_SESSION_MESSAGES,
-            ))
+            Some(("queue_count", occupied, MAX_SESSION_MESSAGES))
         } else if candidate.reply_path.is_some() {
             self.reclaim_sessions(now);
             if self.queued_key(&candidate, now).is_none() {
@@ -1422,7 +1493,7 @@ impl UdpMover {
             } else {
                 None
             }
-        } else if !self.try_ensure_send_route(target, Some(&candidate), now)? {
+        } else if !same_route && !self.try_ensure_send_route(target, Some(&candidate), now)? {
             Some(("session_slots", self.session_slots_occupied(), MAX_SESSIONS))
         } else {
             None
@@ -1445,12 +1516,25 @@ impl UdpMover {
                 abandoned_send(metadata, reply).map(Box::new),
             ));
         }
+        // The new round owns an admitted slot now. This is not a delivery or
+        // a failure of the replaced work; retain the inbound replay records.
+        if let Some(slot) = replaced {
+            self.retire_relay_slot(slot);
+        }
         if track_owner {
+            let get = get_shelf.map(|shelf| {
+                self.attempt_owners
+                    .get(&metadata.request)
+                    .filter(|owner| owner.owns_get(metadata, shelf))
+                    .and_then(|owner| owner.get)
+                    .unwrap_or(GetLifetime { shelf, born: None })
+            });
             self.attempt_owners.insert(
                 metadata.request,
                 AttemptOwner {
                     metadata,
                     last: now,
+                    get,
                 },
             );
         }
@@ -1492,6 +1576,77 @@ impl UdpMover {
         }
         self.queued.push_back(candidate);
         Ok(QueueAdmission::Queued)
+    }
+
+    pub(crate) fn authenticated_forward_round(
+        &self,
+        metadata: NetworkMetadata,
+    ) -> Option<ForwardRound> {
+        let reverse = metadata.reverse_path?;
+        self.incoming.iter().find_map(|(key, incoming)| {
+            (incoming.forward
+                && !incoming.reply
+                && incoming.body_delivered
+                && incoming.metadata == metadata
+                && incoming.path.token() == reverse)
+                .then_some(ForwardRound {
+                    number: key.round,
+                    session: key.session,
+                })
+        })
+    }
+
+    fn relay_slot(&self, next: &Queued, reverse: ReversePathToken) -> Option<RelaySlot> {
+        let prior = |metadata: NetworkMetadata, open: &MessageOpen, reply: bool| {
+            !reply
+                && open.forwarded_for.is_some()
+                && metadata.request == next.metadata.request
+                && metadata.origin == next.metadata.origin
+                && metadata.path == next.metadata.path
+                && metadata.reverse_path == Some(reverse)
+                && next.metadata.reverse_path != Some(reverse)
+                && open.round < next.wire.round
+        };
+        if let Some(index) = self
+            .queued
+            .iter()
+            .position(|queued| prior(queued.metadata, &queued.open, queued.wire.reply))
+        {
+            return Some(RelaySlot::Queued(index));
+        }
+        self.outgoing.iter().find_map(|(key, outgoing)| {
+            prior(outgoing.metadata, &outgoing.open, outgoing.reply)
+                .then_some(RelaySlot::Outgoing(*key))
+        })
+    }
+
+    fn relay_slot_credit(
+        &self,
+        slot: Option<RelaySlot>,
+        target: SocketAddr,
+        now: Duration,
+    ) -> (usize, usize, bool) {
+        match slot {
+            Some(RelaySlot::Queued(index)) => (self.queued[index].body.len(), 1, false),
+            Some(RelaySlot::Outgoing(key)) if self.outgoing[&key].send.is_some() => (
+                self.outgoing[&key].open.body_bytes,
+                1,
+                self.current_session_id(target, now) == Some(key.session),
+            ),
+            _ => (0, 0, false),
+        }
+    }
+
+    fn retire_relay_slot(&mut self, slot: RelaySlot) {
+        match slot {
+            RelaySlot::Queued(index) => {
+                let old = self.queued.remove(index).expect("matching old relay slot");
+                self.queued_bytes -= old.body.len();
+            }
+            RelaySlot::Outgoing(key) => {
+                self.remove_outgoing(key);
+            }
+        }
     }
 
     fn validated_reply_key(&self, queued: &Queued, now: Duration) -> Option<MessageKey> {
@@ -2554,6 +2709,32 @@ impl UdpMover {
                 .is_some_and(|(next, _)| queued.wire.round.saturating_add(1) < *next)
     }
 
+    fn queued_get_born(&self, queued: &Queued) -> Option<Duration> {
+        let shelf = queued.get_shelf?;
+        let owner = self.attempt_owners.get(&queued.metadata.request)?;
+        if !owner.owns_get(queued.metadata, shelf) {
+            return None;
+        }
+        owner.get_born()
+    }
+
+    fn queued_get_expired(&self, queued: &Queued, now: Duration) -> bool {
+        self.queued_get_born(queued)
+            .is_some_and(|born| request_expired(born, now))
+    }
+
+    fn promotion_born(&mut self, queued: &Queued, now: Duration) -> Duration {
+        let born = queued.retry_born.unwrap_or(now);
+        if let Some(shelf) = queued.get_shelf
+            && let Some(owner) = self.attempt_owners.get_mut(&queued.metadata.request)
+            && owner.owns_get(queued.metadata, shelf)
+            && let Some(get) = &mut owner.get
+        {
+            return *get.born.get_or_insert(born);
+        }
+        born
+    }
+
     fn requeue_unadmitted(&mut self, key: MessageKey, outgoing: &mut Outbound) -> bool {
         if !outgoing.origin.initial_request
             || outgoing.outcome.is_some()
@@ -2591,6 +2772,11 @@ impl UdpMover {
             },
             reply_path: None,
             origin: outgoing.origin,
+            get_shelf: self
+                .attempt_owners
+                .get(&outgoing.metadata.request)
+                .and_then(|owner| owner.get)
+                .map(|get| get.shelf),
             retry_born: Some(outgoing.born),
         });
         true
@@ -2614,12 +2800,15 @@ impl UdpMover {
         let mut output = MoverOutput::default();
         self.reclaim_sessions(now);
         let rto = retransmission_timeout(Duration::ZERO);
-        self.rounds.retain(|_, (_, last)| {
-            now >= *last && now - *last < Duration::from_secs(REQUEST_LIFETIME_SECS)
+        self.rounds.retain(|token, (_, last)| {
+            !request_expired(*last, now)
+                || self
+                    .attempt_owners
+                    .get(token)
+                    .is_some_and(|owner| owner.get.is_some())
         });
-        self.attempt_owners.retain(|_, attempt| {
-            now >= attempt.last && now - attempt.last < Duration::from_secs(REQUEST_LIFETIME_SECS)
-        });
+        self.attempt_owners
+            .retain(|_, owner| owner.get.is_some() || !request_expired(owner.last, now));
         let mut failed = Vec::new();
         for (peer, attempt) in &mut self.handshakes {
             if attempt
@@ -2702,7 +2891,11 @@ impl UdpMover {
                         || self
                             .queued_key(&queued, now)
                             .is_some_and(|key| self.has_session_budget(key.session)));
-                if target == peer && queued.reply_path.is_none() && !defer_retry_to_promotion {
+                if target == peer
+                    && queued.reply_path.is_none()
+                    && !defer_retry_to_promotion
+                    && !self.queued_get_expired(&queued, now)
+                {
                     self.queued_bytes -= queued.body.len();
                     if let Some(events) = &mut self.observations {
                         events.push(queued.observe("mover_retired", "handshake_expired", session));
@@ -2734,7 +2927,7 @@ impl UdpMover {
         self.reset_slot_refusal_if_room();
         let mut wait = VecDeque::new();
         while let Some(queued) = self.queued.pop_front() {
-            if queued.retry_expired(now) {
+            if queued.retry_expired(now) || self.queued_get_expired(&queued, now) {
                 self.queued_bytes -= queued.body.len();
                 output.events.extend(
                     abandoned_send(queued.metadata, queued.wire.reply).map(MoverEvent::Completion),
@@ -2828,6 +3021,7 @@ impl UdpMover {
                         .occupancy(*active, MAX_SESSION_MESSAGES),
                 );
             }
+            let born = self.promotion_born(&queued, now);
             self.outgoing.insert(
                 key,
                 Outbound {
@@ -2844,7 +3038,7 @@ impl UdpMover {
                     }),
                     reply: key.reply,
                     outcome: None,
-                    born: queued.retry_born.unwrap_or(now),
+                    born,
                 },
             );
         }
@@ -2983,6 +3177,30 @@ impl UdpMover {
                     }));
             }
         }
+        // The first promotion can be later than local admission. Keep its
+        // lookup and round numbering alive for that interval, but don't reap
+        // the lookup at the cut until queued continuations have used it.
+        self.attempt_owners.retain(|token, owner| {
+            !request_expired(owner.last, now)
+                || match owner.get {
+                    Some(GetLifetime {
+                        born: Some(born), ..
+                    }) => !request_expired(born, now),
+                    Some(GetLifetime { shelf, born: None }) => self.queued.iter().any(|queued| {
+                        queued.metadata.request == *token
+                            && queued.get_shelf == Some(shelf)
+                            && owner.owns_get(queued.metadata, shelf)
+                    }),
+                    None => false,
+                }
+        });
+        self.rounds.retain(|token, (_, last)| {
+            !request_expired(*last, now)
+                || self
+                    .attempt_owners
+                    .get(token)
+                    .is_some_and(|owner| owner.get.is_some())
+        });
         let origin_tokens = self.pending_origins.keys().copied().collect::<Vec<_>>();
         for token in origin_tokens {
             let pointer = self.pending_origins[&token].probe.origin().pointer;
@@ -3101,10 +3319,15 @@ impl UdpMover {
             }
             born.checked_add(Duration::from_secs(REQUEST_LIFETIME_SECS))
         });
+        let queued_gets = self.queued.iter().filter_map(|queued| {
+            self.queued_get_born(queued)?
+                .checked_add(Duration::from_secs(REQUEST_LIFETIME_SECS))
+        });
         handshake
             .chain(outgoing)
             .chain(origins)
             .chain(reroutes)
+            .chain(queued_gets)
             .chain(self.sessions.values().map(|session| {
                 self.drain_deadline(session, now)
                     .map_or(session.expires_at(), |at| at.min(session.expires_at()))
@@ -3706,6 +3929,7 @@ pub(crate) mod tests {
             AttemptOwner {
                 metadata,
                 last: previous,
+                get: None,
             },
         );
         assert!(matches!(

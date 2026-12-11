@@ -359,6 +359,266 @@ async fn same_get_token_bloom_round_does_not_hit_old_part_dedup() {
     }
 }
 
+async fn deliver_get(
+    nodes: &mut [UdpMover],
+    now: Duration,
+    carrier: Option<Peer>,
+    target: Peer,
+) -> NetworkEnvelope {
+    let get = nodes[0].tick(now).unwrap();
+    let incoming_get = incoming(drive(nodes, vec![(0, get)], now, None).await, 1);
+    let (holder, request) = if let Some(carrier) = carrier {
+        let Verb::Forward { message, .. } =
+            airgraph_wire::decode_verb(incoming_get.body.as_slice()).unwrap()
+        else {
+            panic!("expected ordinary FORWARD");
+        };
+        let accept = nodes[1]
+            .finish_request(incoming_get.metadata, true, now)
+            .unwrap();
+        drive(nodes, vec![(1, accept)], now, None).await;
+        nodes[1]
+            .queue(
+                envelope(
+                    NetworkMetadata {
+                        recipient: target,
+                        path: NetworkPath::Carried { carrier },
+                        origin_validation: OriginValidation::Unvalidated,
+                        ..incoming_get.metadata
+                    },
+                    message.encode().unwrap(),
+                ),
+                now,
+            )
+            .unwrap();
+        let forward = nodes[1].tick(now).unwrap();
+        (
+            2,
+            incoming(drive(nodes, vec![(1, forward)], now, None).await, 2),
+        )
+    } else {
+        (1, incoming_get)
+    };
+    assert_eq!(
+        request.metadata.origin_validation,
+        OriginValidation::ReturnRoutable
+    );
+    let accept = nodes[holder]
+        .finish_request(request.metadata, true, now)
+        .unwrap();
+    let events = drive(nodes, vec![(holder, accept)], now, None).await;
+    assert!(events.iter().any(|(at, event)| *at == 0
+        && matches!(
+            event,
+            MoverEvent::Completion(NetworkCompletion {
+                outcome: NetworkOutcome::FinalDelivered,
+                ..
+            })
+        )));
+    request
+}
+
+fn gave_up(output: &MoverOutput) -> Vec<NetworkMetadata> {
+    output
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            MoverEvent::Completion(NetworkCompletion {
+                metadata,
+                outcome: NetworkOutcome::GaveUp,
+            }) => Some(*metadata),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn recognition_deadline_case(carried: bool, queued_at_deadline: bool) {
+    let (reader, rp) = mover(1);
+    let (hop, hp) = mover(2);
+    let (holder, tp) = mover(3);
+    let mut nodes = [reader, hop, holder];
+    let carrier = carried.then_some(hp);
+    let target = if carried { tp } else { hp };
+    let ask = metadata(rp, target, 23);
+    let active = NetworkMetadata {
+        path: carrier.map_or(NetworkPath::Direct, |carrier| NetworkPath::Carried {
+            carrier,
+        }),
+        ..ask
+    };
+    let shelf = Placement::new([0; 32], 4).unwrap();
+    let fp = [1; 16];
+    let initial_get = Verb::Get {
+        shelf,
+        recognition: Recognition::Fingerprint(fp),
+    };
+    let lifetime = Duration::from_secs(airgraph_wire::v0::REQUEST_LIFETIME_SECS);
+    let promoted = Duration::from_secs(5);
+    let until = promoted + lifetime;
+    // The carrier still has its own first transfer; complete both ordinary
+    // rounds before its retry boundary so the fixture needs no stale traffic.
+    let continuation = if carried {
+        promoted + Duration::from_millis(1)
+    } else {
+        until - Duration::from_secs(1)
+    };
+    let bytes = initial_get.encode().unwrap();
+    nodes[0]
+        .queue(envelope(ask, bytes.clone()), Duration::ZERO)
+        .unwrap();
+    if carried {
+        // Existing direct-to-carrier route transition before the first promotion.
+        let mut unreachable = false;
+        for step in 0..=7 {
+            let now = Duration::from_millis(step * 200);
+            let output = nodes[0].tick(now).unwrap();
+            let events = drive(&mut nodes, vec![(0, output)], now, Some(FrameKind::Hello)).await;
+            unreachable |= events.iter().any(|(at, event)| {
+                *at == 0
+                    && matches!(
+                        event,
+                        MoverEvent::Completion(NetworkCompletion {
+                            outcome: NetworkOutcome::DirectUnreachable,
+                            ..
+                        })
+                    )
+            });
+        }
+        assert!(unreachable);
+        nodes[0]
+            .queue(
+                envelope(
+                    NetworkMetadata {
+                        recipient: hp,
+                        ..ask
+                    },
+                    Verb::Forward {
+                        to: target.pointer,
+                        hops_left: 6,
+                        message: Box::new(initial_get.clone()),
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+                promoted,
+            )
+            .unwrap();
+    }
+    let initial = deliver_get(&mut nodes, promoted, carrier, target).await;
+    let holder = if carried { 2 } else { 1 };
+    let salt = [8; 16];
+    nodes[holder]
+        .queue(
+            envelope(
+                initial.metadata,
+                Response::RecognitionChallenge { salt }.encode().unwrap(),
+            ),
+            promoted,
+        )
+        .unwrap();
+    let output = nodes[holder].tick(promoted).unwrap();
+    let challenge = incoming(
+        drive(&mut nodes, vec![(holder, output)], promoted, None).await,
+        0,
+    );
+    assert_eq!(challenge.metadata.origin, target);
+    assert_eq!(challenge.metadata.request, ask.request);
+    assert_eq!(
+        Response::decode(challenge.body.as_slice()).unwrap(),
+        Response::RecognitionChallenge { salt }
+    );
+    let get = Verb::Get {
+        shelf,
+        recognition: Recognition::Bloom {
+            fingerprint: fp,
+            bloom: Box::new(Bloom::empty(salt)),
+        },
+    };
+    let (route, verb) = match carrier {
+        Some(carrier) => (
+            NetworkMetadata {
+                recipient: carrier,
+                ..ask
+            },
+            Verb::Forward {
+                to: target.pointer,
+                hops_left: 6,
+                message: Box::new(get.clone()),
+            },
+        ),
+        None => (ask, get.clone()),
+    };
+    if !carried {
+        // Admission reaches 75s before the first concrete promotion does.
+        assert!(gave_up(&nodes[0].tick(lifetime).unwrap()).is_empty());
+    }
+    // Production queues the next round before retiring the answered round.
+    nodes[0]
+        .queue(envelope(route, verb.encode().unwrap()), continuation)
+        .unwrap();
+    nodes[0]
+        .finish_request(challenge.metadata, true, continuation)
+        .unwrap();
+    let queued_wake = nodes[0].next_deadline(continuation);
+    if !queued_at_deadline {
+        let bloom = deliver_get(&mut nodes, continuation, carrier, target).await;
+        assert_eq!(bloom.metadata.request.id, ask.request.id);
+        assert_eq!(
+            airgraph_wire::decode_verb(bloom.body.as_slice()).unwrap(),
+            get
+        );
+        assert!(gave_up(&nodes[0].tick(until - Duration::from_millis(1)).unwrap()).is_empty());
+    }
+    let output = nodes[0].tick(until).unwrap();
+    assert_eq!(
+        gave_up(&output),
+        [active],
+        "same ask must give up at the first promotion's deadline"
+    );
+    assert!(
+        output.datagrams.is_empty(),
+        "expired continuation must not start another transfer"
+    );
+    assert!(
+        gave_up(&nodes[0].tick(until).unwrap()).is_empty(),
+        "give-up is emitted once"
+    );
+    if queued_at_deadline {
+        assert_eq!(queued_wake, Some(until));
+    }
+
+    if !carried && !queued_at_deadline {
+        let fresh = metadata(rp, target, 24);
+        nodes[0].queue(envelope(fresh, bytes), until).unwrap();
+        let request = deliver_get(&mut nodes, until, None, target).await;
+        assert_eq!(request.metadata.request.id, fresh.request.id);
+        assert!(
+            gave_up(
+                &nodes[0]
+                    .tick(until + lifetime - Duration::from_millis(1))
+                    .unwrap()
+            )
+            .is_empty()
+        );
+        assert_eq!(gave_up(&nodes[0].tick(until + lifetime).unwrap()), [fresh]);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r1_recognition_deadline_direct_and_fresh_token() {
+    recognition_deadline_case(false, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r1_recognition_deadline_queued_at_original_expiry() {
+    recognition_deadline_case(false, true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r1_recognition_deadline_carried() {
+    recognition_deadline_case(true, false).await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn index_handshake_failures_identify_direct_target_then_carrier() {
     let (mut reader, rp) = mover(1);

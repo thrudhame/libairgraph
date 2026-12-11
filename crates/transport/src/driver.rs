@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
     IoDetail, MoverError,
-    provenance::{CoreInput, Producer, TransferAdmission},
+    provenance::{AdmissionOutcome, CoreInput, Producer, TransferAdmission},
     trace::{
         RequestObservation, Trace, datagram_observation, mover_reason, outcome_reason, sent_trace,
         state_trace,
@@ -1395,17 +1395,26 @@ impl Node {
                 )));
         }
         let store = &self.durable.store;
-        let effects = self
-            .core
-            .step_with_archive(input, clock, &mut self.entropy, &mut |hash| match store
-                .read_box_body(hash)
-            {
+        let forward_round = match &input {
+            Input::Network(envelope) => self
+                .movers
+                .get(&envelope.metadata.request.context.ring)
+                .and_then(|mover| mover.authenticated_forward_round(envelope.metadata)),
+            _ => None,
+        };
+        let effects = self.core.step_with_forward_round(
+            input,
+            forward_round,
+            clock,
+            &mut self.entropy,
+            &mut |hash| match store.read_box_body(hash) {
                 Ok(bytes) => Some(bytes),
                 Err(error) => {
                     eprintln!("airgraph: skipping unreadable archived body {hash:02x?}: {error}");
                     None
                 }
-            });
+            },
+        );
         self.collect_policy(effects.is_ok());
         Ok(ProducedEffects {
             input: origin,
@@ -1560,6 +1569,7 @@ impl Node {
         self.sync_network()?;
         let now = self.clock.sample()?.monotonic.0;
         let metadata = envelope.metadata;
+        let predecessor = self.core.relay_predecessor(metadata);
         let mover = self
             .movers
             .get_mut(&context.ring)
@@ -1572,7 +1582,7 @@ impl Node {
                     metadata,
                 )));
         }
-        let admission = mover.queue_effect(envelope, now, origin);
+        let admission = mover.queue_relay_effect(envelope, now, origin, predecessor);
         if self.observe {
             collect_mover_observations(&mut self.events, context.ring, mover);
             if let Err(error) = &admission {
@@ -1586,9 +1596,16 @@ impl Node {
         }
         let admission = admission?;
         Ok(match admission {
-            QueueAdmission::Queued => None,
+            QueueAdmission::Queued => {
+                self.core.settle_relay_admission(metadata, true);
+                None
+            }
             QueueAdmission::AtCapacity(completion) => completion,
             QueueAdmission::Reused(admission) => {
+                self.core.settle_relay_admission(
+                    metadata,
+                    admission.outcome == AdmissionOutcome::Duplicate,
+                );
                 self.events.push_back(Output::TransferAdmission(admission));
                 None
             }
@@ -2369,6 +2386,7 @@ mod tests {
     mod processing_custody;
     mod receive_order;
     mod recognition_reopen;
+    mod relay_succession;
     mod session_retirement;
 
     fn limits() -> StoreLimits {
