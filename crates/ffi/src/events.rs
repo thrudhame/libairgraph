@@ -41,6 +41,7 @@ pub const AG_TRACE_REQUEST: u32 = 26;
 pub const AG_TRACE_SESSION_SLOTS: u32 = 27;
 pub const AG_PUBLISH_FULL: u32 = 28;
 pub const AG_PAYLOAD_CONFLICT: u32 = 29;
+pub const AG_REGISTRANTS_PER_SHELF: u32 = 30;
 
 pub const AG_REQUEST_CONTEXT: u64 = 1;
 pub const AG_REQUEST_TOKEN: u64 = 2;
@@ -217,6 +218,22 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> Result<(AgEvent, Vec<u8>)
             view.cohort = cohort;
             view.count = shelf_keys as u64;
             data = weighted_sum;
+        }
+        NodeEvent::RegistrantsPerShelf {
+            ring,
+            epoch,
+            shelf,
+            count,
+        } => {
+            view.kind = AG_REGISTRANTS_PER_SHELF;
+            view.ring_family = request_family(matches!(
+                ring.family,
+                airgraph_transport::trace::AddressFamily::Ipv4
+            ));
+            view.connection_id = ring.connection.0;
+            view.network_epoch = epoch;
+            (view.shelf, view.shelf_depth) = (shelf.key(), shelf.depth());
+            view.count = count as u64;
         }
     }
     Ok((view, data))

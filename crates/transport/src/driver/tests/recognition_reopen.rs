@@ -103,20 +103,26 @@ async fn start_history_node(node: &mut Node, rings: &[RingKey]) {
     for &ring in rings {
         make_join_due(node, ring);
     }
-    for _ in rings {
+    while !pending.is_empty() {
         let event = node
             .poll_event(Duration::ZERO)
             .await
             .unwrap()
             .unwrap_or_else(|| panic!("missing LocalReady for {pending:?}"))
             .event;
-        let NodeEvent::LocalReady { ring, .. } = event else {
-            panic!("expected LocalReady for {pending:?}, got {event:?}");
-        };
-        assert!(
-            pending.remove(&ring),
-            "unexpected or duplicate LocalReady for {ring:?}"
-        );
+        match event {
+            NodeEvent::LocalReady { ring, .. } => assert!(
+                pending.remove(&ring),
+                "unexpected or duplicate LocalReady for {ring:?}"
+            ),
+            // An already-ready ring can finish a local INDEX while another
+            // ring still owes its Ready. This signal does not pay that debt.
+            NodeEvent::RegistrantsPerShelf { ring, .. } => assert!(
+                rings.contains(&ring) && !pending.contains(&ring),
+                "indicator before LocalReady or on an unexpected ring {ring:?}"
+            ),
+            _ => panic!("expected LocalReady for {pending:?}, got {event:?}"),
+        }
     }
 }
 

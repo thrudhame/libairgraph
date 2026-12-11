@@ -325,6 +325,13 @@ pub enum NodeEvent {
         weighted_sum: Vec<u8>,
         shelf_keys: usize,
     },
+    /// Tenant registrations observed by the current pull, not a global census.
+    RegistrantsPerShelf {
+        ring: RingKey,
+        epoch: u64,
+        shelf: Shelf,
+        count: usize,
+    },
 }
 
 /// Optional nonsecret evidence read by the driver, never a core input or a
@@ -519,6 +526,19 @@ fn event_value(event: &NodeEvent) -> Value {
             b(weighted_sum),
             Value::Uint(*shelf_keys as u64),
         ]),
+        NodeEvent::RegistrantsPerShelf {
+            ring,
+            epoch,
+            shelf,
+            count,
+        } => Value::Array(vec![
+            Value::Uint(15),
+            ring_value(*ring),
+            Value::Uint(*epoch),
+            Value::Uint(u64::from(shelf.depth())),
+            b(&shelf.key()),
+            Value::Uint(*count as u64),
+        ]),
     }
 }
 
@@ -640,6 +660,18 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
             cohort: fields[1].uint().map_err(bad)?,
             weighted_sum: fields[2].bytes().map_err(bad)?.to_vec(),
             shelf_keys: usize::try_from(fields[3].uint().map_err(bad)?)
+                .map_err(|_| StepError::InvalidInput)?,
+        }),
+        (15, 6) => Ok(NodeEvent::RegistrantsPerShelf {
+            ring: parse_ring(&fields[1])?,
+            epoch: fields[2].uint().map_err(bad)?,
+            shelf: Shelf::new(
+                u16::try_from(fields[3].uint().map_err(bad)?)
+                    .map_err(|_| StepError::InvalidInput)?,
+                fields[4].fixed().map_err(bad)?,
+            )
+            .ok_or(StepError::InvalidInput)?,
+            count: usize::try_from(fields[5].uint().map_err(bad)?)
                 .map_err(|_| StepError::InvalidInput)?,
         }),
         _ => Err(StepError::InvalidInput),
@@ -4927,11 +4959,11 @@ impl Node {
                 let Some(ask) = self.asks.ask(token) else {
                     return Ok(effects);
                 };
-                if !matches!(ask.kind, AskKind::Index { .. }) {
+                let AskKind::Index { epoch } = ask.kind else {
                     self.close_failed_reader(token);
                     effects.extend(self.advance_pulls(entropy)?);
                     return Ok(effects);
-                }
+                };
                 let listing = Listing {
                     entries: entries
                         .into_iter()
@@ -5005,6 +5037,15 @@ impl Node {
                             discovery.feed_listed_contact(contact.peer);
                         }
                         discovery.pull.reconnect_index_result(ask.remote);
+                        effects.push(Self::emit(
+                            NodeEvent::RegistrantsPerShelf {
+                                ring: key,
+                                epoch,
+                                shelf: ask.shelf,
+                                count: discovery.pull.listing().len(),
+                            },
+                            None,
+                        ));
                     }
                 }
                 effects.extend(self.advance_pulls(entropy)?);
@@ -10460,6 +10501,27 @@ mod observation_tests {
         send
     }
 
+    fn split_index_indicator(mut effects: Effects) -> (NodeEvent, Effects) {
+        let mut indicator = None;
+        effects.retain(|effect| {
+            let Effect::Emit(event) = effect else {
+                return true;
+            };
+            let decoded = decode_event(event).unwrap();
+            if !matches!(decoded, NodeEvent::RegistrantsPerShelf { .. }) {
+                return true;
+            }
+            assert_eq!(event.kind, EventKind::Signal);
+            assert!(event.command.is_none());
+            assert!(
+                indicator.replace(decoded).is_none(),
+                "one signal per accepted INDEX"
+            );
+            false
+        });
+        (indicator.expect("accepted INDEX indicator"), effects)
+    }
+
     fn holder_peer(id: u8) -> Peer {
         Peer {
             id: [id; 32],
@@ -10932,6 +10994,7 @@ mod observation_tests {
         );
         let nodes = wake_deliver(&mut writer, &mut writer_entropy, find);
         let start = wake_deliver(&mut reader, &mut reader_entropy, only_send(&nodes));
+        let (_, start) = split_index_indicator(start);
         let index = only_send(&start);
         assert_eq!(index.metadata.recipient, writer_peer);
         assert_eq!(
@@ -10943,6 +11006,7 @@ mod observation_tests {
         );
         let listing = wake_deliver(&mut writer, &mut writer_entropy, index);
         let next = wake_deliver(&mut reader, &mut reader_entropy, only_send(&listing));
+        let (_, next) = split_index_indicator(next);
         let get = only_send(&next);
         assert_eq!(get.metadata.recipient, writer_peer);
         assert!(
@@ -11163,6 +11227,7 @@ mod observation_tests {
             );
             let nodes = wake_deliver(&mut writer, &mut writer_entropy, find);
             let next = wake_deliver(&mut reader, &mut reader_entropy, only_send(&nodes));
+            let (_, next) = split_index_indicator(next);
             let index = only_send(&next);
             assert_eq!(
                 airgraph_wire::decode_verb(index.body.as_slice()).unwrap(),
@@ -11179,7 +11244,12 @@ mod observation_tests {
                     holder: None,
                 }
             );
-            start = wake_deliver(&mut reader, &mut reader_entropy, only_send(&empty));
+            let (_, next) = split_index_indicator(wake_deliver(
+                &mut reader,
+                &mut reader_entropy,
+                only_send(&empty),
+            ));
+            start = next;
             assert!(!reader.pulls.contains_key(&first));
             assert_eq!(reader.pulls.len(), usize::from(expected_repeat));
         }
@@ -12063,6 +12133,7 @@ mod observation_tests {
                     },
                     &mut self.entropy,
                 );
+                let (_, effects) = split_index_indicator(effects);
                 let get = only_send(&effects);
                 assert_eq!(get.metadata.recipient, holder);
                 assert!(
@@ -12599,6 +12670,7 @@ mod observation_tests {
             },
             &mut entropy,
         );
+        let (_, effects) = split_index_indicator(effects);
         let query = holder_query(&effects, seed, target);
         (node, entropy, pull, seed, query)
     }
@@ -12648,6 +12720,157 @@ mod observation_tests {
             entropy,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn p2_registrants_count_owned_index_union_without_trace() {
+        let (mut node, mut entropy, pull, shelf, first, _) = index_with_namer(holder_peer(8));
+        let context = first.request.context;
+        let ring = context.ring;
+        let second = holder_peer(2);
+        let denied = holder_peer(3);
+        wake_contact(&mut node, ring, second);
+        wake_contact(&mut node, ring, denied);
+
+        // Cache entries used by WAKE and prior passes are not this pull's samples.
+        node.listings.insert(
+            shelf_ring_key(ring, shelf),
+            vec![ListingEntry {
+                id: [71; 32],
+                write_depth: 5,
+            }],
+        );
+        node.listings.insert(
+            shelf_ring_key(ring, Shelf::cut(shelf.depth(), [0x80; 32]).unwrap()),
+            vec![ListingEntry {
+                id: [72; 32],
+                write_depth: 5,
+            }],
+        );
+        let mut schedule_index = |remote: Peer| {
+            let mut effects = Vec::new();
+            node.schedule_ask(
+                pull,
+                Ask {
+                    context,
+                    remote: remote.id,
+                    shelf,
+                    kind: AskKind::Index { epoch: 0 },
+                },
+                &mut entropy,
+                &mut effects,
+            )
+            .unwrap();
+            effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Send(send) => Some(send.metadata),
+                    _ => None,
+                })
+                .expect("owned INDEX")
+        };
+        let second_ask = schedule_index(second);
+        let denied_ask = schedule_index(denied);
+        let entry = |id, write_depth| airgraph_wire::schema::ListingEntry { id, write_depth };
+        let signals = |effects: Effects| {
+            effects
+                .into_iter()
+                .filter_map(|effect| {
+                    let Effect::Emit(event) = effect else {
+                        return None;
+                    };
+                    assert_eq!(event.kind, EventKind::Signal);
+                    assert_eq!(event.command, None);
+                    Some(decode_strict(event.body.bytes.as_slice()).unwrap())
+                })
+                .collect::<Vec<_>>()
+        };
+        let first_row = signals(receive_answer(
+            &mut node,
+            first,
+            Response::Listing {
+                entries: vec![entry(second.id, 5), entry(second.id, 5)],
+                holder: Some(first.recipient.id),
+            },
+            &mut entropy,
+        ));
+        assert!(
+            signals(receive_answer(
+                &mut node,
+                denied_ask,
+                Response::Refused { closer: vec![] },
+                &mut entropy
+            ))
+            .is_empty()
+        );
+        assert!(
+            signals(receive_answer(
+                &mut node,
+                first,
+                Response::Listing {
+                    entries: vec![entry([73; 32], 5)],
+                    holder: None,
+                },
+                &mut entropy
+            ))
+            .is_empty(),
+            "retired INDEX cannot count again"
+        );
+        let second_row = signals(receive_answer(
+            &mut node,
+            second_ask,
+            Response::Listing {
+                entries: vec![
+                    entry(second.id, 5),
+                    entry(second.id, 6),
+                    entry(denied.id, 5),
+                ],
+                holder: None,
+            },
+            &mut entropy,
+        ));
+        assert!(node.take_observations().is_empty());
+        let expected = |count| {
+            Value::Array(vec![
+                Value::Uint(15),
+                ring_value(ring),
+                Value::Uint(0),
+                Value::Uint(u64::from(shelf.depth())),
+                b(&shelf.key()),
+                Value::Uint(count),
+            ])
+        };
+        assert_eq!(
+            [first_row, second_row],
+            [vec![expected(1)], vec![expected(3)]],
+            "ordinary signal counts distinct tenant (id, write depth) registrations"
+        );
+    }
+
+    #[test]
+    fn p2_registrants_reports_observed_empty_listing() {
+        let (mut node, mut entropy, _, shelf, sent, _) = index_with_namer(holder_peer(8));
+        let effects = receive_answer(
+            &mut node,
+            sent,
+            Response::Listing {
+                entries: vec![],
+                holder: None,
+            },
+            &mut entropy,
+        );
+        assert!(node.take_observations().is_empty());
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Emit(event)
+                if event.kind == EventKind::Signal && event.command.is_none()
+                && decode_strict(event.body.bytes.as_slice()).unwrap() == Value::Array(vec![
+                    Value::Uint(15), ring_value(sent.request.context.ring), Value::Uint(0),
+                    Value::Uint(u64::from(shelf.depth())), b(&shelf.key()), Value::Uint(0),
+                ]))),
+            "empty accepted INDEX is an observed count of zero"
+        );
     }
 
     #[test]
@@ -13092,6 +13315,7 @@ mod observation_tests {
                     },
                     &mut entropy,
                 );
+                let (_, after) = split_index_indicator(after);
                 let routed = if known {
                     after
                 } else {
@@ -14384,6 +14608,8 @@ mod observation_tests {
             Response::Nodes(vec![]),
             &mut entropy,
         );
+        // The local INDEX loop also completes while draining NODES.
+        let (_, next_asks) = split_index_indicator(next_asks);
         let fresh = only_send(&next_asks);
         assert_eq!(fresh.metadata.recipient, target);
         assert_ne!(fresh.metadata.request, token);
@@ -14444,6 +14670,7 @@ mod observation_tests {
             },
             &mut entropy,
         );
+        let (_, done) = split_index_indicator(done);
         assert!(done.is_empty());
         assert!(!node.asks.owns(pull));
         assert!(node.pulls.is_empty());
@@ -14816,6 +15043,9 @@ mod observation_tests {
         let traced_reply = traced
             .network_response(b.metadata, listing(), &mut right, &mut |_| None)
             .unwrap();
+        let (plain_indicator, plain_reply) = split_index_indicator(plain_reply);
+        let (traced_indicator, traced_reply) = split_index_indicator(traced_reply);
+        assert_eq!(plain_indicator, traced_indicator);
         let get = only_send(&traced_reply);
         assert_eq!(only_send(&plain_reply).metadata, get.metadata);
         assert_eq!(only_send(&plain_reply).body.as_slice(), get.body.as_slice());
