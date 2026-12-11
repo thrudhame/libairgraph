@@ -3,8 +3,9 @@
 //! crash behavior, not power interruption or physical SSD/snapshot erasure.
 
 use airgraph_store::{
-    Boundary, BoxHeader, BoxRole, CutPoint, DurableBytes, ErrorKind, FileStore, OpenMode,
-    Operation, StoreError, StoreLimits, Transaction, box_body_hash,
+    Boundary, BoxHeader, BoxRole, CutPoint, DurableBytes, ErrorKind, FactChange, FactUpdate,
+    FileStore, OpenMode, Operation, Position, Reservation, StoreError, StoreLimits, Transaction,
+    box_body_hash,
 };
 use std::{
     collections::BTreeSet,
@@ -29,6 +30,8 @@ const NEW_STATE: &[u8] = b"tip:new-dependent-state";
 const ERASED_STATE: &[u8] = b"tip:no-expired-keys";
 const PROCESSING_EXACT: &[u8] = b"exact ciphertext awaiting processing";
 const PROCESSING_COMPLETE: &[u8] = b"processing complete without a body dependency";
+const GROUP_STATE: &[u8] = b"author high-water: reserved";
+const GROUP_FACT: &[u8] = b"author fact";
 
 fn processing_header() -> BoxHeader {
     BoxHeader {
@@ -85,11 +88,18 @@ fn action_points(action: &str) -> Vec<CutPoint> {
         ];
     }
     let mut points = mutation_points();
-    if action == "commit" {
+    if matches!(action, "commit" | "group_intent_commit") {
         points.splice(
             0..0,
             [Boundary::Before, Boundary::During, Boundary::After]
                 .map(|boundary| point(Operation::JournalBody, boundary)),
+        );
+    }
+    if action == "group_intent" {
+        points.splice(
+            0..0,
+            [Boundary::Before, Boundary::During, Boundary::After]
+                .map(|boundary| point(Operation::FactGroup, boundary)),
         );
     }
     let special = match action {
@@ -145,6 +155,17 @@ fn append_trace(root: &Path, text: &str) {
     file.sync_all().unwrap();
 }
 
+fn reserve_group(store: &mut FileStore) -> Result<Reservation, StoreError> {
+    store.reserve_intent_with_state_and_facts(
+        bytes(b"do-not-resume-construction"),
+        bytes(GROUP_STATE),
+        FactUpdate::Delta(&[FactChange {
+            key: GROUP_FACT,
+            value: Some(b"new fact value"),
+        }]),
+    )
+}
+
 fn perform(
     store: &mut FileStore,
     action: &str,
@@ -153,8 +174,12 @@ fn perform(
 ) -> Result<(), StoreError> {
     // For commit, sign only after a successful durable reservation. The label is
     // a test-side ordering observation, not a replacement crypto implementation.
-    let reservation = if action == "commit" {
-        let reservation = store.reserve_intent(bytes(b"fresh-instance-content-digest"))?;
+    let reservation = if matches!(action, "commit" | "group_intent_commit") {
+        let reservation = if action == "commit" {
+            store.reserve_intent(bytes(b"fresh-instance-content-digest"))?
+        } else {
+            reserve_group(store)?
+        };
         append_trace(
             root,
             &format!(
@@ -169,8 +194,12 @@ fn perform(
     };
     arm.store(true, Ordering::SeqCst);
     match action {
-        "reserve" => {
-            let reserved = store.reserve_intent(bytes(b"do-not-resume-construction"))?;
+        "reserve" | "group_intent" => {
+            let reserved = if action == "reserve" {
+                store.reserve_intent(bytes(b"do-not-resume-construction"))?
+            } else {
+                reserve_group(store)?
+            };
             append_trace(
                 root,
                 &format!(
@@ -179,7 +208,7 @@ fn perform(
                 ),
             );
         }
-        "commit" => {
+        "commit" | "group_intent_commit" => {
             store.commit_exact(reservation.unwrap(), bytes(NEW_EXACT), bytes(NEW_STATE))?;
         }
         "replace" => {
@@ -246,7 +275,23 @@ fn assert_recovery(root: &Path, action: &str, cut: CutPoint, base: Transaction) 
             assert_eq!(recovered.outbox.len(), 1);
             assert_eq!(recovered.state.as_slice(), OLD_STATE);
         }
-        "commit" => {
+        "group_intent" => {
+            assert_eq!(recovered.outbox.len(), 1);
+            assert_eq!(
+                recovered.state,
+                bytes(if installed { GROUP_STATE } else { OLD_STATE })
+            );
+            assert_eq!(
+                recovered.position_high_water,
+                Position(if installed { 2 } else { 1 })
+            );
+            // Reopen installs one cancellation only if it found an installed pending intent.
+            assert_eq!(
+                recovered.transaction_high_water,
+                Transaction(base.0 + if installed { 2 } else { 0 })
+            );
+        }
+        "commit" | "group_intent_commit" => {
             assert_eq!(recovered.outbox.len(), if installed { 2 } else { 1 });
             assert_eq!(
                 store.usage().unwrap().body_count,
@@ -254,7 +299,13 @@ fn assert_recovery(root: &Path, action: &str, cut: CutPoint, base: Transaction) 
             );
             assert_eq!(
                 recovered.state.as_slice(),
-                if installed { NEW_STATE } else { OLD_STATE }
+                if installed {
+                    NEW_STATE
+                } else if action == "group_intent_commit" {
+                    GROUP_STATE
+                } else {
+                    OLD_STATE
+                }
             );
             if installed {
                 let entry = &recovered.outbox[1];
@@ -305,6 +356,29 @@ fn assert_recovery(root: &Path, action: &str, cut: CutPoint, base: Transaction) 
         }
         _ => panic!("unknown action"),
     }
+    if action.starts_with("group_intent") {
+        assert_eq!(
+            store.reference_facts().unwrap().collect::<Vec<_>>(),
+            if installed || action == "group_intent_commit" {
+                vec![(GROUP_FACT, b"new fact value".as_slice())]
+            } else {
+                vec![]
+            }
+        );
+        if installed || action == "group_intent_commit" {
+            let abandoned_or_committed = Reservation {
+                transaction: Transaction(base.0 + 1),
+                position: Position(2),
+            };
+            assert_eq!(
+                store
+                    .commit_exact(abandoned_or_committed, bytes(NEW_EXACT), bytes(NEW_STATE))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidOperation
+            );
+        }
+    }
     if action != "erase" {
         assert_eq!(store.placement_bytes(base).unwrap().as_slice(), BASE_EXACT);
     }
@@ -320,7 +394,7 @@ fn assert_recovery(root: &Path, action: &str, cut: CutPoint, base: Transaction) 
     );
     let trace = std::fs::read_to_string(root.join("trace")).unwrap();
     assert!(!trace.contains("returned-success"));
-    if action == "reserve" {
+    if matches!(action, "reserve" | "group_intent") {
         assert!(!trace.contains("sign-authorized"));
     }
     if action == "publish" {
@@ -330,7 +404,7 @@ fn assert_recovery(root: &Path, action: &str, cut: CutPoint, base: Transaction) 
         .reserve_intent(bytes(b"new-position-and-fresh-entropy-required"))
         .unwrap();
     assert!(next.position > recovered.position_high_water);
-    if action == "commit" {
+    if matches!(action, "commit" | "group_intent_commit") {
         assert!(next.position.0 > 2);
     }
     assert!(next.transaction > recovered.transaction_high_water);
@@ -356,7 +430,11 @@ fn assert_recovery(root: &Path, action: &str, cut: CutPoint, base: Transaction) 
 
 #[test]
 fn ordinary_errors_never_acknowledge_and_require_reopen() {
-    for action in ["reserve", "commit", "replace", "marker", "erase", "publish"] {
+    ordinary_error_matrix(&["reserve", "commit", "replace", "marker", "erase", "publish"]);
+}
+
+fn ordinary_error_matrix(actions: &[&str]) {
+    for &action in actions {
         for cut in action_points(action) {
             let root = tempfile::tempdir().unwrap();
             let base = seed(root.path());
@@ -409,7 +487,11 @@ fn ordinary_errors_never_acknowledge_and_require_reopen() {
 
 #[test]
 fn process_exit_matrix_reopens_actual_authority_and_releases_lock() {
-    for action in ["reserve", "commit", "replace", "marker", "erase", "publish"] {
+    process_exit_matrix(&["reserve", "commit", "replace", "marker", "erase", "publish"]);
+}
+
+fn process_exit_matrix(actions: &[&str]) {
+    for &action in actions {
         for cut in action_points(action) {
             let root = tempfile::tempdir().unwrap();
             let base = seed(root.path());
@@ -417,6 +499,16 @@ fn process_exit_matrix_reopens_actual_authority_and_releases_lock() {
             assert_recovery(root.path(), action, cut, base);
         }
     }
+}
+
+#[test]
+fn group_intent_ordinary_error_matrix() {
+    ordinary_error_matrix(&["group_intent", "group_intent_commit"]);
+}
+
+#[test]
+fn group_intent_process_exit_matrix() {
+    process_exit_matrix(&["group_intent", "group_intent_commit"]);
 }
 
 #[test]

@@ -108,7 +108,7 @@ fn authored_box() -> (
     (knowledge, exact)
 }
 
-fn receipt_author() -> (
+pub(super) fn receipt_author() -> (
     airgraph_core::identity::Knowledge,
     airgraph_core::author::Author,
 ) {

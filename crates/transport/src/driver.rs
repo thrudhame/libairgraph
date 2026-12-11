@@ -993,11 +993,12 @@ impl Durability {
         let airplane = decoded.airplane;
         let (receipt, airplane, retained) = match operation {
             PersistOperation::ReserveIntent { scope, intent, .. } => {
-                // Crash here may abandon a position, but can never reuse it:
-                // publish the protocol high-water state before reserving in store.
-                self.store.replace_with_facts(checkpoint, update)?;
+                let reservation = self.store.reserve_intent_with_state_and_facts(
+                    to_store(intent),
+                    checkpoint,
+                    update,
+                )?;
                 self.retire_processing(processing)?;
-                let reservation = self.store.reserve_intent(to_store(intent))?;
                 if self
                     .reservations
                     .insert(core, (reservation, scope))
@@ -2385,6 +2386,7 @@ mod tests {
     };
 
     mod fifo_poll;
+    mod group_intent;
     mod processing_custody;
     mod receive_order;
     mod recognition_reopen;
@@ -3107,9 +3109,26 @@ mod tests {
     }
 
     #[test]
-    fn store_reservation_and_commit_map_distinct_actual_tokens() {
+    fn group_intent_reservation_and_commit_map_distinct_actual_tokens() {
         let directory = tempfile::tempdir().unwrap();
-        let mut durable = storage(&directory.path().join("node"));
+        let path = directory.path().join("node");
+        drop(storage(&path));
+        let installs = Arc::new(AtomicUsize::new(0));
+        let seen = installs.clone();
+        let store = FileStore::open_exclusive_with_faults(
+            &path,
+            OpenMode::Existing,
+            limits(),
+            Box::new(move |point: CutPoint| {
+                if point.operation == Operation::Replace && point.boundary == Boundary::After {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }),
+        )
+        .unwrap();
+        let recovery = store.recover_metadata().unwrap();
+        let mut durable = Durability::open(store, &Snapshot::default(), &recovery).unwrap();
         // Storage executor contract probe, not a fabricated signed content entry.
         let reserve = durable
             .execute_operation(
@@ -3132,6 +3151,13 @@ mod tests {
             fence: 0,
         };
         assert!(!durable.finish_durable(&wrong));
+        assert_eq!(durable.last_core, TransactionId(0));
+        assert_eq!(
+            installs.load(Ordering::SeqCst),
+            1,
+            "pre-sign image installs"
+        );
+        assert_eq!(reserve.store.0, recovery.transaction_high_water.0 + 1);
         assert!(durable.finish_durable(&reserve));
         assert!(!durable.finish_durable(&reserve));
         let reserved = reserve.store;
@@ -3193,49 +3219,70 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_high_water_checkpoint_then_reserve_never_acknowledges() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("node");
-        drop(storage(&path));
-        let writes = Arc::new(AtomicUsize::new(0));
-        let seen = writes.clone();
-        let hook = move |point: CutPoint| {
-            if point.operation == Operation::Write
-                && point.boundary == Boundary::Before
-                && seen.fetch_add(1, Ordering::SeqCst) == 1
-            {
-                return Err(std::io::Error::other("interrupt before reservation image"));
+    fn group_intent_interrupted_install_never_acknowledges_partial_authority() {
+        for (operation, boundary, installed) in [
+            (Operation::Replace, Boundary::Before, false),
+            (Operation::Ack, Boundary::Before, true),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("node");
+            drop(storage(&path));
+            let store = FileStore::open_exclusive_with_faults(
+                &path,
+                OpenMode::Existing,
+                limits(),
+                Box::new(move |point: CutPoint| {
+                    if point
+                        == (CutPoint {
+                            operation,
+                            boundary,
+                        })
+                    {
+                        return Err(std::io::Error::other("interrupt reservation image"));
+                    }
+                    Ok(())
+                }),
+            )
+            .unwrap();
+            let recovery = store.recover_metadata().unwrap();
+            let mut durable = Durability::open(store, &Snapshot::default(), &recovery).unwrap();
+            let result = durable.execute_operation(
+                TransactionId(41),
+                PersistOperation::ReserveIntent {
+                    state: state(41),
+                    intent: state(41),
+                    scope: author_intent(1),
+                },
+                0,
+            );
+            assert!(matches!(result, Err(DriverError::Store(_))));
+            assert!(durable.pending.is_none());
+            assert!(durable.reservations.is_empty());
+            assert_eq!(durable.last_core, TransactionId(0));
+            assert_eq!(durable.last_store, recovery.transaction_high_water);
+            drop(durable);
+            let reopened = FileStore::open_exclusive(&path, OpenMode::Existing, limits()).unwrap();
+            let recovered = reopened.recover_current().unwrap();
+            let restored =
+                snapshot_copy(&to_core(&recovered.state, ByteLimit(1024 * 1024)).unwrap()).unwrap();
+            assert_eq!(
+                restored.transaction,
+                TransactionId(if installed { 41 } else { 0 })
+            );
+            assert_eq!(
+                recovered.position_high_water.0,
+                u64::from(installed),
+                "checkpoint and store position must appear together"
+            );
+            if !installed {
+                assert_eq!(recovered.state, recovery.state);
+                assert_eq!(
+                    recovered.transaction_high_water,
+                    recovery.transaction_high_water
+                );
             }
-            Ok(())
-        };
-        let store = FileStore::open_exclusive_with_faults(
-            &path,
-            OpenMode::Existing,
-            limits(),
-            Box::new(hook),
-        )
-        .unwrap();
-        let recovery = store.recover_metadata().unwrap();
-        let mut durable = Durability::open(store, &Snapshot::default(), &recovery).unwrap();
-        let result = durable.execute_operation(
-            TransactionId(41),
-            PersistOperation::ReserveIntent {
-                state: state(41),
-                intent: state(41),
-                scope: author_intent(1),
-            },
-            0,
-        );
-        assert!(result.is_err());
-        assert!(durable.pending.is_none());
-        assert_eq!(durable.last_core, TransactionId(0));
-        drop(durable);
-        let reopened = FileStore::open_exclusive(&path, OpenMode::Existing, limits()).unwrap();
-        let recovered = reopened.recover_current().unwrap();
-        let restored =
-            snapshot_copy(&to_core(&recovered.state, ByteLimit(1024 * 1024)).unwrap()).unwrap();
-        assert_eq!(restored.transaction, TransactionId(41));
-        assert!(recovered.outbox.is_empty());
+            assert!(recovered.outbox.is_empty());
+        }
     }
 
     #[test]

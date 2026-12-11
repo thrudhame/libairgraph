@@ -524,6 +524,27 @@ impl FileStore {
     /// Return only after the reserved position/high-water mark is durable. The
     /// caller then obtains fresh entropy; this store never persists/reuses entropy.
     pub fn reserve_intent(&mut self, intent: DurableBytes) -> Result<Reservation, StoreError> {
+        let (next, reservation) = self.next_reservation(intent)?;
+        self.persist(next, Some(reservation.position), None)?;
+        Ok(reservation)
+    }
+
+    /// Install the opaque checkpoint, fact changes and pending reservation in
+    /// one image. Only success authorizes the caller to sign. Reopen abandons
+    /// a pending intent without rolling back the installed state or high-waters.
+    pub fn reserve_intent_with_state_and_facts(
+        &mut self,
+        intent: DurableBytes,
+        state: DurableBytes,
+        facts: FactUpdate<'_>,
+    ) -> Result<Reservation, StoreError> {
+        let (mut next, reservation) = self.next_reservation(intent)?;
+        next.current.state = state;
+        self.persist_with_facts(next, Some(reservation.position), None, facts)?;
+        Ok(reservation)
+    }
+
+    fn next_reservation(&self, intent: DurableBytes) -> Result<(Image, Reservation), StoreError> {
         let mut next = self.next_image()?;
         if next.pending.is_some() {
             return Err(invalid("one outstanding reservation"));
@@ -538,8 +559,7 @@ impl FileStore {
             reservation,
             intent,
         });
-        self.persist(next, Some(position), None)?;
-        Ok(reservation)
+        Ok((next, reservation))
     }
 
     /// Compatibility path: use the content address as the opaque digest.
@@ -645,7 +665,7 @@ impl FileStore {
     ) -> Result<DurableReceipt, StoreError> {
         let mut next = self.next_image()?;
         next.current.state = state;
-        self.persist_with_facts(next, None, facts)
+        self.persist_with_facts(next, None, None, facts)
     }
 
     pub fn recover_current(&self) -> Result<Recovery, StoreError> {
@@ -727,7 +747,7 @@ impl FileStore {
         next.current.state = state;
         next.pending = None;
         // Only the newly installed image can stop pinning dropped hashes.
-        let receipt = self.persist_with_facts(next, Some(Operation::Erase), facts)?;
+        let receipt = self.persist_with_facts(next, None, Some(Operation::Erase), facts)?;
         for hash in released {
             let result = self.boxes_mut().unpin_journal(hash);
             self.retire_on_error(result)?;
@@ -757,7 +777,7 @@ impl FileStore {
         }
         next.current.process_marker = Some(marker);
         next.current.state = state;
-        self.persist_with_facts(next, Some(Operation::ProcessMarker), facts)
+        self.persist_with_facts(next, None, Some(Operation::ProcessMarker), facts)
     }
 
     /// Byte-identical readback only, not a policy decision to send. Fault tests
@@ -835,29 +855,25 @@ impl FileStore {
 
     fn persist(
         &mut self,
-        mut image: Image,
+        image: Image,
         position: Option<Position>,
         special: Option<Operation>,
     ) -> Result<DurableReceipt, StoreError> {
-        // Pure encoding errors leave the active image and reservation intact.
-        let prepared = self.prepare_facts(&mut image, FactUpdate::Unchanged)?;
-        let (frame, lengths) = journal::encode(&image)?;
-        self.publish_facts(prepared.as_ref())?;
-        let receipt = self.install(image, &frame, lengths, position, special)?;
-        self.finish_facts(prepared)?;
-        Ok(receipt)
+        self.persist_with_facts(image, position, special, FactUpdate::Unchanged)
     }
 
     fn persist_with_facts(
         &mut self,
         mut image: Image,
+        position: Option<Position>,
         special: Option<Operation>,
         update: FactUpdate<'_>,
     ) -> Result<DurableReceipt, StoreError> {
+        // Pure preparation errors leave the active image and reservation intact.
         let prepared = self.prepare_facts(&mut image, update)?;
         let (frame, lengths) = journal::encode(&image)?;
         self.publish_facts(prepared.as_ref())?;
-        let receipt = self.install(image, &frame, lengths, None, special)?;
+        let receipt = self.install(image, &frame, lengths, position, special)?;
         self.finish_facts(prepared)?;
         Ok(receipt)
     }
