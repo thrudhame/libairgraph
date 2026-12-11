@@ -1,9 +1,39 @@
 //! Per-device ask ownership and resumable per-shelf walks are separate owners.
-use crate::contract::{GenerationContext, NetworkOutcome, RequestToken, RingKey};
+use crate::contract::{
+    Deadline, Entropy, GenerationContext, NetworkOutcome, RequestToken, RingKey, StepError,
+};
 use crate::directory::{Listing, ListingEntry};
 use crate::seats::NodeId;
 use crate::tenant::Shelf;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Duration;
+
+// Reader-local working pace, not a mover timeout or membership limit.
+const INDEX_BURST: usize = 3;
+const INDEX_JITTER_MILLIS: u64 = 51;
+
+pub(crate) fn shuffle<T>(values: &mut [T], entropy: &mut dyn Entropy) -> Result<(), StepError> {
+    for end in (1..values.len()).rev() {
+        let mut bytes = [0; 8];
+        entropy.fill(&mut bytes).map_err(StepError::Entropy)?;
+        let index = (u64::from_be_bytes(bytes) % (end as u64 + 1)) as usize;
+        values.swap(end, index);
+    }
+    Ok(())
+}
+
+fn shuffle_unassigned(
+    order: &mut [NodeId],
+    unassigned: impl Fn(&NodeId) -> bool,
+    entropy: &mut dyn Entropy,
+) -> Result<(), StepError> {
+    let mut pending: Vec<_> = order.iter().filter(|id| unassigned(id)).copied().collect();
+    shuffle(&mut pending, entropy)?;
+    for (slot, id) in order.iter_mut().filter(|id| unassigned(id)).zip(pending) {
+        *slot = id;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PullId(pub u64);
@@ -285,8 +315,12 @@ pub struct Pull {
     phase: PullPhase,
     members: Vec<NodeId>,
     issued: HashSet<NodeId>,
+    index_burst: usize,
+    index_pause: Option<Deadline>,
     holders: VecDeque<NodeId>,
     known_holders: HashSet<NodeId>,
+    listed_holders: HashSet<NodeId>,
+    asked_holders: HashSet<NodeId>,
     in_flight: HashSet<NodeId>,
     finished: HashSet<NodeId>,
     listing: Vec<ListingEntry>,
@@ -331,8 +365,12 @@ impl Pull {
             phase: PullPhase::Discovering,
             members: Vec::new(),
             issued: HashSet::new(),
+            index_burst: 0,
+            index_pause: None,
             holders,
             known_holders,
+            listed_holders: HashSet::new(),
+            asked_holders: HashSet::new(),
             in_flight: HashSet::new(),
             finished: HashSet::new(),
             listing: Vec::new(),
@@ -360,13 +398,62 @@ impl Pull {
         self.own_writes_released
     }
     pub fn discover_members(&mut self, members: &[NodeId], settled: bool) {
-        for id in members {
-            if !self.members.contains(id) {
-                self.members.push(*id);
-            }
-        }
+        let new = self.new_members(members);
+        self.members.extend(new);
         self.settled = settled;
         self.update_phase();
+    }
+    fn new_members(&self, members: &[NodeId]) -> Vec<NodeId> {
+        let mut unique = HashSet::new();
+        members
+            .iter()
+            .filter(|id| !self.members.contains(id) && unique.insert(**id))
+            .copied()
+            .collect()
+    }
+    pub(crate) fn shuffle_discovered_members(
+        &mut self,
+        members: &[NodeId],
+        entropy: &mut dyn Entropy,
+    ) -> Result<(), StepError> {
+        let new = self.new_members(members);
+        if !new.is_empty() {
+            let mut order = self.members.clone();
+            order.extend(new);
+            shuffle_unassigned(&mut order, |id| !self.issued.contains(id), entropy)?;
+            self.members = order;
+        }
+        self.discover_members(&[], true);
+        Ok(())
+    }
+    pub(crate) fn index_pause(&self) -> Option<Deadline> {
+        self.index_pause
+    }
+    pub(crate) fn end_index_pause(&mut self) {
+        self.index_pause = None;
+    }
+    pub(crate) fn next_index_pause(
+        &self,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Option<Duration>, StepError> {
+        if self.index_burst + 1 != INDEX_BURST {
+            return Ok(None);
+        }
+        // Uniform over 0..=50 ms; reject the incomplete final bucket.
+        loop {
+            let mut bytes = [0; 8];
+            entropy.fill(&mut bytes).map_err(StepError::Entropy)?;
+            let draw = u64::from_be_bytes(bytes);
+            if draw < u64::MAX - u64::MAX % INDEX_JITTER_MILLIS {
+                return Ok(Some(Duration::from_millis(draw % INDEX_JITTER_MILLIS)));
+            }
+        }
+    }
+    pub(crate) fn record_index_issue(&mut self, member: NodeId, pause: Option<Deadline>) {
+        self.index_issued(member);
+        self.index_burst = (self.index_burst + 1) % INDEX_BURST;
+        debug_assert_eq!(self.index_burst == 0, pause.is_some());
+        self.index_pause = pause;
     }
     fn update_phase(&mut self) {
         if self.phase == PullPhase::Complete {
@@ -396,11 +483,44 @@ impl Pull {
             if !self.listing.contains(&entry) {
                 self.listing.push(entry);
             }
+            self.listed_holders.insert(entry.id);
             self.add_holder(entry.id);
         }
         if let Some(holder) = listing.holder {
+            self.listed_holders.insert(holder);
             self.add_holder(holder);
         }
+    }
+    pub(crate) fn has_listed_holder(&self, id: NodeId) -> bool {
+        self.listed_holders.contains(&id)
+    }
+    pub(crate) fn shuffle_listing_holders(
+        &mut self,
+        listing: Listing,
+        blocked: impl Fn(NodeId) -> bool,
+        entropy: &mut dyn Entropy,
+    ) -> Result<(), StepError> {
+        let mut unique = HashSet::new();
+        let new: Vec<_> = listing
+            .entries
+            .iter()
+            .map(|entry| entry.id)
+            .chain(listing.holder)
+            .filter(|id| !self.known_holders.contains(id) && unique.insert(*id))
+            .collect();
+        if new.is_empty() {
+            self.observe_listing(listing);
+            return Ok(());
+        }
+        let mut order: Vec<_> = self.holders.iter().copied().chain(new).collect();
+        shuffle_unassigned(
+            &mut order,
+            |id| !self.asked_holders.contains(id) && !blocked(*id),
+            entropy,
+        )?;
+        self.observe_listing(listing);
+        self.holders = order.into();
+        Ok(())
     }
     pub(crate) fn track_reconnect(&mut self) {
         self.reconnect = Some(ReconnectDiscovery::default());
@@ -480,7 +600,7 @@ impl Pull {
         let mut asks: Vec<_> = self
             .members
             .iter()
-            .filter(|member| !self.issued.contains(*member))
+            .filter(|member| self.index_pause.is_none() && !self.issued.contains(*member))
             .map(|remote| Ask {
                 context: self.context,
                 remote: *remote,
@@ -504,9 +624,11 @@ impl Pull {
         asks
     }
     pub fn holder_issued(&mut self, id: NodeId) {
+        self.asked_holders.insert(id);
         self.in_flight.insert(id);
     }
     pub fn holder_moved_background(&mut self, id: NodeId) {
+        self.asked_holders.insert(id);
         self.in_flight.remove(&id);
         self.holders.retain(|holder| *holder != id);
     }
@@ -559,6 +681,8 @@ impl Pull {
     }
     pub fn finish_if_terminal(&mut self, pool: &AskPool) -> bool {
         if self.phase != PullPhase::Asking
+            || !self.settled
+            || self.members.iter().any(|id| !self.issued.contains(id))
             || !self.holders.is_empty()
             || !self.in_flight.is_empty()
             || pool.owns(self.id)

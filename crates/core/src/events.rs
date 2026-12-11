@@ -13,6 +13,7 @@ use crate::inventory_selection::InventoryCursor;
 use crate::piece_history::{PieceId, PieceSighting};
 use crate::pull::{
     Ask, AskKind, AskPool, Pull, PullId, ReachProgress, ReaderLevers, Reservation, WaitingAsk,
+    shuffle,
 };
 use crate::receive_batch::{BodyWork, ReconnectInventory};
 use crate::receiver::{
@@ -747,6 +748,29 @@ struct RingWork {
 struct Discovery {
     lookup: Lookup,
     pull: Pull,
+    failed: HashSet<NodeId>,
+}
+impl Discovery {
+    fn new(lookup: Lookup, pull: Pull) -> Self {
+        Self {
+            lookup,
+            pull,
+            failed: HashSet::new(),
+        }
+    }
+
+    fn fail_lookup_peer(&mut self, peer: NodeId) {
+        self.failed.insert(peer);
+        self.lookup.failed(peer);
+    }
+
+    fn feed_listed_contact(&mut self, peer: Peer) {
+        // The listing names an ID, not a route or a seat. An independently
+        // established same-ring contact is only a candidate for FIND_NODE.
+        if self.pull.has_listed_holder(peer.id) && !self.failed.contains(&peer.id) {
+            self.lookup.add_candidates(&[peer]);
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ResolutionWaiter {
@@ -991,6 +1015,7 @@ struct ScheduledWake {
 enum Task {
     Join(RingKey),
     Pulls,
+    ReaderIndex(PullId),
     Wake(RingKey, Shelf),
     Refresh(RingKey),
     Registrations(RingKey),
@@ -1776,6 +1801,18 @@ impl Node {
         wall: WallTime,
         task: Task,
     ) -> Result<Effect, StepError> {
+        Ok(Effect::ArmDeadline(self.arm_at(
+            scope,
+            DeadlineAt::Calendar(wall),
+            task,
+        )?))
+    }
+    fn arm_at(
+        &mut self,
+        scope: DeadlineScope,
+        at: DeadlineAt,
+        task: Task,
+    ) -> Result<Deadline, StepError> {
         let token = DeadlineToken {
             scope,
             id: DeadlineId(self.next_deadline),
@@ -1785,10 +1822,7 @@ impl Node {
             .checked_add(1)
             .ok_or(StepError::InvalidInput)?;
         self.deadlines.insert(token, task);
-        Ok(Effect::ArmDeadline(Deadline {
-            token,
-            at: DeadlineAt::Calendar(wall),
-        }))
+        Ok(Deadline { token, at })
     }
     fn token(
         &mut self,
@@ -2381,10 +2415,7 @@ impl Node {
                 .collect();
             self.pulls.insert(
                 id,
-                Discovery {
-                    lookup: Lookup::new(shelf.key(), candidates),
-                    pull,
-                },
+                Discovery::new(Lookup::new(shelf.key(), candidates), pull),
             );
             self.track_own_pull(key, id, owners);
         }
@@ -2489,13 +2520,11 @@ impl Node {
                     .flat_map(|seat| seat.members.iter().map(|member| member.id))
                     .collect();
                 let context = self.context_for(key).ok_or(StepError::InvalidInput)?;
-                let epoch = self.rings[&key].ring.epoch();
-                let _ = (context, epoch); // registration discovery is a separate owner, not another read rung
                 self.pulls
                     .get_mut(&id)
                     .expect("pull")
                     .pull
-                    .discover_members(&members, true);
+                    .shuffle_discovered_members(&members, entropy)?;
                 if settled_now {
                     self.observe(|| PolicyObservation::DirectorySettled {
                         pull: id,
@@ -2504,6 +2533,12 @@ impl Node {
                         members,
                     });
                 }
+            } else {
+                self.pulls
+                    .get_mut(&id)
+                    .expect("pull")
+                    .pull
+                    .discover_members(&[], false);
             }
             let fingerprint = self.fingerprint(key, target)?;
             let mut examined = HashSet::new();
@@ -2545,6 +2580,10 @@ impl Node {
                 inventory.progress(id, holders, complete || terminal);
             }
             if terminal {
+                if let Some(deadline) = self.pulls[&id].pull.index_pause() {
+                    self.deadlines.remove(&deadline.token);
+                    effects.push(Effect::CancelDeadline(deadline.token));
+                }
                 let context = self.pulls[&id].pull.context;
                 self.finish_own_pull(id, context);
                 self.observe(|| PolicyObservation::PullFinished {
@@ -2592,7 +2631,7 @@ impl Node {
         entropy: &mut dyn Entropy,
         effects: &mut Effects,
     ) -> Result<bool, StepError> {
-        if !self.fits_pull_width(id, ask) {
+        if self.index_paused(id, ask) || !self.fits_pull_width(id, ask) {
             return Ok(false);
         }
         self.observe_ask(id, ask, AskDecision::Asked);
@@ -2608,6 +2647,7 @@ impl Node {
         // An exact open ask already owns the route. Joining it needs neither
         // another lookup, fresh request identity, nor a device-budget slot.
         if let Some((token, _)) = self.asks.matching_owner(ask) {
+            let pause = self.next_index_pause(id, ask, entropy)?;
             if let Some(attempt) = self.attempts.get(&token) {
                 self.observe_ask(
                     id,
@@ -2618,7 +2658,7 @@ impl Node {
             let reservation = self.asks.reserve_remote_ask(id, ask, token);
             debug_assert_eq!(reservation, Reservation::Shared(token));
             self.observe_ask(id, ask, AskDecision::Shared(token));
-            self.mark_ask_issued(id, ask, token);
+            self.mark_ask_issued(id, ask, token, pause, effects)?;
             return Ok(false);
         }
         let resolution = self.contact_resolutions.get(&(ask.context, ask.remote));
@@ -2642,6 +2682,11 @@ impl Node {
                 .find(|contact| contact.peer.id == ask.remote)
         }
         .or_else(|| {
+            let uncarried = |peer| Contact {
+                peer,
+                namer: None,
+                first_hand: false,
+            };
             self.copy_consumers
                 .get(&id)
                 .and_then(|key| self.copy_work.get(key))
@@ -2651,6 +2696,10 @@ impl Node {
                         .find(|check| check.shelf == ask.shelf && check.member.id == ask.remote)
                         .map(|check| check.member)
                 })
+                .map(uncarried)
+                // A temporary point route can survive an old-wins book
+                // refusal. Shelf discovery must not strip its existing namer.
+                .or_else(|| resolution?.resolved)
                 .or_else(|| {
                     self.pulls.get(&id).and_then(|discovery| {
                         discovery
@@ -2659,20 +2708,23 @@ impl Node {
                             .iter()
                             .find(|peer| peer.id == ask.remote)
                             .copied()
+                            .map(uncarried)
                     })
                 })
-                .map(|peer| Contact {
-                    peer,
-                    namer: None,
-                    first_hand: false,
-                })
-        })
-        .or_else(|| resolution?.resolved);
+        });
         let Some(route) = route else {
             return self.resolve_holder(id, ask, entropy, effects);
         };
         self.observe_ask(id, ask, AskDecision::Resolved(route.peer.pointer));
         let token = self.token(ask.context, entropy)?;
+        let pause = if matches!(ask.kind, AskKind::Index { .. })
+            && self.asks.remote_owner(ask).is_none()
+            && self.asks.foreground() < self.asks.foreground_budget()
+        {
+            self.next_index_pause(id, ask, entropy)?
+        } else {
+            None
+        };
         match self.asks.reserve_remote_ask(id, ask, token) {
             Reservation::Started(token) => {
                 self.observe_ask(id, ask, AskDecision::Reserved(token));
@@ -2695,7 +2747,7 @@ impl Node {
                     reverse_path: None,
                 };
                 effects.push(self.send_attempt(metadata, verb, Pending::Reader, route.namer)?);
-                self.mark_ask_issued(id, ask, token);
+                self.mark_ask_issued(id, ask, token, pause, effects)?;
             }
             Reservation::Shared(_) => unreachable!("exact shares are admitted before routing"),
             Reservation::Waiting => {
@@ -2720,7 +2772,48 @@ impl Node {
         }
         Ok(false)
     }
-    fn mark_ask_issued(&mut self, id: PullId, ask: Ask, token: RequestToken) {
+    fn index_paused(&self, id: PullId, ask: Ask) -> bool {
+        matches!(ask.kind, AskKind::Index { .. })
+            && self
+                .pulls
+                .get(&id)
+                .is_some_and(|work| work.pull.index_pause().is_some())
+    }
+
+    fn next_index_pause(
+        &self,
+        id: PullId,
+        ask: Ask,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Option<Duration>, StepError> {
+        if let AskKind::Index { .. } = ask.kind
+            && let Some(work) = self.pulls.get(&id)
+        {
+            return work.pull.next_index_pause(entropy);
+        }
+        Ok(None)
+    }
+
+    fn mark_ask_issued(
+        &mut self,
+        id: PullId,
+        ask: Ask,
+        token: RequestToken,
+        pause: Option<Duration>,
+        effects: &mut Effects,
+    ) -> Result<(), StepError> {
+        let deadline = if let Some(delay) = pause {
+            let at = MonotonicTime(self.last_clock.monotonic.0.saturating_add(delay));
+            let deadline = self.arm_at(
+                DeadlineScope::Ring(ask.context),
+                DeadlineAt::Monotonic(at),
+                Task::ReaderIndex(id),
+            )?;
+            effects.push(Effect::ArmDeadline(deadline));
+            Some(deadline)
+        } else {
+            None
+        };
         let foreground = matches!(self.asks.matching_owner(ask), Some((_, true)));
         let key = (ask.context, ask.remote);
         if let Some(resolution) = self.contact_resolutions.get_mut(&key) {
@@ -2734,7 +2827,7 @@ impl Node {
         }
         if let Some(discovery) = self.pulls.get_mut(&id) {
             match ask.kind {
-                AskKind::Index { .. } => discovery.pull.index_issued(ask.remote),
+                AskKind::Index { .. } => discovery.pull.record_index_issue(ask.remote, deadline),
                 AskKind::Get { .. } if foreground => discovery.pull.holder_issued(ask.remote),
                 AskKind::Get { .. } => discovery.pull.holder_moved_background(ask.remote),
             }
@@ -2749,6 +2842,7 @@ impl Node {
         {
             work.started.insert((ask.shelf, ask.remote));
         }
+        Ok(())
     }
 
     fn resolve_holder(
@@ -3127,16 +3221,6 @@ fn empty_fingerprint() -> Result<Fingerprint, StepError> {
     Ok(fingerprint_from_digest(
         hash_canonical(&set_fingerprint_preimage([])).map_err(|_| StepError::InvalidInput)?,
     ))
-}
-
-fn shuffle<T>(values: &mut [T], entropy: &mut dyn Entropy) -> Result<(), StepError> {
-    for end in (1..values.len()).rev() {
-        let mut bytes = [0; 8];
-        entropy.fill(&mut bytes).map_err(StepError::Entropy)?;
-        let index = (u64::from_be_bytes(bytes) % (end as u64 + 1)) as usize;
-        values.swap(end, index);
-    }
-    Ok(())
 }
 
 impl Node {
@@ -4395,7 +4479,31 @@ impl Node {
                 for consumer in self.asks.close(token) {
                     self.observe_ask(consumer, ask, AskDecision::Answered(token));
                     if let Some(discovery) = self.pulls.get_mut(&consumer) {
-                        discovery.pull.observe_listing(listing.clone());
+                        discovery.pull.shuffle_listing_holders(
+                            listing.clone(),
+                            |remote| {
+                                let ask = Ask {
+                                    remote,
+                                    kind: AskKind::Get {
+                                        fingerprint: [0; 16],
+                                    },
+                                    ..ask
+                                };
+                                let intent = WaitingAsk { consumer, ask };
+                                self.asks.has_waiting_intent(intent)
+                                    || self
+                                        .contact_resolutions
+                                        .get(&(ask.context, remote))
+                                        .is_some_and(|resolution| {
+                                            resolution
+                                                .has_reader(ResolutionWaiter::new(consumer, ask))
+                                        })
+                            },
+                            entropy,
+                        )?;
+                        for contact in self.rings[&key].ring.book().contacts() {
+                            discovery.feed_listed_contact(contact.peer);
+                        }
                         discovery.pull.reconnect_index_result(ask.remote);
                     }
                 }
@@ -4654,6 +4762,14 @@ impl Node {
                 namer: Some(namer),
                 first_hand: false,
             });
+            for consumer in &resolution.consumers {
+                if let ResolutionConsumer::Reader(waiter) = consumer
+                    && let Some(discovery) = self.pulls.get_mut(&waiter.consumer)
+                    && discovery.pull.context == context
+                {
+                    discovery.feed_listed_contact(peer);
+                }
+            }
             self.cancel_contact_queries(key);
             return self.send_resolved_wakes(key, entropy);
         }
@@ -4746,7 +4862,7 @@ impl Node {
             }
             Pending::Discover(id) => {
                 if let Some(discovery) = self.pulls.get_mut(&id) {
-                    discovery.lookup.failed(metadata.recipient.id);
+                    discovery.fail_lookup_peer(metadata.recipient.id);
                 }
             }
             Pending::ResolveContact(target) => {
@@ -4850,7 +4966,8 @@ impl Node {
                     },
                 };
             }
-            if !self.fits_pull_width(wait.consumer, ask)
+            if self.index_paused(wait.consumer, ask)
+                || !self.fits_pull_width(wait.consumer, ask)
                 || (self.asks.matching_owner(ask).is_none()
                     && (self.asks.remote_owner(ask).is_some()
                         || self.asks.foreground() >= self.asks.foreground_budget()))
@@ -7438,6 +7555,7 @@ impl Node {
             Task::Registrations(key) => self.send_registration_jobs(key, entropy),
             Task::Census(cohort) => self.commit_census(cohort, entropy),
             Task::Wake(key, shelf) => self.advance_wake_group(key, shelf, token, entropy),
+            Task::ReaderIndex(id) => self.resume_index_burst(id, token, entropy),
             Task::Refresh(key) => {
                 let work = self.rings.get_mut(&key).ok_or(StepError::InvalidInput)?;
                 work.join = Lookup::new(work.ring.peer().id, Vec::new());
@@ -7467,6 +7585,30 @@ impl Node {
                 Ok(effects)
             }
         }
+    }
+
+    fn resume_index_burst(
+        &mut self,
+        id: PullId,
+        token: DeadlineToken,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let Some(discovery) = self.pulls.get_mut(&id) else {
+            return Ok(Vec::new());
+        };
+        let Some(deadline) = discovery
+            .pull
+            .index_pause()
+            .filter(|deadline| deadline.token == token)
+        else {
+            return Ok(Vec::new());
+        };
+        if matches!(deadline.at, DeadlineAt::Monotonic(at) if self.last_clock.monotonic < at) {
+            self.deadlines.insert(token, Task::ReaderIndex(id));
+            return Ok(vec![Effect::ArmDeadline(deadline)]);
+        }
+        discovery.pull.end_index_pause();
+        self.advance_pulls(entropy)
     }
 }
 
@@ -7740,13 +7882,8 @@ mod observation_tests {
         let (holders, done) = pull.reconnect_progress().unwrap();
         inventory.progress(id, holders, done);
         node.reconnect_inventory = Some(inventory);
-        node.pulls.insert(
-            id,
-            Discovery {
-                lookup: Lookup::new(shelf.key(), vec![]),
-                pull,
-            },
-        );
+        node.pulls
+            .insert(id, Discovery::new(Lookup::new(shelf.key(), vec![]), pull));
         let get = |effects: &Effects| {
             effects
                 .iter()
@@ -9532,10 +9669,10 @@ mod observation_tests {
         let context = node.context_for(ring).unwrap();
         node.pulls.insert(
             id,
-            Discovery {
-                lookup: Lookup::new(shelf.key(), vec![]),
-                pull: Pull::new(id, context, shelf, 0, levers, vec![own.id]),
-            },
+            Discovery::new(
+                Lookup::new(shelf.key(), vec![]),
+                Pull::new(id, context, shelf, 0, levers, vec![own.id]),
+            ),
         );
         (node, entropy, id, shelf)
     }
@@ -9632,10 +9769,7 @@ mod observation_tests {
         assert!(pull.release_own_writes(false, true));
         node.pulls.insert(
             PullId(0),
-            Discovery {
-                lookup: Lookup::new(shelf.key(), vec![]),
-                pull,
-            },
+            Discovery::new(Lookup::new(shelf.key(), vec![]), pull),
         );
         node.state.census.records.push(HeartbeatRecord {
             cohort: 0,
@@ -9884,10 +10018,22 @@ mod observation_tests {
         node.pulls.insert(reader, reader_work);
         let found = receive_answer(&mut node, query, b03_nodes(target), &mut entropy);
         let sends: Vec<_> = wake_requests(&found).collect();
-        let [(wake_send, wake_verb), (get_send, get_verb)] = sends.as_slice() else {
+        let [
+            (wake_send, wake_verb),
+            (lookup, lookup_verb),
+            (get_send, get_verb),
+        ] = sends.as_slice()
+        else {
             panic!("the one resolved contact must reach both consumers: {sends:?}");
         };
         assert_eq!(*wake_verb, wake);
+        assert_eq!(
+            *lookup_verb,
+            Verb::FindNode {
+                target: node.pulls[&reader].pull.shelf.key()
+            }
+        );
+        assert_eq!(lookup.metadata.recipient, target);
         assert!(matches!(get_verb, Verb::Get { .. }));
         assert_eq!(wake_send.metadata.recipient, target);
         assert_eq!(get_send.metadata.recipient, target);
@@ -9976,10 +10122,7 @@ mod observation_tests {
         assert!(pull.release_own_writes(false, true));
         writer.pulls.insert(
             PullId(0),
-            Discovery {
-                lookup: Lookup::new(child.key(), vec![]),
-                pull,
-            },
+            Discovery::new(Lookup::new(child.key(), vec![]), pull),
         );
         writer.state.census.records.push(HeartbeatRecord {
             cohort: 0,
@@ -10752,9 +10895,9 @@ mod observation_tests {
             let waiter = PullId(2);
             node.pulls.insert(
                 waiter,
-                Discovery {
-                    lookup: Lookup::new(shelf.key(), vec![]),
-                    pull: Pull::new(
+                Discovery::new(
+                    Lookup::new(shelf.key(), vec![]),
+                    Pull::new(
                         waiter,
                         context,
                         shelf,
@@ -10765,7 +10908,7 @@ mod observation_tests {
                         },
                         vec![remote],
                     ),
-                },
+                ),
             );
             node.schedule_ask(waiter, conflict, &mut entropy, &mut effects)
                 .unwrap();
@@ -11121,13 +11264,13 @@ mod observation_tests {
                 pull.discover_members(&[holder.id], true);
                 // The local INDEX has already been issued; test one remote holder.
                 pull.index_issued(node.peer_for(key).unwrap().id);
-                node.pulls.insert(
-                    id,
-                    Discovery {
-                        lookup: Lookup::new(shelf.key(), vec![]),
-                        pull,
-                    },
-                );
+                // The remote was already consulted by this shelf lookup, not
+                // newly discovered via the listing this census test injects.
+                let mut lookup = Lookup::new(shelf.key(), vec![holder]);
+                assert_eq!(lookup.advance_lookup(1), [holder]);
+                lookup.observe_reply(holder.id, &[]);
+                assert!(lookup.advance_lookup(1).is_empty() && lookup.settled());
+                node.pulls.insert(id, Discovery::new(lookup, pull));
                 let issued = node.advance_pulls(&mut self.entropy).unwrap();
                 let index = only_send(&issued);
                 assert_eq!(index.metadata.recipient, holder);
@@ -11731,6 +11874,349 @@ mod observation_tests {
         .unwrap()
     }
 
+    mod p2_reader_walk {
+        use super::*;
+
+        struct WalkEntropy {
+            draws: VecDeque<u64>,
+            requests: Sequence,
+        }
+
+        impl Entropy for WalkEntropy {
+            fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+                if bytes.len() == 8 {
+                    bytes.copy_from_slice(&self.draws.pop_front().unwrap_or(0).to_be_bytes());
+                    Ok(())
+                } else {
+                    self.requests.fill(bytes)
+                }
+            }
+        }
+
+        fn settled(peers: &[Peer], holders: &[Peer]) -> (Node, WalkEntropy, PullId, Shelf) {
+            let (mut node, requests, pull, shelf) = pull_input();
+            node.online = true;
+            let key = node.config.rings[0].key;
+            for &peer in peers {
+                wake_contact(&mut node, key, peer);
+            }
+            let discovery = node.pulls.get_mut(&pull).unwrap();
+            discovery.lookup = Lookup::new(shelf.key(), peers.to_vec());
+            while !discovery.lookup.settled() {
+                for peer in discovery.lookup.advance_lookup(v0::LOOKUP_ALPHA) {
+                    discovery.lookup.observe_reply(peer.id, &[]);
+                }
+            }
+            discovery.pull = Pull::new(
+                pull,
+                discovery.pull.context,
+                shelf,
+                0,
+                node.config.levers,
+                holders.iter().map(|peer| peer.id).collect(),
+            );
+            (
+                node,
+                WalkEntropy {
+                    draws: VecDeque::new(),
+                    requests,
+                },
+                pull,
+                shelf,
+            )
+        }
+
+        fn sends(effects: &Effects) -> Vec<(Peer, Verb)> {
+            wake_requests(effects)
+                .map(|(send, verb)| (send.metadata.recipient, verb))
+                .collect()
+        }
+
+        fn indexes(effects: &Effects) -> Vec<Peer> {
+            sends(effects)
+                .into_iter()
+                .filter_map(|(peer, verb)| matches!(verb, Verb::Index { .. }).then_some(peer))
+                .collect()
+        }
+
+        #[test]
+        fn b08_scripted_index_order_and_monotonic_burst_fence() {
+            let peers: Vec<_> = (20..25).map(holder_peer).collect();
+            let (mut node, mut entropy, id, _) = settled(&peers, &[]);
+            let own = node.peer_for(node.config.rings[0].key).unwrap();
+            let mut original = peers.clone();
+            original.push(own);
+            original.sort_by_key(|peer| peer.id);
+            let first = [original[1], original[2], original[3]];
+            let second = [original[4], original[5], original[0]];
+            entropy.draws = VecDeque::from([0, 0, 0, 0, 0, 25]);
+            node.last_clock.monotonic = MonotonicTime(Duration::from_millis(100));
+            let effects = node.advance_pulls(&mut entropy).unwrap();
+            assert_eq!(indexes(&effects), first, "first shuffled burst");
+            let [deadline] = effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::ArmDeadline(deadline) => Some(*deadline),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()[..]
+            else {
+                panic!("expected one burst deadline")
+            };
+            assert_eq!(
+                deadline.at,
+                DeadlineAt::Monotonic(MonotonicTime(Duration::from_millis(125)))
+            );
+            let context = node.context_for(node.config.rings[0].key).unwrap();
+            assert_eq!(deadline.token.scope, DeadlineScope::Ring(context));
+            node.last_clock.monotonic = MonotonicTime(Duration::from_millis(124));
+            let tick = node
+                .deadline(deadline.token, &mut entropy, &mut |_| None)
+                .unwrap();
+            assert!(indexes(&tick).is_empty());
+            assert!(matches!(tick.as_slice(), [Effect::ArmDeadline(early)] if *early == deadline));
+            assert!(indexes(&node.advance_pulls(&mut entropy).unwrap()).is_empty());
+            assert_eq!(node.asks.foreground(), 3);
+            node.last_clock.monotonic = MonotonicTime(Duration::from_millis(125));
+            let tick = node
+                .deadline(deadline.token, &mut entropy, &mut |_| None)
+                .unwrap();
+            assert_eq!(indexes(&tick), second, "all six members consulted once");
+            assert_eq!(node.asks.foreground(), 6, "first open asks retained");
+            let second_deadline = tick
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::ArmDeadline(deadline) => Some(*deadline),
+                    _ => None,
+                })
+                .expect("second burst sets its own fence");
+            assert_eq!(
+                second_deadline.at, deadline.at,
+                "zero jitter still uses an owned deadline"
+            );
+            assert_ne!(second_deadline.token, deadline.token);
+            assert!(
+                indexes(
+                    &node
+                        .deadline(deadline.token, &mut entropy, &mut |_| None)
+                        .unwrap()
+                )
+                .is_empty()
+            );
+            node.retire_pull_context(context);
+            assert!(!node.pulls.contains_key(&id));
+            assert!(
+                node.deadline(second_deadline.token, &mut entropy, &mut |_| None)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        fn answer(
+            node: &mut Node,
+            request: NetworkMetadata,
+            response: Response,
+            entropy: &mut WalkEntropy,
+        ) -> Effects {
+            let bytes = response.encode().unwrap();
+            let limit = ByteLimit(bytes.len());
+            node.network_input(
+                NetworkEnvelope {
+                    metadata: NetworkMetadata {
+                        origin: request.recipient,
+                        recipient: request.origin,
+                        origin_validation: OriginValidation::ReturnRoutable,
+                        ..request
+                    },
+                    body: BoundedBytes::new(bytes, limit).unwrap(),
+                },
+                None,
+                entropy,
+                &mut |_| None,
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn b09_new_holders_shuffle_the_unissued_walk_without_replacing_live_get() {
+            let peers: Vec<_> = (9..15).map(holder_peer).collect();
+            let (mut node, mut entropy, id, shelf) = settled(&peers, &peers[1..4]);
+            let key = node.config.rings[0].key;
+            let own = node.peer_for(key).unwrap();
+            let pull = &mut node.pulls.get_mut(&id).unwrap().pull;
+            pull.discover_members(&[peers[0].id], true);
+            for peer in peers[1..].iter().chain([&own]) {
+                pull.index_issued(peer.id);
+            }
+            let effects = node.advance_pulls(&mut entropy).unwrap();
+            assert_eq!(indexes(&effects), [peers[0]]);
+            let index = only_send(&effects).metadata;
+            let live = only_send(&node.advance_pulls(&mut entropy).unwrap()).metadata;
+            assert_eq!(live.recipient, peers[1]);
+            let live_ask = node.asks.ask(live.request).unwrap();
+            let after = answer(
+                &mut node,
+                index,
+                Response::Listing {
+                    entries: peers[4..]
+                        .iter()
+                        .map(|peer| airgraph_wire::schema::ListingEntry {
+                            id: peer.id,
+                            write_depth: 5,
+                        })
+                        .collect(),
+                    holder: Some(peers[4].id),
+                },
+                &mut entropy,
+            );
+            assert!(sends(&after).is_empty(), "don't replace the live ask");
+            assert_eq!(node.asks.ask(live.request), Some(live_ask));
+            let mut get = live;
+            for peer in [peers[3], peers[4], peers[5], peers[2]] {
+                let effects = answer(
+                    &mut node,
+                    get,
+                    Response::Data(Verb::Data {
+                        shelf: shelf.placement(),
+                        snapshot: [0; 16],
+                        boxes: vec![],
+                    }),
+                    &mut entropy,
+                );
+                let send = only_send(&effects);
+                assert_eq!(
+                    send.metadata.recipient, peer,
+                    "shuffled initial and newly listed holders"
+                );
+                assert!(matches!(
+                    airgraph_wire::decode_verb(send.body.as_slice()).unwrap(),
+                    Verb::Get { .. }
+                ));
+                assert!(node.pulls[&id].pull.writes_released());
+                get = send.metadata;
+            }
+            assert!(
+                sends(&answer(
+                    &mut node,
+                    get,
+                    Response::Data(Verb::Data {
+                        shelf: shelf.placement(),
+                        snapshot: [0; 16],
+                        boxes: vec![],
+                    }),
+                    &mut entropy
+                ))
+                .is_empty(),
+                "duplicate holder does not get another turn"
+            );
+            assert!(!node.pulls.contains_key(&id));
+        }
+
+        #[test]
+        fn b22_late_listing_feeds_shelf_discovery_only_with_independent_same_ring_contact() {
+            for known in [true, false] {
+                let indexer = holder_peer(9);
+                let holder = holder_peer(10);
+                let (mut node, mut entropy, id, shelf) = settled(&[indexer], &[]);
+                let key = node.config.rings[0].key;
+                let own = node.peer_for(key).unwrap();
+                node.pulls.get_mut(&id).unwrap().pull.index_issued(own.id);
+                let index = only_send(&node.advance_pulls(&mut entropy).unwrap()).metadata;
+                assert_eq!(index.recipient, indexer);
+                node.completion(
+                    NetworkCompletion {
+                        metadata: index,
+                        outcome: NetworkOutcome::FinalDelivered,
+                    },
+                    &mut entropy,
+                )
+                .unwrap();
+                assert_eq!(node.asks.foreground(), 0);
+                assert!(node.asks.ask(index.request).is_some());
+                if known {
+                    wake_contact(&mut node, key, holder);
+                }
+                let after = answer(
+                    &mut node,
+                    index,
+                    Response::Listing {
+                        entries: vec![],
+                        holder: Some(holder.id),
+                    },
+                    &mut entropy,
+                );
+                let routed = if known {
+                    after
+                } else {
+                    let query = holder_query(&after, indexer, holder);
+                    assert!(
+                        !node.rings[&key]
+                            .ring
+                            .book()
+                            .contacts()
+                            .iter()
+                            .any(|contact| contact.peer.id == holder.id)
+                    );
+                    assert!(indexes(&after).is_empty());
+                    // The normal ID search may obtain a route, independently
+                    // of the listing. Only then can the shelf lookup start.
+                    answer(&mut node, query, b03_nodes(holder), &mut entropy)
+                };
+                let sent: Vec<_> = wake_requests(&routed).collect();
+                let [(lookup, Verb::FindNode { target }), (get, Verb::Get { .. })] =
+                    sent.as_slice()
+                else {
+                    panic!(
+                        "known listed holder re-enters the ordinary shelf-key lookup, with separate GET: {sent:?}"
+                    )
+                };
+                assert_eq!(*target, shelf.key());
+                assert_eq!(lookup.metadata.recipient, holder);
+                assert_eq!(get.metadata.recipient, holder);
+                let data = answer(
+                    &mut node,
+                    get.metadata,
+                    Response::Data(Verb::Data {
+                        shelf: shelf.placement(),
+                        snapshot: [0; 16],
+                        boxes: vec![],
+                    }),
+                    &mut entropy,
+                );
+                assert!(
+                    indexes(&data).is_empty(),
+                    "listing alone did not seat the holder"
+                );
+                assert!(
+                    node.pulls[&id].pull.writes_released(),
+                    "finished GET releases own writes without closing discovery"
+                );
+                let discovered = answer(
+                    &mut node,
+                    lookup.metadata,
+                    Response::Nodes(vec![]),
+                    &mut entropy,
+                );
+                assert_eq!(indexes(&discovered), [holder]);
+                let last = only_send(&discovered).metadata;
+                let done = answer(
+                    &mut node,
+                    last,
+                    Response::Listing {
+                        entries: vec![],
+                        holder: Some(holder.id),
+                    },
+                    &mut entropy,
+                );
+                assert!(
+                    sends(&done).is_empty(),
+                    "repeated listing neither looks up nor asks twice"
+                );
+                assert!(!node.pulls.contains_key(&id));
+            }
+        }
+    }
+
     mod holder_inventory {
         use super::*;
         use airgraph_wire::schema::Digest;
@@ -12264,10 +12750,7 @@ mod observation_tests {
         });
         reader.pulls.insert(
             pull,
-            Discovery {
-                lookup: Lookup::new(shelf.key(), vec![]),
-                pull: discovery,
-            },
+            Discovery::new(Lookup::new(shelf.key(), vec![]), discovery),
         );
         reader.config.tenant_capacity = usize::MAX;
         reader.config.state_limit = ByteLimit(1024 * 1024);
@@ -12877,10 +13360,7 @@ mod observation_tests {
         reader.index_issued(query.origin.id);
         node.pulls.insert(
             other,
-            Discovery {
-                lookup: Lookup::new(shelf.key(), vec![]),
-                pull: reader,
-            },
+            Discovery::new(Lookup::new(shelf.key(), vec![]), reader),
         );
         assert!(node.advance_pulls(&mut entropy).unwrap().is_empty());
 
@@ -12918,10 +13398,7 @@ mod observation_tests {
         reader.index_issued(query.origin.id);
         node.pulls.insert(
             independent,
-            Discovery {
-                lookup: Lookup::new(shelf.key(), vec![]),
-                pull: reader,
-            },
+            Discovery::new(Lookup::new(shelf.key(), vec![]), reader),
         );
         let fresh = node.advance_pulls(&mut entropy).unwrap();
         assert_ne!(holder_query(&fresh, seed, target).request, query.request);
@@ -12954,7 +13431,17 @@ mod observation_tests {
         let next = receive_answer(&mut node, query, nodes(bridge), &mut entropy);
         let bridge_query = holder_query(&next, bridge, target);
         let found = receive_answer(&mut node, bridge_query, nodes(target), &mut entropy);
-        let get = only_send(&found);
+        let sends: Vec<_> = wake_requests(&found).collect();
+        let [(lookup, lookup_verb), (get, get_verb)] = sends.as_slice() else {
+            panic!("expected an independent shelf query and the resolved GET: {sends:?}");
+        };
+        assert_eq!(
+            *lookup_verb,
+            Verb::FindNode {
+                target: node.pulls[&pull].pull.shelf.key()
+            }
+        );
+        assert_eq!(lookup.metadata.recipient, target);
         assert_eq!(get.metadata.recipient, target);
         assert_eq!(node.attempts[&get.metadata.request].namer, Some(bridge));
         assert!(
@@ -12965,11 +13452,21 @@ mod observation_tests {
                 .iter()
                 .any(|contact| contact.peer == target)
         );
-        let Verb::Get { shelf, .. } =
-            airgraph_wire::schema::decode_verb(get.body.as_slice()).unwrap()
-        else {
-            panic!("resolution must dial GET, not start another lookup");
+        let Verb::Get { shelf, .. } = get_verb else {
+            panic!("resolution must dial GET")
         };
+        assert!(
+            step_completion(
+                &mut node,
+                &mut entropy,
+                NetworkCompletion {
+                    metadata: lookup.metadata,
+                    outcome: NetworkOutcome::GaveUp,
+                }
+            )
+            .is_empty(),
+            "the shelf lookup failure must not close the GET"
+        );
         let late = node
             .completion(
                 NetworkCompletion {
@@ -12985,7 +13482,7 @@ mod observation_tests {
             &mut node,
             get.metadata,
             Response::Data(Verb::Data {
-                shelf,
+                shelf: *shelf,
                 snapshot: [0; 16],
                 boxes: vec![],
             }),

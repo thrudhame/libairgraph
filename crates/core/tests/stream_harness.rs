@@ -1963,6 +1963,29 @@ fn listing_order(listing_first: bool) {
     const INDEXER: usize = 2;
     const HOLDER: usize = 3;
     const PAYLOAD: &[u8] = b"position one";
+
+    fn drain_index_bursts(kernel: &mut Kernel) {
+        loop {
+            kernel.drain();
+            // Service the real INDEX pace, not registration, wake, or pull
+            // cadence. Keep all calendar cuts under the fixture's control.
+            let view = &*kernel;
+            let next = (0..view.nodes.len())
+                .flat_map(|node| {
+                    view.deadlines(node)
+                        .filter_map(move |deadline| match deadline.at {
+                            DeadlineAt::Monotonic(at) => Some((at, node, deadline)),
+                            DeadlineAt::Calendar(_) => None,
+                        })
+                })
+                .min_by_key(|(at, node, deadline)| (*at, *node, deadline.token.id.0));
+            let Some((_, node, deadline)) = next else {
+                break;
+            };
+            kernel.fire(node, deadline);
+        }
+    }
+
     let root = tempfile::tempdir().unwrap();
     // Carry forward the durable author position, not the previous box or any
     // active registration/pull from the old runtime.
@@ -1998,7 +2021,7 @@ fn listing_order(listing_first: bool) {
             .find(|d| matches!(d.token.scope, DeadlineScope::Ring(_)))
             .unwrap();
         kernel.fire(node, join);
-        kernel.drain();
+        drain_index_bursts(kernel);
         assert!(ready(kernel, node));
         cadence
     };
@@ -2050,7 +2073,7 @@ fn listing_order(listing_first: bool) {
         },
     );
     let listing_token = if listing_first {
-        kernel.drain();
+        drain_index_bursts(&mut kernel);
         kernel.trace[cut..]
             .iter()
             .find_map(|record| match record {
@@ -2072,13 +2095,13 @@ fn listing_order(listing_first: bool) {
                 && matches!(response, Response::Listing { entries, .. } if entries.iter().any(|entry| entry.id == reader_id && entry.write_depth == 1))
         });
         let listing_token = listing.metadata.request;
-        kernel.drain();
+        drain_index_bursts(&mut kernel);
         let entry = placed(&kernel, WRITER, Some(1));
         // Trace::Placed is recorded only after checking the exact committed
         // bytes in the real store against the placement receipt.
         assert!(kernel.trace[cut..].iter().any(|record| matches!(record, Trace::Placed { node: WRITER, entry_id } if *entry_id == entry.entry_id)), "writer placement must not wait for the open INDEX reply");
         kernel.input(WRITER, Input::Network(listing));
-        kernel.drain();
+        drain_index_bursts(&mut kernel);
         assert!(!kernel.trace[cut..].iter().any(|record| matches!(
             record,
             Trace::Wake { .. } | Trace::Message { node: READER, .. }
@@ -2153,12 +2176,12 @@ fn listing_order(listing_first: bool) {
         );
         let tick = kernel.trace.len();
         kernel.fire(READER, reader_tick);
-        kernel.drain();
+        drain_index_bursts(&mut kernel);
         tick
     };
     kernel.watch_entry_checkpoint(READER, entry.entry_id);
     // Entry scanning also takes a real, already due node deadline. Do not run
-    // any network timer other than the explicitly selected reader cadence.
+    // any calendar network timer other than the selected reader cadence.
     loop {
         let deadline = kernel.deadlines(READER).find(|d| {
             d.token.scope == DeadlineScope::Node
@@ -2167,7 +2190,7 @@ fn listing_order(listing_first: bool) {
         });
         let Some(deadline) = deadline else { break };
         kernel.fire(READER, deadline);
-        kernel.drain();
+        drain_index_bursts(&mut kernel);
     }
     let trace = &kernel.trace[pull_started..];
     let index = index_of(
