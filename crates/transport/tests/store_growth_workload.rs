@@ -2,6 +2,9 @@
 //! the node, mover, signing, reader and FileStore durability are production.
 #![cfg(target_os = "linux")]
 
+#[path = "support/node_owner.rs"]
+mod node_owner;
+
 use airgraph_core::author::{Author, LocalIdentity, WriterIdentity};
 use airgraph_core::clock::{FamilyClock, TENANT_TTL};
 use airgraph_core::contract::{AddressFamily, ByteLimit, ConnectionId, RingKey, WallTime};
@@ -17,7 +20,9 @@ use airgraph_transport::driver::{
     Node, NodeConfig, NodeEvent, OpenOptions, Output, ReaderLevers, RingConfig,
 };
 use airgraph_wire::schema::decode_placement;
+use node_owner::{Delivery, Owner, Report};
 use std::fs::{self, File, OpenOptions as FsOpenOptions};
+use std::future::{Future, pending};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::os::unix::fs::FileExt;
@@ -28,6 +33,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
 
 const LIMIT: ByteLimit = ByteLimit(64 * 1024 * 1024);
 const MEASURING_LINE: u64 = 64 * 1024 * 1024 * 1024;
@@ -126,6 +132,7 @@ fn fixture(path: &Path, state: &Snapshot) {
     );
 }
 
+#[derive(Clone)]
 struct Endpoint {
     path: PathBuf,
     pointer: SocketAddr,
@@ -287,6 +294,99 @@ impl OwnOracle {
     }
 }
 
+enum Action {
+    Resume,
+    CheckPlacement,
+    Acknowledge { entry_id: Digest, partner: bool },
+}
+
+fn verify_output(
+    index: usize,
+    output: Output,
+    local_certs: &[Digest],
+    own: &OwnOracle,
+    turn: Option<&mut Turn>,
+) -> Action {
+    let event = match output {
+        Output::Event(event) => event.event,
+        // Admissions are an optional mover diagnostic, not an app receipt.
+        Output::TransferAdmission(_) => return Action::Resume,
+        other => panic!("unexpected driver output from node {index}: {other:?}"),
+    };
+    match event {
+        NodeEvent::ContentPlaced {
+            conv_id,
+            entry_id,
+            blob_id,
+            position,
+        } => {
+            let turn = turn.expect("unsolicited or duplicate placement receipt");
+            assert_eq!((index, conv_id), (turn.from, turn.conv));
+            assert!(
+                turn.placed
+                    .replace((
+                        Entry {
+                            id: entry_id,
+                            position
+                        },
+                        blob_id
+                    ))
+                    .is_none(),
+                "duplicate placement receipt"
+            );
+            Action::CheckPlacement
+        }
+        NodeEvent::Message {
+            conv_id,
+            author_cert,
+            entry_id,
+            position,
+            payload,
+        } => {
+            let partner = author_cert != local_certs[index];
+            if !partner {
+                let pair = pair_index(conv_id);
+                assert!(
+                    index == 0 || index == pair + 1,
+                    "self copy in unrelated conversation"
+                );
+                own.record(
+                    index,
+                    pair,
+                    Entry {
+                        id: entry_id,
+                        position,
+                    },
+                );
+            } else {
+                let turn = turn.expect("unsolicited or duplicate partner delivery");
+                assert_eq!(
+                    (Some(index), conv_id, author_cert),
+                    (turn.to, turn.conv, turn.cert)
+                );
+                assert_eq!(
+                    payload, turn.payload,
+                    "wrong or replayed application payload"
+                );
+                assert!(
+                    turn.received
+                        .replace(Entry {
+                            id: entry_id,
+                            position
+                        })
+                        .is_none(),
+                    "duplicate partner delivery"
+                );
+            }
+            Action::Acknowledge { entry_id, partner }
+        }
+        NodeEvent::PublishFull { .. } | NodeEvent::ContentFlagged { .. } => {
+            panic!("node {index}: {event:?}")
+        }
+        _ => Action::Resume,
+    }
+}
+
 async fn poll(
     nodes: &mut [Node],
     local_certs: &[Digest],
@@ -297,86 +397,12 @@ async fn poll(
         let Some(output) = node.poll_output(Duration::ZERO).await.unwrap() else {
             continue;
         };
-        let event = match output {
-            Output::Event(event) => event.event,
-            // Admissions are an optional mover diagnostic, not an app receipt.
-            Output::TransferAdmission(_) => continue,
-            other => panic!("unexpected driver output from node {index}: {other:?}"),
-        };
-        match event {
-            NodeEvent::ContentPlaced {
-                conv_id,
-                entry_id,
-                blob_id,
-                position,
-            } => {
-                let turn = turn
-                    .as_deref_mut()
-                    .expect("unsolicited or duplicate placement receipt");
-                assert_eq!((index, conv_id), (turn.from, turn.conv));
-                assert!(
-                    turn.placed
-                        .replace((
-                            Entry {
-                                id: entry_id,
-                                position
-                            },
-                            blob_id
-                        ))
-                        .is_none(),
-                    "duplicate placement receipt"
-                );
-                placed_journal_empty(node);
-            }
-            NodeEvent::Message {
-                conv_id,
-                author_cert,
-                entry_id,
-                position,
-                payload,
-            } => {
-                if author_cert == local_certs[index] {
-                    let pair = pair_index(conv_id);
-                    assert!(
-                        index == 0 || index == pair + 1,
-                        "self copy in unrelated conversation"
-                    );
-                    own.record(
-                        index,
-                        pair,
-                        Entry {
-                            id: entry_id,
-                            position,
-                        },
-                    );
-                } else {
-                    let turn = turn
-                        .as_deref_mut()
-                        .expect("unsolicited or duplicate partner delivery");
-                    assert_eq!(
-                        (Some(index), conv_id, author_cert),
-                        (turn.to, turn.conv, turn.cert)
-                    );
-                    assert_eq!(
-                        payload, turn.payload,
-                        "wrong or replayed application payload"
-                    );
-                    assert!(
-                        turn.received
-                            .replace(Entry {
-                                id: entry_id,
-                                position
-                            })
-                            .is_none(),
-                        "duplicate partner delivery"
-                    );
-                }
+        match verify_output(index, output, local_certs, own, turn.as_deref_mut()) {
+            Action::Resume => (),
+            Action::CheckPlacement => placed_journal_empty(node),
+            Action::Acknowledge { entry_id, .. } => {
                 node.acknowledge(entry_id).await.unwrap();
             }
-            NodeEvent::PublishFull { .. } | NodeEvent::ContentFlagged { .. } => {
-                panic!("node {index}: {event:?}")
-            }
-            _ => (),
         }
     }
     tokio::task::yield_now().await;
@@ -441,6 +467,205 @@ impl Network {
             if turn.to.is_some() && pulse.elapsed() >= Duration::from_millis(10) {
                 self.wall.fetch_add(1, Ordering::Relaxed);
                 pulse = Instant::now();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct TurnChecks {
+    placement: Option<oneshot::Receiver<()>>,
+    partner: Option<oneshot::Receiver<()>>,
+    placement_pop: Option<Duration>,
+    partner_pop: Option<Duration>,
+}
+
+impl TurnChecks {
+    fn within_wait(&self, deadline: Duration, now: Duration) -> bool {
+        now < deadline
+            && self.placement_pop.is_none_or(|at| at < deadline)
+            && self.partner_pop.is_none_or(|at| at < deadline)
+    }
+}
+
+async fn checked(reply: &mut Option<oneshot::Receiver<()>>) {
+    match reply {
+        Some(reply) => reply
+            .await
+            .expect("owner did not complete the output action"),
+        None => pending().await,
+    }
+}
+
+type NodeReport = Report<Node, Output>;
+
+struct ThreadedNetwork {
+    nodes: Vec<Option<Owner<Node>>>,
+    reports: mpsc::UnboundedReceiver<NodeReport>,
+    sender: mpsc::UnboundedSender<NodeReport>,
+    certs: Vec<Digest>,
+    own: OwnOracle,
+    wall: Arc<AtomicU64>,
+    origin: Instant,
+}
+
+impl ThreadedNetwork {
+    fn open(&mut self, index: usize, endpoint: &Endpoint) {
+        let endpoint = endpoint.clone();
+        let wall = Arc::clone(&self.wall);
+        assert!(self.nodes[index].is_none());
+        self.nodes[index] = Some(Owner::spawn(
+            index,
+            format!("workload-node-{index}"),
+            self.origin,
+            self.sender.clone(),
+            move |runtime| runtime.block_on(async { endpoint.open(&wall) }),
+            |runtime, node| runtime.block_on(node.poll_output(Duration::ZERO)).unwrap(),
+        ));
+    }
+
+    fn node(&self, index: usize) -> &Owner<Node> {
+        self.nodes[index].as_ref().unwrap()
+    }
+
+    fn handle(&mut self, report: NodeReport, turn: Option<(&mut Turn, &mut TurnChecks)>) {
+        let Delivery {
+            owner,
+            at,
+            output,
+            next,
+            ..
+        } = match report {
+            Report::Output(output) => output,
+            Report::Closed(index) => {
+                self.nodes[index].take().unwrap().join();
+                return;
+            }
+            Report::Failed(index) => panic!("workload node owner {index} failed"),
+        };
+        let (turn, checks) = match turn {
+            Some((turn, checks)) => (Some(turn), Some(checks)),
+            None => (None, None),
+        };
+        match verify_output(owner, output, &self.certs, &self.own, turn) {
+            Action::Resume => next.resume(),
+            Action::CheckPlacement => {
+                let checks = checks.unwrap();
+                checks.placement_pop = Some(at);
+                checks.placement = Some(next.call(|_, node| placed_journal_empty(node)));
+            }
+            Action::Acknowledge { entry_id, partner } => {
+                let ack = move |runtime: &tokio::runtime::Runtime, node: &mut Node| {
+                    runtime.block_on(node.acknowledge(entry_id)).unwrap();
+                };
+                if partner {
+                    let checks = checks.unwrap();
+                    checks.partner_pop = Some(at);
+                    checks.partner = Some(next.call(ack));
+                } else {
+                    next.then(ack);
+                }
+            }
+        }
+    }
+
+    // RPCs never block report dispatch. A report from a different owner can
+    // require its own ACK while this RPC is in flight.
+    async fn wait<R>(&mut self, done: impl Future<Output = R>) -> R {
+        tokio::pin!(done);
+        loop {
+            tokio::select! {
+                value = &mut done => return value,
+                report = self.reports.recv() => self.handle(report.unwrap(), None),
+            }
+        }
+    }
+
+    async fn usage(&mut self, index: usize) -> StoreUsage {
+        let reply = self.node(index).call(|_, node| usage(node));
+        self.wait(reply).await.unwrap()
+    }
+
+    async fn start(&mut self, index: usize) {
+        let reply = self
+            .node(index)
+            .call(|runtime, node| runtime.block_on(node.start()));
+        self.wait(reply).await.unwrap().unwrap();
+    }
+
+    async fn idle(&mut self, duration: Duration) {
+        self.wait(tokio::time::sleep(duration)).await;
+    }
+
+    async fn wait_closed(&mut self, owner: Option<usize>) {
+        while match owner {
+            Some(index) => self.nodes[index].is_some(),
+            None => self.nodes.iter().any(Option::is_some),
+        } {
+            let report = self.reports.recv().await.unwrap();
+            self.handle(report, None);
+        }
+    }
+
+    async fn exchange(&mut self, mut turn: Turn) -> (Entry, Digest) {
+        let conv = turn.conv;
+        let payload = turn.payload.clone();
+        let mut publish = self.node(turn.from).call(move |runtime, node| {
+            runtime.block_on(node.publish(conv, payload)).unwrap();
+            Instant::now()
+        });
+        let mut checks = TurnChecks::default();
+        let start = loop {
+            tokio::select! {
+                biased;
+                result = &mut publish => break result.unwrap(),
+                report = self.reports.recv() => self.handle(report.unwrap(), Some((&mut turn, &mut checks))),
+            }
+        };
+        let deadline = start + WAIT;
+        let deadline_stamp = deadline.duration_since(self.origin);
+        let mut pulse = start;
+        loop {
+            // The publish owner starts WAIT, and the recipient owner stamps
+            // the exact pop. Neither an already-ready ACK nor select branch
+            // ordering can grant completion after the wait has expired.
+            assert!(
+                checks.within_wait(deadline_stamp, self.origin.elapsed()),
+                "no complete exchange: from={} to={:?} conversation={} placed={:?} received={:?}",
+                turn.from,
+                turn.to,
+                turn.conv[0],
+                turn.placed,
+                turn.received
+            );
+            if let Some((entry, blob)) = turn.placed
+                && (turn.to.is_none() || turn.received.is_some())
+                && checks.placement.is_none()
+                && checks.partner.is_none()
+            {
+                if turn.to.is_some() {
+                    assert_eq!(
+                        turn.received,
+                        Some(entry),
+                        "delivery did not match authenticated placement"
+                    );
+                }
+                return (entry, blob);
+            }
+            if turn.to.is_some() && pulse.elapsed() >= Duration::from_millis(10) {
+                self.wall.fetch_add(1, Ordering::Relaxed);
+                pulse = Instant::now();
+            }
+            let wake = if turn.to.is_some() {
+                (pulse + Duration::from_millis(10)).min(deadline)
+            } else {
+                deadline
+            };
+            tokio::select! {
+                report = self.reports.recv() => self.handle(report.unwrap(), Some((&mut turn, &mut checks))),
+                () = checked(&mut checks.placement) => { checks.placement = None; }
+                () = checked(&mut checks.partner) => { checks.partner = None; }
+                () = tokio::time::sleep_until(wake.into()) => (),
             }
         }
     }
@@ -645,6 +870,176 @@ fn cadence_repeats_the_same_load_in_both_windows() {
     assert_eq!(WINDOW, TENANT_TTL.as_secs());
 }
 
+fn isolation_fixtures(root: &Path) -> [Endpoint; 2] {
+    sockets().map(|socket| {
+        let pointer = socket.local_addr().unwrap();
+        let endpoint = Endpoint {
+            path: root.join(pointer.port().to_string()),
+            pointer,
+            seeds: vec![],
+        };
+        fixture(&endpoint.path, &Snapshot::default());
+        endpoint
+    })
+}
+
+fn verify_isolated_output(output: Option<(usize, Output)>) {
+    let (id, output) = output.expect("recipient did not return output while another poll was held");
+    assert_eq!(id, 1);
+    assert!(matches!(output, Output::Event(_)), "{output:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn isolated_node_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let wall = Arc::new(AtomicU64::new(START));
+    let [held, recipient] = isolation_fixtures(dir.path());
+    let (entered, observed) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
+    let mut hold = Some((entered, gate));
+    let (reports, mut events) = mpsc::unbounded_channel();
+    let origin = Instant::now();
+    let held_wall = Arc::clone(&wall);
+    let held = Owner::spawn(
+        0,
+        "isolated-held".into(),
+        origin,
+        reports.clone(),
+        move |rt| rt.block_on(async { held.open(&held_wall) }),
+        move |rt, node| {
+            rt.block_on(async {
+                if let Some((entered, gate)) = hold.take() {
+                    entered.send(()).unwrap();
+                    gate.await.unwrap();
+                }
+                node.poll_output(Duration::ZERO).await.unwrap()
+            })
+        },
+    );
+    let recipient = Owner::spawn(
+        1,
+        "isolated-recipient".into(),
+        origin,
+        reports,
+        move |rt| rt.block_on(async { recipient.open(&wall) }),
+        |rt, node| rt.block_on(node.poll_output(Duration::ZERO)).unwrap(),
+    );
+    // Drop the release sender before either owner if an assertion panics.
+    let release = release;
+    held.call(|rt, node| rt.block_on(node.start()))
+        .await
+        .unwrap()
+        .unwrap();
+    recipient
+        .call(|rt, node| {
+            rt.block_on(async {
+                node.start().await.unwrap();
+                node.set_airplane(true).await.unwrap();
+            })
+        })
+        .await
+        .unwrap();
+    held.enable_polling();
+    observed.await.unwrap();
+    recipient.enable_polling();
+    let Report::Output(Delivery {
+        owner,
+        ordinal,
+        at,
+        output,
+        next,
+    }) = events.recv().await.unwrap()
+    else {
+        panic!("recipient did not return output while another poll was held");
+    };
+    verify_isolated_output(Some((owner, output)));
+    assert_eq!(ordinal, 0);
+    eprintln!("recipient owner {owner} polled output {ordinal} at {at:?} before release");
+    release.send(()).unwrap();
+    held.drain();
+    recipient.drain();
+    next.resume();
+    let mut owners = [Some(held), Some(recipient)];
+    let mut ordinals = [0, 1];
+    while owners.iter().any(Option::is_some) {
+        match events.recv().await.unwrap() {
+            Report::Output(Delivery {
+                owner,
+                ordinal,
+                at: _,
+                next,
+                ..
+            }) => {
+                assert!(owners[owner].is_some());
+                assert_eq!(ordinal, ordinals[owner]);
+                ordinals[owner] += 1;
+                next.resume();
+            }
+            Report::Closed(owner) => owners[owner].take().unwrap().join(),
+            Report::Failed(owner) => panic!("isolation owner {owner} failed"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn node_owner_drains_queued_outputs_and_actions_in_order() {
+    use std::collections::VecDeque;
+
+    let (reports, mut events) = mpsc::unbounded_channel();
+    let owner = Owner::spawn(
+        4,
+        "drain-probe".into(),
+        Instant::now(),
+        reports,
+        |_| (VecDeque::from([11, 22]), Vec::new()),
+        |_, (queue, actions)| {
+            assert_eq!(
+                queue.len() + actions.len(),
+                2,
+                "polled ahead of output action"
+            );
+            queue.pop_front()
+        },
+    );
+    owner.enable_polling();
+    // Close can cross an already queued output but not overtake its action.
+    let before_drop = owner.drain_with(|_, (_, actions)| actions.clone());
+    for (ordinal, id) in [11, 22].into_iter().enumerate() {
+        let Report::Output(delivery) = events.recv().await.unwrap() else {
+            panic!("owner closed before forwarding a queued output");
+        };
+        assert_eq!(
+            (delivery.owner, delivery.ordinal, delivery.output),
+            (4, ordinal as u64, id)
+        );
+        delivery.next.then(move |_, (_, actions)| actions.push(id));
+    }
+    assert_eq!(before_drop.await.unwrap(), [11, 22]);
+    assert!(matches!(events.recv().await, Some(Report::Closed(4))));
+    owner.join();
+}
+
+#[test]
+fn node_owner_waiter_rejects_late_pop_even_with_ack_ready() {
+    // Synthetic stamp order, not an elapsed-time test. No pending reply
+    // remains to mask a late pop, including one exactly at the boundary.
+    let published_at = Duration::from_secs(20);
+    let deadline = published_at + WAIT;
+    let before = deadline - Duration::from_nanos(1);
+    let after = deadline + Duration::from_nanos(1);
+    let mut settled = TurnChecks {
+        placement_pop: Some(before),
+        partner_pop: Some(before),
+        ..TurnChecks::default()
+    };
+    assert!(settled.within_wait(deadline, before));
+    assert!(!settled.within_wait(deadline, deadline));
+    settled.partner_pop = Some(deadline);
+    assert!(!settled.within_wait(deadline, before));
+    settled.partner_pop = Some(after);
+    assert!(!settled.within_wait(deadline, before));
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "Linux guest Addendum 3 workload; explicitly run with disk-backed output"]
 async fn three_pairs_across_two_windows() {
@@ -677,20 +1072,26 @@ async fn three_pairs_across_two_windows() {
     }
     fixture(&endpoints[0].path, &hub);
     drop(leased);
-    let nodes = endpoints
-        .iter()
-        .map(|endpoint| endpoint.open(&wall))
-        .collect();
-    let mut network = Network {
-        nodes,
+    let (sender, reports) = mpsc::unbounded_channel();
+    let mut network = ThreadedNetwork {
+        nodes: (0..endpoints.len()).map(|_| None).collect(),
+        reports,
+        sender,
         certs,
         own: OwnOracle::new(&root, rounds),
         wall: Arc::clone(&wall),
+        origin: Instant::now(),
     };
-    for node in &mut network.nodes {
-        node.start().await.unwrap();
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        network.open(index, endpoint);
+    }
+    for index in 0..endpoints.len() {
+        network.start(index).await;
     }
     wall.store(START, Ordering::Relaxed);
+    for index in 0..endpoints.len() {
+        network.node(index).enable_polling();
+    }
     network.idle(Duration::from_millis(250)).await;
     let mut ledger = BufWriter::new(File::create(root.join("paired-deliveries.txt")).unwrap());
     let start = Instant::now();
@@ -731,13 +1132,14 @@ async fn three_pairs_across_two_windows() {
                 }
             }
             ledger.flush().unwrap();
-            for (i, node) in network.nodes.iter().enumerate() {
+            for i in 0..endpoints.len() {
+                let value = network.usage(i).await;
                 sample(
                     "window-bucket",
                     completed,
                     wall.load(Ordering::Relaxed) - START,
                     i,
-                    usage(node),
+                    value,
                     start,
                 );
             }
@@ -746,37 +1148,58 @@ async fn three_pairs_across_two_windows() {
         let shift = (window as u64 + 1) * WINDOW;
         wall.store(START + shift, Ordering::Relaxed);
         network.idle(Duration::from_millis(250)).await;
-        for (i, node) in network.nodes.iter().enumerate() {
-            sample("window-end", completed, shift, i, usage(node), start);
+        for i in 0..endpoints.len() {
+            sample(
+                "window-end",
+                completed,
+                shift,
+                i,
+                network.usage(i).await,
+                start,
+            );
         }
         if window == 0 {
-            let before = usage(&network.nodes[0]);
             let locked = FileStore::open(&endpoints[0].path, OpenMode::Existing)
                 .err()
                 .expect("live node must own exclusive lock");
             assert_eq!(locked.kind(), ErrorKind::Locked);
-            // No in-memory node snapshot, no copied store; the peers continue.
-            drop(network.nodes.remove(0));
-            before_restart_evidence = audit_evidence(&endpoints[0].path, 3);
-            let mut hub = endpoints[0].open(&wall);
+            // Sample at the drained cut, then release this owner's lock. No
+            // in-memory snapshot or copied store; keep dispatching live peers.
+            let before = network.node(0).drain_with(|_, node| usage(node));
+            let before = network.wait(before).await.unwrap();
+            network.wait_closed(Some(0)).await;
+            let path = endpoints[0].path.clone();
+            before_restart_evidence = network
+                .wait(tokio::task::spawn_blocking(move || {
+                    audit_evidence(&path, 3)
+                }))
+                .await
+                .unwrap();
+            network.open(0, &endpoints[0]);
+            let reopened = network.usage(0).await;
             assert_eq!(
-                usage(&hub),
-                before,
+                reopened, before,
                 "reopen at the same clock changed durable usage"
             );
-            sample("reopened", completed, shift, 0, usage(&hub), start);
-            hub.start().await.unwrap();
-            network.nodes.insert(0, hub);
+            sample("reopened", completed, shift, 0, reopened, start);
+            network.start(0).await;
+            network.node(0).enable_polling();
             network.idle(Duration::from_millis(250)).await;
         }
     }
     let total = WINDOWS * rounds * 6;
     assert_eq!(completed, total);
     ledger.flush().unwrap();
-    for node in &network.nodes {
-        placed_journal_empty(node);
+    for index in 0..endpoints.len() {
+        let reply = network
+            .node(index)
+            .call(|_, node| placed_journal_empty(node));
+        network.wait(reply).await.unwrap();
     }
-    drop(network);
+    for index in 0..endpoints.len() {
+        network.node(index).drain();
+    }
+    network.wait_closed(None).await;
     let final_evidence = audit_evidence(&endpoints[0].path, 3);
     println!(
         "PASS workload_receipts={completed} partner_deliveries={completed} duplicates=0 lost=0 completed_windows={WINDOWS} hub_restart=1 before_evidence={before_restart_evidence} final_evidence={final_evidence}"
