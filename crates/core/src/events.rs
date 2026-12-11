@@ -26,7 +26,7 @@ use crate::recovery::{
     SavedRing, Snapshot, encode_persist,
 };
 use crate::registration::Registrations;
-use crate::ring::{Lookup, Ring, RingPhase};
+use crate::ring::{Lookup, OwnIdWalk, Ring, RingPhase};
 use crate::seats::{NodeId, class_of, seat_members};
 use crate::stream::{Position, erase_value, stream_shelf};
 use crate::tenant::{ReadBoxBody, Shelf, Tenant, VerifiedBox};
@@ -738,8 +738,7 @@ fn parse_ring(value: &Value) -> Result<RingKey, StepError> {
 #[derive(Debug)]
 struct RingWork {
     ring: Ring,
-    join: Lookup,
-    seed_pending: usize,
+    join: Option<OwnIdWalk>,
     directory: Directory,
     histories: BTreeMap<Shelf, RecentSets>,
     helper: Helper,
@@ -827,7 +826,9 @@ type AskTraceKey = (GenerationContext, NodeId, ResolutionWaiter);
 
 #[derive(Debug, Clone)]
 enum Pending {
-    Join,
+    Join {
+        bootstrap: bool,
+    },
     Discover(PullId),
     ResolveContact(NodeId),
     RegDiscover(Shelf),
@@ -2044,8 +2045,7 @@ impl Node {
             self.rings.insert(
                 config.key,
                 RingWork {
-                    join: Lookup::new(own.id, Vec::new()),
-                    seed_pending: 0,
+                    join: None,
                     ring,
                     directory,
                     histories: BTreeMap::new(),
@@ -2139,17 +2139,35 @@ impl Node {
         key: RingKey,
         entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
-        let seeds = self
-            .rings
-            .get(&key)
-            .ok_or(StepError::InvalidInput)?
-            .ring
-            .seeds()
-            .to_vec();
-        let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
+        let work = self.rings.get_mut(&key).ok_or(StepError::InvalidInput)?;
+        if work.ring.phase() != RingPhase::Joining || work.join.is_some() {
+            return Ok(Vec::new());
+        }
+        work.join = Some(OwnIdWalk::bootstrap(work.ring.peer(), work.ring.seeds()));
+        self.advance_join(key, entropy)
+    }
+
+    fn advance_join(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let work = self.rings.get_mut(&key).ok_or(StepError::InvalidInput)?;
+        let Some(walk) = &mut work.join else {
+            return Ok(Vec::new());
+        };
+        let own = work.ring.peer();
+        let (seeds, peers) = walk.advance(v0::LOOKUP_ALPHA, v0::K_REPLY);
+        let peers: Vec<_> = peers
+            .into_iter()
+            .map(|peer| (peer, walk.named.namer(peer, own)))
+            .collect();
+        let done = walk.settled();
+        if done {
+            work.join = None;
+        }
         let mut effects = Vec::new();
-        for pointer in seeds.into_iter().filter(|pointer| *pointer != own.pointer) {
-            self.rings.get_mut(&key).expect("ring").seed_pending += 1;
+        for pointer in seeds {
             effects.push(self.send_request(
                 key,
                 Peer {
@@ -2157,33 +2175,18 @@ impl Node {
                     pointer,
                 },
                 Verb::FindNode { target: own.id },
-                Pending::Join,
+                Pending::Join { bootstrap: true },
                 None,
                 entropy,
             )?);
         }
-        if effects.is_empty() {
-            effects.extend(self.finish_join(key, entropy)?);
-        }
-        Ok(effects)
-    }
-    fn advance_join(
-        &mut self,
-        key: RingKey,
-        entropy: &mut dyn Entropy,
-    ) -> Result<Effects, StepError> {
-        let work = self.rings.get_mut(&key).ok_or(StepError::InvalidInput)?;
-        let next = work.join.advance_lookup(v0::LOOKUP_ALPHA);
-        let own = work.ring.peer();
-        let done = work.join.settled() && work.seed_pending == 0;
-        let mut effects = Vec::new();
-        for peer in next.into_iter().filter(|peer| peer.id != own.id) {
+        for (peer, namer) in peers {
             effects.push(self.send_request(
                 key,
                 peer,
                 Verb::FindNode { target: own.id },
-                Pending::Join,
-                None,
+                Pending::Join { bootstrap: false },
+                namer,
                 entropy,
             )?);
         }
@@ -3997,7 +4000,8 @@ impl Node {
             let peer = attempt.metadata.recipient;
             if attempt.resolving
                 || metadata.origin.pointer != peer.pointer
-                || (peer.id != [0; 32] && metadata.origin.id != peer.id)
+                || (!matches!(attempt.purpose, Pending::Join { bootstrap: true })
+                    && metadata.origin.id != peer.id)
             {
                 return Ok(Vec::new());
             }
@@ -4417,14 +4421,17 @@ impl Node {
                 },
             );
         match (attempt.purpose, response) {
-            (Pending::Join, Response::Nodes(nodes)) => {
+            (Pending::Join { bootstrap }, Response::Nodes(nodes)) => {
                 let peers = self.file_nodes(key, origin, &nodes);
                 let work = self.rings.get_mut(&key).expect("ring");
-                if attempt.metadata.recipient.id == [0; 32] {
-                    work.seed_pending = work.seed_pending.saturating_sub(1);
-                    work.join.add_candidates(&peers);
+                let Some(walk) = &mut work.join else {
+                    return Ok(effects);
+                };
+                walk.named.learn(&peers, origin);
+                if bootstrap {
+                    walk.seed_result(attempt.metadata.recipient.pointer, &peers);
                 } else {
-                    work.join.observe_reply(origin.id, &peers);
+                    walk.named.lookup.observe_reply(origin.id, &peers);
                 }
                 self.observe(|| PolicyObservation::JoinAccepted {
                     token,
@@ -4933,12 +4940,14 @@ impl Node {
         let key = metadata.request.context.ring;
         let mut effects = Vec::new();
         match purpose {
-            Pending::Join => {
+            Pending::Join { bootstrap } => {
                 let work = self.rings.get_mut(&key).expect("ring");
-                if metadata.recipient.id == [0; 32] {
-                    work.seed_pending = work.seed_pending.saturating_sub(1);
-                } else {
-                    work.join.failed(metadata.recipient.id);
+                if let Some(walk) = &mut work.join {
+                    if bootstrap {
+                        walk.seed_result(metadata.recipient.pointer, &[]);
+                    } else {
+                        walk.named.lookup.failed(metadata.recipient.id);
+                    }
                 }
                 effects.extend(self.advance_join(key, entropy)?);
             }
@@ -6371,8 +6380,7 @@ impl Node {
                 work.ring
                     .start_rejoin_fence(pointer, epoch, entropy)
                     .map_err(StepError::Entropy)?;
-                work.join = Lookup::new(work.ring.peer().id, Vec::new());
-                work.seed_pending = 0;
+                work.join = None;
                 work.directory.replace_identity(work.ring.peer());
                 work.helper = Helper::new(
                     work.ring.context(),
@@ -7047,8 +7055,7 @@ impl Node {
             None,
         );
         work.directory.replace_identity(work.ring.peer());
-        work.join = Lookup::new(work.ring.peer().id, Vec::new());
-        work.seed_pending = 0;
+        work.join = None;
         self.observe_retired_asks(Some(context));
         self.retire_pull_context(context);
         self.retire_copy_ring(context.ring);
@@ -7662,10 +7669,15 @@ impl Node {
             Task::ReaderIndex(id) => self.resume_index_burst(id, token, entropy),
             Task::Refresh(key) => {
                 let work = self.rings.get_mut(&key).ok_or(StepError::InvalidInput)?;
-                work.join = Lookup::new(work.ring.peer().id, Vec::new());
-                work.seed_pending = 0;
-                let mut effects = self.begin_join(key, entropy)?;
-                let context = self.context_for(key).ok_or(StepError::InvalidInput)?;
+                let context = work.ring.context();
+                let mut effects = Vec::new();
+                if work.ring.phase() == RingPhase::Ready && work.join.is_none() {
+                    let own = work.ring.peer();
+                    let mut contacts = work.ring.book().contacts();
+                    contacts.retain(|contact| contact.peer.pointer != own.pointer);
+                    work.join = Some(OwnIdWalk::refresh(own, contacts));
+                    effects.extend(self.advance_join(key, entropy)?);
+                }
                 effects.push(
                     self.arm(
                         DeadlineScope::Ring(context),
@@ -7914,6 +7926,11 @@ impl Node {
 mod observation_tests {
     use super::*;
     use crate::recovery::{PersistOperation, decode_persist};
+
+    mod p2_registration_join {
+        use super::*;
+        include!("p2_registration_join.rs");
+    }
 
     fn c16_interrupted_inventory(
         backlog: bool,
@@ -13942,7 +13959,7 @@ mod observation_tests {
             .unwrap();
         assert!(has_local_ready(&done));
         assert!(!node.attempts.contains_key(&dead.request));
-        assert_eq!(node.rings[&ring].seed_pending, 0);
+        assert!(node.rings[&ring].join.is_none());
     }
 
     #[test]

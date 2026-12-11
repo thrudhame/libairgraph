@@ -1,8 +1,8 @@
 //! Lookup arithmetic and generation-fenced connection/family lifecycle.
-use crate::book::Book;
+use crate::book::{Book, Contact};
 use crate::contract::{Entropy, EntropyError, Generation, GenerationContext, Peer, RingKey};
 use crate::seats::{NodeId, xor_distance};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 
 #[derive(Debug)]
@@ -117,6 +117,105 @@ impl Lookup {
             self.settled = true;
         }
         next
+    }
+}
+
+/// A walk owns the exact pointer/namer pairs it learned, even if the book
+/// keeps an incumbent instead. Authorization to carry still comes from the
+/// existing Attempt/Helper path.
+#[derive(Debug)]
+pub(crate) struct NamedLookup {
+    pub(crate) lookup: Lookup,
+    namers: HashMap<Peer, Peer>,
+}
+
+impl NamedLookup {
+    pub(crate) fn new(target: NodeId, contacts: impl IntoIterator<Item = Contact>) -> Self {
+        let contacts: Vec<_> = contacts.into_iter().collect();
+        Self {
+            lookup: Lookup::new(
+                target,
+                contacts.iter().map(|contact| contact.peer).collect(),
+            ),
+            namers: contacts
+                .into_iter()
+                .filter_map(|contact| Some((contact.peer, contact.namer?)))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn learn(&mut self, peers: &[Peer], namer: Peer) {
+        for &peer in peers {
+            self.namers.insert(peer, namer);
+        }
+    }
+
+    pub(crate) fn namer(&self, peer: Peer, own: Peer) -> Option<Peer> {
+        Contact {
+            peer,
+            namer: self.namers.get(&peer).copied(),
+            first_hand: false,
+        }
+        .independent_namer(own)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct OwnIdWalk {
+    pub(crate) named: NamedLookup,
+    seeds: VecDeque<SocketAddr>,
+    seed_pending: HashSet<SocketAddr>,
+}
+
+impl OwnIdWalk {
+    pub(crate) fn bootstrap(own: Peer, seeds: &[SocketAddr]) -> Self {
+        let mut distinct = HashSet::new();
+        Self {
+            named: NamedLookup::new(own.id, []),
+            seeds: seeds
+                .iter()
+                .copied()
+                .filter(|pointer| *pointer != own.pointer && distinct.insert(*pointer))
+                .collect(),
+            seed_pending: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn refresh(own: Peer, contacts: Vec<Contact>) -> Self {
+        Self {
+            named: NamedLookup::new(own.id, contacts),
+            seeds: VecDeque::new(),
+            seed_pending: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        alpha: usize,
+        frontier: usize,
+    ) -> (Vec<SocketAddr>, Vec<Peer>) {
+        let available =
+            alpha.saturating_sub(self.seed_pending.len() + self.named.lookup.pending.len());
+        let seeds: Vec<_> = self
+            .seeds
+            .drain(..available.min(self.seeds.len()))
+            .collect();
+        self.seed_pending.extend(seeds.iter().copied());
+        let peers = self
+            .named
+            .lookup
+            .advance_nearest(alpha.saturating_sub(self.seed_pending.len()), frontier);
+        (seeds, peers)
+    }
+
+    pub(crate) fn settled(&self) -> bool {
+        self.seeds.is_empty() && self.seed_pending.is_empty() && self.named.lookup.settled()
+    }
+
+    pub(crate) fn seed_result(&mut self, pointer: SocketAddr, peers: &[Peer]) {
+        if self.seed_pending.remove(&pointer) {
+            self.named.lookup.add_candidates(peers);
+        }
     }
 }
 

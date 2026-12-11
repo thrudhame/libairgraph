@@ -460,6 +460,11 @@ and consumer-visible recovery belong to C04/C06/C09/C11.
 
 ## Retained protocol boundaries
 
+The current ring owns one own-ID walk. Bootstrap uses the retained pointers
+without assigning old IDs to them, and those probes share lookup width with
+learned hops. Self-refresh starts from current contacts and leaves Ready
+unchanged. A learned pointer keeps its exact namer for the existing reach path.
+
 Wire choices live only in `wire::v0` when C02 implements them; they are
 working M1 formats, not an interop freeze. SPEC's current BATCH is 32 and
 carrying allows six helpers, with final receipt still allowed at zero.
