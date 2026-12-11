@@ -1,6 +1,7 @@
 use super::*;
 use airgraph_core::{clock::TENANT_TTL, tenant::VerifiedBox};
 use airgraph_wire::schema::encode_placement;
+use airgraph_wire::schema::{Response, Verb, decode_verb};
 
 const RECEIVED: u64 = 10_000;
 const EXPIRY: u64 = RECEIVED + TENANT_TTL.as_secs();
@@ -106,6 +107,252 @@ fn authored_box() -> (
         &mut AuthoredEntropy(true),
     );
     (knowledge, exact)
+}
+
+fn pull_reply(
+    node: &mut Node,
+    request: NetworkMetadata,
+    origin: Peer,
+    response: Response,
+) -> ProducedEffects {
+    let bytes = response.encode().unwrap();
+    node.step(Input::Network(NetworkEnvelope {
+        metadata: NetworkMetadata {
+            origin,
+            recipient: request.origin,
+            origin_validation: OriginValidation::ReturnRoutable,
+            ..request
+        },
+        body: BoundedBytes::new(bytes, STATE_LIMIT).unwrap(),
+    }))
+    .unwrap()
+}
+
+fn initial_get(
+    node: &mut Node,
+    peer: Peer,
+    shelf: airgraph_core::tenant::Shelf,
+) -> NetworkMetadata {
+    let ring = context(0).ring;
+    make_join_due(node, ring);
+    let mut incoming = node
+        .deadlines
+        .due(node.clock.sample().unwrap())
+        .into_iter()
+        .map(Input::Deadline)
+        .collect::<VecDeque<_>>();
+    // Drive ordinary discovery at the validated semantic ingress boundary.
+    // Only the peer responses are supplied here; all asks and deadlines are real.
+    let mut sends = VecDeque::new();
+    let mut ask = None;
+    loop {
+        let mut batch = if let Some(input) = incoming.pop_front() {
+            node.step(input).unwrap()
+        } else if let Some((metadata, verb)) = sends.pop_front() {
+            let response = match verb {
+                Verb::FindNode { .. } => Response::Nodes(vec![]),
+                Verb::Index { shelf: indexed, .. } => Response::Listing {
+                    entries: vec![],
+                    holder: (indexed == shelf.placement()).then_some(peer.id),
+                },
+                Verb::Get { shelf: asked, .. } if asked == shelf.placement() => {
+                    assert!(ask.replace(metadata).is_none());
+                    continue;
+                }
+                Verb::Register { .. } => Response::Accepted,
+                _ => continue,
+            };
+            pull_reply(node, metadata, peer, response)
+        } else {
+            return ask.expect("stock discovery did not ask the peer for the authored shelf");
+        };
+        batch.effects.retain(|effect| {
+            if let Effect::Send(envelope) = effect {
+                if envelope.metadata.recipient.pointer == peer.pointer {
+                    sends.push_back((
+                        envelope.metadata,
+                        decode_verb(envelope.body.as_slice()).unwrap(),
+                    ));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        node.drive_effects(batch).unwrap();
+        incoming.extend(
+            node.deadlines
+                .due(node.clock.sample().unwrap())
+                .into_iter()
+                .map(Input::Deadline),
+        );
+    }
+}
+
+fn data_checkpoint(node: &mut Node, batch: &ProducedEffects) -> DurableCompletion {
+    let [Effect::Persist(persist)] = batch.effects.as_slice() else {
+        panic!("expected one unreleased typed checkpoint")
+    };
+    let facts = node
+        .core
+        .take_archive_fact_delta(persist.transaction)
+        .unwrap();
+    node.durable.execute(persist, facts, node.fence).unwrap()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn group_commit_data_and_each_process_receipt_hold_back_messages() {
+    use airgraph_crypto::digest::hash_canonical;
+    use airgraph_wire::recognition::{fingerprint_from_digest, set_fingerprint_preimage};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("node");
+    let (knowledge, mut author) = receipt_author();
+    let first = author_receipt(
+        &knowledge,
+        &mut author,
+        1,
+        b"first grouped message",
+        &mut OsEntropy,
+    );
+    let second = author_receipt(
+        &knowledge,
+        &mut author,
+        3,
+        b"second grouped message",
+        &mut OsEntropy,
+    );
+    let shelf = airgraph_core::tenant::Shelf::cut(4, first.boxed.placement().key()).unwrap();
+    assert!(shelf.covers(second.boxed.placement()));
+    let expected = [&first, &second];
+    let conv_id = knowledge.conv_id;
+    let snapshot = Snapshot::with_conversation(knowledge, None);
+    drop(
+        FileStore::open(
+            &path,
+            OpenMode::CreateWithOrdinalProof(to_store(
+                snapshot.encode_reference_state(STATE_LIMIT).unwrap(),
+            )),
+        )
+        .unwrap(),
+    );
+
+    let peer = Peer {
+        id: shelf.key(),
+        pointer: "127.0.0.65:43072".parse().unwrap(),
+    };
+    let mut options = options(path, false);
+    options.core.rings[0].pointer = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    options.core.rings[0].seeds.push(peer.pointer);
+    let mut node = Node::open_with_wall_clock(
+        options,
+        STORE_MEASURING_LINE,
+        Arc::new(AtomicU64::new(RECEIVED + 10)),
+    )
+    .unwrap();
+    node.start().await.unwrap();
+    let ask = initial_get(&mut node, peer, shelf);
+    assert!(message_rows(&mut node).is_empty());
+    assert_eq!(node.durable.store.box_files().unwrap().count(), 0);
+    let data = Response::Data(Verb::Data {
+        shelf: shelf.placement(),
+        snapshot: fingerprint_from_digest(
+            hash_canonical(&set_fingerprint_preimage(expected.map(|e| e.boxed.id()))).unwrap(),
+        ),
+        boxes: expected.iter().map(|e| e.boxed.bytes().to_vec()).collect(),
+    });
+    let batch = pull_reply(&mut node, ask, peer, data);
+    let old = node
+        .durable
+        .store
+        .recover_metadata()
+        .unwrap()
+        .transaction_high_water;
+    let completion = data_checkpoint(&mut node, &batch);
+    assert_eq!(completion.store, Transaction(old.0 + 1));
+    let data_store = completion.store;
+    for entry in expected {
+        assert_eq!(
+            node.durable
+                .store
+                .read_box_body(entry.boxed.body_hash())
+                .unwrap(),
+            entry.boxed.bytes()
+        );
+    }
+    assert!(
+        node.finish_durable(DurableCompletion {
+            serial: completion.serial + 1,
+            ..completion
+        })
+        .unwrap()
+        .is_none()
+    );
+    assert!(message_rows(&mut node).is_empty());
+    let released = node.finish_durable(completion).unwrap().unwrap();
+    node.drive_effects(released).unwrap();
+    assert!(message_rows(&mut node).is_empty());
+
+    let mut delivered = Vec::new();
+    let mut last_message_checkpoint = data_store;
+    while !recovered(&node).batch.marker_durable || delivered.len() < expected.len() {
+        let input = next_processing_input(&mut node);
+        let batch = node.step(input).unwrap();
+        assert!(message_rows(&mut node).is_empty());
+        if matches!(batch.effects.as_slice(), [Effect::Persist(_)]) {
+            let done = data_checkpoint(&mut node, &batch);
+            let persisted = recovered(&node);
+            assert!(
+                node.finish_durable(DurableCompletion {
+                    core: TransactionId(done.core.0 + 1),
+                    ..done
+                })
+                .unwrap()
+                .is_none()
+            );
+            assert!(message_rows(&mut node).is_empty());
+            let released = node
+                .finish_durable(DurableCompletion { ..done })
+                .unwrap()
+                .unwrap();
+            node.drive_effects(released).unwrap();
+            let messages = message_rows(&mut node);
+            if !messages.is_empty() {
+                // One terminal PROCESS turn can persist several exact outcomes.
+                // Each released Message must already have its own durable result.
+                for (_, entry, _, _) in &messages {
+                    assert!(persisted.batch.completed.contains(entry));
+                }
+                assert!(done.store > last_message_checkpoint);
+                last_message_checkpoint = done.store;
+                delivered.extend(messages);
+            }
+        } else {
+            node.drive_effects(batch).unwrap();
+            assert!(message_rows(&mut node).is_empty());
+        }
+    }
+    delivered.sort_by_key(|row| row.2);
+    assert_eq!(
+        delivered,
+        [
+            (
+                conv_id,
+                first.entry_id,
+                first.position,
+                b"first grouped message".to_vec()
+            ),
+            (
+                conv_id,
+                second.entry_id,
+                second.position,
+                b"second grouped message".to_vec()
+            ),
+        ]
+    );
 }
 
 pub(super) fn receipt_author() -> (

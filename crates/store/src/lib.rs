@@ -17,12 +17,13 @@ mod receipt_files;
 use std::{fmt, io};
 use zeroize::Zeroizing;
 
+pub use box_files::group::{BoxBody, BoxWrite};
 pub use box_files::{
     BOX_FILE_HEADER_BYTES, BoxFile, BoxHeader, BoxKey, BoxReference, BoxRole, BoxSequence,
     BoxWarning, box_body_hash,
 };
 pub use fact_files::{FactChange, FactRoot, FactUpdate};
-pub use file_store::{FileStore, OpenMode};
+pub use file_store::{ArchiveCheckpoint, FileStore, OpenMode};
 pub use receipt_files::ReceiptCheckpoint;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -205,6 +206,10 @@ pub enum Operation {
     JournalBody,
     BoxBody,
     BoxWrite,
+    BoxBodyReplace,
+    BoxReferenceReplace,
+    BoxBodyBarrier,
+    BoxReferenceBarrier,
     BoxRemove,
     BoxCompact,
     BoxCompactReplace,
@@ -228,7 +233,8 @@ pub enum Operation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Boundary {
     Before,
-    /// After writing the first half of a staged file.
+    /// After writing the first half of a staged file, or after one sync
+    /// within a grouped publication barrier.
     During,
     After,
 }

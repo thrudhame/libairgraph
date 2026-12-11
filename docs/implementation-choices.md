@@ -272,7 +272,7 @@ recognition or low-risk Bloom replies. Each disjoint page still checks current
 visibility and custody; order and membership do not refresh during the sweep,
 and an empty DATA still ends it without renewing the original lifetime.
 
-## Runtime snapshot schema 16
+## Runtime snapshot fact layout (introduced by schema 16)
 
 The installed image has no per-entry Reader branches, exact PROCESS
 coverage, piece sightings or application ACK ID table. The outer store frame
@@ -297,7 +297,7 @@ published before the dependent image. Existing expiry can publish a compact
 base and retire unreachable groups after the authoritative switch. Ordinary
 facts establish neither serving eligibility nor ciphertext/key custody.
 
-Schema 15 and earlier are rejected before archive repair with
+Previous schemas are rejected before archive repair with
 `unsupported store schema, re-provision`. There is no runtime migration or wire
 change. Quiescent fixed-width image size is distinct from reference storage:
 physical fact bytes grow with retained evidence and deltas until reclamation.
@@ -320,8 +320,8 @@ re-provisioned without a migration; there is no wire or package version change.
 
 ## Private store format 6: scoped archive history reclamation
 
-Fresh Nodes use outer format 6 with the same runtime snapshot schema 16
-and compact ACK semantics. Verified archive references retain the last 16
+Outer format 6 retained the runtime snapshot schema 16 layout and compact ACK
+semantics. Verified archive references retain the last 16
 membership cuts in each active GET view, no earlier than its first empty cut
 when walking backwards. Shared paid-key prefixes and same-shelf ring mailboxes
 can share owners, so removal is not retirement until the last member leaves.
@@ -332,3 +332,17 @@ still needs. The proof carries no old object IDs, does not keep a body alive,
 and closes only deliberate gaps; damage still disables exact archive history.
 Supported older frames read gap-free history without compaction or migration.
 Older Nodes refuse format 6 before repair. No admission write or wire change.
+
+## Runtime schema 17: image-owned archive publication
+
+Fresh Nodes keep outer format 6 and compact ACK/ordinal proof semantics.
+Each grouped live reference carries a checksummed physical image transaction;
+its key and ordinal use the existing canonical admission prefix. New bodies
+and references are durable, in that order, before the image install. Direct
+store admissions and committed removals keep the existing record encoding.
+A reopened store first syncs the checked installed image's authority. Valid
+grouped records beyond that physical image transaction are removed before any
+new install and are not missing or retired history. Effective receipt-chain
+high-water still advances normal transaction allocation, but is not a group
+visibility fence. Schema 16 is not migrated; a real Node rejects it before
+repair with `unsupported store schema, re-provision`. No wire change.
