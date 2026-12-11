@@ -2024,15 +2024,20 @@ fn listing_order(listing_first: bool) {
     start(&mut kernel, INDEXER);
     start(&mut kernel, HOLDER);
     start(&mut kernel, WRITER);
-    // A distinct peer can finish its GET while the indexer owns the withheld
-    // INDEX. Its write depth excludes it from WAKE.
+    // A distinct holder is available without the remote INDEX. Its original
+    // write depth excludes it from root WAKE.
     register(&mut kernel, HOLDER, WRITER, 2);
 
     let reader_started_at = kernel.clock.wall;
     let reader_tick = start(&mut kernel, READER);
-    // Register only after the reader's startup pull has drained. The remote
-    // indexer alone can now name the reader to the writer for this shelf.
+    // Register only after the reader's startup pull has drained. In the late
+    // case, only the remote indexer knows it. In the early case, the writer's
+    // real local INDEX can name it before any local GET releases placement,
+    // independently of how the walk passes busy remotes.
     register(&mut kernel, READER, INDEXER, 1);
+    if listing_first {
+        register(&mut kernel, READER, WRITER, 1);
+    }
     let peer_id = |node: usize| kernel.nodes[node].core.peer_for(context().ring).unwrap().id;
     let (writer_id, reader_id, indexer_id) = (peer_id(WRITER), peer_id(READER), peer_id(INDEXER));
 
@@ -2044,15 +2049,29 @@ fn listing_order(listing_first: bool) {
             payload: PAYLOAD.to_vec(),
         },
     );
-    let listing = kernel.take_reply(WRITER, |envelope, response| {
-        envelope.metadata.origin.id == indexer_id
-            && matches!(response, Response::Listing { entries, .. } if entries.iter().any(|entry| entry.id == reader_id && entry.write_depth == 1))
-    });
-    let listing_token = listing.metadata.request;
-    if listing_first {
-        kernel.input_next(WRITER, Input::Network(listing));
+    let listing_token = if listing_first {
         kernel.drain();
+        kernel.trace[cut..]
+            .iter()
+            .find_map(|record| match record {
+                Trace::Policy {
+                    node: WRITER,
+                    observation: AskIssued { ask, token, .. },
+                } if ask.remote == writer_id
+                    && ask.shelf == shelf
+                    && matches!(ask.kind, AskKind::Index { .. }) =>
+                {
+                    Some(*token)
+                }
+                _ => None,
+            })
+            .expect("writer's real local INDEX")
     } else {
+        let listing = kernel.take_reply(WRITER, |envelope, response| {
+            envelope.metadata.origin.id == indexer_id
+                && matches!(response, Response::Listing { entries, .. } if entries.iter().any(|entry| entry.id == reader_id && entry.write_depth == 1))
+        });
+        let listing_token = listing.metadata.request;
         kernel.drain();
         let entry = placed(&kernel, WRITER, Some(1));
         // Trace::Placed is recorded only after checking the exact committed
@@ -2065,7 +2084,8 @@ fn listing_order(listing_first: bool) {
             Trace::Wake { .. } | Trace::Message { node: READER, .. }
         )));
         assert!(kernel.recovered(READER).batch.completed.is_empty());
-    }
+        listing_token
+    };
 
     let index_of = |trace: &[Trace], predicate: &dyn Fn(&Trace) -> bool, label| {
         trace
@@ -2100,6 +2120,10 @@ fn listing_order(listing_first: bool) {
     assert!(placement.max(listing) < finished);
 
     let pull_started = if listing_first {
+        assert!(
+            listing < first_holder,
+            "listing must precede release, not just its notification"
+        );
         let wake = index_of(
             trace,
             &|record| {
