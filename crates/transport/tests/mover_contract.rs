@@ -9,7 +9,7 @@ use airgraph_transport::MoverError;
 use airgraph_transport::parts::*;
 use airgraph_transport::session::*;
 use airgraph_transport::udp::*;
-use airgraph_wire::mover_frame::{Frame, FrameKind, SelectiveAck};
+use airgraph_wire::mover_frame::{Frame, FrameKind, SelectiveAck, decode_frame};
 use airgraph_wire::schema::{NodeInfo, Placement, Response, Verb, derive_box_geometry};
 use airgraph_wire::v0::*;
 use std::net::SocketAddr;
@@ -558,6 +558,392 @@ async fn movers() -> (UdpMover, UdpMover, Peer, Peer) {
     a.activate(context(), a_peer.id).unwrap();
     b.activate(context(), b_peer.id).unwrap();
     (a, b, a_peer, b_peer)
+}
+
+async fn establish_reach(
+    requester: &mut UdpMover,
+    target: &mut UdpMover,
+    prime: NetworkMetadata,
+    now: Duration,
+) {
+    // The ordinary direct exchange proves the target session is usable first.
+    requester
+        .queue(envelope(prime, Verb::Ping.encode().unwrap()), now)
+        .unwrap();
+    let output = requester.tick(now).unwrap();
+    let events = drive_pair(requester, target, output, now).await;
+    let incoming = events
+        .into_iter()
+        .find_map(|(at_requester, event)| match event {
+            MoverEvent::Network(request) if !at_requester => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    let output = target.finish_request(incoming.metadata, true, now).unwrap();
+    let events = drive_pair(target, requester, output, now).await;
+    assert!(events.iter().any(|(at_target, event)| !at_target && matches!(event,
+        MoverEvent::Completion(c) if c.metadata == prime && c.outcome == NetworkOutcome::FinalDelivered)));
+    target
+        .queue(
+            envelope(incoming.metadata, Response::Pong.encode().unwrap()),
+            now,
+        )
+        .unwrap();
+    let output = target.tick(now).unwrap();
+    let events = drive_pair(target, requester, output, now).await;
+    let reply = events
+        .into_iter()
+        .find_map(|(_, event)| match event {
+            MoverEvent::Network(reply) => Some(reply),
+            _ => None,
+        })
+        .unwrap();
+    requester.finish_request(reply.metadata, true, now).unwrap();
+}
+
+async fn exhaust_reach_parts(
+    requester: &mut UdpMover,
+    target: &mut UdpMover,
+    ask: NetworkMetadata,
+    verb: &Verb,
+) -> Duration {
+    let born = Duration::ZERO;
+    let remote = ask.recipient;
+    requester
+        .queue(envelope(ask, verb.encode().unwrap()), born)
+        .unwrap();
+    let opener = requester.tick(born).unwrap();
+    assert_eq!(opener.datagrams.len(), 1);
+    assert_eq!(opener.datagrams[0].to, remote.pointer);
+    assert_eq!(
+        decode_frame(&opener.datagrams[0].bytes).unwrap().kind,
+        FrameKind::RequestOpen
+    );
+    let ack = exchange(requester, target, opener, born).await;
+    let first = exchange(target, requester, ack, born).await;
+    assert!(first.events.is_empty());
+    assert_eq!(first.datagrams.len(), 1);
+    assert_eq!(first.datagrams[0].to, remote.pointer);
+    assert_eq!(
+        decode_frame(&first.datagrams[0].bytes).unwrap().kind,
+        FrameKind::RequestPart
+    );
+    // No packets are manufactured. Do not dispatch these ordinary parts.
+    let rto = retransmission_timeout(Duration::ZERO);
+    for step in 1..=MOVER_RETRIES {
+        let retry = requester.tick(rto * u32::from(step)).unwrap();
+        assert!(retry.events.is_empty());
+        assert_eq!(retry.datagrams.len(), 1);
+        assert_eq!(retry.datagrams[0].to, remote.pointer);
+        assert_eq!(
+            decode_frame(&retry.datagrams[0].bytes).unwrap().kind,
+            FrameKind::RequestPart
+        );
+    }
+    let exhausted_at = rto * (u32::from(MOVER_RETRIES) + 1);
+    let exhausted = requester.tick(exhausted_at).unwrap();
+    assert!(exhausted.datagrams.is_empty());
+    assert!(
+        matches!(exhausted.events.as_slice(), [MoverEvent::Completion(c)]
+        if c.metadata == ask && c.outcome == NetworkOutcome::DirectUnreachable),
+        "established undelivered path must release the exact ask to its existing namer: {:?}",
+        exhausted.events
+    );
+    exhausted_at
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn p2_reach_established_part_failure_can_use_a_live_namer() {
+    let (mut requester, mut target, local, remote) = movers().await;
+    let mut namer = UdpMover::offline(address(0)).unwrap();
+    let helper = Peer {
+        id: [3; 32],
+        pointer: namer.start().unwrap(),
+    };
+    namer.activate(context(), helper.id).unwrap();
+    let born = Duration::ZERO;
+    establish_reach(
+        &mut requester,
+        &mut target,
+        metadata(local, remote, 60),
+        born,
+    )
+    .await;
+
+    // This independent mover names the exact target in an ordinary validated
+    // lookup, then stays live while only the direct request's parts are lost.
+    let query = metadata(local, helper, 61);
+    requester
+        .queue(
+            envelope(
+                query,
+                Verb::FindNode { target: remote.id }.encode().unwrap(),
+            ),
+            born,
+        )
+        .unwrap();
+    let output = requester.tick(born).unwrap();
+    let events = drive_pair(&mut requester, &mut namer, output, born).await;
+    let incoming = events
+        .into_iter()
+        .find_map(|(at_requester, event)| match event {
+            MoverEvent::Network(request) if !at_requester => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        incoming.metadata.origin_validation,
+        OriginValidation::ReturnRoutable
+    );
+    let named = Response::Nodes(vec![NodeInfo {
+        id: remote.id,
+        pointer: remote.pointer,
+    }]);
+    namer
+        .queue(envelope(incoming.metadata, named.encode().unwrap()), born)
+        .unwrap();
+    let output = namer.tick(born).unwrap();
+    let events = drive_pair(&mut namer, &mut requester, output, born).await;
+    let response = events
+        .into_iter()
+        .find_map(|(at_namer, event)| match event {
+            MoverEvent::Network(response) if !at_namer => Some(response),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(response.metadata.origin, helper);
+    assert_eq!(response.metadata.request, query.request);
+    assert_eq!(Response::decode(response.body.as_slice()).unwrap(), named);
+    requester
+        .finish_request(response.metadata, true, born)
+        .unwrap();
+
+    let ask = metadata(local, remote, 62);
+    let verb = Verb::Index {
+        shelf: Placement::new([0; 32], 4).unwrap(),
+        epoch: 0,
+    };
+    let exhausted_at = exhaust_reach_parts(&mut requester, &mut target, ask, &verb).await;
+
+    // As on the core seam, carry the same ask, not a new semantic request.
+    let forward = Verb::Forward {
+        to: remote.pointer,
+        hops_left: MAX_HELPERS,
+        message: Box::new(verb),
+    };
+    requester
+        .queue(
+            envelope(
+                NetworkMetadata {
+                    recipient: helper,
+                    ..ask
+                },
+                forward.encode().unwrap(),
+            ),
+            exhausted_at,
+        )
+        .unwrap();
+    let output = requester.tick(exhausted_at).unwrap();
+    assert!(
+        output
+            .datagrams
+            .iter()
+            .all(|packet| packet.to == helper.pointer)
+    );
+    let events = drive_pair(&mut requester, &mut namer, output, exhausted_at).await;
+    let received = events
+        .into_iter()
+        .find_map(|(at_requester, event)| match event {
+            MoverEvent::Network(request) if !at_requester => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(received.metadata.request, ask.request);
+    assert_eq!(received.metadata.origin, local);
+    assert_eq!(
+        received.metadata.origin_validation,
+        OriginValidation::ReturnRoutable
+    );
+    assert_eq!(
+        airgraph_wire::decode_verb(received.body.as_slice()).unwrap(),
+        forward
+    );
+    let accepted = namer
+        .finish_request(received.metadata, true, exhausted_at)
+        .unwrap();
+    let events = drive_pair(&mut namer, &mut requester, accepted, exhausted_at).await;
+    assert!(
+        matches!(events.as_slice(), [(false, MoverEvent::Completion(c))]
+        if c.metadata == NetworkMetadata { path: NetworkPath::Carried { carrier: helper }, ..ask }
+        && c.outcome == NetworkOutcome::IntermediateAccepted { by: helper })
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn p2_reach_get_keeps_its_original_cut_while_resolving_or_redialing() {
+    for mode in [None, Some(false), Some(true)] {
+        let (mut requester, mut target, local, remote) = movers().await;
+        establish_reach(
+            &mut requester,
+            &mut target,
+            metadata(local, remote, 60),
+            Duration::ZERO,
+        )
+        .await;
+        let ask = metadata(local, remote, 63);
+        let get = Verb::Get {
+            shelf: Placement::new([0; 32], 4).unwrap(),
+            recognition: airgraph_wire::recognition::Recognition::Fingerprint([0; 16]),
+        };
+        let cut = Duration::from_secs(REQUEST_LIFETIME_SECS);
+        let failed = exhaust_reach_parts(&mut requester, &mut target, ask, &get).await;
+        assert_eq!(requester.next_deadline(failed), Some(cut));
+        let current = if let Some(semantic_refusal) = mode {
+            let mut carrier = UdpMover::offline(address(0)).unwrap();
+            let helper = Peer {
+                id: [3; 32],
+                pointer: carrier.start().unwrap(),
+            };
+            carrier.activate(context(), helper.id).unwrap();
+            let carry = Verb::Forward {
+                to: remote.pointer,
+                hops_left: MAX_HELPERS,
+                message: Box::new(get.clone()),
+            };
+            requester
+                .queue(
+                    envelope(
+                        NetworkMetadata {
+                            recipient: helper,
+                            ..ask
+                        },
+                        carry.encode().unwrap(),
+                    ),
+                    failed,
+                )
+                .unwrap();
+            let output = requester.tick(failed).unwrap();
+            let received = drive_pair(&mut requester, &mut carrier, output, failed)
+                .await
+                .into_iter()
+                .find_map(|(at_requester, event)| match event {
+                    MoverEvent::Network(request) if !at_requester => Some(request),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(received.metadata.request, ask.request);
+            assert_eq!(received.metadata.origin, local);
+            assert_eq!(
+                received.metadata.origin_validation,
+                OriginValidation::ReturnRoutable
+            );
+            let output = if semantic_refusal {
+                carrier
+                    .queue(
+                        envelope(
+                            received.metadata,
+                            Response::Refused { closer: vec![] }.encode().unwrap(),
+                        ),
+                        failed,
+                    )
+                    .unwrap();
+                carrier.tick(failed).unwrap()
+            } else {
+                carrier
+                    .finish_request(received.metadata, false, failed)
+                    .unwrap()
+            };
+            let events = drive_pair(&mut carrier, &mut requester, output, failed).await;
+            let carried_metadata = NetworkMetadata {
+                path: NetworkPath::Carried { carrier: helper },
+                ..ask
+            };
+            // A semantic refusal is the first authenticated ingress from
+            // this helper and announces that session before the completion.
+            let completion = if semantic_refusal {
+                let [
+                    (
+                        false,
+                        MoverEvent::ValidatedSession {
+                            peer,
+                            session: Some(_),
+                            ..
+                        },
+                    ),
+                    (false, MoverEvent::Completion(c)),
+                ] = events.as_slice()
+                else {
+                    panic!("expected validated helper before its semantic refusal: {events:?}");
+                };
+                assert_eq!(*peer, helper);
+                c
+            } else {
+                let [(false, MoverEvent::Completion(c))] = events.as_slice() else {
+                    panic!("expected exact control refusal: {events:?}");
+                };
+                c
+            };
+            assert_eq!(completion.metadata, carried_metadata);
+            assert_eq!(
+                completion.outcome,
+                NetworkOutcome::Refused,
+                "public projection"
+            );
+            assert_eq!(requester.next_deadline(failed), Some(cut));
+            let mut alternate = UdpMover::offline(address(0)).unwrap();
+            let recipient = Peer {
+                pointer: alternate.start().unwrap(),
+                ..remote
+            };
+            alternate.activate(context(), recipient.id).unwrap();
+            let next = NetworkMetadata { recipient, ..ask };
+            let at = cut - retransmission_timeout(Duration::ZERO);
+            requester
+                .queue(envelope(next, get.encode().unwrap()), at)
+                .unwrap();
+            let ready = requester.tick(at).unwrap();
+            assert!(!ready.datagrams.is_empty());
+            assert!(
+                ready
+                    .datagrams
+                    .iter()
+                    .all(|datagram| datagram.to == recipient.pointer)
+            );
+            let events = drive_pair(&mut requester, &mut alternate, ready, at).await;
+            let delivered = events
+                .into_iter()
+                .find_map(|(at_requester, event)| match event {
+                    MoverEvent::Network(request) if !at_requester => Some(request),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(delivered.metadata.request, ask.request);
+            assert_eq!(delivered.metadata.recipient, recipient);
+            assert_eq!(
+                airgraph_wire::decode_verb(delivered.body.as_slice()).unwrap(),
+                get
+            );
+            let receipt = alternate
+                .finish_request(delivered.metadata, true, at)
+                .unwrap();
+            let events = drive_pair(&mut alternate, &mut requester, receipt, at).await;
+            assert!(
+                matches!(events.as_slice(), [(false, MoverEvent::Completion(c))]
+                if c.metadata == next && c.outcome == NetworkOutcome::FinalDelivered)
+            );
+            assert_eq!(requester.next_deadline(at), Some(cut));
+            next
+        } else {
+            ask
+        };
+        let output = requester.tick(cut).unwrap();
+        assert!(output.datagrams.is_empty());
+        assert!(
+            matches!(output.events.as_slice(), [MoverEvent::Completion(c)]
+            if c.metadata == current && c.outcome == NetworkOutcome::GaveUp)
+        );
+        assert!(requester.tick(cut).unwrap().events.is_empty());
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

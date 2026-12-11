@@ -216,7 +216,9 @@ impl AskPool {
                 ReachProgress::Advance
             }
             NetworkOutcome::IntermediateAccepted { .. } => ReachProgress::Keep,
-            NetworkOutcome::Refused | NetworkOutcome::GaveUp => {
+            NetworkOutcome::CarrierRefused { .. }
+            | NetworkOutcome::Refused
+            | NetworkOutcome::GaveUp => {
                 self.close(token);
                 ReachProgress::Closed
             }

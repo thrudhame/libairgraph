@@ -779,12 +779,33 @@ struct AttemptOwner {
     metadata: NetworkMetadata,
     last: Duration,
     get: Option<GetLifetime>,
+    reach: Option<ReachKind>,
+    failed: Option<NetworkMetadata>,
+    recovery_born: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct GetLifetime {
     shelf: Placement,
     born: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReachKind {
+    Index(Placement),
+    Get(Placement),
+    Wake(Placement),
+}
+
+impl ReachKind {
+    fn of(verb: &Verb) -> Option<Self> {
+        match *verb {
+            Verb::Index { shelf, .. } => Some(Self::Index(shelf)),
+            Verb::Get { shelf, .. } => Some(Self::Get(shelf)),
+            Verb::Wake { shelf, .. } => Some(Self::Wake(shelf)),
+            _ => None,
+        }
+    }
 }
 
 impl AttemptOwner {
@@ -796,6 +817,20 @@ impl AttemptOwner {
 
     fn get_born(&self) -> Option<Duration> {
         self.get?.born
+    }
+
+    fn owns_route(&self, metadata: NetworkMetadata) -> bool {
+        self.metadata.origin == metadata.origin && self.metadata.recipient == metadata.recipient
+    }
+
+    fn allows_redial(&self, metadata: NetworkMetadata, reach: Option<ReachKind>) -> bool {
+        self.failed.is_some()
+            && metadata.path == NetworkPath::Direct
+            && self.metadata.origin == metadata.origin
+            && self.metadata.recipient.id == metadata.recipient.id
+            && self.metadata.recipient.pointer != metadata.recipient.pointer
+            && self.reach.is_some()
+            && self.reach == reach
     }
 }
 
@@ -1346,6 +1381,26 @@ impl UdpMover {
         let get_shelf = (metadata.origin.id == local)
             .then(|| verb.as_ref().and_then(local_get_shelf))
             .flatten();
+        let previous = self.attempt_owners.get(&metadata.request);
+        let reach = verb.as_ref().and_then(ReachKind::of);
+        let redial =
+            track_owner && previous.is_some_and(|owner| owner.allows_redial(metadata, reach));
+        if track_owner
+            && previous.is_some_and(|owner| {
+                owner.reach.is_some() && !owner.owns_route(metadata) && !redial
+            })
+        {
+            return Err(MoverError::WrongPeer);
+        }
+        if redial
+            && previous
+                .and_then(|owner| owner.recovery_born.or(owner.get_born()))
+                .is_some_and(|born| request_expired(born, now))
+        {
+            return Ok(QueueAdmission::AtCapacity(
+                abandoned_send(metadata, reply).map(Box::new),
+            ));
+        }
         let (round, next_round) = if reply || metadata.origin.id != local {
             let reverse = metadata.reverse_path.ok_or(MoverError::Unvalidated)?;
             let round = self
@@ -1454,7 +1509,7 @@ impl UdpMover {
         };
         // Effects can be drained before mover maintenance for this turn. An
         // expired continuation must not reserve a route or refresh tracking.
-        if self.queued_get_expired(&candidate, now) {
+        if self.queued_lifetime_expired(&candidate, now) {
             return Ok(QueueAdmission::AtCapacity(
                 abandoned_send(metadata, reply).map(Box::new),
             ));
@@ -1553,10 +1608,13 @@ impl UdpMover {
             self.retire_relay_slot(slot);
         }
         if track_owner {
+            let previous = self.attempt_owners.get(&metadata.request);
+            let recovery_born = previous
+                .filter(|owner| redial || owner.owns_route(metadata))
+                .and_then(|owner| owner.recovery_born);
             let get = get_shelf.map(|shelf| {
-                self.attempt_owners
-                    .get(&metadata.request)
-                    .filter(|owner| owner.owns_get(metadata, shelf))
+                previous
+                    .filter(|owner| redial || owner.owns_get(metadata, shelf))
                     .and_then(|owner| owner.get)
                     .unwrap_or(GetLifetime { shelf, born: None })
             });
@@ -1566,8 +1624,16 @@ impl UdpMover {
                     metadata,
                     last: now,
                     get,
+                    reach,
+                    failed: None,
+                    recovery_born,
                 },
             );
+        } else if !reply
+            && let Some(owner) = self.attempt_owners.get_mut(&metadata.request)
+            && owner.owns_route(metadata)
+        {
+            owner.failed = None;
         }
         if let Some(next) = next_round {
             self.rounds.insert(metadata.request, (next, now));
@@ -1853,6 +1919,13 @@ impl UdpMover {
         let mut output = self.apply_datagram(bytes, observed, wall_secs, now, &mut send)?;
         if !matches!(send, IngressSend::None) {
             output.append(self.progress_sends(now)?);
+        }
+        for event in &mut output.events {
+            if let MoverEvent::Completion(completion) = event
+                && matches!(completion.outcome, NetworkOutcome::CarrierRefused { .. })
+            {
+                completion.outcome = NetworkOutcome::Refused;
+            }
         }
         Ok(output)
     }
@@ -2547,12 +2620,16 @@ impl UdpMover {
                 };
                 let original = self
                     .remove_outgoing(owner.request)
-                    .ok_or(MoverError::UnknownRequest)?
-                    .metadata;
+                    .ok_or(MoverError::UnknownRequest)?;
+                self.record_failed_reach(
+                    original.metadata,
+                    owner.request.round,
+                    Some(original.born),
+                );
                 output
                     .events
                     .push(MoverEvent::Completion(NetworkCompletion {
-                        metadata: original,
+                        metadata: original.metadata,
                         outcome,
                     }));
             } else {
@@ -2712,28 +2789,28 @@ impl UdpMover {
         let Some(outcome) = self.requester_disposition(key, outcome, from_carrier, now) else {
             return Ok(MoverOutput::default());
         };
-        if !self.sessions.contains_key(&key.session) {
-            // A detached entry owns a semantic reply, not delivery progress
-            // on the retired send. A valid refusal can still end that owner.
-            if outcome != NetworkOutcome::Refused {
-                return Ok(MoverOutput::default());
-            }
+        if matches!(outcome, NetworkOutcome::CarrierRefused { .. }) {
+            let born = self.outgoing[&key].born;
+            self.record_failed_reach(metadata, key.round, Some(born));
+        }
+        if matches!(
+            outcome,
+            NetworkOutcome::Refused | NetworkOutcome::CarrierRefused { .. }
+        ) {
             self.remove_outgoing(key);
+        } else if !self.sessions.contains_key(&key.session) {
+            // A detached entry owns a semantic reply, not delivery progress
+            // on the retired send.
+            return Ok(MoverOutput::default());
         } else {
             let outgoing = self
                 .outgoing
                 .get_mut(&key)
                 .ok_or(MoverError::UnknownRequest)?;
             outgoing.outcome = Some(outcome);
-            if outcome == NetworkOutcome::Refused {
-                outgoing.reply_refused = true;
-            }
             // A delivery receipt proves the body arrived independently of
             // selective ACKs. The exact correlation can still own a reply.
             self.release_outgoing_body(key);
-            if outcome == NetworkOutcome::Refused {
-                self.retire_partial_replies(key);
-            }
         }
         Ok(MoverOutput {
             datagrams: vec![],
@@ -2767,6 +2844,9 @@ impl UdpMover {
         // normal retirement releases it. The send session can be detached;
         // the recipient's independently checked receive session cannot.
         let recipient = outgoing.metadata.recipient;
+        let NetworkPath::Carried { carrier } = outgoing.metadata.path else {
+            unreachable!()
+        };
         let final_reply_admitted = self
             .sessions
             .values()
@@ -2791,7 +2871,7 @@ impl UdpMover {
                     && session.path(now).ok() == Some(path)
                     && self.assembly.owns_pending_reply(reply, path, request)
             });
-        (!final_reply_admitted).then_some(outcome)
+        (!final_reply_admitted).then_some(NetworkOutcome::CarrierRefused { by: carrier })
     }
     fn reclaim_sessions(&mut self, now: Duration) {
         let expired = self
@@ -2868,8 +2948,18 @@ impl UdpMover {
         matches!(
             outgoing.outcome,
             Some(NetworkOutcome::FinalDelivered | NetworkOutcome::IntermediateAccepted { .. })
-        ) || self.incoming.iter().any(|(reply, incoming)| {
+        ) || self.has_live_reply(key, now, |reply| reply.session != key.session)
+    }
+
+    fn has_live_reply(
+        &self,
+        key: MessageKey,
+        now: Duration,
+        on: impl Fn(&MessageKey) -> bool,
+    ) -> bool {
+        self.incoming.iter().any(|(reply, incoming)| {
             incoming.reply_to.is_some_and(|owner| owner.request == key)
+                && on(reply)
                 && self.assembly.pending(reply)
                 && self
                     .sessions
@@ -2881,10 +2971,29 @@ impl UdpMover {
         self.attempt_owners
             .get(&metadata.request)
             .is_some_and(|owner| owner.metadata == metadata)
-            && self
-                .rounds
-                .get(&metadata.request)
-                .is_some_and(|(next, _)| round.checked_add(1) == Some(*next))
+            && self.latest_round(metadata.request, round)
+    }
+
+    fn latest_round(&self, token: RequestToken, round: u64) -> bool {
+        self.rounds
+            .get(&token)
+            .is_some_and(|(next, _)| round.checked_add(1) == Some(*next))
+    }
+
+    fn record_failed_reach(
+        &mut self,
+        metadata: NetworkMetadata,
+        round: u64,
+        born: Option<Duration>,
+    ) {
+        if self.latest_round(metadata.request, round)
+            && let Some(owner) = self.attempt_owners.get_mut(&metadata.request)
+            && owner.owns_route(metadata)
+            && owner.reach.is_some()
+        {
+            owner.failed = Some(metadata);
+            owner.recovery_born = owner.recovery_born.or(owner.get_born()).or(born);
+        }
     }
 
     fn retry_superseded(&self, queued: &Queued) -> bool {
@@ -2897,22 +3006,29 @@ impl UdpMover {
                 .is_some_and(|(next, _)| queued.wire.round.saturating_add(1) < *next)
     }
 
-    fn queued_get_born(&self, queued: &Queued) -> Option<Duration> {
-        let shelf = queued.get_shelf?;
+    fn queued_lifetime_born(&self, queued: &Queued) -> Option<Duration> {
         let owner = self.attempt_owners.get(&queued.metadata.request)?;
-        if !owner.owns_get(queued.metadata, shelf) {
+        if queued.wire.reply || !owner.owns_route(queued.metadata) {
             return None;
         }
-        owner.get_born()
+        owner.recovery_born.or_else(|| {
+            queued
+                .get_shelf
+                .filter(|shelf| owner.owns_get(queued.metadata, *shelf))?;
+            owner.get_born()
+        })
     }
 
-    fn queued_get_expired(&self, queued: &Queued, now: Duration) -> bool {
-        self.queued_get_born(queued)
+    fn queued_lifetime_expired(&self, queued: &Queued, now: Duration) -> bool {
+        self.queued_lifetime_born(queued)
             .is_some_and(|born| request_expired(born, now))
     }
 
     fn promotion_born(&mut self, queued: &Queued, now: Duration) -> Duration {
-        let born = queued.retry_born.unwrap_or(now);
+        let born = self
+            .queued_lifetime_born(queued)
+            .or(queued.retry_born)
+            .unwrap_or(now);
         if let Some(shelf) = queued.get_shelf
             && let Some(owner) = self.attempt_owners.get_mut(&queued.metadata.request)
             && owner.owns_get(queued.metadata, shelf)
@@ -2988,6 +3104,19 @@ impl UdpMover {
         let mut output = MoverOutput::default();
         self.reclaim_sessions(now);
         let rto = retransmission_timeout(Duration::ZERO);
+        // While core resolves a replacement, no wire round owns this cut.
+        // Return it on the failed path so only that still-waiting reach can close.
+        for owner in self.attempt_owners.values_mut() {
+            if owner
+                .recovery_born
+                .is_some_and(|born| request_expired(born, now))
+                && let Some(metadata) = owner.failed.take()
+            {
+                output
+                    .events
+                    .extend(abandoned_send(metadata, false).map(MoverEvent::Completion));
+            }
+        }
         self.rounds.retain(|token, (_, last)| {
             !request_expired(*last, now)
                 || self
@@ -2995,8 +3124,13 @@ impl UdpMover {
                     .get(token)
                     .is_some_and(|owner| owner.get.is_some())
         });
-        self.attempt_owners
-            .retain(|_, owner| owner.get.is_some() || !request_expired(owner.last, now));
+        self.attempt_owners.retain(|_, owner| {
+            owner.get.is_some()
+                || !request_expired(owner.last, now)
+                || owner
+                    .recovery_born
+                    .is_some_and(|born| !request_expired(born, now))
+        });
         let mut failed = Vec::new();
         for (peer, attempt) in &mut self.handshakes {
             if attempt
@@ -3082,12 +3216,13 @@ impl UdpMover {
                 if target == peer
                     && queued.reply_path.is_none()
                     && !defer_retry_to_promotion
-                    && !self.queued_get_expired(&queued, now)
+                    && !self.queued_lifetime_expired(&queued, now)
                 {
                     self.queued_bytes -= queued.body.len();
                     if let Some(events) = &mut self.observations {
                         events.push(queued.observe("mover_retired", "handshake_expired", session));
                     }
+                    self.record_failed_reach(queued.metadata, queued.wire.round, queued.retry_born);
                     output
                         .events
                         .push(MoverEvent::Completion(NetworkCompletion {
@@ -3115,7 +3250,7 @@ impl UdpMover {
         self.reset_slot_refusal_if_room();
         let mut wait = VecDeque::new();
         while let Some(queued) = self.queued.pop_front() {
-            if queued.retry_expired(now) || self.queued_get_expired(&queued, now) {
+            if queued.retry_expired(now) || self.queued_lifetime_expired(&queued, now) {
                 self.queued_bytes -= queued.body.len();
                 output.events.extend(
                     abandoned_send(queued.metadata, queued.wire.reply).map(MoverEvent::Completion),
@@ -3283,7 +3418,7 @@ impl UdpMover {
             let parts = match send.window.poll(now) {
                 Ok(parts) => parts,
                 Err(MoverError::Exhausted) => {
-                    retire(*key, "part_retries", NetworkOutcome::GaveUp);
+                    retire(*key, "part_retries", NetworkOutcome::DirectUnreachable);
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -3316,7 +3451,7 @@ impl UdpMover {
                     .is_none_or(|last| now >= last && now - last >= rto)
                 {
                     if send.open_attempts > MOVER_RETRIES {
-                        retire(*key, "delivery_retries", NetworkOutcome::GaveUp);
+                        retire(*key, "delivery_retries", NetworkOutcome::DirectUnreachable);
                         continue;
                     }
                     let kind = if outgoing.reply {
@@ -3352,13 +3487,20 @@ impl UdpMover {
         }
         for (index, (key, outcome)) in retired.into_iter().enumerate() {
             let reason = retire_reasons.as_ref().map(|reasons| reasons[index]);
-            self.retire_send(key, reason, outcome, &mut output);
+            if outcome == NetworkOutcome::DirectUnreachable {
+                self.retire_failed_send(key, reason, now, &mut output);
+            } else {
+                self.retire_send(key, reason, outcome, &mut output);
+            }
         }
         // The first promotion can be later than local admission. Keep its
         // lookup and round numbering alive for that interval, but don't reap
         // the lookup at the cut until queued continuations have used it.
         self.attempt_owners.retain(|token, owner| {
             !request_expired(owner.last, now)
+                || owner
+                    .recovery_born
+                    .is_some_and(|born| !request_expired(born, now))
                 || match owner.get {
                     Some(GetLifetime {
                         born: Some(born), ..
@@ -3452,6 +3594,36 @@ impl UdpMover {
             }
         }
     }
+
+    fn retire_failed_send(
+        &mut self,
+        key: MessageKey,
+        reason: Option<&'static str>,
+        now: Duration,
+        output: &mut MoverOutput,
+    ) {
+        if self.reply_owner_survives_send_retirement(key, now) {
+            self.release_outgoing_body(key);
+            return;
+        }
+        let original = &self.outgoing[&key];
+        let metadata = original.metadata;
+        let outcome = if !original.reply
+            && original.outcome.is_none()
+            && !self.has_live_reply(key, now, |reply| reply.session == key.session)
+            && self.latest_round(metadata.request, key.round)
+            && self
+                .attempt_owners
+                .get(&metadata.request)
+                .is_some_and(|owner| owner.owns_route(metadata))
+        {
+            self.record_failed_reach(metadata, key.round, Some(original.born));
+            NetworkOutcome::DirectUnreachable
+        } else {
+            NetworkOutcome::GaveUp
+        };
+        self.retire_send(key, reason, outcome, output);
+    }
     fn release_outgoing_body(&mut self, key: MessageKey) {
         if let Some(outgoing) = self.outgoing.get_mut(&key)
             && outgoing.send.take().is_some()
@@ -3525,15 +3697,22 @@ impl UdpMover {
             }
             born.checked_add(Duration::from_secs(REQUEST_LIFETIME_SECS))
         });
-        let queued_gets = self.queued.iter().filter_map(|queued| {
-            self.queued_get_born(queued)?
+        let queued_lifetimes = self.queued.iter().filter_map(|queued| {
+            self.queued_lifetime_born(queued)?
+                .checked_add(Duration::from_secs(REQUEST_LIFETIME_SECS))
+        });
+        let failed_reaches = self.attempt_owners.values().filter_map(|owner| {
+            owner.failed?;
+            owner
+                .recovery_born?
                 .checked_add(Duration::from_secs(REQUEST_LIFETIME_SECS))
         });
         handshake
             .chain(outgoing)
             .chain(origins)
             .chain(reroutes)
-            .chain(queued_gets)
+            .chain(queued_lifetimes)
+            .chain(failed_reaches)
             .chain(self.sessions.values().map(|session| {
                 self.drain_deadline(session, now)
                     .map_or(session.expires_at(), |at| at.min(session.expires_at()))
@@ -4416,6 +4595,9 @@ pub(crate) mod tests {
                 metadata,
                 last: previous,
                 get: None,
+                reach: None,
+                failed: None,
+                recovery_born: None,
             },
         );
         assert!(matches!(

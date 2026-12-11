@@ -154,6 +154,14 @@ impl Fixture {
         self.mover
             .requester_disposition(self.request, NetworkOutcome::Refused, from_carrier, NOW)
     }
+
+    fn carrier_refusal(&self) -> Option<NetworkOutcome> {
+        let NetworkPath::Carried { carrier } = self.mover.outgoing[&self.request].metadata.path
+        else {
+            unreachable!()
+        };
+        Some(NetworkOutcome::CarrierRefused { by: carrier })
+    }
 }
 
 #[test]
@@ -189,9 +197,49 @@ fn r1_requester_custody_preserves_the_exact_admitted_final_reply() {
 }
 
 #[test]
+fn p2_reach_exhaustion_keeps_an_accepted_carrier_or_an_exact_partial_reply() {
+    for accepted in [false, true] {
+        let mut f = Fixture::new();
+        let metadata = f.mover.outgoing[&f.request].metadata;
+        let reply = if accepted {
+            let NetworkPath::Carried { carrier } = metadata.path else {
+                unreachable!()
+            };
+            f.mover.outgoing.get_mut(&f.request).unwrap().outcome =
+                Some(NetworkOutcome::IntermediateAccepted { by: carrier });
+            None
+        } else {
+            Some(f.admit(false, f.request))
+        };
+        let mut output = MoverOutput::default();
+        f.mover
+            .retire_failed_send(f.request, Some("part_retries"), NOW, &mut output);
+        assert!(output.events.is_empty());
+        assert_eq!(f.mover.outgoing_bytes, 0);
+        assert_eq!(f.mover.outgoing[&f.request].born, BORN);
+        if let Some(reply) = reply {
+            assert!(f.mover.assembly.pending(&reply));
+            assert_eq!(f.mover.assembly.reserved_bytes(), SIZE);
+        }
+        f.mover.retire_send(
+            f.request,
+            Some("request_lifetime"),
+            NetworkOutcome::GaveUp,
+            &mut output,
+        );
+        assert!(
+            matches!(output.events.as_slice(), [MoverEvent::Completion(completion)]
+            if completion.metadata == metadata && completion.outcome == NetworkOutcome::GaveUp)
+        );
+        assert!(!f.mover.outgoing.contains_key(&f.request));
+        assert_eq!(f.mover.assembly.reserved_bytes(), 0);
+    }
+}
+
+#[test]
 fn r1_requester_custody_preserves_pre_handoff_and_excludes_unrelated_admissions() {
     let mut f = Fixture::new();
-    let apply = Some(NetworkOutcome::Refused);
+    let apply = f.carrier_refusal();
     assert_eq!(f.refusal(true), apply);
 
     f.admit(true, f.request);
@@ -219,9 +267,8 @@ fn r1_requester_custody_preserves_pre_handoff_and_excludes_unrelated_admissions(
 
 #[test]
 fn r1_requester_custody_requires_live_session_generation_peer_and_reservation() {
-    let apply = Some(NetworkOutcome::Refused);
-
     let mut f = Fixture::new();
+    let apply = f.carrier_refusal();
     f.admit(false, f.request);
     assert!(f.mover.sessions.remove(&f.recipient_session).is_some());
     assert_eq!(f.refusal(true), apply);
@@ -236,7 +283,7 @@ fn r1_requester_custody_requires_live_session_generation_peer_and_reservation() 
         },
         id,
     ));
-    assert_eq!(f.refusal(true), apply);
+    assert_eq!(f.refusal(true), Some(NetworkOutcome::Refused));
 
     let mut f = Fixture::new();
     let reply = f.admit(false, f.request);
