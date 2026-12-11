@@ -11,7 +11,9 @@ use crate::helper::{Helper, RequesterSession};
 use crate::identity::{IdentityError, verify_import_bundle};
 use crate::inventory_selection::InventoryCursor;
 use crate::piece_history::{PieceId, PieceSighting};
-use crate::pull::{Ask, AskKind, AskPool, Pull, PullId, ReachProgress, ReaderLevers, Reservation};
+use crate::pull::{
+    Ask, AskKind, AskPool, Pull, PullId, ReachProgress, ReaderLevers, Reservation, WaitingAsk,
+};
 use crate::receive_batch::{BodyWork, ReconnectInventory};
 use crate::receiver::{
     EntryAdmission, EntryPosition, EntryScanner, Installation, OpenedPiece, ReceiptMember,
@@ -2436,13 +2438,13 @@ impl Node {
         Ok(fingerprint)
     }
     fn advance_pulls(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
+        let mut effects = self.resume_waiters(entropy)?;
         let mut ids: Vec<_> = self.pulls.keys().copied().collect();
         ids.sort_by_key(|id| id.0);
         if !ids.is_empty() {
             let rotate = (self.next_request as usize) % ids.len();
             ids.rotate_left(rotate);
         }
-        let mut effects = Vec::new();
         let mut repeat = HashSet::new();
         for id in ids {
             let (key, target, next, settled, settled_now, members) = {
@@ -2498,10 +2500,22 @@ impl Node {
                 }
             }
             let fingerprint = self.fingerprint(key, target)?;
+            let mut examined = HashSet::new();
             loop {
                 let asks = self.pulls[&id].pull.resume_pull(fingerprint);
                 let mut missed = false;
                 for ask in asks {
+                    // Queued intents had their turn in FIFO order above.
+                    // A retry after a failed route may newly enable GET, but
+                    // doesn't revisit candidates already examined this pass.
+                    if !examined.insert(ask)
+                        || !self.pulls[&id].pull.needs_ask(ask)
+                        || self
+                            .asks
+                            .has_waiting_intent(WaitingAsk { consumer: id, ask })
+                    {
+                        continue;
+                    }
                     missed |= self.schedule_ask(id, ask, entropy, &mut effects)?;
                 }
                 if !missed {
@@ -2555,6 +2569,15 @@ impl Node {
         effects.extend(self.schedule_open_entries()?);
         Ok(effects)
     }
+    fn fits_pull_width(&self, id: PullId, ask: Ask) -> bool {
+        !matches!(ask.kind, AskKind::Get { .. })
+            || self
+                .pulls
+                .get(&id)
+                .is_none_or(|work| work.pull.has_holder_slot())
+            || matches!(self.asks.matching_owner(ask), Some((_, false)))
+    }
+
     /// True when an immediate non-answer opens another slot in this pull's walk.
     fn schedule_ask(
         &mut self,
@@ -2563,6 +2586,9 @@ impl Node {
         entropy: &mut dyn Entropy,
         effects: &mut Effects,
     ) -> Result<bool, StepError> {
+        if !self.fits_pull_width(id, ask) {
+            return Ok(false);
+        }
         self.observe_ask(id, ask, AskDecision::Asked);
         let key = ask.context.ring;
         let Some(work) = self
@@ -2573,6 +2599,22 @@ impl Node {
             self.observe_ask(id, ask, AskDecision::Stale);
             return Ok(false);
         };
+        // An exact open ask already owns the route. Joining it needs neither
+        // another lookup, fresh request identity, nor a device-budget slot.
+        if let Some((token, _)) = self.asks.matching_owner(ask) {
+            if let Some(attempt) = self.attempts.get(&token) {
+                self.observe_ask(
+                    id,
+                    ask,
+                    AskDecision::Resolved(attempt.metadata.recipient.pointer),
+                );
+            }
+            let reservation = self.asks.reserve_remote_ask(id, ask, token);
+            debug_assert_eq!(reservation, Reservation::Shared(token));
+            self.observe_ask(id, ask, AskDecision::Shared(token));
+            self.mark_ask_issued(id, ask, token);
+            return Ok(false);
+        }
         let resolution = self.contact_resolutions.get(&(ask.context, ask.remote));
         if resolution.is_some_and(|work| {
             work.resolved.is_none() && work.has_reader(ResolutionWaiter::new(id, ask))
@@ -2649,10 +2691,7 @@ impl Node {
                 effects.push(self.send_attempt(metadata, verb, Pending::Reader, route.namer)?);
                 self.mark_ask_issued(id, ask, token);
             }
-            Reservation::Shared(token) => {
-                self.observe_ask(id, ask, AskDecision::Shared(token));
-                self.mark_ask_issued(id, ask, token);
-            }
+            Reservation::Shared(_) => unreachable!("exact shares are admitted before routing"),
             Reservation::Waiting => {
                 if self.ask_wait_trace.is_some()
                     && let Some(owner) = self.asks.remote_owner(ask)
@@ -2676,6 +2715,7 @@ impl Node {
         Ok(false)
     }
     fn mark_ask_issued(&mut self, id: PullId, ask: Ask, token: RequestToken) {
+        let foreground = matches!(self.asks.matching_owner(ask), Some((_, true)));
         let key = (ask.context, ask.remote);
         if let Some(resolution) = self.contact_resolutions.get_mut(&key) {
             let waiter = ResolutionWaiter::new(id, ask);
@@ -2689,7 +2729,8 @@ impl Node {
         if let Some(discovery) = self.pulls.get_mut(&id) {
             match ask.kind {
                 AskKind::Index { .. } => discovery.pull.index_issued(ask.remote),
-                AskKind::Get { .. } => discovery.pull.holder_issued(ask.remote),
+                AskKind::Get { .. } if foreground => discovery.pull.holder_issued(ask.remote),
+                AskKind::Get { .. } => discovery.pull.holder_moved_background(ask.remote),
             }
             self.observe(|| PolicyObservation::AskIssued {
                 pull: id,
@@ -3737,8 +3778,7 @@ impl Node {
             if metadata.origin == metadata.recipient {
                 self.attempts.remove(&metadata.request);
                 self.close_failed_reader(metadata.request);
-                let mut effects = self.resume_waiters(entropy)?;
-                effects.extend(self.advance_pulls(entropy)?);
+                let mut effects = self.advance_pulls(entropy)?;
                 effects.extend(self.advance_copies(key.0.context.ring, entropy)?);
                 return Ok(effects);
             }
@@ -4298,7 +4338,6 @@ impl Node {
                 };
                 if !matches!(ask.kind, AskKind::Index { .. }) {
                     self.close_failed_reader(token);
-                    effects.extend(self.resume_waiters(entropy)?);
                     effects.extend(self.advance_pulls(entropy)?);
                     return Ok(effects);
                 }
@@ -4353,7 +4392,6 @@ impl Node {
                         discovery.pull.reconnect_index_result(ask.remote);
                     }
                 }
-                effects.extend(self.resume_waiters(entropy)?);
                 effects.extend(self.advance_pulls(entropy)?);
             }
             (
@@ -4371,7 +4409,6 @@ impl Node {
                     || ask.shelf != Shelf::from_placement(shelf)
                 {
                     self.close_failed_reader(token);
-                    effects.extend(self.resume_waiters(entropy)?);
                     effects.extend(self.advance_pulls(entropy)?);
                     return Ok(effects);
                 }
@@ -4397,7 +4434,7 @@ impl Node {
                     .any(|consumer| self.pulls.contains_key(consumer))
                 {
                     self.finish_reader_data(token, ask, &consumers, all_valid);
-                    effects.extend(self.resume_waiters(entropy)?);
+                    effects.extend(self.advance_pulls(entropy)?);
                     effects.extend(self.advance_copies(key, entropy)?);
                     return Ok(effects);
                 }
@@ -4537,7 +4574,6 @@ impl Node {
                     effects.extend(self.reconcile_outbox(entropy)?);
                 }
                 effects.extend(self.cascade_merge(ask.shelf, merged.new_boxes, false, entropy)?);
-                effects.extend(self.resume_waiters(entropy)?);
                 effects.extend(self.advance_pulls(entropy)?);
                 effects.extend(self.advance_copies(key, entropy)?);
                 if !new.is_empty() || !read_only.is_empty() || census_changed {
@@ -4546,7 +4582,6 @@ impl Node {
             }
             (Pending::Reader, _) => {
                 self.close_failed_reader(token);
-                effects.extend(self.resume_waiters(entropy)?);
                 effects.extend(self.advance_pulls(entropy)?);
             }
             (Pending::Forward { upstream, .. }, response) => {
@@ -4787,13 +4822,18 @@ impl Node {
     }
     fn resume_waiters(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
         let mut effects = Vec::new();
-        while let Some(wait) = self.asks.take_ready_waiter() {
+        // Leave blocked waiters in place. A snapshot bounds the work to one
+        // look at each intent, without moving a width-blocked entry to the tail.
+        for wait in self.asks.waiting_intents() {
+            if !self.asks.has_waiting_intent(wait) {
+                continue;
+            }
             let mut ask = wait.ask;
             if !self.needs_reader_waiter(wait.consumer, ask) {
+                self.asks.remove_waiting_intent(wait);
                 self.observe_ask(wait.consumer, ask, AskDecision::Stale);
                 continue;
             }
-            self.observe_ask(wait.consumer, ask, AskDecision::Resumed);
             if matches!(ask.kind, AskKind::Get { .. }) {
                 ask.kind = AskKind::Get {
                     fingerprint: if self.copy_consumers.contains_key(&wait.consumer) {
@@ -4803,6 +4843,14 @@ impl Node {
                     },
                 };
             }
+            if !self.fits_pull_width(wait.consumer, ask)
+                || (self.asks.matching_owner(ask).is_none()
+                    && (self.asks.remote_owner(ask).is_some()
+                        || self.asks.foreground() >= self.asks.foreground_budget()))
+            {
+                continue;
+            }
+            self.observe_ask(wait.consumer, ask, AskDecision::Resumed);
             self.schedule_ask(wait.consumer, ask, entropy, &mut effects)?;
         }
         Ok(effects)
@@ -4840,7 +4888,6 @@ impl Node {
         {
             if let Some(attempt) = self.attempts.remove(&token) {
                 let mut effects = self.fail_purpose(attempt.purpose, attempt.metadata, entropy)?;
-                effects.extend(self.resume_waiters(entropy)?);
                 effects.extend(self.advance_pulls(entropy)?);
                 return Ok(effects);
             }
@@ -7338,7 +7385,6 @@ impl Node {
                 })));
             }
         }
-        effects.extend(self.resume_waiters(entropy)?);
         effects.extend(self.advance_pulls(entropy)?);
         effects.extend(self.advance_copies(token.context.ring, entropy)?);
         Ok(effects)
@@ -11238,6 +11284,359 @@ mod observation_tests {
                 saved.census.samples[0].finalize(COHORT + 2),
                 Some((vec![4], 2))
             );
+        }
+    }
+
+    mod holder_admission {
+        use super::*;
+
+        fn reader(holders: &[Peer], budget: usize) -> (Node, Sequence, PullId, Shelf) {
+            let (mut node, entropy, id, shelf) = pull_input();
+            node.online = true;
+            node.asks = AskPool::new(budget);
+            let key = node.config.rings[0].key;
+            let own = node.peer_for(key).unwrap();
+            let context = node.context_for(key).unwrap();
+            let mut pull = Pull::new(
+                id,
+                context,
+                shelf,
+                0,
+                node.config.levers,
+                holders.iter().map(|peer| peer.id).collect(),
+            );
+            pull.discover_members(&[own.id], true);
+            pull.index_issued(own.id);
+            node.pulls.get_mut(&id).unwrap().pull = pull;
+            (node, entropy, id, shelf)
+        }
+
+        fn schedule(
+            node: &mut Node,
+            entropy: &mut Sequence,
+            id: PullId,
+            remote: Peer,
+            kind: AskKind,
+        ) -> Effects {
+            let pull = &node.pulls[&PullId(0)].pull;
+            let ask = Ask {
+                context: pull.context,
+                remote: remote.id,
+                shelf: pull.shelf,
+                kind,
+            };
+            let mut effects = Vec::new();
+            node.schedule_ask(id, ask, entropy, &mut effects).unwrap();
+            effects
+        }
+
+        fn sent_get(effects: &Effects, peer: Peer, shelf: Shelf) -> NetworkMetadata {
+            expect_get(only_send(effects), peer, shelf)
+        }
+
+        fn expect_get(send: &NetworkEnvelope, peer: Peer, shelf: Shelf) -> NetworkMetadata {
+            assert_eq!(send.metadata.recipient, peer);
+            assert!(matches!(
+                airgraph_wire::decode_verb(send.body.as_slice()).unwrap(),
+                Verb::Get { shelf: sent, recognition: Recognition::Fingerprint(_) }
+                    if sent == shelf.placement()
+            ));
+            send.metadata
+        }
+
+        #[test]
+        fn b05_width_one_passes_holder_resolving_its_route() {
+            let [missing, ready] = [holder_peer(9), holder_peer(2)];
+            let (mut node, mut entropy, id, shelf) = reader(&[missing, ready], 8);
+            let context = node.pulls[&id].pull.context;
+            wake_contact(&mut node, context.ring, ready);
+
+            let first = node.advance_pulls(&mut entropy).unwrap();
+            let [Effect::Send(query), Effect::Send(get)] = first.as_slice() else {
+                panic!("expected FIND_NODE followed by GET before its answer: {first:?}");
+            };
+            assert_eq!(query.metadata.recipient, ready);
+            assert_eq!(
+                airgraph_wire::decode_verb(query.body.as_slice()).unwrap(),
+                Verb::FindNode { target: missing.id }
+            );
+            let get = expect_get(get, ready, shelf);
+            assert!(node.advance_pulls(&mut entropy).unwrap().is_empty());
+            let resolution = receive_answer(
+                &mut node,
+                query.metadata,
+                Response::Nodes(vec![NodeInfo {
+                    id: missing.id,
+                    pointer: missing.pointer,
+                }]),
+                &mut entropy,
+            );
+            assert!(
+                resolution.is_empty(),
+                "resolved holder cannot overfill width"
+            );
+            assert!(
+                node.contact_resolutions[&(context, missing.id)]
+                    .resolved
+                    .is_some()
+            );
+            let next = step_completion(
+                &mut node,
+                &mut entropy,
+                NetworkCompletion {
+                    metadata: get,
+                    outcome: NetworkOutcome::FinalDelivered,
+                },
+            );
+            sent_get(&next, missing, shelf);
+            assert_eq!(node.asks.consumers(get.request), vec![id]);
+        }
+
+        #[test]
+        fn b05_width_one_passes_holder_with_incompatible_remote_ask() {
+            let [busy, ready] = [holder_peer(9), holder_peer(2)];
+            let (mut node, mut entropy, id, shelf) = reader(&[busy, ready], 8);
+            let ring = node.pulls[&id].pull.context.ring;
+            for peer in [busy, ready] {
+                wake_contact(&mut node, ring, peer);
+            }
+            let index = schedule(
+                &mut node,
+                &mut entropy,
+                PullId(1),
+                busy,
+                AskKind::Index { epoch: 0 },
+            );
+            let first = node.advance_pulls(&mut entropy).unwrap();
+            sent_get(&first, ready, shelf);
+            assert_eq!(node.asks.waiter_count(id), 1);
+            assert_eq!(
+                node.asks.consumers(only_send(&index).metadata.request),
+                vec![PullId(1)]
+            );
+            assert!(node.advance_pulls(&mut entropy).unwrap().is_empty());
+            assert_eq!(node.asks.waiter_count(id), 1);
+        }
+
+        #[test]
+        fn b05_ready_waiter_respects_width_and_retains_fifo() {
+            let [a, b, ready] = [holder_peer(9), holder_peer(3), holder_peer(2)];
+            let (mut node, mut entropy, id, shelf) = reader(&[b, a, ready], 8);
+            let ring = node.pulls[&id].pull.context.ring;
+            let before = node.fingerprint(ring, shelf).unwrap();
+            for peer in [a, b, ready] {
+                wake_contact(&mut node, ring, peer);
+            }
+            let mut upstream = Vec::new();
+            for peer in [a, b] {
+                upstream.push(
+                    only_send(&schedule(
+                        &mut node,
+                        &mut entropy,
+                        PullId(1),
+                        peer,
+                        AskKind::Index { epoch: 0 },
+                    ))
+                    .metadata
+                    .request,
+                );
+                assert!(
+                    schedule(
+                        &mut node,
+                        &mut entropy,
+                        id,
+                        peer,
+                        AskKind::Get {
+                            fingerprint: before
+                        }
+                    )
+                    .is_empty()
+                );
+            }
+            let sends = schedule(
+                &mut node,
+                &mut entropy,
+                id,
+                ready,
+                AskKind::Get {
+                    fingerprint: before,
+                },
+            );
+            let active = sent_get(&sends, ready, shelf);
+            assert_eq!(node.asks.waiter_count(id), 2);
+            for token in upstream {
+                node.close_failed_reader(token);
+            }
+            let effects = node.resume_waiters(&mut entropy).unwrap();
+            assert!(
+                effects.is_empty(),
+                "ready waiter must not start while holder width is full"
+            );
+            assert_eq!(node.asks.waiter_count(id), 2);
+            let mut tenant = Tenant::new(shelf, Node::ttl(), 1024);
+            tenant.merge_verified(
+                vec![VerifiedBox::inline([91; 32], shelf, vec![1])],
+                node.current_wall(),
+            );
+            node.tenants.insert(shelf, tenant);
+            let current = node.fingerprint(ring, shelf).unwrap();
+            assert_ne!(before, current);
+            let next = step_completion(
+                &mut node,
+                &mut entropy,
+                NetworkCompletion {
+                    metadata: active,
+                    outcome: NetworkOutcome::FinalDelivered,
+                },
+            );
+            assert_eq!(
+                sent_get(&next, a, shelf).request.context,
+                active.request.context
+            );
+            assert!(
+                matches!(airgraph_wire::decode_verb(only_send(&next).body.as_slice()).unwrap(), Verb::Get { recognition: Recognition::Fingerprint(fp), .. } if fp == current)
+            );
+            assert_eq!(node.asks.waiter_count(id), 1);
+        }
+
+        #[test]
+        fn b05_budget_release_advances_and_preserves_late_data() {
+            for outcome in [
+                NetworkOutcome::FinalDelivered,
+                NetworkOutcome::DirectUnreachable,
+            ] {
+                let [first, blocked, ready, namer] = [
+                    holder_peer(2),
+                    holder_peer(9),
+                    holder_peer(3),
+                    holder_peer(8),
+                ];
+                let (mut node, mut entropy, id, shelf) = reader(&[first, blocked, ready], 1);
+                let context = node.pulls[&id].pull.context;
+                let ring = &mut node.rings.get_mut(&context.ring).unwrap().ring;
+                ring.observe_contact(
+                    context,
+                    Contact {
+                        peer: first,
+                        namer: Some(namer),
+                        first_hand: false,
+                    },
+                );
+                wake_contact(&mut node, context.ring, blocked);
+                wake_contact(&mut node, context.ring, ready);
+                // Occupy the middle remote, but not a global foreground slot.
+                let index = schedule(
+                    &mut node,
+                    &mut entropy,
+                    PullId(1),
+                    blocked,
+                    AskKind::Index { epoch: 0 },
+                );
+                let index = only_send(&index).metadata;
+                node.asks
+                    .offer_reach_event(index.request, NetworkOutcome::FinalDelivered);
+                let first = sent_get(&node.advance_pulls(&mut entropy).unwrap(), first, shelf);
+                assert_eq!(node.asks.foreground(), 1);
+                assert!(node.advance_pulls(&mut entropy).unwrap().is_empty());
+                let effects = step_completion(
+                    &mut node,
+                    &mut entropy,
+                    NetworkCompletion {
+                        metadata: first,
+                        outcome,
+                    },
+                );
+                let mut sends = effects.into_iter();
+                if outcome == NetworkOutcome::DirectUnreachable {
+                    let Some(Effect::Send(carry)) = sends.next() else {
+                        panic!("expected carry before the next GET")
+                    };
+                    assert_eq!(carry.metadata.request, first.request);
+                    assert_eq!(carry.metadata.recipient, namer);
+                    assert!(matches!(
+                        airgraph_wire::decode_verb(carry.body.as_slice()).unwrap(),
+                        Verb::Forward { .. }
+                    ));
+                }
+                let ready = sent_get(&sends.collect(), ready, shelf);
+                assert_eq!(node.asks.foreground(), 1);
+                assert_eq!(node.asks.consumers(first.request), vec![id]);
+                let mut late = first;
+                if outcome == NetworkOutcome::DirectUnreachable {
+                    late.path = NetworkPath::Carried { carrier: namer };
+                }
+                receive_answer(
+                    &mut node,
+                    late,
+                    Response::Data(Verb::Data {
+                        shelf: shelf.placement(),
+                        snapshot: [0; 16],
+                        boxes: vec![],
+                    }),
+                    &mut entropy,
+                );
+                assert!(
+                    node.asks.ask(first.request).is_none(),
+                    "the late DATA stayed useful"
+                );
+                assert_eq!(
+                    node.pulls[&id].pull.holder_membership(first.recipient.id),
+                    (false, false, true)
+                );
+                assert_eq!(node.asks.consumers(ready.request), vec![id]);
+            }
+        }
+
+        #[test]
+        fn b05_exact_share_does_not_reserve_another_global_slot() {
+            for background in [false, true] {
+                let [peer, ready] = [holder_peer(9), holder_peer(2)];
+                let (mut node, mut entropy, id, shelf) = reader(&[ready, peer], 1);
+                let ring = node.pulls[&id].pull.context.ring;
+                for target in [peer, ready] {
+                    wake_contact(&mut node, ring, target);
+                }
+                let fp = node.fingerprint(ring, shelf).unwrap();
+                let effects = schedule(
+                    &mut node,
+                    &mut entropy,
+                    PullId(1),
+                    peer,
+                    AskKind::Get { fingerprint: fp },
+                );
+                let owner = sent_get(&effects, peer, shelf);
+                let next = if background {
+                    step_completion(
+                        &mut node,
+                        &mut entropy,
+                        NetworkCompletion {
+                            metadata: owner,
+                            outcome: NetworkOutcome::FinalDelivered,
+                        },
+                    )
+                } else {
+                    node.advance_pulls(&mut entropy).unwrap()
+                };
+                if background {
+                    sent_get(&next, ready, shelf);
+                } else {
+                    assert!(next.is_empty());
+                }
+                assert_eq!(node.asks.foreground(), 1);
+                assert!(
+                    node.asks.consumers(owner.request).contains(&id),
+                    "exact share consumes no extra global slot"
+                );
+                assert_eq!(
+                    node.pulls[&id].pull.holder_membership(peer.id),
+                    (!background, !background, false)
+                );
+            }
+        }
+
+        #[test]
+        fn b05_stale_waiter_does_not_keep_a_finished_pull_alive() {
+            stale_reader_waiter_is_discarded_if_pull_no_longer_needs_holder();
         }
     }
 

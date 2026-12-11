@@ -95,6 +95,12 @@ impl AskPool {
             .get(&(ask.context.ring, ask.remote))
             .map(|open| open.token)
     }
+    pub(crate) fn matching_owner(&self, ask: Ask) -> Option<(RequestToken, bool)> {
+        self.open
+            .get(&(ask.context.ring, ask.remote))
+            .filter(|open| open.ask == ask)
+            .map(|open| (open.token, open.foreground))
+    }
     pub(crate) fn trace_owners(&self) -> impl Iterator<Item = (PullId, Ask, RequestToken)> + '_ {
         self.open.values().flat_map(|open| {
             open.consumers
@@ -152,8 +158,14 @@ impl AskPool {
         self.remove_waiting_intent(intent);
         Reservation::Started(token)
     }
-    fn remove_waiting_intent(&mut self, intent: WaitingAsk) {
+    pub(crate) fn remove_waiting_intent(&mut self, intent: WaitingAsk) {
         self.waiting.retain(|wait| !wait.same_intent(intent));
+    }
+    pub(crate) fn has_waiting_intent(&self, intent: WaitingAsk) -> bool {
+        self.waiting.iter().any(|wait| wait.same_intent(intent))
+    }
+    pub(crate) fn waiting_intents(&self) -> Vec<WaitingAsk> {
+        self.waiting.iter().copied().collect()
     }
     pub fn offer_reach_event(
         &mut self,
@@ -455,6 +467,11 @@ impl Pull {
     fn holder_pending(&self, id: NodeId) -> bool {
         !self.in_flight.contains(&id) && !self.finished.contains(&id)
     }
+    pub(crate) fn has_holder_slot(&self) -> bool {
+        self.in_flight.len() < self.width
+    }
+    /// Enumerate eligible intents in walk order. Only admitted foreground
+    /// ownership consumes width; a candidate may still be resolving or busy.
     pub fn resume_pull(&self, fingerprint: [u8; 16]) -> Vec<Ask> {
         if self.phase == PullPhase::Complete {
             return Vec::new();
@@ -475,7 +492,6 @@ impl Pull {
                 self.holders
                     .iter()
                     .filter(|id| self.holder_pending(**id))
-                    .take(self.width.saturating_sub(self.in_flight.len()))
                     .map(|remote| Ask {
                         context: self.context,
                         remote: *remote,
