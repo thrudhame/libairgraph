@@ -1,12 +1,23 @@
 //! Actual-merge-only wake queue over the already-held listing.
 use crate::directory::ListingEntry;
 use crate::seats::NodeId;
-use std::collections::{HashSet, VecDeque};
+use crate::tenant::Shelf;
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
+
+#[derive(Debug)]
+pub struct Recipient {
+    pub id: NodeId,
+    pub shelf: Shelf,
+}
 
 #[derive(Debug)]
 pub struct Cascade {
+    source: Shelf,
+    own: NodeId,
+    // Keep the selected IDs here after draining; a coalesced merge cannot
+    // schedule them again. Eligible self contributes to R but never queues.
+    eligible: HashMap<NodeId, Shelf>,
     remaining: VecDeque<NodeId>,
-    batch: usize,
     writer: bool,
     first: bool,
 }
@@ -34,49 +45,65 @@ impl Cascade {
     pub fn on_merge(
         new_boxes: usize,
         own: NodeId,
-        held_depth: u16,
+        source: Shelf,
         listing_order: &[ListingEntry],
         writer: bool,
     ) -> Option<Self> {
         if new_boxes == 0 {
             return None;
         }
-        let eligible: HashSet<_> = listing_order
-            .iter()
-            .filter(|entry| {
-                entry.write_depth == held_depth || entry.write_depth == held_depth.saturating_add(1)
-            })
-            .map(|entry| entry.id)
-            .collect();
-        let mut seen = HashSet::new();
-        let remaining = listing_order
-            .iter()
-            .filter(|entry| {
-                eligible.contains(&entry.id) && entry.id != own && seen.insert(entry.id)
-            })
-            .map(|entry| entry.id)
-            .collect::<VecDeque<_>>();
-        if remaining.is_empty() {
-            return None;
-        }
-        Some(Self {
-            remaining,
-            batch: integer_sqrt(eligible.len()).max(4) - 1,
+        let mut cascade = Self {
+            source,
+            own,
+            eligible: HashMap::new(),
+            remaining: VecDeque::new(),
             writer,
             first: true,
-        })
+        };
+        cascade.coalesce(listing_order, writer);
+        cascade.pending().then_some(cascade)
     }
-    pub fn schedule_wake_batch(&mut self) -> Vec<NodeId> {
-        let count = if std::mem::take(&mut self.first) {
+    pub fn coalesce(&mut self, listing_order: &[ListingEntry], writer: bool) {
+        self.writer |= writer;
+        for entry in listing_order {
+            let Some(depth) = entry.write_depth.checked_sub(1) else {
+                continue;
+            };
+            if depth != self.source.depth() && depth + 1 != self.source.depth() {
+                continue;
+            }
+            match self.eligible.entry(entry.id) {
+                Entry::Vacant(slot) => {
+                    slot.insert(Shelf::cut(depth, self.source.key()).expect("eligible held rung"));
+                    if entry.id != self.own {
+                        self.remaining.push_back(entry.id);
+                    }
+                }
+                // A co-tenant address takes precedence over an ancestor
+                // address, independent of listing order. Never requeue a send.
+                Entry::Occupied(mut slot) if depth == self.source.depth() => {
+                    slot.insert(self.source);
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+    }
+    pub fn schedule_wake_batch(&mut self) -> Vec<Recipient> {
+        let first = std::mem::take(&mut self.first);
+        let count = if first {
             1
         } else {
-            self.batch
+            integer_sqrt(self.eligible.len()).max(4) - 1
         };
         let batch = self
             .remaining
             .drain(..count.min(self.remaining.len()))
+            .map(|id| Recipient {
+                id,
+                shelf: self.eligible[&id],
+            })
             .collect();
-        if count != 1 && !self.writer {
+        if !first && !self.writer {
             self.remaining.clear();
         }
         batch
@@ -97,11 +124,38 @@ mod tests {
                 write_depth: 5,
             })
             .collect();
-        assert!(Cascade::on_merge(0, [0; 32], 4, &listing, false).is_none());
-        let mut cascade = Cascade::on_merge(1, [0; 32], 4, &listing, false).unwrap();
-        assert_eq!(cascade.schedule_wake_batch().len(), 1);
-        assert_eq!(cascade.schedule_wake_batch().len(), 4);
+        let source = Shelf::cut(4, [0; 32]).unwrap();
+        assert!(Cascade::on_merge(0, [0; 32], source, &listing, false).is_none());
+        let mut cascade = Cascade::on_merge(1, [0; 32], source, &listing, false).unwrap();
+        assert_eq!(cascade.schedule_wake_batch()[0].id, [1; 32]);
+        let next = cascade.schedule_wake_batch();
+        assert_eq!(next.len(), 4);
+        assert!(
+            next.iter()
+                .enumerate()
+                .all(|(i, r)| r.id == [i as u8 + 2; 32])
+        );
         assert!(!cascade.pending());
         assert_eq!(integer_sqrt(usize::MAX), (1usize << (usize::BITS / 2)) - 1);
+    }
+
+    #[test]
+    fn b04_root_has_only_co_tenants() {
+        let root = Shelf::cut(0, [0xff; 32]).unwrap();
+        let impossible_ancestor = ListingEntry {
+            id: [1; 32],
+            write_depth: 0,
+        };
+        assert!(Cascade::on_merge(1, [0; 32], root, &[impossible_ancestor], true).is_none());
+        let co_tenant = ListingEntry {
+            id: [2; 32],
+            write_depth: 1,
+        };
+        let mut queue =
+            Cascade::on_merge(1, [0; 32], root, &[impossible_ancestor, co_tenant], true).unwrap();
+        let [recipient]: [Recipient; 1] = queue.schedule_wake_batch().try_into().unwrap();
+        assert_eq!(recipient.id, co_tenant.id);
+        assert_eq!(recipient.shelf, root);
+        assert!(!queue.pending());
     }
 }
