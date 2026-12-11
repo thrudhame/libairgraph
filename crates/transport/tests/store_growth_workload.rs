@@ -1181,6 +1181,7 @@ async fn three_pairs_across_two_windows() {
                 reopened, before,
                 "reopen at the same clock changed durable usage"
             );
+            sample("restart-cut", completed, shift, 0, before, start);
             sample("reopened", completed, shift, 0, reopened, start);
             network.start(0).await;
             network.node(0).enable_polling();
