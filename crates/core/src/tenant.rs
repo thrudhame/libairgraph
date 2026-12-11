@@ -277,6 +277,7 @@ impl Tenant {
                 .any(|owner| owner.box_bytes.body_hash() == boxed.body_hash())
         })
     }
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.boxes.is_empty()
     }

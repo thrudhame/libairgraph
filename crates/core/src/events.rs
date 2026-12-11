@@ -25,9 +25,9 @@ use crate::recovery::{
     AuthorIntent, ExaminedScope, ExaminedScopes, PersistAction, ProcessProof, PublicationResult,
     SavedRing, Snapshot, encode_persist,
 };
-use crate::registration::Registrations;
-use crate::ring::{Lookup, OwnIdWalk, Ring, RingPhase};
-use crate::seats::{NodeId, class_of, seat_members};
+use crate::registration::{Ladder, Registrations};
+use crate::ring::{Lookup, NamedLookup, OwnIdWalk, Ring, RingPhase};
+use crate::seats::{NodeId, class_of, seat_members, stripe_member};
 use crate::stream::{Position, erase_value, stream_shelf};
 use crate::tenant::{ReadBoxBody, Shelf, Tenant, VerifiedBox};
 use crate::wake::Cascade;
@@ -743,6 +743,13 @@ struct RingWork {
     histories: BTreeMap<Shelf, RecentSets>,
     helper: Helper,
 }
+
+#[derive(Debug)]
+struct RegistrationDiscovery {
+    walk: NamedLookup,
+    excluded: HashSet<Peer>,
+    referrals: HashSet<NodeId>,
+}
 #[derive(Debug)]
 struct Discovery {
     lookup: Lookup,
@@ -800,6 +807,7 @@ enum ResolutionConsumer {
     Reader(ResolutionWaiter),
     Wake(WakeIntent),
     Recover(RequestToken),
+    Registration(Ladder),
 }
 
 #[derive(Debug)]
@@ -831,7 +839,7 @@ enum Pending {
     },
     Discover(PullId),
     ResolveContact(NodeId),
-    RegDiscover(Shelf),
+    RegDiscover(Ladder),
     CopyFind(CopyKey, Shelf),
     Register,
     Reader,
@@ -1257,10 +1265,9 @@ pub struct Node {
     next_pull: u64,
     next_request: u64,
     last_clock: ClockSample,
-    registration_lookups: HashMap<(RingKey, Shelf), Lookup>,
+    registration_lookups: HashMap<(RingKey, Ladder), RegistrationDiscovery>,
     listings: BTreeMap<(u64, u8, Shelf), Vec<ListingEntry>>,
-    registration_scheduled: HashSet<(RingKey, Shelf)>,
-    registration_depths: HashMap<(RingKey, Shelf), u16>,
+    registration_cancellations: Vec<DeadlineToken>,
     rejoin_pending: bool,
     scrub_pending: bool,
     placed_outbox: BTreeSet<TransactionId>,
@@ -1336,8 +1343,7 @@ impl Node {
             },
             registration_lookups: HashMap::new(),
             listings: BTreeMap::new(),
-            registration_scheduled: HashSet::new(),
-            registration_depths: HashMap::new(),
+            registration_cancellations: Vec::new(),
             rejoin_pending: false,
             scrub_pending: false,
             placed_outbox: BTreeSet::new(),
@@ -2205,8 +2211,26 @@ impl Node {
         if !work.ring.joined(context) {
             return Ok(Vec::new());
         }
-        // Discover/schedule retained ladders locally; remote confirmations do not gate Ready.
-        work.ring.registrations_scheduled(context);
+        self.begin_registrations(key, entropy)
+    }
+
+    fn finish_registration_schedule(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        if self
+            .registration_lookups
+            .keys()
+            .any(|(ring, _)| *ring == key)
+        {
+            return Ok(Vec::new());
+        }
+        let work = self.rings.get_mut(&key).ok_or(StepError::InvalidInput)?;
+        let context = work.ring.context();
+        if !work.ring.registrations_scheduled(context) {
+            return Ok(Vec::new());
+        }
         let own = work.ring.peer();
         let epoch = work.ring.epoch();
         let mut effects = vec![Self::emit(
@@ -2217,7 +2241,7 @@ impl Node {
             },
             None,
         )];
-        effects.extend(self.begin_pulls(key, entropy)?);
+        effects.extend(self.begin_reader_pulls(key, entropy)?);
         effects.extend(self.schedule_census(entropy)?);
         effects.push(
             self.arm(
@@ -2233,6 +2257,24 @@ impl Node {
         Ok(effects)
     }
     fn begin_pulls(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let mut effects = self.begin_reader_pulls(key, entropy)?;
+        if self
+            .rings
+            .get(&key)
+            .is_some_and(|work| work.ring.phase() == RingPhase::Ready)
+            && self.online
+            && !self.state.airplane
+        {
+            effects.extend(self.begin_registrations(key, entropy)?);
+        }
+        Ok(effects)
+    }
+
+    fn begin_reader_pulls(
         &mut self,
         key: RingKey,
         entropy: &mut dyn Entropy,
@@ -2259,7 +2301,6 @@ impl Node {
         let wall = self.current_wall();
         let mut shelves = Vec::new();
         let mut historical = Vec::new();
-        let mut write_shelves = Vec::new();
         let mut own_shelves = BTreeMap::<Shelf, BTreeSet<ConversationId>>::new();
         for (&conv_id, conv) in &self.state.conversations {
             let knowledge = &conv.knowledge;
@@ -2288,19 +2329,6 @@ impl Node {
                     if own {
                         own_shelves.entry(shelf).or_default().insert(conv_id);
                     }
-                    let write = stream_shelf(
-                        &knowledge.secret,
-                        &row.stream_index,
-                        epoch,
-                        self.config.read_depth + 1,
-                    )
-                    .map_err(|_| StepError::InvalidInput)?;
-                    write_shelves.extend(
-                        write
-                            .ancestors(self.config.minimum_depth)
-                            .into_iter()
-                            .map(|shelf| (shelf, write.depth())),
-                    );
                 }
                 if let Some(tip) = &row.tip {
                     for epoch in knowledge.clock.recovery_epochs(wall).rev() {
@@ -2332,13 +2360,6 @@ impl Node {
             {
                 shelves.push(read);
             }
-            let write = record.boxed.placement();
-            write_shelves.extend(
-                write
-                    .ancestors(self.config.minimum_depth)
-                    .into_iter()
-                    .map(|shelf| (shelf, write.depth())),
-            );
         }
         shelves.extend(
             self.tenants
@@ -2347,19 +2368,6 @@ impl Node {
                 .copied()
                 .collect::<Vec<_>>(),
         );
-        for (read, tenant) in &self.tenants {
-            if tenant.is_empty() {
-                continue;
-            }
-            if let Some(write) = Shelf::new(read.depth() + 1, read.key()) {
-                write_shelves.extend(
-                    write
-                        .ancestors(self.config.minimum_depth)
-                        .into_iter()
-                        .map(|shelf| (shelf, write.depth())),
-                );
-            }
-        }
         let (context, epoch, own, book) = {
             let work = &self.rings[&key];
             (
@@ -2428,28 +2436,7 @@ impl Node {
                 pass.context.get_or_insert(context);
             }
         }
-        for (destination, write_depth) in write_shelves {
-            self.registration_depths
-                .entry((key, destination))
-                .and_modify(|depth| *depth = (*depth).min(write_depth))
-                .or_insert(write_depth);
-            self.registration_lookups.insert(
-                (key, destination),
-                Lookup::new(
-                    destination.key(),
-                    book.iter()
-                        .filter(|peer| peer.id != own.id)
-                        .copied()
-                        .collect(),
-                ),
-            );
-        }
-        // This existing pull/wake opportunity may retry OLD pending jobs. New
-        // destinations discovered below get their own initial jitter instead.
-        let mut effects = self.send_registration_jobs(key, entropy)?;
-        effects.extend(self.advance_pulls(entropy)?);
-        effects.extend(self.advance_registrations(key, entropy)?);
-        Ok(effects)
+        self.advance_pulls(entropy)
     }
     fn current_wall(&self) -> WallTime {
         self.last_clock.wall
@@ -2613,6 +2600,7 @@ impl Node {
             .retain(|_, discovery| discovery.pull.phase() != crate::pull::PullPhase::Complete);
         self.prune_ask_observations();
         for key in repeat {
+            effects.extend(self.send_registration_jobs(key, None, entropy)?);
             effects.extend(self.begin_pulls(key, entropy)?);
         }
         effects.extend(self.schedule_open_entries()?);
@@ -2971,8 +2959,7 @@ impl Node {
             .lookup
             .advance_nearest(v0::LOOKUP_ALPHA, v0::K_REPLY);
         if resolution.lookup.settled() {
-            self.fail_contact_resolution(key);
-            return Ok(Vec::new());
+            return self.fail_contact_resolution(key, entropy);
         }
         let queries: Vec<_> = next
             .into_iter()
@@ -3018,11 +3005,21 @@ impl Node {
         });
     }
 
-    fn fail_contact_resolution(&mut self, key @ (_, target): (GenerationContext, NodeId)) {
+    fn fail_contact_resolution(
+        &mut self,
+        key @ (context, target): (GenerationContext, NodeId),
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
         let Some(resolution) = self.retire_contact_resolution(key) else {
-            return;
+            return Ok(Vec::new());
         };
+        let mut registration = false;
         for consumer in resolution.consumers {
+            if let ResolutionConsumer::Registration(ladder) = consumer {
+                self.finish_registration_referral(key, ladder, None);
+                registration = true;
+                continue;
+            }
             if let ResolutionConsumer::Recover(token) = consumer {
                 if let Some(attempt) = self.attempts.remove(&token)
                     && matches!(attempt.purpose, Pending::Reader)
@@ -3054,6 +3051,11 @@ impl Node {
                 // A copy check can only deposit on an actual DATA answer.
                 work.started.insert((waiter.shelf, target));
             }
+        }
+        if registration {
+            self.advance_registrations(context.ring, entropy)
+        } else {
+            Ok(Vec::new())
         }
     }
 
@@ -3340,85 +3342,207 @@ impl Node {
         }
         Ok(())
     }
+    fn registration_ladders(&self) -> Result<BTreeSet<Ladder>, StepError> {
+        let mut ladders = BTreeSet::new();
+        let mut hold = |write: Shelf| {
+            ladders.extend(
+                write
+                    .ancestors(self.config.minimum_depth)
+                    .into_iter()
+                    .map(|shelf| (shelf, write.depth())),
+            );
+        };
+        for conv in self.state.conversations.values() {
+            let knowledge = &conv.knowledge;
+            for row in &knowledge.writers {
+                for epoch in knowledge.clock.held_epochs(self.current_wall()) {
+                    hold(
+                        stream_shelf(
+                            &knowledge.secret,
+                            &row.stream_index,
+                            epoch,
+                            self.config.read_depth + 1,
+                        )
+                        .map_err(|_| StepError::InvalidInput)?,
+                    );
+                }
+            }
+        }
+        for record in &self.state.census.records {
+            hold(record.boxed.placement());
+        }
+        for (_, boxed, _) in &self.state.held {
+            hold(boxed.placement());
+        }
+        Ok(ladders)
+    }
+
+    fn begin_registrations(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let ladders = self.registration_ladders()?;
+        self.retain_registration_ladders(&ladders);
+        for ladder in ladders {
+            self.registration_discovery(key, ladder);
+        }
+        self.advance_registrations(key, entropy)
+    }
+
+    fn registration_discovery(
+        &mut self,
+        key: RingKey,
+        ladder: Ladder,
+    ) -> &mut RegistrationDiscovery {
+        self.registration_lookups
+            .entry((key, ladder))
+            .or_insert_with(|| RegistrationDiscovery {
+                walk: NamedLookup::new(ladder.0.key(), self.rings[&key].ring.book().contacts()),
+                excluded: HashSet::new(),
+                referrals: HashSet::new(),
+            })
+    }
+
+    fn retain_registration_ladders(&mut self, ladders: &BTreeSet<Ladder>) {
+        self.registration_lookups
+            .retain(|(_, ladder), _| ladders.contains(ladder));
+        self.registrations.retain_ladders(ladders);
+        self.prune_registration_owners();
+    }
+
+    fn prune_registration_owners(&mut self) {
+        self.attempts
+            .retain(|token, attempt| match attempt.purpose {
+                Pending::Register => self.registrations.has_attempt(*token),
+                Pending::RegDiscover(ladder) => self
+                    .registration_lookups
+                    .contains_key(&(token.context.ring, ladder)),
+                _ => true,
+            });
+        self.deadlines.retain(|token, task| {
+            if matches!(task, Task::Registrations(_)) && !self.registrations.has_initial(*token) {
+                self.registration_cancellations.push(*token);
+                false
+            } else {
+                true
+            }
+        });
+        let mut empty = Vec::new();
+        for (key, resolution) in &mut self.contact_resolutions {
+            resolution.consumers.retain(|consumer| {
+                !matches!(consumer, ResolutionConsumer::Registration(ladder)
+                if !self.registration_lookups.contains_key(&(key.0.ring, *ladder)))
+            });
+            if resolution.consumers.is_empty() {
+                empty.push(*key);
+            }
+        }
+        for key in empty {
+            self.retire_contact_resolution(key);
+        }
+    }
+
     fn advance_registrations(
         &mut self,
         key: RingKey,
         entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
         let mut effects = Vec::new();
-        let destinations: Vec<_> = self
+        let mut destinations: Vec<_> = self
             .registration_lookups
             .keys()
             .filter(|(ring, _)| *ring == key)
-            .copied()
+            .map(|(_, ladder)| *ladder)
             .collect();
-        for (_, shelf) in destinations {
-            let (next, settled, members) = {
-                let lookup = self
+        destinations.sort_unstable();
+        let own = self.rings[&key].ring.peer();
+        for ladder @ (shelf, _) in destinations {
+            let (queries, settled) = {
+                let work = self
                     .registration_lookups
-                    .get_mut(&(key, shelf))
+                    .get_mut(&(key, ladder))
                     .expect("lookup");
+                let next = work.walk.lookup.advance_lookup(v0::LOOKUP_ALPHA);
                 (
-                    lookup.advance_lookup(v0::LOOKUP_ALPHA),
-                    lookup.settled(),
-                    lookup.members().to_vec(),
+                    next.into_iter()
+                        .map(|peer| (peer, work.walk.namer(peer, own)))
+                        .collect::<Vec<_>>(),
+                    work.walk.lookup.settled() && work.referrals.is_empty(),
                 )
             };
-            for peer in next {
+            for (peer, namer) in queries {
                 effects.push(self.send_request(
                     key,
                     peer,
                     Verb::FindNode {
                         target: shelf.key(),
                     },
-                    Pending::RegDiscover(shelf),
-                    None,
+                    Pending::RegDiscover(ladder),
+                    namer,
                     entropy,
                 )?);
             }
             if settled {
                 let work = &self.rings[&key];
-                let own = work.ring.peer();
                 let context = work.ring.context();
                 let epoch = work.ring.epoch();
-                let mut peers = members;
+                let discovery = self
+                    .registration_lookups
+                    .remove(&(key, ladder))
+                    .expect("settled lookup");
+                let mut peers = discovery.walk.lookup.members().to_vec();
                 peers.push(own);
                 let seats = seat_members(&shelf.key(), &peers, v0::N_IDX);
-                let write_depth = self.registration_depths[&(key, shelf)];
-                self.registrations.refresh_seats(
-                    context,
-                    epoch,
-                    shelf,
-                    write_depth,
-                    own.id,
-                    &seats,
-                );
-                if self.registration_scheduled.insert((key, shelf)) {
-                    let at = WallTime(
-                        self.current_wall()
-                            .0
-                            .saturating_add(jitter(entropy, v0::REGISTRATION_JITTER_SECS)?),
-                    );
-                    effects.push(self.arm(
-                        DeadlineScope::Ring(context),
-                        at,
-                        Task::Registrations(key),
-                    )?);
-                }
+                let members = seats.iter().filter_map(|seat| {
+                    let peer = stripe_member(seat, &own.id)?;
+                    Some((peer, discovery.walk.namer(peer, own)))
+                });
+                self.registrations
+                    .select_current(context, epoch, ladder, members);
+                self.prune_registration_owners();
             }
         }
+        let work = &self.rings[&key];
+        if work.ring.phase() == RingPhase::Ready
+            || !self
+                .registration_lookups
+                .keys()
+                .any(|(ring, _)| *ring == key)
+        {
+            let context = work.ring.context();
+            for ladder in self.registrations.unscheduled(context) {
+                let at = WallTime(
+                    self.current_wall()
+                        .0
+                        .saturating_add(jitter(entropy, v0::REGISTRATION_JITTER_SECS)?),
+                );
+                let deadline = self.arm_at(
+                    DeadlineScope::Ring(context),
+                    DeadlineAt::Calendar(at),
+                    Task::Registrations(key),
+                )?;
+                self.registrations
+                    .arm_initial(context, ladder, deadline.token);
+                effects.push(Effect::ArmDeadline(deadline));
+            }
+        }
+        effects.extend(self.finish_registration_schedule(key, entropy)?);
         Ok(effects)
     }
     fn send_registration_jobs(
         &mut self,
         key: RingKey,
+        initial: Option<DeadlineToken>,
         entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
+        let work = &self.rings[&key];
+        if work.ring.phase() != RingPhase::Ready {
+            return Ok(Vec::new());
+        }
+        let jobs = self.registrations.eligible(work.ring.context(), initial);
         let mut effects = Vec::new();
-        let jobs = self.registrations.jobs();
-        for job in jobs.into_iter().filter(|job| {
-            job.context.ring == key && job.state == crate::registration::JobState::Pending
-        }) {
+        for (job, namer) in jobs {
             let effect = self.send_request(
                 key,
                 job.member,
@@ -3428,17 +3552,88 @@ impl Node {
                     epoch: job.epoch,
                 },
                 Pending::Register,
-                None,
+                namer,
                 entropy,
             )?;
             let Effect::Send(envelope) = &effect else {
                 unreachable!()
             };
             self.registrations
-                .begin_attempt(job.shelf, job.member.id, envelope.metadata.request);
+                .begin_scheduled(job, initial, envelope.metadata.request);
             effects.push(effect);
         }
         Ok(effects)
+    }
+
+    fn registration_failed(
+        &mut self,
+        token: RequestToken,
+        closer: Option<Vec<NodeId>>,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let Some(job) = self.registrations.observe_result(token, false) else {
+            return Ok(Vec::new());
+        };
+        let key = token.context.ring;
+        let ladder = (job.shelf, job.write_depth);
+        if closer.is_none() {
+            let work = self.registration_discovery(key, ladder);
+            work.excluded.insert(job.member);
+            work.walk.lookup.forget_peer(job.member);
+            self.attempts.retain(|request, attempt| {
+                request.context != token.context
+                    || !matches!(attempt.purpose, Pending::RegDiscover(active) if active == ladder)
+                    || attempt.metadata.recipient != job.member
+            });
+        }
+        let own = self.rings[&key].ring.peer();
+        let contacts = self.rings[&key].ring.book().contacts();
+        let work = self.registration_discovery(key, ladder);
+        let mut points = Vec::new();
+        for target in closer
+            .into_iter()
+            .flatten()
+            .filter(|target| *target != own.id)
+        {
+            if let Some(contact) = contacts
+                .iter()
+                .find(|contact| contact.peer.id == target && !work.excluded.contains(&contact.peer))
+            {
+                work.walk.lookup.add_candidates(&[contact.peer]);
+                if let Some(namer) = contact.namer {
+                    work.walk.learn(&[contact.peer], namer);
+                }
+            } else if work.referrals.insert(target) {
+                points.push(target);
+            }
+        }
+        let mut effects = Vec::new();
+        for target in points {
+            effects.extend(self.resolve_contact(
+                (token.context, target),
+                ResolutionConsumer::Registration(ladder),
+                entropy,
+            )?);
+        }
+        effects.extend(self.advance_registrations(key, entropy)?);
+        Ok(effects)
+    }
+
+    fn finish_registration_referral(
+        &mut self,
+        (context, target): (GenerationContext, NodeId),
+        ladder: Ladder,
+        contact: Option<Contact>,
+    ) {
+        if let Some(work) = self.registration_lookups.get_mut(&(context.ring, ladder))
+            && work.referrals.remove(&target)
+            && let Some(contact) = contact.filter(|contact| !work.excluded.contains(&contact.peer))
+        {
+            work.walk.lookup.add_candidates(&[contact.peer]);
+            if let Some(namer) = contact.namer {
+                work.walk.learn(&[contact.peer], namer);
+            }
+        }
     }
     fn reconcile_outbox(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
         if !self.online
@@ -3751,6 +3946,7 @@ impl Node {
         };
         let mut wakes = Vec::new();
         let mut recoveries = Vec::new();
+        let mut registrations = Vec::new();
         resolution.consumers.retain(|consumer| match consumer {
             ResolutionConsumer::Reader(_) => true,
             ResolutionConsumer::Wake(intent) => {
@@ -3759,6 +3955,10 @@ impl Node {
             }
             ResolutionConsumer::Recover(token) => {
                 recoveries.push(*token);
+                false
+            }
+            ResolutionConsumer::Registration(ladder) => {
+                registrations.push(*ladder);
                 false
             }
         });
@@ -3783,6 +3983,12 @@ impl Node {
                 effects.push(attempt.send_current_round()?);
             }
         }
+        if !registrations.is_empty() {
+            for ladder in registrations {
+                self.finish_registration_referral(key, ladder, Some(contact));
+            }
+            effects.extend(self.advance_registrations(key.0.ring, entropy)?);
+        }
         Ok(effects)
     }
 
@@ -3796,7 +4002,7 @@ impl Node {
             resolution.consumers.retain(|consumer| match consumer {
                 ResolutionConsumer::Wake(intent) => held.contains_key(&intent.held),
                 ResolutionConsumer::Recover(token) => self.attempts.contains_key(token),
-                ResolutionConsumer::Reader(_) => true,
+                ResolutionConsumer::Reader(_) | ResolutionConsumer::Registration(_) => true,
             });
             if resolution.consumers.is_empty() {
                 empty.push(*key);
@@ -4279,6 +4485,7 @@ impl Node {
                     .get_mut(&shelf)
                     .is_some_and(|tenant| tenant.offer_wake(shelf, fingerprint))
                 {
+                    effects.extend(self.send_registration_jobs(key, None, entropy)?);
                     effects.extend(self.begin_pulls(key, entropy)?);
                 }
             }
@@ -4467,10 +4674,15 @@ impl Node {
                 effects.extend(self.fail_purpose(purpose, attempt.metadata, entropy)?);
                 effects.extend(self.advance_pulls(entropy)?);
             }
-            (Pending::RegDiscover(shelf), Response::Nodes(nodes)) => {
+            (Pending::RegDiscover(ladder), Response::Nodes(nodes)) => {
                 let peers = self.file_nodes(key, origin, &nodes);
-                if let Some(lookup) = self.registration_lookups.get_mut(&(key, shelf)) {
-                    lookup.observe_reply(origin.id, &peers);
+                if let Some(work) = self.registration_lookups.get_mut(&(key, ladder)) {
+                    let peers: Vec<_> = peers
+                        .into_iter()
+                        .filter(|peer| !work.excluded.contains(peer))
+                        .collect();
+                    work.walk.lookup.observe_reply(origin.id, &peers);
+                    work.walk.learn(&peers, origin);
                 }
                 effects.extend(self.advance_registrations(key, entropy)?);
             }
@@ -4495,8 +4707,8 @@ impl Node {
                     });
                 }
             }
-            (Pending::Register, Response::Refused { .. }) => {
-                self.registrations.observe_confirmation(token, false);
+            (Pending::Register, Response::Refused { closer }) => {
+                effects.extend(self.registration_failed(token, Some(closer), entropy)?);
             }
             (Pending::Probe(probe), Response::Pong) => {
                 self.rings.get_mut(&key).expect("ring").ring.finish_probe(
@@ -4963,9 +5175,10 @@ impl Node {
                 }
                 effects.extend(self.advance_contact_resolution(resolution, entropy)?);
             }
-            Pending::RegDiscover(shelf) => {
-                if let Some(lookup) = self.registration_lookups.get_mut(&(key, shelf)) {
-                    lookup.failed(metadata.recipient.id);
+            Pending::RegDiscover(ladder) => {
+                if let Some(work) = self.registration_lookups.get_mut(&(key, ladder)) {
+                    work.excluded.insert(metadata.recipient);
+                    work.walk.lookup.failed(metadata.recipient.id);
                 }
                 effects.extend(self.advance_registrations(key, entropy)?);
             }
@@ -4977,8 +5190,7 @@ impl Node {
                 }
             }
             Pending::Register => {
-                self.registrations
-                    .observe_confirmation(metadata.request, false);
+                effects.extend(self.registration_failed(metadata.request, None, entropy)?);
             }
             Pending::Probe(probe) => {
                 self.rings.get_mut(&key).expect("ring").ring.finish_probe(
@@ -6193,7 +6405,6 @@ impl Node {
         self.contact_resolutions.clear();
         self.registrations.retire();
         self.registration_lookups.clear();
-        self.registration_scheduled.clear();
         self.cascades.clear();
         self.recognition.clear();
         self.validated_sessions.clear();
@@ -6259,7 +6470,6 @@ impl Node {
             .retain(|(context, _), _| context.ring != key);
         self.validated_sessions
             .retain(|(context, _), _| context.ring != key);
-        self.registration_depths.retain(|(ring, _), _| *ring != key);
         let (connection, family, _) =
             shelf_ring_key(key, Shelf::new(0, [0; 32]).expect("zero shelf"));
         self.listings
@@ -6291,7 +6501,12 @@ impl Node {
             && self.marker_wipe.is_none()
     }
 
-    fn calendar(&mut self, clock: ClockSample, entropy: &mut dyn Entropy) -> Result<(), StepError> {
+    fn calendar(
+        &mut self,
+        previous_wall: WallTime,
+        clock: ClockSample,
+        entropy: &mut dyn Entropy,
+    ) -> Result<(), StepError> {
         let private_live = self.private_receive_is_live();
         for (id, writer) in &mut self.restored_writers {
             writer.expire_candidates(clock.wall);
@@ -6314,6 +6529,18 @@ impl Node {
         self.scrub_pending |= self.state.erase_expired(clock.wall, Self::ttl());
         for tenant in self.tenants.values_mut() {
             tenant.expire(clock.wall);
+        }
+        if (before.0 != self.state.held.len()
+            || before.2 != self.state.census.records.len()
+            || (previous_wall != clock.wall
+                && self.state.conversations.values().any(|conv| {
+                    let family = &conv.knowledge.clock;
+                    family.held_epochs(previous_wall) != family.held_epochs(clock.wall)
+                })))
+            && (!self.registration_lookups.is_empty() || !self.registrations.is_empty())
+        {
+            let held = self.registration_ladders()?;
+            self.retain_registration_ladders(&held);
         }
         self.scrub_pending |= before
             != (
@@ -6374,7 +6601,6 @@ impl Node {
             work.helper.invalidate();
             self.registration_lookups
                 .retain(|(ring, _), _| *ring != key);
-            self.registration_scheduled.retain(|(ring, _)| *ring != key);
             self.registrations.retire_context(old);
             if self.online && !self.state.airplane {
                 work.ring
@@ -7061,8 +7287,6 @@ impl Node {
         self.retire_copy_ring(context.ring);
         self.registration_lookups
             .retain(|(ring, _), _| *ring != context.ring);
-        self.registration_scheduled
-            .retain(|(ring, _)| *ring != context.ring);
         self.registrations.retire_context(context);
         for config in &mut self.config.rings {
             if config.key == context.ring {
@@ -7663,7 +7887,7 @@ impl Node {
             Task::OpenEntries | Task::ReportOpenFailure(_) | Task::RetryReceipt(_) => {
                 unreachable!("local processing was dispatched before the online gate")
             }
-            Task::Registrations(key) => self.send_registration_jobs(key, entropy),
+            Task::Registrations(key) => self.send_registration_jobs(key, Some(token), entropy),
             Task::Census(cohort) => self.commit_census(cohort, entropy),
             Task::Wake(key, shelf) => self.advance_wake_group(key, shelf, token, entropy),
             Task::ReaderIndex(id) => self.resume_index_burst(id, token, entropy),
@@ -7695,6 +7919,7 @@ impl Node {
                 let mut effects = Vec::new();
                 let keys: Vec<_> = self.rings.keys().copied().collect();
                 for key in keys {
+                    effects.extend(self.send_registration_jobs(key, None, entropy)?);
                     effects.extend(self.begin_pulls(key, entropy)?);
                 }
                 effects.push(self.arm_pull_cadence(Duration::from_secs(v0::PULL_SECS))?);
@@ -7763,7 +7988,17 @@ impl Node {
         entropy: &mut dyn Entropy,
         read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
-        self.step_owned(input, round, clock, entropy, read, false)
+        let effects = self.step_owned(input, round, clock, entropy, read, false)?;
+        let cancellations = std::mem::take(&mut self.registration_cancellations);
+        let current = effects.into_iter().filter(
+            |effect| !matches!(effect, Effect::ArmDeadline(d) if cancellations.contains(&d.token)),
+        );
+        Ok(cancellations
+            .iter()
+            .copied()
+            .map(Effect::CancelDeadline)
+            .chain(current)
+            .collect())
     }
 
     /// Exact older transport handle, available only while admitting this send.
@@ -7812,8 +8047,9 @@ impl Node {
         {
             return self.conversation_output(envelope.id);
         }
+        let previous_wall = self.last_clock.wall;
         self.last_clock = clock;
-        self.calendar(clock, entropy)?;
+        self.calendar(previous_wall, clock, entropy)?;
         if matches!(input, Input::ClockAdvanced) {
             // This input precedes each driver deadline snapshot, including
             // repeated snapshots at the same wall and monotonic readings.
@@ -7881,6 +8117,23 @@ impl Node {
         };
         if self.pending.is_none() && !self.placed_outbox.is_empty() && !self.poisoned {
             effects = self.checkpoint_placement(effects)?;
+        }
+        if self.pending.is_none() && self.online && !self.state.airplane {
+            let completed: Vec<_> = self
+                .rings
+                .iter()
+                .filter(|(key, work)| {
+                    work.ring.phase() == RingPhase::Registering
+                        && !self
+                            .registration_lookups
+                            .keys()
+                            .any(|(ring, _)| ring == *key)
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            for key in completed {
+                effects.extend(self.advance_registrations(key, entropy)?);
+            }
         }
         effects = self.loopback_effects(effects);
         while self.pending.is_none() && !self.poisoned {
