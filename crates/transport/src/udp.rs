@@ -2481,11 +2481,19 @@ impl UdpMover {
                         outcome: NetworkOutcome::Refused,
                     }));
             } else {
-                output.events.push(MoverEvent::Network(NetworkEnvelope {
+                let envelope = NetworkEnvelope {
                     metadata: incoming.metadata,
                     body: BoundedBytes::new(bytes, ByteLimit(REASSEMBLY_BYTES))
                         .map_err(|_| MoverError::Limit)?,
-                }));
+                };
+                if let Some(owner) = incoming.reply_to {
+                    // The authenticated reply answers this exact send. Free
+                    // its body before core effects can queue a continuation,
+                    // but leave correlation to finish_request and do not
+                    // synthesize a delivery receipt.
+                    self.release_outgoing_body(owner.request);
+                }
+                output.events.push(MoverEvent::Network(envelope));
             }
         }
         Ok(output)
@@ -3447,6 +3455,9 @@ pub(crate) fn decode_transfer(bytes: &[u8]) -> Result<(bool, u64), MoverError> {
 #[cfg(test)]
 #[path = "udp_load.rs"]
 mod load;
+
+#[cfg(test)]
+mod reader_continuation_slot;
 
 #[cfg(test)]
 pub(crate) mod tests {
