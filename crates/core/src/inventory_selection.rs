@@ -12,7 +12,8 @@ pub struct InventoryCursor {
 }
 
 impl InventoryCursor {
-    /// Keep the first occurrence of each ID in the caller's shuffled order.
+    /// Keep the first occurrence of each ID in the supplied order. The caller
+    /// may prioritize a shuffled inventory before freezing it here.
     pub fn from_shuffled_ids(mut ids: Vec<Digest>) -> Self {
         let mut seen = BTreeSet::new();
         ids.retain(|id| seen.insert(*id));
