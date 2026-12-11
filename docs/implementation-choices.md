@@ -209,6 +209,17 @@ no separate budget or expiry. Schema 11 is rejected with `unsupported store
 schema, re-provision`; preserve the old state separately. There is no migration,
 outer store format change, or wire change.
 
+## Pre-sign author intent
+
+The file driver installs the opaque runtime checkpoint (including the author
+protocol high-water), its fact changes and the store's pending reservation in
+one image before acknowledging the intent (SPEC 3.5). A cut before image
+replacement leaves the previous checkpoint authoritative. Once the image is
+installed, reopen discards pending construction and keeps both high-waters.
+Processing references are pruned only after the image is durable, and a pruning
+failure does not acknowledge the intent. Exact body commit and later placement
+still use their separate receipts. No store format or wire change is needed.
+
 ## Runtime snapshot schema 13
 
 Only a proved entry fork can retain canonical signed inner bytes. The reader

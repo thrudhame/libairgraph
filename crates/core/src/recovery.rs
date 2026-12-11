@@ -98,8 +98,9 @@ impl AuthorIntent {
 
 #[derive(Debug)]
 pub enum PersistOperation {
-    /// Driver MUST replace_durable(state), then reserve_intent(intent). Both
-    /// successes are required before acknowledging the original core token.
+    /// Persist the state (including the protocol high-water) and reserve the
+    /// opaque intent before acknowledging the original core token. The file
+    /// driver installs both in one image.
     ReserveIntent {
         scope: AuthorIntent,
         state: VersionedBytes,
