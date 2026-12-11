@@ -2163,7 +2163,7 @@ impl UdpMover {
                 )
             }
             FrameKind::FinalDelivered | FrameKind::IntermediateAccepted | FrameKind::Refused => {
-                self.receive_delivery(&authenticated)
+                self.receive_delivery(&authenticated, now)
             }
             FrameKind::Ready => Ok(output),
             _ => Err(MoverError::InvalidState),
@@ -2540,6 +2540,11 @@ impl UdpMover {
                     return Err(MoverError::WrongPeer);
                 }
                 incoming.reply_to = None;
+                let Some(outcome) =
+                    self.requester_disposition(owner.request, NetworkOutcome::Refused, true, now)
+                else {
+                    return Ok(output);
+                };
                 let original = self
                     .remove_outgoing(owner.request)
                     .ok_or(MoverError::UnknownRequest)?
@@ -2548,7 +2553,7 @@ impl UdpMover {
                     .events
                     .push(MoverEvent::Completion(NetworkCompletion {
                         metadata: original,
-                        outcome: NetworkOutcome::Refused,
+                        outcome,
                     }));
             } else {
                 let envelope = NetworkEnvelope {
@@ -2659,6 +2664,7 @@ impl UdpMover {
     fn receive_delivery(
         &mut self,
         authenticated: &AuthenticatedFrame,
+        now: Duration,
     ) -> Result<MoverOutput, MoverError> {
         let frame = authenticated.frame();
         let value = decode_strict(&frame.payload)?;
@@ -2672,7 +2678,7 @@ impl UdpMover {
         let (context, _) = self.owner.ok_or(MoverError::Unvalidated)?;
         let (key, outgoing) = self
             .outgoing
-            .iter_mut()
+            .iter()
             .find(|(key, outgoing)| {
                 key.round == round
                     && !outgoing.reply
@@ -2701,6 +2707,11 @@ impl UdpMover {
         }
         let key = *key;
         let metadata = outgoing.metadata;
+        let from_carrier = by != checked_metadata.recipient
+            && matches!(metadata.path, NetworkPath::Carried { carrier } if carrier == by);
+        let Some(outcome) = self.requester_disposition(key, outcome, from_carrier, now) else {
+            return Ok(MoverOutput::default());
+        };
         if !self.sessions.contains_key(&key.session) {
             // A detached entry owns a semantic reply, not delivery progress
             // on the retired send. A valid refusal can still end that owner.
@@ -2709,6 +2720,10 @@ impl UdpMover {
             }
             self.remove_outgoing(key);
         } else {
+            let outgoing = self
+                .outgoing
+                .get_mut(&key)
+                .ok_or(MoverError::UnknownRequest)?;
             outgoing.outcome = Some(outcome);
             if outcome == NetworkOutcome::Refused {
                 outgoing.reply_refused = true;
@@ -2727,6 +2742,56 @@ impl UdpMover {
                 outcome,
             })],
         })
+    }
+    fn requester_disposition(
+        &self,
+        request: MessageKey,
+        outcome: NetworkOutcome,
+        from_carrier: bool,
+        now: Duration,
+    ) -> Option<NetworkOutcome> {
+        if outcome != NetworkOutcome::Refused || !from_carrier {
+            return Some(outcome);
+        }
+        let Some(outgoing) = self.outgoing.get(&request).filter(|outgoing| {
+            !request.reply
+                && !outgoing.reply_refused
+                && outgoing.metadata.request.id.0 == request.token
+                && Some(outgoing.metadata.request.context) == self.active_context()
+                && matches!(outgoing.metadata.path, NetworkPath::Carried { .. })
+        }) else {
+            return Some(outcome);
+        };
+
+        // An admitted final reply owns its reservation until it finishes or
+        // normal retirement releases it. The send session can be detached;
+        // the recipient's independently checked receive session cannot.
+        let recipient = outgoing.metadata.recipient;
+        let final_reply_admitted = self
+            .sessions
+            .values()
+            .filter(|session| session.peer() == recipient.pointer)
+            .any(|session| {
+                let reply = MessageKey {
+                    session: session.id(),
+                    reply: true,
+                    ..request
+                };
+                let Some(incoming) = self.incoming.get(&reply) else {
+                    return false;
+                };
+                let path = incoming.path.path();
+                let origin = incoming.path.origin();
+                incoming
+                    .reply_to
+                    .is_some_and(|owner| owner.request == request && !owner.from_carrier)
+                    && incoming.path.request() == outgoing.metadata.request
+                    && origin.pointer == recipient.pointer
+                    && (origin.id == recipient.id || recipient.id == [0; 32])
+                    && session.path(now).ok() == Some(path)
+                    && self.assembly.owns_pending_reply(reply, path, request)
+            });
+        (!final_reply_admitted).then_some(outcome)
     }
     fn reclaim_sessions(&mut self, now: Duration) {
         let expired = self
@@ -3537,6 +3602,9 @@ mod load;
 
 #[cfg(test)]
 mod reader_continuation_slot;
+
+#[cfg(test)]
+mod requester_custody;
 
 #[cfg(test)]
 pub(crate) mod tests {

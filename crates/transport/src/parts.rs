@@ -93,6 +93,16 @@ impl Reassembler {
     pub(crate) fn pending(&self, key: &MessageKey) -> bool {
         self.pending.contains_key(key)
     }
+    pub(crate) fn owns_pending_reply(
+        &self,
+        key: MessageKey,
+        path: ValidatedPath,
+        request: MessageKey,
+    ) -> bool {
+        self.pending.get(&key).is_some_and(|partial| {
+            partial.path == path && partial.lifetime == AssemblyLifetime::ReplyTo(request)
+        })
+    }
     pub(crate) fn active_messages(&self) -> usize {
         self.pending.len()
     }
