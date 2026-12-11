@@ -1157,6 +1157,11 @@ struct PendingOpen {
 
 type RecognitionKey = (RequestToken, Peer, Shelf);
 
+struct ReaderDataDisposition {
+    tenant_admitted: bool,
+    copy_checked: bool,
+}
+
 struct LiveRecognition {
     expires: MonotonicTime,
     ask: RecognitionAsk,
@@ -5078,7 +5083,8 @@ impl Node {
                         Err(_) => all_valid = false,
                     }
                 }
-                if !finite_get && all_valid {
+                let single_copy_checked = !finite_get && all_valid;
+                if single_copy_checked {
                     effects.extend(self.finish_copy_consumers(
                         &consumers, ask, &verified, snapshot, entropy, read,
                     )?);
@@ -5089,7 +5095,15 @@ impl Node {
                     .iter()
                     .any(|consumer| self.pulls.contains_key(consumer))
                 {
-                    self.finish_reader_data(token, ask, &consumers, all_valid);
+                    self.finish_reader_data(
+                        token,
+                        ask,
+                        &consumers,
+                        ReaderDataDisposition {
+                            tenant_admitted: false,
+                            copy_checked: single_copy_checked,
+                        },
+                    );
                     effects.extend(self.advance_pulls(entropy)?);
                     effects.extend(self.advance_copies(key, entropy)?);
                     return Ok(effects);
@@ -5179,7 +5193,7 @@ impl Node {
                     &new.iter().map(VerifiedBox::id).collect::<Vec<_>>(),
                     entropy,
                 )?;
-                let equal = self.fingerprint(key, ask.shelf)? == snapshot;
+                let equal = self.fingerprint(key, ask.shelf)? == snapshot && all_admitted;
                 for boxed in new.iter().chain(&read_only) {
                     self.queue_received_box(boxed, &consumers, ask.remote);
                 }
@@ -5193,11 +5207,23 @@ impl Node {
                     effects.push(attempt.send_current_round()?);
                     self.attempts.insert(token, attempt);
                 } else {
-                    self.finish_reader_data(token, ask, &consumers, all_valid);
-                    if finite_get
-                        && all_admitted
-                        && let Some(seen) = attempt.finite_copy_seen.take()
-                    {
+                    // A failed nonempty page ends the walk, but cannot prove
+                    // absence for a copy consumer on an incomplete finite cut.
+                    let finite_copy_seen = if finite_get && !nonempty {
+                        attempt.finite_copy_seen.take()
+                    } else {
+                        None
+                    };
+                    self.finish_reader_data(
+                        token,
+                        ask,
+                        &consumers,
+                        ReaderDataDisposition {
+                            tenant_admitted: all_admitted,
+                            copy_checked: single_copy_checked || finite_copy_seen.is_some(),
+                        },
+                    );
+                    if let Some(seen) = finite_copy_seen {
                         effects.extend(self.finish_copy_consumers_for_ids(
                             &consumers,
                             ask,
@@ -5363,14 +5389,19 @@ impl Node {
         token: RequestToken,
         ask: Ask,
         consumers: &[PullId],
-        all_valid: bool,
+        disposition: ReaderDataDisposition,
     ) {
         self.asks.close(token);
         for &consumer in consumers {
-            let decision = if !all_valid && self.copy_consumers.contains_key(&consumer) {
-                AskDecision::Failed(token)
+            let answered = if self.copy_consumers.contains_key(&consumer) {
+                disposition.copy_checked
             } else {
+                disposition.tenant_admitted
+            };
+            let decision = if answered {
                 AskDecision::Answered(token)
+            } else {
+                AskDecision::Failed(token)
             };
             self.observe_ask(consumer, ask, decision);
         }
@@ -12345,6 +12376,186 @@ mod observation_tests {
                     if sent == shelf.placement()
             ));
             send.metadata
+        }
+
+        fn check_data_disposition(invalid: bool) {
+            let [first, later] = [holder_peer(2), holder_peer(3)];
+            let (mut node, mut entropy, pull, _) = reader(&[first, later], 1);
+            let key = node.config.rings[0].key;
+            let context = node.context_for(key).unwrap();
+            let own = node.peer_for(key).unwrap();
+            let shelf = Shelf::cut(1, [0; 32]).unwrap();
+            for peer in [first, later] {
+                wake_contact(&mut node, key, peer);
+            }
+            let mut walk = Pull::new(
+                pull,
+                context,
+                shelf,
+                0,
+                node.config.levers,
+                vec![first.id, later.id],
+            );
+            walk.discover_members(&[own.id], true);
+            walk.index_issued(own.id);
+            node.pulls
+                .insert(pull, Discovery::new(Lookup::new(shelf.key(), vec![]), walk));
+            node.config.tenant_capacity = 1024 * 1024;
+            if !invalid {
+                node.set_store_room(1, 1);
+            }
+            node.enable_request_observations();
+            let mut boxes = (0..32)
+                .map(|_| make_heartbeat(0, 2, &mut entropy).unwrap())
+                .filter(|boxed| Shelf::cut(shelf.depth(), boxed.placement().key()) == Some(shelf));
+            let [kept, no_room, deposit] = std::array::from_fn(|_| boxes.next().unwrap());
+            assert_ne!(kept.id(), no_room.id());
+            assert_ne!(kept.id(), deposit.id());
+            assert_ne!(no_room.id(), deposit.id());
+            let sent = sent_get(&node.advance_pulls(&mut entropy).unwrap(), first, shelf);
+            let ask = node.asks.ask(sent.request).unwrap();
+            let copy_consumer = PullId(1);
+            let copy = CopyKey {
+                ring: key,
+                blob: deposit.id(),
+            };
+            node.copy_consumers.insert(copy_consumer, copy);
+            node.copy_work.insert(
+                copy,
+                CopyWork {
+                    consumer: copy_consumer,
+                    epoch: 0,
+                    original: own.id,
+                    boxed: deposit.clone(),
+                    lookups: BTreeMap::new(),
+                    checks: vec![CopyCheck {
+                        shelf,
+                        member: first,
+                        blob_id: copy.blob,
+                    }],
+                    started: HashSet::new(),
+                },
+            );
+            let mut extra = Vec::new();
+            node.schedule_ask(copy_consumer, ask, &mut entropy, &mut extra)
+                .unwrap();
+            assert!(extra.is_empty(), "exact GET must share the existing ask");
+            assert!(node.asks.consumers(sent.request).contains(&copy_consumer));
+            let snapshot = fingerprint_from_digest(
+                hash_canonical(&set_fingerprint_preimage([kept.id()])).unwrap(),
+            );
+            let dropped = if invalid {
+                let mut frame = airgraph_wire::schema::BoxFrame::decode(no_room.bytes()).unwrap();
+                frame.outer_sig[0] ^= 1;
+                frame.encode()
+            } else {
+                no_room.bytes().to_vec()
+            };
+            let effects = receive_answer(
+                &mut node,
+                sent,
+                Response::Data(Verb::Data {
+                    shelf: shelf.placement(),
+                    snapshot,
+                    boxes: vec![kept.bytes().to_vec(), dropped],
+                }),
+                &mut entropy,
+            );
+            let receipt = persistence_receipt(effects);
+            let effects = node.step(receipt, node.last_clock, &mut entropy).unwrap();
+            assert!(node.asks.ask(sent.request).is_none());
+            assert_eq!(node.shelf_boxes(shelf), vec![kept.clone()]);
+            assert_eq!(
+                node.fingerprint(key, shelf).unwrap(),
+                snapshot,
+                "the admitted subset alone matches"
+            );
+            let walk = &node.pulls[&pull].pull;
+            assert_eq!(walk.holder_membership(first.id), (false, false, false));
+            assert!(
+                !walk.writes_released(),
+                "failure is not empty/equal holder success"
+            );
+            assert!(
+                walk.holder_membership(later.id).1,
+                "another holder progresses"
+            );
+            let mut next = None;
+            let mut deposits = 0;
+            for effect in &effects {
+                let Effect::Send(send) = effect else { continue };
+                match airgraph_wire::decode_verb(send.body.as_slice()).unwrap() {
+                    Verb::Get {
+                        recognition: Recognition::Fingerprint(current),
+                        ..
+                    } => {
+                        assert_eq!(current, snapshot, "next GET uses the admitted subset");
+                        assert!(next.replace(expect_get(send, later, shelf)).is_none());
+                    }
+                    Verb::Deposit { boxes, .. } => {
+                        assert_eq!(send.metadata.recipient, first);
+                        assert_eq!(boxes, vec![deposit.bytes().to_vec()]);
+                        deposits += 1;
+                    }
+                    other => panic!("unexpected work after DATA: {other:?}"),
+                }
+            }
+            assert_eq!(
+                deposits,
+                usize::from(!invalid),
+                "the shared exact copy does not depend on tenant room"
+            );
+            let paths = node.take_observations();
+            let decision = |consumer| {
+                paths.iter().filter_map(|observation| match observation {
+                PolicyObservation::AskPath(path) if path.pull == consumer && matches!(path.decision,
+                    AskDecision::Answered(token) | AskDecision::Failed(token) if token == sent.request
+                ) => Some(path.decision),
+                _ => None,
+            }).collect::<Vec<_>>()
+            };
+            assert_eq!(
+                decision(copy_consumer),
+                vec![if invalid {
+                    AskDecision::Failed(sent.request)
+                } else {
+                    AskDecision::Answered(sent.request)
+                }]
+            );
+            let terminal = receive_answer(
+                &mut node,
+                next.expect("remaining eligible holder GET"),
+                Response::Data(Verb::Data {
+                    shelf: shelf.placement(),
+                    snapshot,
+                    boxes: vec![],
+                }),
+                &mut entropy,
+            );
+            assert!(
+                !terminal
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Send(_)))
+            );
+            assert!(
+                !node.pulls.contains_key(&pull),
+                "ordinary successful empty answer finishes the remaining walk"
+            );
+            assert_eq!(
+                decision(pull),
+                vec![AskDecision::Failed(sent.request)],
+                "unsuccessful ordinary DATA must not be Answered"
+            );
+        }
+
+        #[test]
+        fn p2_data_disposition_mixed_invalid_is_not_a_successful_answer() {
+            check_data_disposition(true);
+        }
+
+        #[test]
+        fn p2_data_disposition_mixed_unadmitted_is_not_a_successful_answer() {
+            check_data_disposition(false);
         }
 
         #[test]
