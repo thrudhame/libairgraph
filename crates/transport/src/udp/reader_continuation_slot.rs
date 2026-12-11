@@ -35,6 +35,101 @@ fn only_packet(packets: Vec<Datagram>, kind: FrameKind) -> Datagram {
     packet
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn dispatch_does_not_walk_ingress_history() {
+    let context = GenerationContext {
+        ring: RingKey {
+            connection: ConnectionId(1),
+            family: AddressFamily::Ipv4,
+        },
+        generation: Generation(1),
+    };
+    let (mut sender, origin) = mover(context, 1);
+    let (mut receiver, recipient) = mover(context, 2);
+    let mut inspections = Vec::new();
+    for i in 0u16..=128 {
+        let mut id = [0; 32];
+        id[..2].copy_from_slice(&i.to_be_bytes());
+        let ask = NetworkMetadata {
+            request: RequestToken {
+                context,
+                id: RequestId(id),
+            },
+            origin,
+            recipient,
+            path: NetworkPath::Direct,
+            origin_validation: OriginValidation::Unvalidated,
+            reverse_path: None,
+        };
+        sender
+            .queue(envelope(ask, Verb::Ping.encode().unwrap()), FIRST)
+            .unwrap();
+        let mut output = sender.tick(FIRST).unwrap();
+        if i == 0 {
+            for (sent, received) in [
+                (FrameKind::Hello, FrameKind::Challenge),
+                (FrameKind::Confirm, FrameKind::Ready),
+            ] {
+                output = receive(
+                    &mut receiver,
+                    origin,
+                    only_packet(output.datagrams, sent),
+                    FIRST,
+                );
+                output = receive(
+                    &mut sender,
+                    recipient,
+                    only_packet(output.datagrams, received),
+                    FIRST,
+                );
+            }
+        }
+        let open = only_packet(output.datagrams, FrameKind::RequestOpen);
+        let admitted = receive(&mut receiver, origin, open, FIRST);
+        let ack = only_packet(admitted.datagrams, FrameKind::MessageAdmitted);
+        let parts = receive(&mut sender, recipient, ack, FIRST);
+        let part = only_packet(parts.datagrams, FrameKind::RequestPart);
+        let delivered = receive(&mut receiver, origin, part, FIRST);
+        let [MoverEvent::Network(request)] = delivered.events.as_slice() else {
+            panic!(
+                "expected exactly one ordinary PING, got {:?}",
+                delivered.events
+            );
+        };
+        assert_eq!(request.metadata.request, ask.request);
+        assert_eq!(decode_verb(request.body.as_slice()).unwrap(), Verb::Ping);
+        assert_eq!(receiver.reassembly_bytes(), 0);
+        assert_eq!(receiver.incoming.iter().count(), usize::from(i) + 1);
+        assert!(
+            receiver
+                .incoming
+                .iter()
+                .filter(|(_, other)| other.metadata != request.metadata)
+                .all(|(_, other)| other.body_delivered && other.accepted == Some(true))
+        );
+        receiver.dispatch_inspections.set(0);
+        assert!(!receiver.closed_result_dispatch(request.metadata));
+        if [0, 16, 128].contains(&i) {
+            inspections.push(receiver.dispatch_inspections.get());
+        }
+        let ack = only_packet(delivered.datagrams, FrameKind::SelectiveAck);
+        receive(&mut sender, recipient, ack, FIRST);
+        let completed = receiver
+            .finish_request(request.metadata, true, FIRST)
+            .unwrap();
+        let receipt = only_packet(completed.datagrams, FrameKind::FinalDelivered);
+        let completed = receive(&mut sender, recipient, receipt, FIRST);
+        assert!(
+            matches!(completed.events.as_slice(), [MoverEvent::Completion(result)]
+            if result.metadata == ask && result.outcome == NetworkOutcome::FinalDelivered)
+        );
+    }
+    eprintln!(
+        "ordinary dispatch record inspections at 0/16/128 retained requests: {inspections:?}"
+    );
+    assert_eq!(inspections, [1, 1, 1]);
+}
+
 struct AtCapacity {
     reader: UdpMover,
     holder: UdpMover,

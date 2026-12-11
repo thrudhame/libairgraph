@@ -1303,6 +1303,7 @@ impl Node {
             .map(|ring| Ok((ring.key, UdpMover::offline(ring.pointer)?)))
             .collect::<Result<HashMap<_, _>, MoverError>>()?;
         let mut core = CoreNode::new(options.core)?;
+        core.defer_scope_settlement();
         core.restore_archive(snapshot, sample)?;
         let recognition_source = if verified {
             let high_water = durable.store.box_reference_high_water()?;
@@ -1554,11 +1555,12 @@ impl Node {
     }
     fn queue_send(
         &mut self,
-        envelope: NetworkEnvelope,
+        mut envelope: NetworkEnvelope,
         origin: Producer,
     ) -> Result<Option<Box<NetworkCompletion>>, DriverError> {
         let context = envelope.metadata.request.context;
         if !self.network_permitted() || self.core.context_for(context.ring) != Some(context) {
+            self.core.settle_named_scope(envelope.metadata, false);
             if self.observe {
                 let reason = if !self.network_permitted() {
                     "network_suspended"
@@ -1575,9 +1577,11 @@ impl Node {
             return Ok(None);
         }
         self.sync_network()?;
+        self.core.guard_named_scope_send(&mut envelope)?;
         let now = self.clock.sample()?.monotonic.0;
         let metadata = envelope.metadata;
         let predecessor = self.core.relay_predecessor(metadata);
+        let final_peer = self.core.relay_final_peer(metadata);
         let mover = self
             .movers
             .get_mut(&context.ring)
@@ -1590,7 +1594,7 @@ impl Node {
                     metadata,
                 )));
         }
-        let admission = mover.queue_relay_effect(envelope, now, origin, predecessor);
+        let admission = mover.queue_owned_effect(envelope, now, origin, predecessor, final_peer);
         if self.observe {
             collect_mover_observations(&mut self.events, context.ring, mover);
             if let Err(error) = &admission {
@@ -1602,6 +1606,9 @@ impl Node {
                     )));
             }
         }
+        let admitted = matches!(&admission, Ok(QueueAdmission::Queued))
+            || matches!(&admission, Ok(QueueAdmission::Reused(fact)) if fact.outcome == AdmissionOutcome::Duplicate);
+        self.core.settle_named_scope(metadata, admitted);
         let admission = admission?;
         Ok(match admission {
             QueueAdmission::Queued => {
@@ -1647,6 +1654,18 @@ impl Node {
     fn network_permitted(&self) -> bool {
         self.running && !self.durable_airplane && !self.fenced
     }
+    fn sync_helper_scopes(&mut self) {
+        for mover in self.movers.values_mut() {
+            if let Some(context) = mover.active_context() {
+                for ingress in self
+                    .core
+                    .retire_helper_owners(context, |session| mover.names_live_session(session))
+                {
+                    mover.retire_scope_ingress(ingress);
+                }
+            }
+        }
+    }
     fn sync_network(&mut self) -> Result<(), DriverError> {
         let permitted = self.network_permitted();
         let mut facts = Vec::new();
@@ -1675,6 +1694,7 @@ impl Node {
                 collect_mover_observations(&mut self.events, *ring, mover);
             }
         }
+        self.sync_helper_scopes();
         for fact in facts {
             if let MoverEvent::ValidatedSession {
                 context,
@@ -1966,7 +1986,15 @@ impl Node {
         output: MoverOutput,
     ) -> Result<(), DriverError> {
         let mut outputs = VecDeque::from([(ring, before, output)]);
-        while let Some((ring, before, MoverOutput { datagrams, events })) = outputs.pop_front() {
+        while let Some((
+            ring,
+            before,
+            MoverOutput {
+                mut datagrams,
+                events,
+            },
+        )) = outputs.pop_front()
+        {
             if self.observe {
                 self.events.extend(
                     datagrams
@@ -1978,6 +2006,7 @@ impl Node {
                 );
             }
             for event in events {
+                self.sync_helper_scopes();
                 match event {
                     MoverEvent::ObservedPointer { context, pointer } => {
                         // Preserve the event's ORIGINAL generation; core alone
@@ -1988,6 +2017,14 @@ impl Node {
                         )?;
                     }
                     MoverEvent::Completion(completion) => {
+                        if completion.outcome == airgraph_core::contract::NetworkOutcome::GaveUp
+                            && self.movers.get(&ring).is_some_and(|mover| {
+                                !mover.relay_ingress_present(completion.metadata)
+                            })
+                            && self.core.forget_closed_relay(completion.metadata)
+                        {
+                            continue;
+                        }
                         self.input(Input::NetworkCompletion(completion))?
                     }
                     MoverEvent::ValidatedSession {
@@ -2002,6 +2039,11 @@ impl Node {
                         let metadata = envelope.metadata;
                         if self.core.context_for(ring) != Some(metadata.request.context)
                             || !self.network_permitted()
+                        {
+                            continue;
+                        }
+                        if let Some(mover) = self.movers.get(&ring)
+                            && mover.closed_result_dispatch(metadata)
                         {
                             continue;
                         }
@@ -2039,6 +2081,7 @@ impl Node {
             {
                 let events = &mut self.events;
                 let observe = self.observe;
+                datagrams.retain(|packet| mover.owns_prepared_datagram(packet));
                 mover
                     .dispatch_poll(&datagrams, |result| {
                         record_datagram_sent(events, observe, before, result)
