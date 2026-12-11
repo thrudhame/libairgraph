@@ -942,6 +942,13 @@ impl Attempt {
     }
 }
 #[derive(Debug)]
+struct ScheduledWake {
+    cascade: Cascade,
+    fingerprint: Fingerprint,
+    deadline: DeadlineToken,
+}
+
+#[derive(Debug)]
 enum Task {
     Join(RingKey),
     Pulls,
@@ -1173,7 +1180,7 @@ pub struct Node {
     registrations: Registrations,
     recognition: HashMap<RecognitionKey, LiveRecognition>,
     archive_history: ArchiveHistory,
-    cascades: BTreeMap<(u64, u8, Shelf), Cascade>,
+    cascades: BTreeMap<(u64, u8, Shelf), ScheduledWake>,
     known_holders: BTreeMap<(u64, u8, Shelf), Vec<[u8; 32]>>,
     pending: Option<(TransactionId, AfterDurable)>,
     queued: VecDeque<(Input, Option<ForwardRound>)>,
@@ -1983,6 +1990,14 @@ impl Node {
                 .or_insert_with(|| Tenant::new(*shelf, Self::ttl(), self.config.tenant_capacity))
                 .restore_owner(boxed.clone(), *received);
         }
+        self.cascades.retain(|(_, _, shelf), wake| {
+            if self.tenants.contains_key(shelf) {
+                true
+            } else {
+                self.deadlines.remove(&wake.deadline);
+                false
+            }
+        });
         // Census descriptors retain custody and the posted marker, not
         // serving authority. An admitted heartbeat is restored from held.
     }
@@ -3342,6 +3357,9 @@ impl Node {
         writer: bool,
         entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
+        if new_boxes == 0 {
+            return Ok(Vec::new());
+        }
         let rings: Vec<_> = self
             .rings
             .iter()
@@ -3353,11 +3371,15 @@ impl Node {
             let held = shelf_ring_key(key, shelf);
             let mut listing = self.listings.get(&held).cloned().unwrap_or_default();
             shuffle(&mut listing, entropy)?;
-            if let Some(cascade) =
-                Cascade::on_merge(new_boxes, own, shelf.depth(), &listing, writer)
+            if self.cascades.contains_key(&held) {
+                let fingerprint = self.fingerprint(key, shelf)?;
+                let wake = self.cascades.get_mut(&held).expect("live cascade");
+                wake.fingerprint = fingerprint;
+                wake.cascade.coalesce(&listing, writer);
+            } else if let Some(cascade) = Cascade::on_merge(new_boxes, own, shelf, &listing, writer)
             {
-                self.cascades.insert(held, cascade);
-                effects.extend(self.send_wake_batch(key, shelf, entropy)?);
+                let fingerprint = self.fingerprint(key, shelf)?;
+                effects.extend(self.send_wake_batch(key, shelf, cascade, fingerprint, entropy)?);
             }
         }
         Ok(effects)
@@ -3366,15 +3388,10 @@ impl Node {
         &mut self,
         key: RingKey,
         shelf: Shelf,
+        mut cascade: Cascade,
+        fingerprint: Fingerprint,
         entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
-        let held = shelf_ring_key(key, shelf);
-        let Some(cascade) = self.cascades.get_mut(&held) else {
-            return Ok(Vec::new());
-        };
-        let targets = cascade.schedule_wake_batch();
-        let pending = cascade.pending();
-        let fingerprint = self.fingerprint(key, shelf)?;
         let mut effects = Vec::new();
         let Some(context) = self
             .context_for(key)
@@ -3382,20 +3399,20 @@ impl Node {
         else {
             return Ok(effects);
         };
-        for target in targets {
+        for target in cascade.schedule_wake_batch() {
             let peer = self.rings[&key]
                 .ring
                 .book()
                 .contacts()
                 .into_iter()
-                .find(|contact| contact.peer.id == target)
+                .find(|contact| contact.peer.id == target.id)
                 .map(|contact| contact.peer);
             if let Some(peer) = peer {
                 effects.push(self.send_request(
                     key,
                     peer,
                     Verb::Wake {
-                        shelf: shelf.placement(),
+                        shelf: target.shelf.placement(),
                         fingerprint,
                     },
                     Pending::Carry,
@@ -3404,20 +3421,52 @@ impl Node {
                 )?);
             }
         }
-        if pending {
+        if cascade.pending() {
             let delay = Duration::from_secs(v0::WAKE_JITTER_MIN_SECS).saturating_add(jitter(
                 entropy,
                 v0::WAKE_JITTER_MAX_SECS - v0::WAKE_JITTER_MIN_SECS,
             )?);
-            effects.push(self.arm(
+            let effect = self.arm(
                 DeadlineScope::Ring(context),
                 WallTime(self.current_wall().0.saturating_add(delay)),
                 Task::Wake(key, shelf),
-            )?);
-        } else {
-            self.cascades.remove(&held);
+            )?;
+            let Effect::ArmDeadline(deadline) = &effect else {
+                unreachable!("arm returns a deadline");
+            };
+            self.cascades.insert(
+                shelf_ring_key(key, shelf),
+                ScheduledWake {
+                    cascade,
+                    fingerprint,
+                    deadline: deadline.token,
+                },
+            );
+            effects.push(effect);
         }
         Ok(effects)
+    }
+
+    fn advance_wake_group(
+        &mut self,
+        key: RingKey,
+        shelf: Shelf,
+        token: DeadlineToken,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let held = shelf_ring_key(key, shelf);
+        if self
+            .cascades
+            .get(&held)
+            .is_none_or(|wake| wake.deadline != token)
+        {
+            return Ok(Vec::new());
+        }
+        let wake = self.cascades.remove(&held).expect("exact deadline owner");
+        if !self.tenants.contains_key(&shelf) {
+            return Ok(Vec::new());
+        }
+        self.send_wake_batch(key, shelf, wake.cascade, wake.fingerprint, entropy)
     }
     fn serve_get(
         &mut self,
@@ -7122,7 +7171,7 @@ impl Node {
             }
             Task::Registrations(key) => self.send_registration_jobs(key, entropy),
             Task::Census(cohort) => self.commit_census(cohort, entropy),
-            Task::Wake(key, shelf) => self.send_wake_batch(key, shelf, entropy),
+            Task::Wake(key, shelf) => self.advance_wake_group(key, shelf, token, entropy),
             Task::Refresh(key) => {
                 let work = self.rings.get_mut(&key).ok_or(StepError::InvalidInput)?;
                 work.join = Lookup::new(work.ring.peer().id, Vec::new());
@@ -9236,6 +9285,548 @@ mod observation_tests {
         Peer {
             id: [id; 32],
             pointer: std::net::SocketAddr::from(([192, 0, 2, id], 1700)),
+        }
+    }
+
+    fn wake_node(id: u8) -> (Node, Sequence, RingKey) {
+        let (mut node, _, _, _) = pull_input();
+        node.config.rings[0].pointer = holder_peer(id).pointer;
+        node.config.tenant_capacity = usize::MAX;
+        node.config.minimum_depth = 0;
+        node.pulls.clear();
+        let mut entropy = Sequence(id);
+        node.initialize_rings(node.last_clock, &mut entropy)
+            .unwrap();
+        let key = node.config.rings[0].key;
+        let ring = &mut node.rings.get_mut(&key).unwrap().ring;
+        let context = ring.context();
+        assert!(ring.joined(context));
+        assert!(ring.registrations_scheduled(context));
+        node.online = true;
+        (node, entropy, key)
+    }
+
+    fn wake_contact(node: &mut Node, key: RingKey, peer: Peer) {
+        let ring = &mut node.rings.get_mut(&key).unwrap().ring;
+        ring.observe_contact(
+            ring.context(),
+            Contact {
+                peer,
+                namer: None,
+                first_hand: true,
+            },
+        );
+    }
+
+    fn wake_deliver(node: &mut Node, entropy: &mut Sequence, send: &NetworkEnvelope) -> Effects {
+        let mut metadata = send.metadata;
+        metadata.request.context = node.context_for(metadata.request.context.ring).unwrap();
+        metadata.origin_validation = OriginValidation::ReturnRoutable;
+        metadata.reverse_path = Some(ReversePathToken(metadata.request.id.0));
+        node.step(
+            Input::Network(NetworkEnvelope {
+                metadata,
+                body: BoundedBytes::new(send.body.as_slice().to_vec(), ByteLimit(send.body.len()))
+                    .unwrap(),
+            }),
+            node.last_clock,
+            entropy,
+        )
+        .unwrap()
+    }
+
+    fn wake_requests(effects: &Effects) -> impl Iterator<Item = (&NetworkEnvelope, Verb)> {
+        effects.iter().filter_map(|effect| {
+            let Effect::Send(send) = effect else {
+                return None;
+            };
+            airgraph_wire::decode_verb(send.body.as_slice())
+                .ok()
+                .map(|verb| (send.as_ref(), verb))
+        })
+    }
+
+    #[test]
+    fn b04_ancestor_only_wake_pulls_held_prefix_from_deeper_writer() {
+        let (mut writer, mut writer_entropy, key) = wake_node(10);
+        let (mut reader, mut reader_entropy, _) = wake_node(40);
+        let writer_peer = writer.peer_for(key).unwrap();
+        let reader_peer = reader.peer_for(key).unwrap();
+        wake_contact(&mut writer, key, reader_peer);
+        let boxed = (0..20)
+            .map(|_| make_heartbeat(0, 5, &mut writer_entropy).unwrap())
+            .find(|boxed| boxed.placement().key()[0] & 0x10 != 0)
+            .expect("child has a different nonzero key from its parent");
+        let child = Shelf::cut(4, boxed.placement().key()).unwrap();
+        let parent = Shelf::cut(3, child.key()).unwrap();
+        assert_ne!(child.key(), parent.key());
+        reader
+            .tenants
+            .insert(parent, Tenant::new(parent, Node::ttl(), usize::MAX));
+        let directory = &mut writer.rings.get_mut(&key).unwrap().directory;
+        assert_eq!(
+            directory.register_validated_sender(
+                parent,
+                0,
+                writer_peer,
+                OriginValidation::ReturnRoutable,
+                boxed.placement().depth(),
+                &[],
+            ),
+            Admission::Accepted
+        );
+        writer.listings.insert(
+            shelf_ring_key(key, child),
+            vec![ListingEntry {
+                id: reader_peer.id,
+                write_depth: child.depth(),
+            }],
+        );
+        let context = writer.context_for(key).unwrap();
+        let mut pull = Pull::new(PullId(0), context, child, 0, writer.config.levers, vec![]);
+        assert!(pull.release_own_writes(false, true));
+        writer.pulls.insert(
+            PullId(0),
+            Discovery {
+                lookup: Lookup::new(child.key(), vec![]),
+                pull,
+            },
+        );
+        writer.state.census.records.push(HeartbeatRecord {
+            cohort: 0,
+            boxed: boxed.clone(),
+            received: writer.current_wall(),
+            released: false,
+        });
+        let merge = writer.reconcile_outbox(&mut writer_entropy).unwrap();
+        assert!(writer.tenants[&child].holds_exact(&boxed));
+        assert!(!writer.tenants.contains_key(&parent));
+        let wake = only_send(&merge);
+        let digest = writer.fingerprint(key, child).unwrap();
+        assert_eq!(wake.metadata.recipient, reader_peer);
+        let start = wake_deliver(&mut reader, &mut reader_entropy, wake);
+        assert_eq!(
+            airgraph_wire::decode_verb(wake.body.as_slice()).unwrap(),
+            Verb::Wake {
+                shelf: parent.placement(),
+                fingerprint: digest
+            },
+            "ancestor WAKE must name the exact held prefix"
+        );
+        assert!(reader.pulls.values().map(|d| d.pull.shelf).eq([parent]));
+        let find = only_send(&start);
+        assert_eq!(find.metadata.recipient, writer_peer);
+        assert_eq!(
+            airgraph_wire::decode_verb(find.body.as_slice()).unwrap(),
+            Verb::FindNode {
+                target: parent.key()
+            }
+        );
+        let nodes = wake_deliver(&mut writer, &mut writer_entropy, find);
+        let start = wake_deliver(&mut reader, &mut reader_entropy, only_send(&nodes));
+        let index = only_send(&start);
+        assert_eq!(index.metadata.recipient, writer_peer);
+        assert_eq!(
+            airgraph_wire::decode_verb(index.body.as_slice()).unwrap(),
+            Verb::Index {
+                shelf: parent.placement(),
+                epoch: 0
+            }
+        );
+        let listing = wake_deliver(&mut writer, &mut writer_entropy, index);
+        let next = wake_deliver(&mut reader, &mut reader_entropy, only_send(&listing));
+        let get = only_send(&next);
+        assert_eq!(get.metadata.recipient, writer_peer);
+        assert!(
+            matches!(airgraph_wire::decode_verb(get.body.as_slice()).unwrap(),
+            Verb::Get { shelf, recognition: Recognition::Fingerprint(_) } if shelf == parent.placement())
+        );
+        let challenge = wake_deliver(&mut writer, &mut writer_entropy, get);
+        assert!(matches!(
+            Response::decode(only_send(&challenge).body.as_slice()).unwrap(),
+            Response::RecognitionChallenge { .. }
+        ));
+        let retry = wake_deliver(&mut reader, &mut reader_entropy, only_send(&challenge));
+        let retry = only_send(&retry);
+        assert_eq!(retry.metadata.request, get.metadata.request);
+        assert!(
+            matches!(airgraph_wire::decode_verb(retry.body.as_slice()).unwrap(),
+            Verb::Get { shelf, recognition: Recognition::Bloom { .. } } if shelf == parent.placement())
+        );
+        let data = wake_deliver(&mut writer, &mut writer_entropy, retry);
+        let send = only_send(&data);
+        let Response::Data(Verb::Data { shelf, boxes, .. }) =
+            Response::decode(send.body.as_slice()).unwrap()
+        else {
+            panic!("writer did not serve exact DATA");
+        };
+        assert_eq!(shelf, parent.placement());
+        assert_eq!(boxes, vec![boxed.bytes()]);
+        let persist = wake_deliver(&mut reader, &mut reader_entropy, send);
+        let receipt = persistence_receipt(persist);
+        reader
+            .step(receipt, reader.last_clock, &mut reader_entropy)
+            .unwrap();
+        assert!(reader.tenants[&parent].holds_exact(&boxed));
+        assert!(!reader.tenants.contains_key(&child));
+        assert!(reader.pulls.is_empty());
+        assert!(wake_deliver(&mut reader, &mut reader_entropy, wake).is_empty());
+        assert!(
+            reader.pulls.is_empty(),
+            "repeat fingerprint must not start a pull"
+        );
+    }
+
+    struct WakeEntropy;
+
+    impl Entropy for WakeEntropy {
+        fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+            bytes.fill(0);
+            Ok(())
+        }
+    }
+
+    fn wake_merge_fixture(node: &mut Node, shelf: Shelf, serial: u8, writer: bool) -> Effects {
+        let now = node.current_wall();
+        let boxed = VerifiedBox::inline([serial; 32], shelf, vec![serial]);
+        let added = node
+            .tenants
+            .entry(shelf)
+            .or_insert_with(|| Tenant::new(shelf, Node::ttl(), usize::MAX))
+            .merge_verified(vec![boxed], now)
+            .new_boxes;
+        node.cascade_merge(shelf, added, writer, &mut WakeEntropy)
+            .unwrap()
+    }
+
+    fn wake_group(
+        node: &Node,
+        effects: &Effects,
+        shelf: Shelf,
+        fingerprint: Fingerprint,
+    ) -> (Vec<NodeId>, Option<Deadline>) {
+        let targets = wake_requests(effects)
+            .map(|(send, verb)| {
+                assert_eq!(
+                    verb,
+                    Verb::Wake {
+                        shelf: shelf.placement(),
+                        fingerprint
+                    }
+                );
+                send.metadata.recipient.id
+            })
+            .collect();
+        let deadlines: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::ArmDeadline(deadline)
+                    if matches!(node.deadlines[&deadline.token], Task::Wake(..)) =>
+                {
+                    Some(*deadline)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(deadlines.len() <= 1);
+        (targets, deadlines.first().copied())
+    }
+
+    fn wake_tick(node: &mut Node, deadline: Deadline) -> Effects {
+        let DeadlineAt::Calendar(wall) = deadline.at else {
+            panic!("calendar jitter")
+        };
+        let clock = ClockSample {
+            wall: wall.max(node.current_wall()),
+            ..node.last_clock
+        };
+        node.step(Input::Deadline(deadline.token), clock, &mut WakeEntropy)
+            .unwrap()
+    }
+
+    #[test]
+    fn b04_exact_co_tenant_takes_precedence_even_when_recipient_holds_both_rungs() {
+        let (mut writer, _, key) = wake_node(10);
+        let (mut reader, mut reader_entropy, _) = wake_node(40);
+        let recipient = reader.peer_for(key).unwrap();
+        wake_contact(&mut writer, key, recipient);
+        let child = Shelf::cut(4, [0xf9; 32]).unwrap();
+        let parent = Shelf::cut(3, child.key()).unwrap();
+        for shelf in [child, parent] {
+            let mut tenant = Tenant::new(shelf, Node::ttl(), usize::MAX);
+            tenant.begin_pull();
+            reader.tenants.insert(shelf, tenant);
+        }
+        writer.listings.insert(
+            shelf_ring_key(key, child),
+            vec![
+                ListingEntry {
+                    id: recipient.id,
+                    write_depth: child.depth() + 1,
+                },
+                ListingEntry {
+                    id: recipient.id,
+                    write_depth: child.depth(),
+                },
+            ],
+        );
+        let merge = wake_merge_fixture(&mut writer, child, 1, true);
+        let wake = only_send(&merge);
+        assert_eq!(wake.metadata.recipient, recipient);
+        assert_eq!(
+            airgraph_wire::decode_verb(wake.body.as_slice()).unwrap(),
+            Verb::Wake {
+                shelf: child.placement(),
+                fingerprint: writer.fingerprint(key, child).unwrap(),
+            }
+        );
+        assert!(wake_deliver(&mut reader, &mut reader_entropy, wake).is_empty());
+        // Another prefix at the same rung must not dirty either held shelf.
+        let Effect::Send(nonmatch) = writer
+            .send_request(
+                key,
+                recipient,
+                Verb::Wake {
+                    shelf: Shelf::cut(child.depth(), [0; 32]).unwrap().placement(),
+                    fingerprint: [20; 16],
+                },
+                Pending::Carry,
+                None,
+                &mut WakeEntropy,
+            )
+            .unwrap()
+        else {
+            panic!("WAKE send")
+        };
+        assert!(wake_deliver(&mut reader, &mut reader_entropy, &nonmatch).is_empty());
+        assert!(!reader.tenants.get_mut(&parent).unwrap().finish_pull());
+        let exact = reader.tenants.get_mut(&child).unwrap();
+        assert!(exact.finish_pull());
+        assert!(!exact.finish_pull());
+        assert!(wake_deliver(&mut reader, &mut reader_entropy, wake).is_empty());
+        assert!(reader.pulls.is_empty());
+    }
+
+    #[test]
+    fn b04_pending_fingerprints_coalesce_to_one_exact_repeat_after_no_merge() {
+        let (mut writer, mut writer_entropy, key) = wake_node(10);
+        let (mut reader, mut reader_entropy, _) = wake_node(40);
+        let recipient = reader.peer_for(key).unwrap();
+        wake_contact(&mut writer, key, recipient);
+        let shelf = Shelf::cut(3, [0xc0; 32]).unwrap();
+        reader
+            .tenants
+            .insert(shelf, Tenant::new(shelf, Node::ttl(), usize::MAX));
+        let mut signal = |fingerprint| {
+            let Effect::Send(send) = writer
+                .send_request(
+                    key,
+                    recipient,
+                    Verb::Wake {
+                        shelf: shelf.placement(),
+                        fingerprint: [fingerprint; 16],
+                    },
+                    Pending::Carry,
+                    None,
+                    &mut WakeEntropy,
+                )
+                .unwrap()
+            else {
+                panic!("WAKE send")
+            };
+            send
+        };
+        let original = signal(1);
+        let pending = signal(2);
+        let coalesced = signal(3);
+        let mut start = wake_deliver(&mut reader, &mut reader_entropy, &original);
+        let first = reader.pulls.keys().copied().next().unwrap();
+        for wake in [&pending, &pending, &coalesced] {
+            assert!(wake_deliver(&mut reader, &mut reader_entropy, wake).is_empty());
+            assert!(reader.pulls.keys().copied().eq([first]));
+        }
+        for expected_repeat in [true, false] {
+            let find = only_send(&start);
+            assert_eq!(
+                airgraph_wire::decode_verb(find.body.as_slice()).unwrap(),
+                Verb::FindNode {
+                    target: shelf.key()
+                }
+            );
+            let nodes = wake_deliver(&mut writer, &mut writer_entropy, find);
+            let next = wake_deliver(&mut reader, &mut reader_entropy, only_send(&nodes));
+            let index = only_send(&next);
+            assert_eq!(
+                airgraph_wire::decode_verb(index.body.as_slice()).unwrap(),
+                Verb::Index {
+                    shelf: shelf.placement(),
+                    epoch: 0
+                }
+            );
+            let empty = wake_deliver(&mut writer, &mut writer_entropy, index);
+            assert_eq!(
+                Response::decode(only_send(&empty).body.as_slice()).unwrap(),
+                Response::Listing {
+                    entries: vec![],
+                    holder: None,
+                }
+            );
+            start = wake_deliver(&mut reader, &mut reader_entropy, only_send(&empty));
+            assert!(!reader.pulls.contains_key(&first));
+            assert_eq!(reader.pulls.len(), usize::from(expected_repeat));
+        }
+        assert!(start.is_empty());
+        assert!(reader.tenants[&shelf].is_empty());
+        for wake in [&original, &pending, &coalesced] {
+            assert!(wake_deliver(&mut reader, &mut reader_entropy, wake).is_empty());
+        }
+    }
+
+    #[test]
+    fn b07_overlapping_actual_merges_keep_one_owned_group_and_promote_writer() {
+        let (mut node, _, key) = wake_node(10);
+        let shelf = Shelf::cut(4, [0xab; 32]).unwrap();
+        let held = shelf_ring_key(key, shelf);
+        let peers: Vec<_> = (30..38).map(holder_peer).collect();
+        for peer in &peers {
+            wake_contact(&mut node, key, *peer);
+        }
+        let listed = |peer: &Peer| ListingEntry {
+            id: peer.id,
+            write_depth: 5,
+        };
+        node.listings
+            .insert(held, peers[..7].iter().map(listed).collect());
+        let first = wake_merge_fixture(&mut node, shelf, 1, false);
+        let first_hint = node.fingerprint(key, shelf).unwrap();
+        let (targets, timer) = wake_group(&node, &first, shelf, first_hint);
+        let [immediate]: [NodeId; 1] = targets.try_into().unwrap();
+        let timer = timer.expect("one live delayed group");
+        let jitter = Duration::from_secs(v0::WAKE_JITTER_MIN_SECS);
+        assert_eq!(
+            timer.at,
+            DeadlineAt::Calendar(WallTime(node.current_wall().0 + jitter))
+        );
+        assert_eq!(
+            timer.token.scope,
+            DeadlineScope::Ring(node.context_for(key).unwrap())
+        );
+
+        // Only a new listing member is visible in the next merge. The
+        // existing group's unsent names must not be replaced or forgotten.
+        node.listings.insert(held, vec![listed(&peers[7])]);
+        assert!(
+            wake_merge_fixture(&mut node, shelf, 2, true).is_empty(),
+            "active merge must not send a second immediate group or replace its deadline"
+        );
+        let hint = node.fingerprint(key, shelf).unwrap();
+        assert_ne!(hint, first_hint);
+        assert!(
+            wake_merge_fixture(&mut node, shelf, 2, true).is_empty(),
+            "duplicate did not merge"
+        );
+        let mut seen = BTreeSet::from([immediate]);
+        let mut current = timer;
+        for count in [3, 3, 1] {
+            let effects = wake_tick(&mut node, current);
+            let (targets, next) = wake_group(&node, &effects, shelf, hint);
+            assert_eq!(targets.len(), count);
+            assert!(
+                targets.into_iter().all(|id| seen.insert(id)),
+                "one send per selected ID"
+            );
+            assert!(
+                wake_tick(&mut node, current).is_empty(),
+                "duplicate deadline does not drain the next group"
+            );
+            if count == 1 {
+                assert!(next.is_none());
+            } else {
+                let next = next.expect("promoted writer continues after its own jitter");
+                assert_ne!(next.token, current.token);
+                assert_eq!(
+                    next.at,
+                    DeadlineAt::Calendar(WallTime(node.current_wall().0 + jitter))
+                );
+                current = next;
+            }
+        }
+        assert_eq!(seen, peers.iter().map(|peer| peer.id).collect());
+        node.listings
+            .insert(held, peers.iter().map(listed).collect());
+        let fresh = wake_merge_fixture(&mut node, shelf, 3, false);
+        let fresh_hint = node.fingerprint(key, shelf).unwrap();
+        let (targets, next) = wake_group(&node, &fresh, shelf, fresh_hint);
+        assert_eq!(targets.len(), 1);
+        let next = next.unwrap();
+        assert!(
+            wake_tick(&mut node, timer).is_empty(),
+            "completed timer cannot drain a new cascade"
+        );
+        // A task naming the same live ring and shelf is insufficient
+        // even if it reaches dispatch with another registered token.
+        node.deadlines.insert(timer.token, Task::Wake(key, shelf));
+        assert!(
+            wake_tick(&mut node, timer).is_empty(),
+            "task must belong to the current group"
+        );
+        let effects = wake_tick(&mut node, next);
+        let (targets, remaining) = wake_group(&node, &effects, shelf, fresh_hint);
+        assert_eq!(targets.len(), 3);
+        assert!(
+            remaining.is_none(),
+            "non-writer stops after its only delayed group"
+        );
+    }
+
+    #[test]
+    fn b07_retired_ring_and_relinquished_shelf_drop_their_owned_groups() {
+        for relinquish in [false, true] {
+            let (mut node, _, key) = wake_node(10);
+            let shelf = Shelf::cut(4, [0xab; 32]).unwrap();
+            let held = shelf_ring_key(key, shelf);
+            let peers: Vec<_> = (30..32).map(holder_peer).collect();
+            for peer in &peers {
+                wake_contact(&mut node, key, *peer);
+            }
+            node.listings.insert(
+                held,
+                peers
+                    .iter()
+                    .map(|peer| ListingEntry {
+                        id: peer.id,
+                        write_depth: 5,
+                    })
+                    .collect(),
+            );
+            let first = wake_merge_fixture(&mut node, shelf, 1, true);
+            let hint = node.fingerprint(key, shelf).unwrap();
+            let (targets, deadline) = wake_group(&node, &first, shelf, hint);
+            assert_eq!(targets.len(), 1);
+            let deadline = deadline.expect("one waiting target");
+            if relinquish {
+                // The rebuilt held set no longer contains this fixture shelf.
+                node.restore_tenants();
+                assert!(!node.tenants.contains_key(&shelf));
+            } else {
+                let context = node.context_for(key).unwrap();
+                let mut pointer = node.peer_for(key).unwrap().pointer;
+                pointer.set_port(9001);
+                let effects = node
+                    .step(
+                        observed_pointer_input(context, pointer).unwrap(),
+                        node.last_clock,
+                        &mut WakeEntropy,
+                    )
+                    .unwrap();
+                let durable = persistence_receipt(effects);
+                node.step(durable, node.last_clock, &mut WakeEntropy)
+                    .unwrap();
+                assert_ne!(node.context_for(key), Some(context));
+            }
+            assert!(!node.cascades.contains_key(&held));
+            assert!(!node.deadlines.contains_key(&deadline.token));
+            assert!(wake_tick(&mut node, deadline).is_empty());
         }
     }
 
