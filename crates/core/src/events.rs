@@ -3024,8 +3024,8 @@ fn shuffle<T>(values: &mut [T], entropy: &mut dyn Entropy) -> Result<(), StepErr
 }
 
 impl Node {
-    /// Held tenant boxes are shared across rings. The reader and census do
-    /// not borrow content from an indexer's separate mailbox.
+    /// Held tenant boxes are shared across rings. The reader's local view
+    /// does not borrow content from an indexer's separate mailbox.
     fn shelf_boxes(&self, shelf: Shelf) -> Vec<VerifiedBox> {
         let mut boxes = BTreeMap::new();
         for tenant in self.tenants.values() {
@@ -4211,15 +4211,13 @@ impl Node {
                         ask.shelf,
                         v0::CENSUS_GAP_CAP,
                     );
-                    let local = self.shelf_boxes(ask.shelf);
-                    for boxed in local.iter().chain(&verified) {
-                        let Some(boxed) = boxed.materialize(read) else {
-                            continue;
-                        };
+                    // Census trials belong to fetched envelopes, irrespective of
+                    // later admission or stream processing, not to retained holdings.
+                    for boxed in &verified {
                         census_changed |= self.state.census.observe_box(
                             network_epoch,
                             ask.shelf,
-                            &boxed,
+                            boxed,
                             v0::CENSUS_GAP_CAP,
                         );
                     }
@@ -9853,6 +9851,273 @@ mod observation_tests {
             Verb::FindNode { target: id } if id == target.id
         ));
         send.metadata
+    }
+
+    mod census_data {
+        use super::*;
+
+        const COHORT: u64 = 3;
+
+        struct Reader {
+            node: Node,
+            entropy: Sequence,
+            shelf: Shelf,
+            bodies: BTreeMap<[u8; 32], Vec<u8>>,
+        }
+
+        impl Reader {
+            fn new() -> Self {
+                let (mut node, mut entropy, _, _) = pull_input();
+                node.config.read_depth = 1;
+                node.config.minimum_depth = 1;
+                node.config.tenant_capacity = 1024 * 1024;
+                let shelf = Shelf::cut(1, [0; 32]).unwrap();
+                node.last_clock.wall = WallTime(Duration::from_secs(
+                    (COHORT + 1) * v0::NETWORK_EPOCH_HOURS * 3600 + 1,
+                ));
+                node.rings.clear();
+                node.initialize_rings(node.last_clock, &mut entropy)
+                    .unwrap();
+                node.pulls.clear();
+                node.online = true;
+                node.new_archive_boxes = Some(Vec::new());
+                node.enable_observations();
+                let ring = &mut node.rings.values_mut().next().unwrap().ring;
+                assert!(ring.joined(ring.context()));
+                assert!(ring.registrations_scheduled(ring.context()));
+                let mut fixture = Self {
+                    node,
+                    entropy,
+                    shelf,
+                    bodies: BTreeMap::new(),
+                };
+                for _ in 0..2 {
+                    let held = fixture.heartbeat(COHORT);
+                    fixture.node.hold_box((
+                        shelf,
+                        held.archive_descriptor(),
+                        fixture.node.current_wall(),
+                    ));
+                    assert!(
+                        fixture
+                            .bodies
+                            .insert(held.body_hash(), held.into_bytes())
+                            .is_none()
+                    );
+                }
+                fixture.node.restore_tenants();
+                let held = fixture.node.shelf_boxes(shelf);
+                assert_eq!(held.len(), fixture.bodies.len());
+                assert!(held.iter().all(VerifiedBox::is_archived));
+                fixture
+            }
+
+            fn heartbeat(&mut self, cohort: u64) -> VerifiedBox {
+                // At write depth 2 the exact-key opening at our read depth 1
+                // is possible when the extra bit is zero.
+                (0..32)
+                    .map(|_| make_heartbeat(cohort, 2, &mut self.entropy).unwrap())
+                    .find(|boxed| boxed.placement().key() == self.shelf.key())
+                    .expect("fixture heartbeat on the exact read key")
+            }
+
+            fn first_get(&mut self, shelf: Shelf) -> NetworkMetadata {
+                let node = &mut self.node;
+                let key = node.config.rings[0].key;
+                let context = node.context_for(key).unwrap();
+                let holder = holder_peer(9);
+                node.rings.get_mut(&key).unwrap().ring.observe_contact(
+                    context,
+                    Contact {
+                        peer: holder,
+                        namer: None,
+                        first_hand: true,
+                    },
+                );
+                let id = PullId(node.next_pull);
+                node.next_pull += 1;
+                let mut pull =
+                    Pull::new(id, context, shelf, COHORT + 1, node.config.levers, vec![]);
+                pull.discover_members(&[holder.id], true);
+                // The local INDEX has already been issued; test one remote holder.
+                pull.index_issued(node.peer_for(key).unwrap().id);
+                node.pulls.insert(
+                    id,
+                    Discovery {
+                        lookup: Lookup::new(shelf.key(), vec![]),
+                        pull,
+                    },
+                );
+                let issued = node.advance_pulls(&mut self.entropy).unwrap();
+                let index = only_send(&issued);
+                assert_eq!(index.metadata.recipient, holder);
+                assert!(matches!(
+                    airgraph_wire::decode_verb(index.body.as_slice()).unwrap(),
+                    Verb::Index { .. }
+                ));
+                let effects = receive_answer(
+                    node,
+                    index.metadata,
+                    Response::Listing {
+                        entries: vec![],
+                        holder: Some(holder.id),
+                    },
+                    &mut self.entropy,
+                );
+                let get = only_send(&effects);
+                assert_eq!(get.metadata.recipient, holder);
+                assert!(
+                    matches!(airgraph_wire::decode_verb(get.body.as_slice()).unwrap(),
+                    Verb::Get { shelf: requested, recognition: Recognition::Fingerprint(_) }
+                    if requested == shelf.placement())
+                );
+                get.metadata
+            }
+
+            fn data(&mut self, shelf: Shelf, boxes: &[VerifiedBox]) -> (Effects, usize) {
+                let sent = self.first_get(shelf);
+                let ids: BTreeSet<_> = self
+                    .node
+                    .shelf_boxes(shelf)
+                    .iter()
+                    .chain(boxes)
+                    .map(VerifiedBox::id)
+                    .collect();
+                let snapshot = fingerprint_from_digest(
+                    hash_canonical(&set_fingerprint_preimage(ids)).unwrap(),
+                );
+                let answer = Response::Data(Verb::Data {
+                    shelf: shelf.placement(),
+                    snapshot,
+                    boxes: boxes.iter().map(|boxed| boxed.bytes().to_vec()).collect(),
+                })
+                .encode()
+                .unwrap();
+                let len = answer.len();
+                let mut reads = 0;
+                let effects = self
+                    .node
+                    .step_with_archive(
+                        Input::Network(NetworkEnvelope {
+                            metadata: NetworkMetadata {
+                                origin: sent.recipient,
+                                recipient: sent.origin,
+                                origin_validation: OriginValidation::ReturnRoutable,
+                                ..sent
+                            },
+                            body: BoundedBytes::new(answer, ByteLimit(len)).unwrap(),
+                        }),
+                        self.node.last_clock,
+                        &mut self.entropy,
+                        &mut |hash| {
+                            reads += 1;
+                            Some(self.bodies.get(&hash).expect("retained body").clone())
+                        },
+                    )
+                    .unwrap();
+                assert!(self.node.take_observations().iter().any(|observation| {
+                    matches!(observation, PolicyObservation::DataVerified { token, boxes: verified, .. }
+                        if *token == sent.request && verified.iter().copied().eq(boxes.iter().map(VerifiedBox::id)))
+                }));
+                assert!(
+                    self.node.asks.ask(sent.request).is_none(),
+                    "ordinary first-round DATA is terminal"
+                );
+                (effects, reads)
+            }
+
+            fn acknowledge_checkpoint(&mut self, effects: Effects) -> Snapshot {
+                let PersistOperation::Replace { state } = checkpoint(&effects) else {
+                    panic!("expected a DATA replacement checkpoint");
+                };
+                let saved = Snapshot::decode(state).unwrap();
+                self.node
+                    .step(
+                        persistence_receipt(effects),
+                        self.node.last_clock,
+                        &mut self.entropy,
+                    )
+                    .unwrap();
+                assert!(self.node.pending.is_none());
+                saved
+            }
+        }
+
+        #[test]
+        fn census_empty_data_does_not_read_held_bodies() {
+            let mut reader = Reader::new();
+            let (effects, reads) = reader.data(reader.shelf, &[]);
+            assert_eq!(reads, 0, "archive body reads during empty DATA");
+            let mut saved = reader.acknowledge_checkpoint(effects);
+            assert_eq!(saved.census.samples.len(), 1);
+            let sample = &mut saved.census.samples[0];
+            assert_eq!(sample.cohort(), COHORT);
+            assert_eq!(sample.finalize(COHORT + 2), Some((vec![0], 1)));
+        }
+
+        #[test]
+        fn census_first_fetched_data_does_not_read_held_bodies() {
+            let mut reader = Reader::new();
+            let heartbeat = reader.heartbeat(COHORT);
+            let (effects, reads) = reader.data(reader.shelf, std::slice::from_ref(&heartbeat));
+            assert_eq!(reads, 0, "archive body reads during first fetched DATA");
+            let mut saved = reader.acknowledge_checkpoint(effects);
+            assert!(saved.held.iter().any(|(_, boxed, _)| boxed == &heartbeat));
+            assert_eq!(saved.census.samples.len(), 1);
+            let sample = &mut saved.census.samples[0];
+            assert_eq!(sample.cohort(), COHORT);
+            assert_eq!(sample.finalize(COHORT + 1), None);
+            assert_eq!(sample.finalize(COHORT + 2), Some((vec![4], 1)));
+        }
+
+        #[test]
+        fn census_no_admission_preserves_cohort_dedup_and_distinct_shelf_accounting() {
+            let mut reader = Reader::new();
+            reader.node.set_store_room(0, 1);
+            let heartbeat = reader.heartbeat(COHORT);
+            let wrong_cohort = reader.heartbeat(COHORT + 1);
+            assert_ne!(heartbeat.id(), wrong_cohort.id());
+            let (effects, reads) = reader.data(reader.shelf, &[heartbeat.clone(), wrong_cohort]);
+            assert_eq!(reads, 0);
+            let mut saved = reader.acknowledge_checkpoint(effects);
+            assert!(
+                saved.held.is_empty(),
+                "no tenant admission at the store line"
+            );
+            assert_eq!(saved.census.samples.len(), 1);
+            let mut sample =
+                crate::census::Census::restore(&saved.census.samples[0].value()).unwrap();
+            assert_eq!(sample.cohort(), COHORT);
+            assert_eq!(sample.finalize(COHORT + 2), Some((vec![4], 1)));
+
+            // Continue using the decoded checkpoint accumulator. The same box
+            // is still absent from the tenant, so a new GET can fetch it again.
+            let running = saved.census.value();
+            reader.node.state.census = std::mem::take(&mut saved.census);
+            let (effects, reads) = reader.data(reader.shelf, std::slice::from_ref(&heartbeat));
+            assert_eq!(reads, 0);
+            assert_eq!(
+                reader.acknowledge_checkpoint(effects).census.value(),
+                running
+            );
+
+            let (effects, reads) = reader.data(heartbeat.placement(), &[heartbeat]);
+            assert_eq!(reads, 0);
+            assert_eq!(
+                reader.acknowledge_checkpoint(effects).census.value(),
+                running
+            );
+
+            let second_key = Shelf::cut(reader.shelf.depth(), [0x80; 32]).unwrap();
+            let (effects, reads) = reader.data(second_key, &[]);
+            assert_eq!(reads, 0);
+            let mut saved = reader.acknowledge_checkpoint(effects);
+            assert_eq!(saved.census.samples.len(), 1);
+            assert_eq!(
+                saved.census.samples[0].finalize(COHORT + 2),
+                Some((vec![4], 2))
+            );
+        }
     }
 
     fn listed_holder(target: Peer) -> (Node, Sequence, PullId, Peer, NetworkMetadata) {
