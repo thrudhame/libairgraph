@@ -72,6 +72,12 @@ impl Book {
         peers
     }
 
+    pub(crate) fn forget_contact(&mut self, peer: Peer) {
+        if let Some(index) = bucket_index(&self.own_id, &peer.id) {
+            self.buckets[index].retain(|contact| contact.peer != peer);
+        }
+    }
+
     pub fn observe_contact(&mut self, contact: Contact) -> Observation {
         let peer = contact.peer;
         let family_matches = matches!(
