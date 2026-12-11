@@ -87,7 +87,7 @@ async fn ordinary_request_at_expiry(case: Case) {
 
     // In the negative control, expire before the sender even sees admission.
     if case == Case::Reclaimed {
-        wait_for_expiry(&seed, deadline).await;
+        advance_to(&mut seed, deadline);
         turn(&mut seed, Duration::ZERO).await;
         assert_eq!(seed.movers[&ring].assembly_deadline_for_test(&key), None);
         assert_eq!(seed.movers[&ring].reassembly_bytes(), 0);
@@ -162,12 +162,15 @@ async fn ordinary_request_at_expiry(case: Case) {
         seed.movers[&ring].assembly_deadline_for_test(&key),
         Some(deadline)
     );
-    wait_for_expiry(&seed, deadline).await;
+    advance_to(&mut seed, deadline);
 
     let mut queued_status = None;
     if case == Case::QueuedOutputAndBurst {
         // A normal retransmission joins the first readable datagram before
         // the receiver runs. Retain an earlier, real observation in its lane.
+        let now = reader.clock.monotonic().0;
+        let retry = reader.movers[&ring].next_deadline(now).unwrap();
+        advance_to(&mut reader, retry);
         let output = turn(&mut reader, wait).await;
         assert!(facts(&output).any(|fact| fact.stage == "udp_sent"
             && fact.reason == "first_part"
@@ -237,10 +240,11 @@ async fn ordinary_request_at_expiry(case: Case) {
     eprintln!("{case:?}: one exact request and one semantic reply delivered; RemoteJoined");
 }
 
-async fn wait_for_expiry(node: &Node, deadline: Duration) {
-    while node.clock.monotonic().0 < deadline {
-        tokio::time::sleep(deadline.saturating_sub(node.clock.monotonic().0)).await;
-    }
+fn advance_to(node: &mut Node, at: Duration) {
+    // Move only this node's elapsed clock, keeping the real UDP queues and
+    // the sender's independent request/retry clock intact.
+    node.clock.origin -= at.saturating_sub(node.clock.monotonic().0);
+    assert!(node.clock.monotonic().0 >= at);
 }
 
 #[tokio::test(flavor = "current_thread")]

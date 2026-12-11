@@ -321,19 +321,27 @@ fn reassembly_is_admitted_bounded_order_independent_and_conflict_preserving() {
     };
     let mut assembly = Reassembler::default();
     assert!(assembly.receive(&checked, now).is_err());
+    let lifetime = Duration::from_secs(REQUEST_LIFETIME_SECS);
     assembly
         .admit(key, bytes.len(), path, now, Duration::ZERO)
         .unwrap();
     assert_eq!(assembly.reserved_bytes(), bytes.len());
+    assert_eq!(assembly.next_deadline(), Some(lifetime));
+    let progress = Duration::from_secs(2);
     assert!(matches!(
-        assembly.receive(&checked, now).unwrap(),
+        assembly.receive(&checked, progress).unwrap(),
         Assembly::Pending(_)
     ));
+    assert_eq!(assembly.next_deadline(), Some(lifetime));
+    assert!(assembly.expire(progress).is_empty());
+    assert_eq!(assembly.reserved_bytes(), bytes.len());
+    let now = progress;
     let duplicate = authenticated_part(&mut sender, &mut receiver, 2, 3, parts[2].clone(), now);
     assert!(matches!(
         assembly.receive(&duplicate, now).unwrap(),
         Assembly::Duplicate(_)
     ));
+    assert_eq!(assembly.next_deadline(), Some(lifetime));
     let mut different = parts[2].clone();
     different[0] ^= 1;
     let conflict = authenticated_part(&mut sender, &mut receiver, 2, 3, different, now);
@@ -387,14 +395,25 @@ fn reassembly_is_admitted_bounded_order_independent_and_conflict_preserving() {
             )
             .is_err()
     );
-    assert_eq!(assembly.expire(Duration::from_secs(100)).len(), 1);
+    let expiry = now + lifetime;
+    assert!(
+        assembly
+            .expire(expiry - Duration::from_millis(1))
+            .is_empty()
+    );
+    assert_eq!(assembly.reserved_bytes(), REASSEMBLY_BYTES);
+    assert_eq!(assembly.expire(expiry), [key2]);
     assert_eq!(assembly.reserved_bytes(), 0);
+    assert!(matches!(
+        assembly.admit(key2, REASSEMBLY_BYTES, path, expiry, Duration::ZERO),
+        Err(MoverError::Replay)
+    ));
     assembly.retire_session(key.session);
     assert_eq!(assembly.next_deadline(), None);
     assembly
         .admit(key, bytes.len(), path, now, Duration::from_millis(150))
         .unwrap();
-    assert_eq!(assembly.next_deadline(), Some(Duration::from_millis(2100)));
+    assert_eq!(assembly.next_deadline(), Some(now + lifetime));
 }
 
 #[test]

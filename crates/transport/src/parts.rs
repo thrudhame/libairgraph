@@ -100,17 +100,31 @@ impl Reassembler {
     pub(crate) fn deadline_for_test(&self, key: &MessageKey) -> Option<Duration> {
         self.pending.get(key)?.lifetime.deadline()
     }
+    /// Admit a request that has already passed path validation. The legacy
+    /// RTT argument does not affect the receive lifetime.
     pub fn admit(
         &mut self,
         key: MessageKey,
         length: usize,
         path: ValidatedPath,
         now: Duration,
-        rtt: Duration,
+        _rtt: Duration,
     ) -> Result<Admission, MoverError> {
-        self.admit_with_lifetime(key, length, path, now, |now| {
-            let timeout = retransmission_timeout(rtt).saturating_mul(u32::from(MOVER_RETRIES) + 2);
-            let deadline = now.checked_add(timeout).ok_or(MoverError::Exhausted)?;
+        self.admit_request(key, length, path, now, now)
+    }
+
+    pub(crate) fn admit_request(
+        &mut self,
+        key: MessageKey,
+        length: usize,
+        path: ValidatedPath,
+        now: Duration,
+        opened_at: Duration,
+    ) -> Result<Admission, MoverError> {
+        self.admit_with_lifetime(key, length, path, now, || {
+            let deadline = opened_at
+                .checked_add(Duration::from_secs(REQUEST_LIFETIME_SECS))
+                .ok_or(MoverError::Exhausted)?;
             Ok(AssemblyLifetime::Request(deadline))
         })
     }
@@ -123,7 +137,7 @@ impl Reassembler {
         now: Duration,
         request: MessageKey,
     ) -> Result<Admission, MoverError> {
-        self.admit_with_lifetime(key, length, path, now, |_| {
+        self.admit_with_lifetime(key, length, path, now, || {
             Ok(AssemblyLifetime::ReplyTo(request))
         })
     }
@@ -134,7 +148,7 @@ impl Reassembler {
         length: usize,
         path: ValidatedPath,
         now: Duration,
-        lifetime: impl FnOnce(Duration) -> Result<AssemblyLifetime, MoverError>,
+        lifetime: impl FnOnce() -> Result<AssemblyLifetime, MoverError>,
     ) -> Result<Admission, MoverError> {
         if key.session != path.session() {
             return Err(MoverError::WrongPeer);
@@ -176,7 +190,7 @@ impl Reassembler {
             return Err(MoverError::Limit);
         }
         let count = length.div_ceil(PART_PAYLOAD_BYTES);
-        let lifetime = lifetime(now)?;
+        let lifetime = lifetime()?;
         self.pending.insert(
             key,
             Partial {
@@ -253,6 +267,14 @@ impl Reassembler {
         self.reclaim_partial(|k, _| k.session == session);
         self.finished.retain(|k, _| k.session != session);
         self.used.retain(|k| k.session != session);
+    }
+    pub(crate) fn cancel_request(&mut self, key: MessageKey) {
+        // The ingress session can outlive a carried request's reverse path.
+        // Release only the pending bytes, keeping the ingress replay fence.
+        debug_assert!(!key.reply);
+        if let Some(partial) = self.pending.remove(&key) {
+            self.reserved -= partial.length;
+        }
     }
     fn reclaim_partial(
         &mut self,
