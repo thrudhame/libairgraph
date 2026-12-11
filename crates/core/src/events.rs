@@ -9,6 +9,7 @@ use crate::directory::{
 };
 use crate::helper::{Helper, RequesterSession};
 use crate::identity::{IdentityError, verify_import_bundle};
+use crate::inventory_selection::InventoryCursor;
 use crate::piece_history::{PieceId, PieceSighting};
 use crate::pull::{Ask, AskKind, AskPool, Pull, PullId, ReachProgress, ReaderLevers, Reservation};
 use crate::receive_batch::{BodyWork, ReconnectInventory};
@@ -789,6 +790,7 @@ enum Pending {
     Forward {
         upstream: Box<NetworkMetadata>,
         hops_left: u8,
+        round: Option<u64>,
     },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -823,9 +825,60 @@ struct Attempt {
     namer: Option<Peer>,
     via: Option<(Peer, u8)>,
     foreground: bool,
+    // Only an empty-fingerprint ask can be shared by an ancestor copy
+    // check. If inventory grew during negotiation, resolve that check over
+    // the whole finite answer instead of declaring absence in a prefix.
+    finite_copy_seen: Option<HashSet<NodeId>>,
+    // Held only until the adapter admits the same-ask successor. A rejected
+    // enqueue must not displace a transfer still owned by the mover.
+    relay_predecessor: Option<Box<Attempt>>,
 }
+
+/// Local mover fact for an authenticated inbound FORWARD, not a wire object.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct ForwardRound {
+    pub number: u64,
+    pub session: [u8; 16],
+}
+
 impl Attempt {
+    fn finite_get(&self) -> bool {
+        matches!(&self.verb, Verb::Get { recognition, .. } if high_risk_salt(recognition).is_some())
+    }
+
+    fn repeat_recognition_get(&self) -> Result<Effect, StepError> {
+        let (verb, metadata) = if let Some((via, hops_left)) = self.via {
+            (
+                Verb::Forward {
+                    to: self.metadata.recipient.pointer,
+                    hops_left,
+                    message: Box::new(self.verb.clone()),
+                },
+                NetworkMetadata {
+                    recipient: via,
+                    ..self.metadata
+                },
+            )
+        } else {
+            (self.verb.clone(), self.metadata)
+        };
+        let bytes = verb.encode().map_err(|_| StepError::InvalidInput)?;
+        let limit = bytes.len();
+        Ok(Effect::Send(Box::new(NetworkEnvelope {
+            metadata,
+            body: BoundedBytes::new(bytes, ByteLimit(limit))
+                .map_err(|_| StepError::InvalidInput)?,
+        })))
+    }
+
     fn owns_completion(&self, metadata: NetworkMetadata) -> bool {
+        if matches!(self.purpose, Pending::Forward { round: Some(_), .. })
+            && matches!(self.verb, Verb::Get { .. })
+            && self.metadata.reverse_path != metadata.reverse_path
+        {
+            return false;
+        }
         let (recipient, path) = match (self.via, self.metadata.path) {
             // The mover retains the final recipient for a locally originated
             // FORWARD, and identifies the attempted hop in the carried path.
@@ -838,6 +891,46 @@ impl Attempt {
             (None, path) => (self.metadata.recipient, path),
         };
         metadata.recipient == recipient && metadata.path == path
+    }
+
+    fn is_relay_predecessor(&self, incoming: NetworkMetadata, verb: &Verb, round: u64) -> bool {
+        let Pending::Forward {
+            upstream,
+            round: Some(previous),
+            ..
+        } = &self.purpose
+        else {
+            return false;
+        };
+        let Verb::Forward { to, message, .. } = verb else {
+            return false;
+        };
+        let Verb::Get { shelf, recognition } = &self.verb else {
+            return false;
+        };
+        let Verb::Get {
+            shelf: next_shelf,
+            recognition: Recognition::Bloom { bloom, .. },
+        } = message.as_ref()
+        else {
+            return false;
+        };
+        self.relay_predecessor.is_none()
+            && round > *previous
+            && incoming.request == upstream.request
+            && incoming.origin == upstream.origin
+            && incoming.recipient == upstream.recipient
+            && incoming.path == upstream.path
+            && incoming.reverse_path.is_some()
+            && incoming.reverse_path != upstream.reverse_path
+            && *to == self.metadata.recipient.pointer
+            && next_shelf == shelf
+            && match recognition {
+                Recognition::Fingerprint(_) => true,
+                Recognition::Bloom {
+                    bloom: previous, ..
+                } => previous.salt == bloom.salt,
+            }
     }
 
     fn fallback(&self) -> Option<(Peer, u8)> {
@@ -945,6 +1038,48 @@ type RecognitionKey = (RequestToken, Peer, Shelf);
 struct LiveRecognition {
     expires: MonotonicTime,
     ask: RecognitionAsk,
+    sweep: Option<ServingSweep>,
+}
+
+struct ServingSweep {
+    salt: [u8; v0::BLOOM_SALT_BYTES],
+    snapshot: Fingerprint,
+    cursor: InventoryCursor,
+}
+
+impl ServingSweep {
+    fn read_batch(
+        &mut self,
+        visible: &[VerifiedBox],
+        read: &mut ReadBoxBody<'_>,
+    ) -> Option<Vec<Vec<u8>>> {
+        loop {
+            let ids = self.cursor.next_batch();
+            if ids.is_empty() {
+                return Some(Vec::new());
+            }
+            let mut boxes = Vec::new();
+            // The current serving view is sorted by unique ID. A skipped
+            // expired/unservable cut member must not look like exhaustion.
+            for id in ids {
+                if let Ok(at) = visible.binary_search_by_key(id, VerifiedBox::id) {
+                    boxes.push(visible[at].materialize(read)?.into_bytes());
+                }
+            }
+            if !boxes.is_empty() {
+                return Some(boxes);
+            }
+        }
+    }
+}
+
+fn high_risk_salt(recognition: &Recognition) -> Option<[u8; v0::BLOOM_SALT_BYTES]> {
+    match recognition {
+        Recognition::Bloom { bloom, .. } if bloom.has_high_false_positive_risk() => {
+            Some(bloom.salt)
+        }
+        _ => None,
+    }
 }
 
 type ConversationId = [u8; 32];
@@ -1041,7 +1176,7 @@ pub struct Node {
     cascades: BTreeMap<(u64, u8, Shelf), Cascade>,
     known_holders: BTreeMap<(u64, u8, Shelf), Vec<[u8; 32]>>,
     pending: Option<(TransactionId, AfterDurable)>,
-    queued: VecDeque<Input>,
+    queued: VecDeque<(Input, Option<ForwardRound>)>,
     restored_writers: BTreeMap<ConversationId, RestoredWriter>,
     own_pull_consumers: HashMap<PullId, BTreeSet<ConversationId>>,
     own_history_turn: Option<ConversationId>,
@@ -1673,6 +1808,8 @@ impl Node {
                 namer,
                 via: None,
                 foreground: true,
+                finite_copy_seen: None,
+                relay_predecessor: None,
             },
         );
         Ok(Effect::Send(Box::new(NetworkEnvelope {
@@ -1706,7 +1843,7 @@ impl Node {
                     envelope.metadata.origin_validation = OriginValidation::ReturnRoutable;
                     envelope.metadata.reverse_path =
                         Some(ReversePathToken(envelope.metadata.request.id.0));
-                    self.queued.push_back(Input::Network(*envelope));
+                    self.queued.push_back((Input::Network(*envelope), None));
                 }
                 effect => external.push(effect),
             }
@@ -2810,8 +2947,20 @@ impl Node {
         entropy: &mut dyn Entropy,
         read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
-        let mut effects = Vec::new();
         let held_ids: Vec<_> = verified.iter().map(VerifiedBox::id).collect();
+        self.finish_copy_consumers_for_ids(consumers, ask, &held_ids, snapshot, entropy, read)
+    }
+
+    fn finish_copy_consumers_for_ids(
+        &mut self,
+        consumers: &[PullId],
+        ask: Ask,
+        held_ids: &[NodeId],
+        snapshot: Fingerprint,
+        entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<Effects, StepError> {
+        let mut effects = Vec::new();
         for consumer in consumers {
             let Some(copy) = self.copy_consumers.get(consumer).copied() else {
                 continue;
@@ -2836,7 +2985,7 @@ impl Node {
             );
             let epoch = work.epoch;
             if snapshot != own_set
-                && finish_copy_check(&check, &held_ids)
+                && finish_copy_check(&check, held_ids)
                 && let Some(boxed) = work.boxed.materialize(read)
             {
                 effects.push(self.send_request(
@@ -3279,7 +3428,29 @@ impl Node {
         read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
         let ring = metadata.request.context.ring;
+        let key = (metadata.request, metadata.origin, shelf);
+        let now = self.last_clock.monotonic;
+        let mut live = self
+            .recognition
+            .remove(&key)
+            .filter(|live| now < live.expires)
+            .unwrap_or_else(|| LiveRecognition {
+                expires: MonotonicTime(
+                    now.0
+                        .saturating_add(Duration::from_secs(v0::REQUEST_LIFETIME_SECS)),
+                ),
+                ask: RecognitionAsk::new(metadata.request.id.0),
+                sweep: None,
+            });
         let mut boxes = self.visible_boxes(ring, shelf);
+        if let Some(sweep) = &live.sweep {
+            if matches!(&recognition, Recognition::Bloom { bloom, .. } if bloom.salt == sweep.salt)
+            {
+                return self.serve_sweep(key, live, metadata, &boxes, read, entropy);
+            }
+            let response = Response::Refused { closer: Vec::new() };
+            return Ok(vec![self.reply(metadata, response)?]);
+        }
         shuffle(&mut boxes, entropy)?;
         let snapshot = fingerprint_from_digest(
             hash_canonical(&set_fingerprint_preimage(boxes.iter().map(VerifiedBox::id)))
@@ -3300,19 +3471,6 @@ impl Node {
         );
         let mut salt = [0; 16];
         entropy.fill(&mut salt).map_err(StepError::Entropy)?;
-        let key = (metadata.request, metadata.origin, shelf);
-        let now = self.last_clock.monotonic;
-        let mut live = self
-            .recognition
-            .remove(&key)
-            .filter(|live| now < live.expires)
-            .unwrap_or_else(|| LiveRecognition {
-                expires: MonotonicTime(
-                    now.0
-                        .saturating_add(Duration::from_secs(v0::REQUEST_LIFETIME_SECS)),
-                ),
-                ask: RecognitionAsk::new(metadata.request.id.0),
-            });
         let selection = live.ask.select(
             metadata.request.id.0,
             &recognition,
@@ -3325,13 +3483,22 @@ impl Node {
             |salt, id| hash_canonical(&bloom_preimage(salt, id)).expect("canonical array"),
         );
         let response = match selection {
-            // DATA ends this ask. Only a challenge needs a continuation;
-            // it never outlives an ordinary request or the mover's tracking budget.
+            // Only an existing challenge can admit a Bloom via select(). Its
+            // budget and expiry already own the finite cut, if one is needed.
             Ok(RecognitionSelection::Challenge { salt, .. })
                 if self.recognition.len() < v0::MAX_SESSIONS * v0::MAX_SESSION_MESSAGES =>
             {
                 self.recognition.insert(key, live);
                 Response::RecognitionChallenge { salt }
+            }
+            Ok(RecognitionSelection::Boxes(_)) if high_risk_salt(&recognition).is_some() => {
+                live.sweep = Some(ServingSweep {
+                    salt: high_risk_salt(&recognition).expect("high-risk continuation"),
+                    snapshot,
+                    cursor: InventoryCursor::from_shuffled_ids(ids),
+                });
+                boxes.sort_unstable_by_key(VerifiedBox::id);
+                return self.serve_sweep(key, live, metadata, &boxes, read, entropy);
             }
             Ok(RecognitionSelection::Boxes(ids)) => Response::Data(Verb::Data {
                 shelf: shelf.placement(),
@@ -3351,12 +3518,52 @@ impl Node {
         };
         Ok(vec![self.reply(metadata, response)?])
     }
+
+    fn serve_sweep(
+        &mut self,
+        key: RecognitionKey,
+        mut live: LiveRecognition,
+        metadata: NetworkMetadata,
+        visible: &[VerifiedBox],
+        read: &mut ReadBoxBody<'_>,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let sweep = live.sweep.as_mut().expect("negotiated sweep");
+        let Some(boxes) = sweep.read_batch(visible, read) else {
+            // A live descriptor with no verified body interrupts this ask.
+            // No successful DATA (including an empty one) or new wire refusal.
+            // A remote requester still owns its ordinary mover give-up.
+            if metadata.origin == metadata.recipient {
+                self.attempts.remove(&metadata.request);
+                self.close_failed_reader(metadata.request);
+                let mut effects = self.resume_waiters(entropy)?;
+                effects.extend(self.advance_pulls(entropy)?);
+                effects.extend(self.advance_copies(key.0.context.ring, entropy)?);
+                return Ok(effects);
+            }
+            return Ok(Vec::new());
+        };
+        let more = !boxes.is_empty();
+        let send = self.reply(
+            metadata,
+            Response::Data(Verb::Data {
+                shelf: key.2.placement(),
+                snapshot: sweep.snapshot,
+                boxes,
+            }),
+        )?;
+        if more {
+            self.recognition.insert(key, live);
+        }
+        Ok(vec![send])
+    }
 }
 
 impl Node {
     fn network_input(
         &mut self,
         envelope: NetworkEnvelope,
+        forward_round: Option<ForwardRound>,
         entropy: &mut dyn Entropy,
         read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
@@ -3375,6 +3582,12 @@ impl Node {
             return Ok(Vec::new());
         }
         if let Some(attempt) = self.attempts.get(&metadata.request) {
+            if let Some(round) = forward_round
+                && let Ok(verb) = airgraph_wire::schema::decode_verb(envelope.body.as_slice())
+                && attempt.is_relay_predecessor(metadata, &verb, round.number)
+            {
+                return self.dispatch_request(metadata, verb, Some(round), true, entropy, read);
+            }
             let peer = attempt.metadata.recipient;
             if metadata.origin.pointer != peer.pointer
                 || (peer.id != [0; 32] && metadata.origin.id != peer.id)
@@ -3406,7 +3619,7 @@ impl Node {
             recipient: own,
             ..metadata
         };
-        self.dispatch_request(metadata, verb, entropy, read)
+        self.dispatch_request(metadata, verb, forward_round, false, entropy, read)
     }
     fn admit_deposit_batch(
         &mut self,
@@ -3475,6 +3688,8 @@ impl Node {
         &mut self,
         metadata: NetworkMetadata,
         verb: Verb,
+        forward_round: Option<ForwardRound>,
+        replacing_relay: bool,
         entropy: &mut dyn Entropy,
         read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
@@ -3668,6 +3883,10 @@ impl Node {
                     .validated_sessions
                     .get(&(metadata.request.context, scoped_requester))
                     .copied()
+                    .filter(|session| {
+                        !replacing_relay
+                            || forward_round.is_some_and(|round| round.session == *session)
+                    })
                 else {
                     effects.push(self.reply(metadata, Response::Refused { closer: Vec::new() })?);
                     return Ok(effects);
@@ -3676,12 +3895,11 @@ impl Node {
                     requester: scoped_requester,
                     session,
                 };
-                let budget = self
+                let occupied = self
                     .attempts
                     .values()
                     .filter(|attempt| matches!(attempt.purpose, Pending::Forward { .. }))
-                    .count()
-                    < v0::HELPER_PAIRS;
+                    .count();
                 let admission = self
                     .rings
                     .get_mut(&key)
@@ -3692,10 +3910,13 @@ impl Node {
                         metadata.origin_validation,
                         to,
                         hops_left,
-                        budget,
+                        occupied - usize::from(replacing_relay) < v0::HELPER_PAIRS,
                         self.last_clock.wall,
                     );
-                if let Ok(admission) = admission {
+                if let Ok(admission) = admission
+                    && (!replacing_relay
+                        || self.attempts[&metadata.request].metadata.recipient == admission.target)
+                {
                     // One flat carrying hop; the mover preserves original origin,
                     // validates forwarded_for and reports final receipt, not ACK.
                     let carried = NetworkMetadata {
@@ -3712,15 +3933,36 @@ impl Node {
                         .iter()
                         .find(|contact| contact.peer == admission.target)
                         .and_then(|contact| contact.namer);
-                    effects.push(self.send_attempt(
+                    let predecessor = replacing_relay.then(|| {
+                        Box::new(
+                            self.attempts
+                                .remove(&metadata.request)
+                                .expect("relay owner"),
+                        )
+                    });
+                    let sent = self.send_attempt(
                         carried,
                         *message,
                         Pending::Forward {
                             upstream: Box::new(metadata),
                             hops_left: admission.hops_left,
+                            round: forward_round
+                                .filter(|round| round.session == session.session)
+                                .map(|round| round.number),
                         },
                         namer,
-                    )?);
+                    );
+                    if let Some(previous) = predecessor {
+                        if sent.is_ok() {
+                            self.attempts
+                                .get_mut(&metadata.request)
+                                .expect("relay successor")
+                                .relay_predecessor = Some(previous);
+                        } else {
+                            self.attempts.insert(metadata.request, *previous);
+                        }
+                    }
+                    effects.push(sent?);
                 } else {
                     effects.push(self.reply(metadata, Response::Refused { closer: Vec::new() })?);
                 }
@@ -3746,9 +3988,10 @@ impl Node {
         {
             return self.recognition_challenge(metadata, response, entropy);
         }
-        let Some(attempt) = self.attempts.remove(&token) else {
+        let Some(mut attempt) = self.attempts.remove(&token) else {
             return Ok(Vec::new());
         };
+        let finite_get = attempt.finite_get();
         let origin = metadata.origin;
         let mut effects = Vec::new();
         self.rings
@@ -3928,7 +4171,7 @@ impl Node {
                     effects.extend(self.advance_pulls(entropy)?);
                     return Ok(effects);
                 }
-                let consumers = self.asks.close(token);
+                let consumers = self.asks.consumers(token);
                 let nonempty = !boxes.is_empty();
                 let mut verified = Vec::new();
                 let mut all_valid = true;
@@ -3938,15 +4181,7 @@ impl Node {
                         Err(_) => all_valid = false,
                     }
                 }
-                for &consumer in &consumers {
-                    let decision = if !all_valid && self.copy_consumers.contains_key(&consumer) {
-                        AskDecision::Failed(token)
-                    } else {
-                        AskDecision::Answered(token)
-                    };
-                    self.observe_ask(consumer, ask, decision);
-                }
-                if all_valid {
+                if !finite_get && all_valid {
                     effects.extend(self.finish_copy_consumers(
                         &consumers, ask, &verified, snapshot, entropy, read,
                     )?);
@@ -3957,6 +4192,7 @@ impl Node {
                     .iter()
                     .any(|consumer| self.pulls.contains_key(consumer))
                 {
+                    self.finish_reader_data(token, ask, &consumers, all_valid);
                     effects.extend(self.resume_waiters(entropy)?);
                     effects.extend(self.advance_copies(key, entropy)?);
                     return Ok(effects);
@@ -3989,6 +4225,9 @@ impl Node {
                     }
                 }
                 let now = self.current_wall();
+                if let Some(seen) = &mut attempt.finite_copy_seen {
+                    seen.extend(verified.iter().map(VerifiedBox::id));
+                }
                 // Tag every exact verified answer, including read-only DATA,
                 // recognition continuations and already-held protocol IDs.
                 for &consumer in &consumers {
@@ -4049,13 +4288,43 @@ impl Node {
                 for boxed in new.iter().chain(&read_only) {
                     self.queue_received_box(boxed, &consumers, ask.remote);
                 }
+                // A negotiated finite cut ends at its empty DATA, not at a
+                // duplicate-only round or fingerprint equality mid-cut.
+                // Invalid/unadmitted content keeps its ordinary terminal path.
+                let continues = finite_get && nonempty && all_admitted;
+                if continues {
+                    attempt.purpose = Pending::Reader;
+                    effects.push(attempt.repeat_recognition_get()?);
+                    self.attempts.insert(token, attempt);
+                } else {
+                    self.finish_reader_data(token, ask, &consumers, all_valid);
+                    if finite_get
+                        && all_admitted
+                        && let Some(seen) = attempt.finite_copy_seen.take()
+                    {
+                        effects.extend(self.finish_copy_consumers_for_ids(
+                            &consumers,
+                            ask,
+                            &seen.into_iter().collect::<Vec<_>>(),
+                            snapshot,
+                            entropy,
+                            read,
+                        )?);
+                    }
+                }
                 let mut released = false;
                 for consumer in consumers {
                     if let Some(discovery) = self.pulls.get_mut(&consumer) {
-                        released |=
-                            discovery
-                                .pull
-                                .observe_data(ask.remote, nonempty, equal, all_admitted);
+                        if continues {
+                            discovery.pull.observe_continued_data(equal);
+                        } else {
+                            released |= discovery.pull.observe_data(
+                                ask.remote,
+                                nonempty,
+                                equal,
+                                all_admitted,
+                            );
+                        }
                     }
                 }
                 effects.extend(self.schedule_open_entries()?);
@@ -4193,6 +4462,24 @@ impl Node {
                     }
                 }
             }
+        }
+    }
+
+    fn finish_reader_data(
+        &mut self,
+        token: RequestToken,
+        ask: Ask,
+        consumers: &[PullId],
+        all_valid: bool,
+    ) {
+        self.asks.close(token);
+        for &consumer in consumers {
+            let decision = if !all_valid && self.copy_consumers.contains_key(&consumer) {
+                AskDecision::Failed(token)
+            } else {
+                AskDecision::Answered(token)
+            };
+            self.observe_ask(consumer, ask, decision);
         }
     }
     fn fail_purpose(
@@ -4339,7 +4626,16 @@ impl Node {
                 self.reply(upstream, Response::RecognitionChallenge { salt })?,
             ]);
         }
-        if !self.asks.advance_recognition(token) {
+        if !self.attempts.get(&token).is_some_and(|attempt| {
+            matches!(
+                attempt.verb,
+                Verb::Get {
+                    recognition: Recognition::Fingerprint(_),
+                    ..
+                }
+            ) && matches!(attempt.purpose, Pending::Reader)
+        }) || !self.asks.advance_recognition(token)
+        {
             if let Some(attempt) = self.attempts.remove(&token) {
                 let mut effects = self.fail_purpose(attempt.purpose, attempt.metadata, entropy)?;
                 effects.extend(self.resume_waiters(entropy)?);
@@ -4375,9 +4671,14 @@ impl Node {
                 );
             }
         }
+        let copy_may_share =
+            matches!(ask.kind, AskKind::Get { fingerprint } if fingerprint == empty_fingerprint()?);
         let Some(attempt) = self.attempts.get_mut(&token) else {
             return Ok(Vec::new());
         };
+        if copy_may_share && bloom.has_high_false_positive_risk() {
+            attempt.finite_copy_seen = Some(HashSet::new());
+        }
         attempt.verb = Verb::Get {
             shelf: ask.shelf.placement(),
             recognition: Recognition::Bloom {
@@ -4385,28 +4686,7 @@ impl Node {
                 bloom: Box::new(bloom),
             },
         };
-        let (verb, metadata) = if let Some((via, hops_left)) = attempt.via {
-            (
-                Verb::Forward {
-                    to: attempt.metadata.recipient.pointer,
-                    hops_left,
-                    message: Box::new(attempt.verb.clone()),
-                },
-                NetworkMetadata {
-                    recipient: via,
-                    ..attempt.metadata
-                },
-            )
-        } else {
-            (attempt.verb.clone(), attempt.metadata)
-        };
-        let bytes = verb.encode().map_err(|_| StepError::InvalidInput)?;
-        let limit = bytes.len();
-        Ok(vec![Effect::Send(Box::new(NetworkEnvelope {
-            metadata,
-            body: BoundedBytes::new(bytes, ByteLimit(limit))
-                .map_err(|_| StepError::InvalidInput)?,
-        }))])
+        Ok(vec![attempt.repeat_recognition_get()?])
     }
     fn queue_received_box(&mut self, boxed: &VerifiedBox, consumers: &[PullId], holder: NodeId) {
         let wall = self.current_wall();
@@ -6660,6 +6940,7 @@ impl Node {
                             .is_some_and(|work| {
                                 work.ring.accepts(envelope.metadata.request.context)
                             })
+                        && self.owns_recognition_send(envelope)
                 }
                 Effect::ArmDeadline(Deadline {
                     token:
@@ -6682,6 +6963,30 @@ impl Node {
                 _ => true,
             })
             .collect()
+    }
+
+    fn owns_recognition_send(&self, envelope: &NetworkEnvelope) -> bool {
+        if envelope.metadata.reverse_path.is_some()
+            || self.attempts.contains_key(&envelope.metadata.request)
+        {
+            return true;
+        }
+        // Give-up or refusal can be queued behind the very write that was
+        // holding back a continuation. Draining it must not revive the ask.
+        let Ok(verb) = airgraph_wire::decode_verb(envelope.body.as_slice()) else {
+            return true;
+        };
+        let inner = match &verb {
+            Verb::Forward { message, .. } => message.as_ref(),
+            _ => &verb,
+        };
+        !matches!(
+            inner,
+            Verb::Get {
+                recognition: Recognition::Bloom { .. },
+                ..
+            }
+        )
     }
     fn completion(
         &mut self,
@@ -6734,8 +7039,13 @@ impl Node {
         {
             // Close via the owning purpose while the reader ask and all its
             // consumers are still available to the failure transition.
-            let attempt = self.attempts.remove(&token).expect("attempt");
+            let mut attempt = self.attempts.remove(&token).expect("attempt");
             effects.extend(self.fail_purpose(attempt.purpose, attempt.metadata, entropy)?);
+            if let Some(previous) = attempt.relay_predecessor.take() {
+                // The mover declined this enqueue; only its ordinary failure
+                // is reported upstream. The old transfer was not replaced.
+                self.attempts.insert(token, *previous);
+            }
         } else {
             let progress = self.asks.offer_reach_event(token, completion.outcome);
             if matches!(
@@ -6868,12 +7178,49 @@ impl Node {
         entropy: &mut dyn Entropy,
         read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
-        self.step_owned(input, clock, entropy, read, false)
+        self.step_with_forward_round(input, None, clock, entropy, read)
+    }
+
+    /// Local adapter seam. The round is supplied only from the mover's exact
+    /// authenticated FORWARD ingress lookup, not decoded by core from its verb.
+    #[doc(hidden)]
+    pub fn step_with_forward_round(
+        &mut self,
+        input: Input,
+        round: Option<ForwardRound>,
+        clock: ClockSample,
+        entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<Effects, StepError> {
+        self.step_owned(input, round, clock, entropy, read, false)
+    }
+
+    /// Exact older transport handle, available only while admitting this send.
+    #[doc(hidden)]
+    pub fn relay_predecessor(&self, next: NetworkMetadata) -> Option<ReversePathToken> {
+        let attempt = self.attempts.get(&next.request)?;
+        if attempt.metadata != next {
+            return None;
+        }
+        attempt.relay_predecessor.as_ref()?.metadata.reverse_path
+    }
+
+    /// Settle local relay bookkeeping, without creating a reach event.
+    #[doc(hidden)]
+    pub fn settle_relay_admission(&mut self, next: NetworkMetadata, admitted: bool) {
+        if let Some(attempt) = self.attempts.get_mut(&next.request)
+            && attempt.metadata == next
+            && let Some(previous) = attempt.relay_predecessor.take()
+            && !admitted
+        {
+            *attempt = *previous;
+        }
     }
 
     fn step_owned(
         &mut self,
         input: Input,
+        forward_round: Option<ForwardRound>,
         clock: ClockSample,
         entropy: &mut dyn Entropy,
         read: &mut ReadBoxBody<'_>,
@@ -6907,22 +7254,22 @@ impl Node {
                 Input::Durable(_) | Input::PersistenceFailed { .. } | Input::ClockAdvanced
             )
         {
-            self.queued.push_back(input);
+            self.queued.push_back((input, forward_round));
             return Ok(Vec::new());
         }
         if self.pending.is_none()
             && !matches!(input, Input::Durable(_) | Input::Restore(_))
             && self.advance_marker_wipe()?
         {
-            self.queued.push_back(input);
+            self.queued.push_back((input, forward_round));
             return self.persist_scrub(Vec::new());
         }
         if self.rejoin_pending && self.pending.is_none() && !matches!(input, Input::Durable(_)) {
-            self.queued.push_back(input);
+            self.queued.push_back((input, forward_round));
             return self.persist(AfterDurable::Start);
         }
         if self.scrub_pending && self.pending.is_none() && !matches!(input, Input::Durable(_)) {
-            self.queued.push_back(input);
+            self.queued.push_back((input, forward_round));
             return self.persist_scrub(Vec::new());
         }
         let mut effects = match input {
@@ -6936,7 +7283,9 @@ impl Node {
                 Vec::new()
             }
             Input::Command(envelope) => self.handle_command(envelope, clock, entropy, deferred)?,
-            Input::Network(envelope) => self.network_input(envelope, entropy, read)?,
+            Input::Network(envelope) => {
+                self.network_input(envelope, forward_round, entropy, read)?
+            }
             Input::NetworkCompletion(completion) => self.completion(completion, entropy)?,
             Input::Deadline(token) => self.deadline(token, entropy, read)?,
             Input::ClockAdvanced => Vec::new(),
@@ -6990,13 +7339,13 @@ impl Node {
                 effects.extend(self.submit_publication(publication, payload)?);
                 continue;
             }
-            let Some(queued) = self.queued.pop_front() else {
+            let Some((queued, round)) = self.queued.pop_front() else {
                 if immediate {
                     continue;
                 }
                 break;
             };
-            effects.extend(self.step_owned(queued, clock, entropy, read, true)?);
+            effects.extend(self.step_owned(queued, round, clock, entropy, read, true)?);
         }
         Ok(self.filter_current_effects(effects))
     }
@@ -9175,6 +9524,7 @@ mod observation_tests {
                         },
                         body: BoundedBytes::new(bytes, limit).unwrap(),
                     },
+                    None,
                     &mut entropy,
                     &mut |_| None,
                 )
@@ -9581,6 +9931,766 @@ mod observation_tests {
             entropy,
         )
         .unwrap()
+    }
+
+    mod holder_inventory {
+        use super::*;
+        use airgraph_wire::schema::Digest;
+
+        struct FixtureEntropy(u64);
+
+        impl Entropy for FixtureEntropy {
+            fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+                for chunk in bytes.chunks_mut(32) {
+                    self.0 += 1;
+                    let digest = airgraph_crypto::digest::hash_raw(&self.0.to_be_bytes());
+                    chunk.copy_from_slice(&digest[..chunk.len()]);
+                }
+                Ok(())
+            }
+        }
+
+        struct Holder {
+            node: Node,
+            entropy: FixtureEntropy,
+            shelf: Shelf,
+            serial: u8,
+            bodies: BTreeMap<Digest, Vec<u8>>,
+        }
+
+        impl Holder {
+            fn new(clock: ClockSample) -> Self {
+                let (mut node, _, _, _) = pull_input();
+                let mut entropy = FixtureEntropy(0);
+                node.initialize_rings(clock, &mut entropy).unwrap();
+                node.last_clock = clock;
+                node.pulls.clear();
+                node.online = true;
+                node.config.tenant_capacity = 1024 * 1024;
+                node.new_archive_boxes = Some(Vec::new());
+                let ring = &mut node.rings.values_mut().next().unwrap().ring;
+                assert!(ring.joined(ring.context()));
+                assert!(ring.registrations_scheduled(ring.context()));
+                Self {
+                    node,
+                    entropy,
+                    shelf: Shelf::cut(0, [0; 32]).unwrap(),
+                    serial: 0,
+                    bodies: BTreeMap::new(),
+                }
+            }
+
+            fn hold(&mut self, count: usize, received: WallTime) -> BTreeSet<Digest> {
+                let cohort = Node::network_epoch(ClockSample {
+                    wall: received,
+                    ..self.node.last_clock
+                });
+                let mut ids = BTreeSet::new();
+                for _ in 0..count {
+                    let boxed = make_heartbeat(cohort, 1, &mut self.entropy).unwrap();
+                    assert!(ids.insert(boxed.id()));
+                    let descriptor = boxed.archive_descriptor();
+                    assert!(
+                        self.bodies
+                            .insert(boxed.body_hash(), boxed.into_bytes())
+                            .is_none()
+                    );
+                    self.node.hold_box((self.shelf, descriptor, received));
+                }
+                self.node.restore_tenants();
+                ids
+            }
+
+            fn get(
+                &mut self,
+                token: u8,
+                clock: ClockSample,
+                recognition: Recognition,
+            ) -> Option<Response> {
+                self.serial += 1;
+                let ring = self.node.config.rings[0].key;
+                let metadata = NetworkMetadata {
+                    request: RequestToken {
+                        context: self.node.context_for(ring).unwrap(),
+                        id: RequestId([token; 32]),
+                    },
+                    origin: holder_peer(90),
+                    recipient: self.node.peer_for(ring).unwrap(),
+                    path: NetworkPath::Direct,
+                    origin_validation: OriginValidation::ReturnRoutable,
+                    reverse_path: Some(ReversePathToken([self.serial; 32])),
+                };
+                let bytes = Verb::Get {
+                    shelf: self.shelf.placement(),
+                    recognition,
+                }
+                .encode()
+                .unwrap();
+                let len = bytes.len();
+                let effects = self
+                    .node
+                    .step_with_archive(
+                        Input::Network(NetworkEnvelope {
+                            metadata,
+                            body: BoundedBytes::new(bytes, ByteLimit(len)).unwrap(),
+                        }),
+                        clock,
+                        &mut self.entropy,
+                        &mut |hash| self.bodies.get(&hash).cloned(),
+                    )
+                    .unwrap();
+                if effects.is_empty() {
+                    return None;
+                }
+                let reply = only_send(&effects);
+                assert_eq!(reply.metadata.request, metadata.request);
+                assert_eq!(reply.metadata.reverse_path, metadata.reverse_path);
+                Some(Response::decode(reply.body.as_slice()).unwrap())
+            }
+
+            fn bloom(
+                &mut self,
+                token: u8,
+                clock: ClockSample,
+                ids: &BTreeSet<Digest>,
+            ) -> Recognition {
+                let fingerprint = fingerprint(ids);
+                let Some(Response::RecognitionChallenge { salt }) =
+                    self.get(token, clock, Recognition::Fingerprint(fingerprint))
+                else {
+                    panic!("unknown inventory must receive a challenge");
+                };
+                let mut bloom = Bloom::empty(salt);
+                for id in ids {
+                    bloom.insert_digest(&hash_canonical(&bloom_preimage(&salt, id)).unwrap());
+                }
+                Recognition::Bloom {
+                    fingerprint,
+                    bloom: Box::new(bloom),
+                }
+            }
+
+            fn high_risk(&mut self, token: u8, clock: ClockSample) -> Recognition {
+                let mut entropy = FixtureEntropy(1 << 40);
+                let ids = (0..768)
+                    .map(|_| {
+                        make_heartbeat(Node::network_epoch(clock), 1, &mut entropy)
+                            .unwrap()
+                            .id()
+                    })
+                    .collect();
+                let recognition = self.bloom(token, clock, &ids);
+                assert!(high_risk_salt(&recognition).is_some());
+                recognition
+            }
+
+            fn data(
+                &mut self,
+                token: u8,
+                clock: ClockSample,
+                recognition: Recognition,
+                expected: Fingerprint,
+            ) -> BTreeSet<Digest> {
+                let Some(Response::Data(Verb::Data {
+                    shelf,
+                    snapshot,
+                    boxes,
+                })) = self.get(token, clock, recognition)
+                else {
+                    panic!("expected DATA for this round");
+                };
+                assert_eq!(shelf, self.shelf.placement());
+                assert_eq!(snapshot, expected);
+                assert!(boxes.len() <= v0::BATCH);
+                let mut ids = BTreeSet::new();
+                for bytes in boxes {
+                    let boxed = VerifiedBox::verify(bytes, self.shelf).unwrap();
+                    assert_eq!(self.bodies.get(&boxed.body_hash()).unwrap(), boxed.bytes());
+                    assert!(ids.insert(boxed.id()), "repeated ID within a page");
+                }
+                ids
+            }
+        }
+
+        fn fingerprint(ids: &BTreeSet<Digest>) -> Fingerprint {
+            fingerprint_from_digest(
+                hash_canonical(&set_fingerprint_preimage(ids.iter().copied())).unwrap(),
+            )
+        }
+
+        fn clock(wall: Duration, seconds: u64) -> ClockSample {
+            ClockSample {
+                wall: WallTime(wall),
+                monotonic: MonotonicTime(Duration::from_secs(seconds)),
+            }
+        }
+
+        #[test]
+        fn r1_holder_frozen_cut_skips_expired_members_and_excludes_late_arrivals() {
+            let ttl = Node::ttl();
+            let before = clock(ttl + Duration::from_secs(1), 4);
+            let mut holder = Holder::new(before);
+            let old = holder.hold(v0::BATCH + 1, WallTime(Duration::from_secs(2)));
+            let live = holder.hold(v0::BATCH + 1, before.wall);
+            let cut = fingerprint(&old.union(&live).copied().collect());
+            let bloom = holder.high_risk(1, before);
+            let first = holder.data(1, before, bloom.clone(), cut);
+            assert_eq!(first.len(), v0::BATCH);
+            assert!(first.iter().all(|id| old.contains(id) || live.contains(id)));
+
+            let late = holder.hold(1, before.wall);
+            let cutoff = clock(ttl + Duration::from_secs(2), 5);
+            let erase = holder
+                .node
+                .step(Input::ClockAdvanced, cutoff, &mut holder.entropy)
+                .unwrap();
+            let receipt = persistence_receipt(erase);
+            assert!(
+                holder
+                    .node
+                    .step(receipt, cutoff, &mut holder.entropy)
+                    .unwrap()
+                    .is_empty()
+            );
+            let mut remaining = live.difference(&first).copied().collect::<BTreeSet<_>>();
+            // At least one previously unsent member expired and at least one survives.
+            assert!(!old.is_subset(&first));
+            assert!(!remaining.is_empty());
+            while !remaining.is_empty() {
+                let page = holder.data(1, cutoff, bloom.clone(), cut);
+                assert!(
+                    !page.is_empty(),
+                    "false terminator with live frozen IDs left"
+                );
+                assert!(
+                    page.iter().all(|id| remaining.remove(id)),
+                    "unexpected or repeated ID"
+                );
+            }
+            assert!(holder.data(1, cutoff, bloom.clone(), cut).is_empty());
+            assert_eq!(
+                holder.get(1, cutoff, bloom),
+                Some(Response::Refused { closer: vec![] })
+            );
+
+            let current = fingerprint(&live.union(&late).copied().collect());
+            assert_eq!(
+                holder.data(2, cutoff, Recognition::Fingerprint(cut), current),
+                late
+            );
+        }
+
+        #[test]
+        fn r1_holder_pages_do_not_renew_the_original_challenge_expiry() {
+            let start = clock(Duration::from_secs(10), 7);
+            let mut holder = Holder::new(start);
+            let ids = holder.hold(2 * v0::BATCH + 1, start.wall);
+            let cut = fingerprint(&ids);
+            let bloom = holder.high_risk(1, start);
+            let at_expiry = clock(start.wall.0, 7 + v0::REQUEST_LIFETIME_SECS);
+            let mut before_expiry = at_expiry;
+            before_expiry.monotonic.0 -= Duration::from_nanos(1);
+            assert_eq!(
+                holder
+                    .data(1, clock(start.wall.0, 8), bloom.clone(), cut)
+                    .len(),
+                v0::BATCH
+            );
+            assert_eq!(
+                holder.data(1, before_expiry, bloom.clone(), cut).len(),
+                v0::BATCH
+            );
+            assert_eq!(
+                holder.get(1, at_expiry, bloom),
+                Some(Response::Refused { closer: vec![] })
+            );
+            assert!(holder.node.recognition.is_empty());
+            assert!(
+                holder
+                    .data(2, at_expiry, Recognition::Fingerprint(cut), cut)
+                    .is_empty()
+            );
+        }
+
+        #[test]
+        fn r1_holder_unavailable_live_custody_does_not_terminate_successfully() {
+            for wrong_body in [false, true] {
+                let now = clock(Duration::from_secs(10), 1);
+                let mut holder = Holder::new(now);
+                let ids = holder.hold(v0::BATCH + 1, now.wall);
+                let cut = fingerprint(&ids);
+                let bloom = holder.high_risk(1, now);
+                let first = holder.data(1, now, bloom.clone(), cut);
+                assert_eq!(first.len(), v0::BATCH);
+                let mut remaining = ids.difference(&first);
+                let missing = *remaining.next().unwrap();
+                assert!(remaining.next().is_none());
+                let hash = holder.node.tenants[&holder.shelf]
+                    .boxes()
+                    .into_iter()
+                    .find(|boxed| boxed.id() == missing)
+                    .unwrap()
+                    .body_hash();
+                let body = holder.bodies.remove(&hash).unwrap();
+                if wrong_body {
+                    let other = holder.bodies.values().next().unwrap().clone();
+                    assert_eq!(other.len(), body.len());
+                    holder.bodies.insert(hash, other);
+                }
+                assert_eq!(
+                    holder.get(1, now, bloom.clone()),
+                    None,
+                    "unreadable live member is not exhaustion"
+                );
+                holder.bodies.insert(hash, body);
+                assert_eq!(
+                    holder.get(1, now, bloom),
+                    Some(Response::Refused { closer: vec![] })
+                );
+            }
+        }
+
+        #[test]
+        fn r1_holder_low_risk_bloom_keeps_ordinary_one_reply_serving() {
+            let now = clock(Duration::from_secs(10), 1);
+            let mut holder = Holder::new(now);
+            let shared = holder.hold(1, now.wall);
+            let missing = holder.hold(1, now.wall);
+            let cut = fingerprint(&shared.union(&missing).copied().collect());
+            let bloom = holder.bloom(1, now, &shared);
+            assert!(high_risk_salt(&bloom).is_none());
+            assert_eq!(holder.data(1, now, bloom.clone(), cut), missing);
+            assert_eq!(
+                holder.get(1, now, bloom),
+                Some(Response::Refused { closer: vec![] })
+            );
+            assert!(
+                holder
+                    .data(2, now, Recognition::Fingerprint(cut), cut)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn r1_finite_union_recovers_an_actual_bloom_false_positive() {
+        struct InventoryEntropy(u64);
+        impl Entropy for InventoryEntropy {
+            fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+                for chunk in bytes.chunks_mut(32) {
+                    self.0 += 1;
+                    let hash = airgraph_crypto::digest::hash_raw(&self.0.to_be_bytes());
+                    chunk.copy_from_slice(&hash[..chunk.len()]);
+                }
+                Ok(())
+            }
+        }
+
+        let (mut reader, mut entropy, pull, _) = pull_input();
+        let (mut holder, mut holder_entropy, _, _) = pull_input();
+        let key = reader.config.rings[0].key;
+        holder.config.rings[0].pointer = holder_peer(2).pointer;
+        holder_entropy.0 = 100;
+        holder
+            .initialize_rings(holder.last_clock, &mut holder_entropy)
+            .unwrap();
+        holder_entropy.0 = 2;
+        holder.pulls.clear();
+        for node in [&mut reader, &mut holder] {
+            let context = node.context_for(key).unwrap();
+            let ring = &mut node.rings.get_mut(&key).unwrap().ring;
+            assert!(ring.joined(context));
+            assert!(ring.registrations_scheduled(context));
+            node.online = true;
+        }
+        let shelf = Shelf::cut(0, [0; 32]).unwrap();
+        let target = holder.peer_for(key).unwrap();
+        let context = reader.context_for(key).unwrap();
+        reader.rings.get_mut(&key).unwrap().ring.observe_contact(
+            context,
+            Contact {
+                peer: target,
+                namer: None,
+                first_hand: true,
+            },
+        );
+        let mut discovery = Pull::new(pull, context, shelf, 0, reader.config.levers, vec![]);
+        discovery.discover_members(&[target.id], true);
+        discovery.index_issued(target.id);
+        discovery.index_issued(reader.peer_for(key).unwrap().id);
+        discovery.observe_listing(Listing {
+            entries: vec![],
+            holder: Some(target.id),
+        });
+        reader.pulls.insert(
+            pull,
+            Discovery {
+                lookup: Lookup::new(shelf.key(), vec![]),
+                pull: discovery,
+            },
+        );
+        reader.config.tenant_capacity = usize::MAX;
+        reader.config.state_limit = ByteLimit(1024 * 1024);
+        reader.new_archive_boxes = Some(Vec::new());
+        let mut fixture_entropy = InventoryEntropy(0);
+        let inventory: Vec<_> = (0..2400)
+            .map(|_| make_heartbeat(0, 1, &mut fixture_entropy).unwrap())
+            .collect();
+        let common = 2 * v0::BATCH + 2;
+        for boxed in &inventory {
+            reader.hold_box((shelf, boxed.archive_descriptor(), reader.current_wall()));
+        }
+        reader.restore_tenants();
+        let mut tenant = Tenant::new(shelf, Node::ttl(), usize::MAX);
+        tenant.merge_verified(inventory[..common].to_vec(), holder.current_wall());
+        holder.tenants.insert(shelf, tenant);
+        let request = reader.advance_pulls(&mut entropy).unwrap();
+        let first = only_send(&request);
+        let serve =
+            |holder: &mut Node, entropy: &mut Sequence, sent: &NetworkEnvelope, serial: u8| {
+                let len = sent.body.len();
+                holder
+                    .step(
+                        Input::Network(NetworkEnvelope {
+                            metadata: NetworkMetadata {
+                                request: RequestToken {
+                                    context: holder.context_for(key).unwrap(),
+                                    ..sent.metadata.request
+                                },
+                                reverse_path: Some(ReversePathToken([serial; 32])),
+                                origin_validation: OriginValidation::ReturnRoutable,
+                                ..sent.metadata
+                            },
+                            body: BoundedBytes::new(sent.body.as_slice().to_vec(), ByteLimit(len))
+                                .unwrap(),
+                        }),
+                        holder.last_clock,
+                        entropy,
+                    )
+                    .unwrap()
+            };
+        let challenge = serve(&mut holder, &mut holder_entropy, first, 1);
+        let challenge = Response::decode(only_send(&challenge).body.as_slice()).unwrap();
+        assert!(matches!(challenge, Response::RecognitionChallenge { .. }));
+        let mut next = receive_answer(&mut reader, first.metadata, challenge, &mut entropy);
+        let Verb::Get {
+            recognition: Recognition::Bloom { bloom, .. },
+            ..
+        } = airgraph_wire::decode_verb(only_send(&next).body.as_slice()).unwrap()
+        else {
+            panic!("expected a valid Bloom continuation")
+        };
+        let occupied = bloom
+            .bits()
+            .iter()
+            .map(|byte| byte.count_ones())
+            .sum::<u32>();
+        assert!(
+            occupied >= 3600,
+            "ordinary fixture Bloom occupancy: {occupied}"
+        );
+        assert!(bloom.has_high_false_positive_risk());
+        let missing = (0..16)
+            .map(|_| make_heartbeat(0, 1, &mut fixture_entropy).unwrap())
+            .find(|boxed| {
+                bloom.contains_digest(
+                    &hash_canonical(&bloom_preimage(&bloom.salt, &boxed.id())).unwrap(),
+                )
+            })
+            .expect("an actual valid absent box is a Bloom false positive");
+        assert!(!inventory.iter().any(|held| held.id() == missing.id()));
+        let now = holder.current_wall();
+        holder
+            .tenants
+            .get_mut(&shelf)
+            .unwrap()
+            .merge_verified(vec![missing.clone()], now);
+
+        let expected: BTreeSet<_> = inventory[..common]
+            .iter()
+            .chain([&missing])
+            .map(VerifiedBox::id)
+            .collect();
+        let mut seen = BTreeSet::new();
+        for (index, batch_len) in [v0::BATCH, v0::BATCH, 3, 0].into_iter().enumerate() {
+            let mut sends = next.iter().filter_map(|effect| match effect {
+                Effect::Send(send) => Some(send.as_ref()),
+                _ => None,
+            });
+            let sent = sends.next().expect("one reader-issued GET in this round");
+            assert!(sends.next().is_none());
+            assert_eq!(sent.metadata.request, first.metadata.request);
+            assert_eq!(sent.metadata.recipient, target);
+            let answer = serve(&mut holder, &mut holder_entropy, sent, (index + 2) as u8);
+            let answer = Response::decode(only_send(&answer).body.as_slice()).unwrap();
+            let Response::Data(Verb::Data { boxes, .. }) = &answer else {
+                panic!("expected DATA")
+            };
+            let ids: Vec<_> = boxes
+                .iter()
+                .map(|bytes| VerifiedBox::verify(bytes.clone(), shelf).unwrap().id())
+                .collect();
+            if index == 0 && ids.is_empty() {
+                let closed = receive_answer(&mut reader, sent.metadata, answer, &mut entropy);
+                assert!(
+                    closed
+                        .iter()
+                        .all(|effect| !matches!(effect, Effect::Send(_)))
+                );
+                assert!(reader.asks.ask(first.metadata.request).is_none());
+                panic!(
+                    "valid Bloom produced early empty completion: {occupied}/4096 bits, missing box not received"
+                );
+            }
+            assert_eq!(ids.len(), batch_len);
+            assert!(
+                ids.iter().all(|id| seen.insert(*id)),
+                "a frozen ID was sent twice"
+            );
+            next = receive_answer(&mut reader, sent.metadata, answer, &mut entropy);
+            if ids.contains(&missing.id()) {
+                assert!(reader.asks.ask(first.metadata.request).is_some());
+                let [Effect::Persist(persist)] = next.as_slice() else {
+                    panic!("merge must persist before the next round")
+                };
+                let tx = persist.transaction;
+                let wrong = reader
+                    .step(
+                        Input::Durable(TransactionId(tx.0 + 1)),
+                        reader.last_clock,
+                        &mut entropy,
+                    )
+                    .unwrap();
+                assert!(wrong.is_empty());
+                next = reader
+                    .step(Input::Durable(tx), reader.last_clock, &mut entropy)
+                    .unwrap();
+            }
+        }
+        assert_eq!(seen, expected);
+        assert!(reader.tenants[&shelf].holds_exact(&missing));
+        assert_eq!(reader.tenants[&shelf].ids().len(), inventory.len() + 1);
+        assert!(reader.asks.ask(first.metadata.request).is_none());
+        assert!(!reader.pulls.contains_key(&pull));
+        assert!(next.iter().all(|effect| !matches!(effect, Effect::Send(_))));
+    }
+
+    #[test]
+    fn r1_carrier_accepts_the_valid_bloom_round_of_a_live_ask() {
+        fn ready(pointer: Peer) -> (Node, Sequence) {
+            let (mut node, mut entropy, _, _) = pull_input();
+            node.pulls.clear();
+            node.config.rings[0].pointer = pointer.pointer;
+            entropy.0 = pointer.id[0];
+            node.initialize_rings(node.last_clock, &mut entropy)
+                .unwrap();
+            let key = node.config.rings[0].key;
+            let context = node.context_for(key).unwrap();
+            let ring = &mut node.rings.get_mut(&key).unwrap().ring;
+            assert!(ring.joined(context));
+            assert!(ring.registrations_scheduled(context));
+            node.online = true;
+            (node, entropy)
+        }
+
+        fn ingress(
+            node: &mut Node,
+            entropy: &mut Sequence,
+            metadata: NetworkMetadata,
+            verb: Verb,
+            round: Option<u64>,
+        ) -> Effects {
+            let bytes = verb.encode().unwrap();
+            let len = bytes.len();
+            node.step_with_forward_round(
+                Input::Network(NetworkEnvelope {
+                    metadata,
+                    body: BoundedBytes::new(bytes, ByteLimit(len)).unwrap(),
+                }),
+                round.map(|number| ForwardRound {
+                    number,
+                    session: [9; 16],
+                }),
+                node.last_clock,
+                entropy,
+                &mut |_| None,
+            )
+            .unwrap()
+        }
+
+        let (mut relay, mut relay_entropy) = ready(holder_peer(2));
+        let (mut holder, mut holder_entropy) = ready(holder_peer(3));
+        let key = relay.config.rings[0].key;
+        let context = relay.context_for(key).unwrap();
+        let reader = holder_peer(90);
+        let carrier = relay.peer_for(key).unwrap();
+        let target = holder.peer_for(key).unwrap();
+        relay.rings.get_mut(&key).unwrap().ring.observe_contact(
+            context,
+            Contact {
+                peer: target,
+                namer: None,
+                first_hand: true,
+            },
+        );
+        relay
+            .step(
+                validated_session_input(context, reader, Some([9; 16])).unwrap(),
+                relay.last_clock,
+                &mut relay_entropy,
+            )
+            .unwrap();
+        let metadata = |token, reverse| NetworkMetadata {
+            request: RequestToken {
+                context,
+                id: RequestId([token; 32]),
+            },
+            origin: reader,
+            recipient: carrier,
+            path: NetworkPath::Direct,
+            origin_validation: OriginValidation::ReturnRoutable,
+            reverse_path: Some(ReversePathToken([reverse; 32])),
+        };
+        let listing = ingress(
+            &mut relay,
+            &mut relay_entropy,
+            metadata(1, 1),
+            Verb::FindNode { target: target.id },
+            None,
+        );
+        let Response::Nodes(named) = Response::decode(only_send(&listing).body.as_slice()).unwrap()
+        else {
+            panic!("carrier must establish the normal FIND_NODE scope");
+        };
+        assert!(named.iter().any(|peer| peer.id == target.id));
+
+        let shelf = Shelf::cut(0, [0; 32]).unwrap();
+        let boxed = make_heartbeat(0, 1, &mut holder_entropy).unwrap();
+        let mut tenant = Tenant::new(shelf, Node::ttl(), usize::MAX);
+        tenant.merge_verified(vec![boxed], holder.current_wall());
+        holder.tenants.insert(shelf, tenant);
+        let fingerprint = empty_fingerprint().unwrap();
+        let get = |recognition| Verb::Get {
+            shelf: shelf.placement(),
+            recognition,
+        };
+        let wrap = |message| Verb::Forward {
+            to: target.pointer,
+            hops_left: v0::MAX_HELPERS,
+            message: Box::new(message),
+        };
+        let first = ingress(
+            &mut relay,
+            &mut relay_entropy,
+            metadata(2, 2),
+            wrap(get(Recognition::Fingerprint(fingerprint))),
+            Some(1),
+        );
+        let forwarded = only_send(&first);
+        assert_eq!(forwarded.metadata.recipient, target);
+        assert_eq!(forwarded.metadata.path, NetworkPath::Carried { carrier });
+        let holder_metadata = NetworkMetadata {
+            request: RequestToken {
+                context: holder.context_for(key).unwrap(),
+                ..forwarded.metadata.request
+            },
+            origin_validation: OriginValidation::ReturnRoutable,
+            ..forwarded.metadata
+        };
+        let challenge = ingress(
+            &mut holder,
+            &mut holder_entropy,
+            holder_metadata,
+            airgraph_wire::schema::decode_verb(forwarded.body.as_slice()).unwrap(),
+            None,
+        );
+        let reply = only_send(&challenge);
+        assert_eq!(reply.metadata.recipient, reader);
+        let Response::RecognitionChallenge { salt } =
+            Response::decode(reply.body.as_slice()).unwrap()
+        else {
+            panic!("the holder cannot recognize this empty fingerprint");
+        };
+
+        // Unrelated new requests from the same validated origin still route.
+        let independent = ingress(
+            &mut relay,
+            &mut relay_entropy,
+            metadata(3, 3),
+            wrap(get(Recognition::Fingerprint(fingerprint))),
+            Some(1),
+        );
+        assert_eq!(only_send(&independent).metadata.recipient, target);
+
+        // Like the real mover, the holder returns the result along its
+        // validated path to the origin, not the relay. A new reverse token
+        // identifies the next authenticated round, not a new request ID.
+        let continuation = get(Recognition::Bloom {
+            fingerprint,
+            bloom: Box::new(Bloom::empty(salt)),
+        });
+        let stale = ingress(
+            &mut relay,
+            &mut relay_entropy,
+            metadata(2, 4),
+            wrap(continuation.clone()),
+            Some(1),
+        );
+        assert!(
+            stale.is_empty(),
+            "the same ordinal cannot replace an owned round"
+        );
+        let result = ingress(
+            &mut relay,
+            &mut relay_entropy,
+            metadata(2, 4),
+            wrap(continuation.clone()),
+            Some(2),
+        );
+        let continued = result.iter().find_map(|effect| match effect {
+            Effect::Send(send) if send.metadata.recipient == target => Some(send),
+            _ => None,
+        });
+        let continued = continued.expect("relay swallowed a validated same-token Bloom round");
+        assert_eq!(continued.metadata.request, forwarded.metadata.request);
+        assert_eq!(continued.metadata.reverse_path, metadata(2, 4).reverse_path);
+        assert_eq!(
+            airgraph_wire::schema::decode_verb(continued.body.as_slice()).unwrap(),
+            continuation
+        );
+        assert_eq!(
+            relay.relay_predecessor(continued.metadata),
+            forwarded.metadata.reverse_path
+        );
+        relay.settle_relay_admission(continued.metadata, true);
+        let late = step_completion(
+            &mut relay,
+            &mut relay_entropy,
+            NetworkCompletion {
+                metadata: forwarded.metadata,
+                outcome: NetworkOutcome::GaveUp,
+            },
+        );
+        assert!(late.is_empty());
+        assert_eq!(
+            relay.attempts[&continued.metadata.request].metadata,
+            continued.metadata
+        );
+        assert!(relay.attempts.contains_key(&metadata(3, 3).request));
+        let finished = step_completion(
+            &mut relay,
+            &mut relay_entropy,
+            NetworkCompletion {
+                metadata: continued.metadata,
+                outcome: NetworkOutcome::GaveUp,
+            },
+        );
+        let refused = only_send(&finished);
+        assert_eq!(refused.metadata.reverse_path, metadata(2, 4).reverse_path);
+        assert_eq!(
+            Response::decode(refused.body.as_slice()).unwrap(),
+            Response::Refused { closer: vec![] }
+        );
     }
 
     #[test]

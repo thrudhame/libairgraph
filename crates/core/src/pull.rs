@@ -498,6 +498,13 @@ impl Pull {
         self.in_flight.remove(&id);
         self.holders.retain(|holder| *holder != id);
     }
+    pub(crate) fn observe_continued_data(&mut self, fingerprints_equal: bool) {
+        // A nonempty unequal round still widens the ordinary holder walk,
+        // but this holder does not return to it while the same ask owns it.
+        if !fingerprints_equal {
+            self.width = self.width.saturating_add(1);
+        }
+    }
     pub fn observe_data(
         &mut self,
         id: NodeId,
