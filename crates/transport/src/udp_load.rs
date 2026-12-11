@@ -529,6 +529,80 @@ fn strict_reply_pair() -> (Chat, NetworkMetadata, MessageKey, [u8; 16]) {
 }
 
 #[tokio::test]
+async fn b23_reply_owner_survives_send_retirement_but_not_its_expired_receive_path() {
+    let mut chat = Chat::new();
+    chat.get(1).unwrap();
+    let (requests, delivered) = chat.pump(false);
+    assert_eq!(delivered, 1);
+    chat.reply(requests[0]);
+    assert_eq!(chat.pump(true).0.len(), 1);
+    let session = chat.movers[0].peers[&chat.peers[1].pointer];
+    let expires = chat.movers[0].sessions[&session].expires_at();
+
+    chat.now = expires - Duration::from_secs(1);
+    chat.get(1).unwrap();
+    let (requests, delivered) = chat.pump(false);
+    assert_eq!(delivered, 1);
+    let token = requests[0].1.request.id.0;
+    let key = *chat.movers[0]
+        .outgoing
+        .keys()
+        .find(|key| key.token == token)
+        .unwrap();
+    assert_eq!(key.session, session);
+    chat.reply(requests[0]);
+    let open = chat.movers[1]
+        .tick(chat.now)
+        .unwrap()
+        .datagrams
+        .pop()
+        .unwrap();
+    let admission = chat.movers[0]
+        .ingest(&open.bytes, chat.peers[1].pointer, 300, chat.now)
+        .unwrap()
+        .datagrams
+        .pop()
+        .unwrap();
+    let part = chat.movers[1]
+        .ingest(&admission.bytes, chat.peers[0].pointer, 300, chat.now)
+        .unwrap()
+        .datagrams
+        .pop()
+        .unwrap();
+
+    let reader = &mut chat.movers[0];
+    assert_eq!(reader.reassembly_bytes(), chat.bodies[1].len());
+    let output = reader.tick(expires).unwrap();
+    assert!(output.datagrams.is_empty());
+    assert!(
+        output
+            .events
+            .iter()
+            .all(|event| !matches!(event, MoverEvent::Completion(_)))
+    );
+    assert_eq!(reader.reassembly_bytes(), 0);
+    assert!(reader.outgoing[&key].send.is_none());
+    assert_eq!(reader.outbound_transfers(), 0);
+    assert!(!reader.sessions.contains_key(&session));
+    assert!(matches!(
+        reader.ingest(&part.bytes, chat.peers[1].pointer, 300, expires),
+        Err(MoverError::Unvalidated)
+    ));
+
+    let mut successor = chat.context;
+    successor.generation.0 += 1;
+    reader.activate(successor, chat.peers[0].id).unwrap();
+    assert!(reader.outgoing.is_empty());
+    assert!(
+        reader
+            .tick(expires + Duration::from_secs(REQUEST_LIFETIME_SECS))
+            .unwrap()
+            .events
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn strict_direct_reply_correlates_the_original_session() {
     let (mut chat, ask, request, alternate) = strict_reply_pair();
     chat.reply((1, ask));

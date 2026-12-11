@@ -229,7 +229,11 @@ authenticated OPEN, even when a carried reply uses a different session.
 It shares that request's original give-up, including across same-ask GET
 rounds. Neither an OPEN retry nor part progress renews the lifetime. A
 completed reply releases its reservation; refusal, abandonment and session
-or generation retirement release any remaining parts owned by that transfer.
+or generation retirement release parts whose receive path or request owner
+has ended. Retiring only the send session stops all send work but preserves the
+exact owner of an accepted request or a reply already admitted on a separate
+valid session. Its original give-up still applies; the retained owner cannot
+send or report delivery progress.
 An admitted incoming request has its own fixed 75-second assembly lifetime
 from the first authenticated OPEN for that transfer. Carried requests do not
 reserve assembly bytes until origin validation succeeds. Duplicate OPENs and

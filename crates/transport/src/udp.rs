@@ -2621,18 +2621,26 @@ impl UdpMover {
         if outgoing.outcome == Some(NetworkOutcome::FinalDelivered) {
             return Err(MoverError::InvalidState);
         }
-        outgoing.outcome = Some(outcome);
-        if outcome == NetworkOutcome::Refused {
-            outgoing.reply_refused = true;
-        }
-        let metadata = outgoing.metadata;
-        // An authenticated delivery receipt (including an intermediate one)
-        // proves the body arrived, independently of selective ACK ordering.
-        // Keep only the bounded correlation until the semantic owner closes.
         let key = *key;
-        self.release_outgoing_body(key);
-        if outcome == NetworkOutcome::Refused {
-            self.retire_partial_replies(key);
+        let metadata = outgoing.metadata;
+        if !self.sessions.contains_key(&key.session) {
+            // A detached entry owns a semantic reply, not delivery progress
+            // on the retired send. A valid refusal can still end that owner.
+            if outcome != NetworkOutcome::Refused {
+                return Ok(MoverOutput::default());
+            }
+            self.remove_outgoing(key);
+        } else {
+            outgoing.outcome = Some(outcome);
+            if outcome == NetworkOutcome::Refused {
+                outgoing.reply_refused = true;
+            }
+            // A delivery receipt proves the body arrived independently of
+            // selective ACKs. The exact correlation can still own a reply.
+            self.release_outgoing_body(key);
+            if outcome == NetworkOutcome::Refused {
+                self.retire_partial_replies(key);
+            }
         }
         Ok(MoverOutput {
             datagrams: vec![],
@@ -2692,6 +2700,12 @@ impl UdpMover {
                 .copied()
                 .collect::<Vec<_>>();
             for key in keys {
+                if self.reply_owner_survives_send_retirement(key, now) {
+                    // The dead session ID remains only as the original owner
+                    // key. No frame or send slot can use it after reclamation.
+                    self.release_outgoing_body(key);
+                    continue;
+                }
                 if let Some(outgoing) = self.remove_outgoing(key) {
                     if let Some(events) = &mut self.observations {
                         events.push(outgoing.observe(key, "mover_retired", "session_expired"));
@@ -2702,6 +2716,23 @@ impl UdpMover {
             }
         }
         self.reset_slot_refusal_if_room();
+    }
+    fn reply_owner_survives_send_retirement(&self, key: MessageKey, now: Duration) -> bool {
+        let outgoing = &self.outgoing[&key];
+        if key.reply || outgoing.reply_refused || request_expired(outgoing.born, now) {
+            return false;
+        }
+        matches!(
+            outgoing.outcome,
+            Some(NetworkOutcome::FinalDelivered | NetworkOutcome::IntermediateAccepted { .. })
+        ) || self.incoming.iter().any(|(reply, incoming)| {
+            incoming.reply_to.is_some_and(|owner| owner.request == key)
+                && self.assembly.pending(reply)
+                && self
+                    .sessions
+                    .get(&reply.session)
+                    .is_some_and(|session| session.is_current(now))
+        })
     }
     fn owns_initial_round(&self, metadata: NetworkMetadata, round: u64) -> bool {
         self.attempt_owners
@@ -3309,11 +3340,11 @@ impl UdpMover {
             .values()
             .map(|h| h.last.and_then(|last| last.checked_add(rto)).unwrap_or(now));
         let outgoing = self.outgoing.iter().filter_map(|(key, o)| {
-            let rto = retransmission_timeout(self.sessions.get(&key.session)?.rtt());
             let expiry = o
                 .born
                 .checked_add(Duration::from_secs(REQUEST_LIFETIME_SECS))?;
             let progress = o.send.as_ref().and_then(|send| {
+                let rto = retransmission_timeout(self.sessions.get(&key.session)?.rtt());
                 if !send.admitted || send.window.complete() {
                     send.open_last
                         .and_then(|last| last.checked_add(rto))
