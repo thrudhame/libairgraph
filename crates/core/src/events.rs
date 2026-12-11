@@ -1,7 +1,7 @@
 //! Single-owner production orchestration. All IO stays in the driver; every
 //! durability-dependent transition waits for its exact later acknowledgement.
 use crate::author::{AuthorError, CommitContext};
-use crate::book::{Contact, Observation};
+use crate::book::{Contact, MaintenanceResult, Observation, ProbeWitness};
 use crate::census::{HeartbeatRecord, heartbeat_moment, make_heartbeat};
 use crate::contract::*;
 use crate::directory::{
@@ -739,6 +739,7 @@ fn parse_ring(value: &Value) -> Result<RingKey, StepError> {
 struct RingWork {
     ring: Ring,
     join: Option<OwnIdWalk>,
+    book_maintenance: Option<Deadline>,
     directory: Directory,
     histories: BTreeMap<Shelf, RecentSets>,
     helper: Helper,
@@ -844,6 +845,7 @@ enum Pending {
     Register,
     Reader,
     Probe(Box<crate::book::Probe>),
+    BookMaintenance(ProbeWitness),
     Carry,
     Wake {
         intent: WakeIntent,
@@ -1025,6 +1027,7 @@ enum Task {
     ReaderIndex(PullId),
     Wake(RingKey, Shelf),
     Refresh(RingKey),
+    BookMaintenance(RingKey),
     Registrations(RingKey),
     OpenEntries,
     ReportOpenFailure(StepError),
@@ -2052,6 +2055,7 @@ impl Node {
                 config.key,
                 RingWork {
                     join: None,
+                    book_maintenance: None,
                     ring,
                     directory,
                     histories: BTreeMap::new(),
@@ -4208,6 +4212,11 @@ impl Node {
                 || metadata.origin.pointer != peer.pointer
                 || (!matches!(attempt.purpose, Pending::Join { bootstrap: true })
                     && metadata.origin.id != peer.id)
+                || (matches!(
+                    attempt.purpose,
+                    Pending::Probe(_) | Pending::BookMaintenance(_)
+                ) && (metadata.path != NetworkPath::Direct
+                    || metadata.recipient != attempt.metadata.origin))
             {
                 return Ok(Vec::new());
             }
@@ -4317,19 +4326,15 @@ impl Node {
         let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
         let ready = self.rings[&key].ring.phase() == RingPhase::Ready;
         let mut effects = Vec::new();
-        let observed = self
-            .rings
-            .get_mut(&key)
-            .expect("ring")
-            .ring
-            .observe_contact(
-                metadata.request.context,
-                Contact {
-                    peer: metadata.origin,
-                    namer: None,
-                    first_hand: true,
-                },
-            );
+        let observed = self.observe_book_contact(
+            metadata.request.context,
+            Contact {
+                peer: metadata.origin,
+                namer: None,
+                first_hand: true,
+            },
+            metadata.path == NetworkPath::Direct,
+        );
         if let Observation::Probe(probe) = observed {
             effects.push(self.send_request(
                 key,
@@ -4601,32 +4606,37 @@ impl Node {
     ) -> Result<Effects, StepError> {
         let token = metadata.request;
         let key = token.context.ring;
-        if matches!(response, Response::RecognitionChallenge { .. })
-            && !self
-                .attempts
-                .get(&token)
-                .is_some_and(|attempt| matches!(attempt.purpose, Pending::ResolveContact(_)))
-        {
-            return self.recognition_challenge(metadata, response, entropy);
-        }
-        let Some(mut attempt) = self.attempts.remove(&token) else {
+        let Some(attempt) = self.attempts.get(&token) else {
             return Ok(Vec::new());
         };
-        let finite_get = attempt.finite_get();
+        let book_probe = matches!(
+            attempt.purpose,
+            Pending::Probe(_) | Pending::BookMaintenance(_)
+        );
+        let is_challenge = matches!(response, Response::RecognitionChallenge { .. })
+            && !book_probe
+            && !matches!(attempt.purpose, Pending::ResolveContact(_));
         let origin = metadata.origin;
         let mut effects = Vec::new();
-        self.rings
-            .get_mut(&key)
-            .expect("ring")
-            .ring
-            .observe_contact(
+        // A probe may only settle its own filed entry, never observe its
+        // response as a fresh candidate after the entry has left the book.
+        if !book_probe {
+            self.observe_book_contact(
                 token.context,
                 Contact {
                     peer: origin,
                     namer: None,
                     first_hand: true,
                 },
+                metadata.path == NetworkPath::Direct,
             );
+        }
+        if is_challenge {
+            effects.extend(self.recognition_challenge(metadata, response, entropy)?);
+            return Ok(effects);
+        }
+        let mut attempt = self.attempts.remove(&token).expect("owned response");
+        let finite_get = attempt.finite_get();
         match (attempt.purpose, response) {
             (Pending::Join { bootstrap }, Response::Nodes(nodes)) => {
                 let peers = self.file_nodes(key, origin, &nodes);
@@ -4711,11 +4721,20 @@ impl Node {
                 effects.extend(self.registration_failed(token, Some(closer), entropy)?);
             }
             (Pending::Probe(probe), Response::Pong) => {
-                self.rings.get_mut(&key).expect("ring").ring.finish_probe(
-                    token.context,
-                    *probe,
-                    true,
-                );
+                let now = self.current_wall();
+                self.rings
+                    .get_mut(&key)
+                    .expect("ring")
+                    .ring
+                    .finish_admission(token.context, *probe, true, now);
+            }
+            (Pending::BookMaintenance(probe), response) => {
+                let result = if response == Response::Pong {
+                    MaintenanceResult::Pong
+                } else {
+                    MaintenanceResult::Inconclusive
+                };
+                self.finish_book_maintenance(token.context, probe, result);
             }
             (Pending::Reader, Response::Listing { entries, holder }) => {
                 let Some(ask) = self.asks.ask(token) else {
@@ -5081,6 +5100,20 @@ impl Node {
         self.advance_contact_resolution(key, entropy)
     }
 
+    fn observe_book_contact(
+        &mut self,
+        context: GenerationContext,
+        contact: Contact,
+        direct: bool,
+    ) -> Observation {
+        let now = self.current_wall();
+        self.rings
+            .get_mut(&context.ring)
+            .expect("ring")
+            .ring
+            .observe_book_contact(context, contact, now, direct)
+    }
+
     fn file_nodes(&mut self, key: RingKey, namer: Peer, nodes: &[NodeInfo]) -> Vec<Peer> {
         let context = self.rings[&key].ring.context();
         let own = self.rings[&key].ring.peer();
@@ -5096,18 +5129,17 @@ impl Node {
                 id: node.id,
                 pointer: node.pointer,
             };
-            self.rings
-                .get_mut(&key)
-                .expect("ring")
-                .ring
-                .observe_contact(
-                    context,
-                    Contact {
-                        peer,
-                        namer: Some(namer),
-                        first_hand: false,
-                    },
-                );
+            // A named route is useful to its current lookup even if it
+            // cannot be filed. Only the live request path starts admission.
+            self.observe_book_contact(
+                context,
+                Contact {
+                    peer,
+                    namer: Some(namer),
+                    first_hand: false,
+                },
+                false,
+            );
             peers.push(peer);
         }
         peers
@@ -5193,12 +5225,18 @@ impl Node {
                 effects.extend(self.registration_failed(metadata.request, None, entropy)?);
             }
             Pending::Probe(probe) => {
-                self.rings.get_mut(&key).expect("ring").ring.finish_probe(
-                    metadata.request.context,
-                    *probe,
-                    false,
-                );
+                let now = self.current_wall();
+                self.rings
+                    .get_mut(&key)
+                    .expect("ring")
+                    .ring
+                    .finish_admission(metadata.request.context, *probe, false, now);
             }
+            Pending::BookMaintenance(probe) => self.finish_book_maintenance(
+                metadata.request.context,
+                probe,
+                MaintenanceResult::Inconclusive,
+            ),
             Pending::Reader => self.close_failed_reader(metadata.request),
             Pending::Carry | Pending::Wake { .. } => {}
             Pending::Forward { upstream, .. } => {
@@ -6414,6 +6452,7 @@ impl Node {
         for work in self.rings.values_mut() {
             work.ring.suspend();
             work.helper.invalidate();
+            work.book_maintenance = None;
         }
         for tenant in self.tenants.values_mut() {
             tenant.retire_identity();
@@ -6433,6 +6472,11 @@ impl Node {
     fn retire_pull_context(&mut self, context: GenerationContext) {
         self.asks.retire(context);
         self.attempts.retain(|token, _| token.context != context);
+        if let Some(work) = self.rings.get_mut(&context.ring)
+            && let Some(deadline) = work.book_maintenance.take()
+        {
+            self.deadlines.remove(&deadline.token);
+        }
         for writer in self.restored_writers.values_mut() {
             if let Some(pass) = writer.rings.get_mut(&context.ring)
                 && pass.context == Some(context)
@@ -7679,6 +7723,7 @@ impl Node {
                 ..
             } | Verb::Wake { .. }
                 | Verb::FindNode { .. }
+                | Verb::Ping
         )
     }
     fn forget_reader_route(&mut self, context: GenerationContext, peer: Peer) {
@@ -7800,18 +7845,15 @@ impl Node {
         }
         if wake && outcome == NetworkOutcome::FinalDelivered {
             if hop == recipient {
-                self.rings
-                    .get_mut(&token.context.ring)
-                    .expect("ring")
-                    .ring
-                    .observe_contact(
-                        token.context,
-                        Contact {
-                            peer: recipient,
-                            namer: None,
-                            first_hand: true,
-                        },
-                    );
+                self.observe_book_contact(
+                    token.context,
+                    Contact {
+                        peer: recipient,
+                        namer: None,
+                        first_hand: true,
+                    },
+                    completion.metadata.path == NetworkPath::Direct,
+                );
             }
             self.attempts.remove(&token);
         } else if recover {
@@ -7832,7 +7874,21 @@ impl Node {
             if attempt.resolving {
                 self.cancel_reach_resolution(token, recipient.id);
             }
-            effects.extend(self.fail_purpose(attempt.purpose, attempt.metadata, entropy)?);
+            match attempt.purpose {
+                Pending::BookMaintenance(probe) => {
+                    // Queue refusal can also be GaveUp. It does not prove
+                    // non-answer unless this PING actually reached its peer.
+                    let result = if path_failed
+                        || (attempt.delivered && outcome == NetworkOutcome::GaveUp)
+                    {
+                        MaintenanceResult::NonAnswer
+                    } else {
+                        MaintenanceResult::Inconclusive
+                    };
+                    self.finish_book_maintenance(token.context, probe, result);
+                }
+                purpose => effects.extend(self.fail_purpose(purpose, attempt.metadata, entropy)?),
+            }
             if let Some(previous) = attempt.relay_predecessor.take() {
                 // The mover declined this enqueue; only its ordinary failure
                 // is reported upstream. The old transfer was not replaced.
@@ -7854,6 +7910,126 @@ impl Node {
         effects.extend(self.advance_copies(token.context.ring, entropy)?);
         Ok(effects)
     }
+
+    fn finish_book_maintenance(
+        &mut self,
+        context: GenerationContext,
+        probe: ProbeWitness,
+        result: MaintenanceResult,
+    ) {
+        let now = self.current_wall();
+        self.rings
+            .get_mut(&context.ring)
+            .expect("ring")
+            .ring
+            .finish_book_maintenance(context, probe, now, result);
+    }
+
+    fn book_calendar(&mut self) -> Result<Effects, StepError> {
+        if !self.online || self.state.airplane {
+            return Ok(Vec::new());
+        }
+        // The driver calls ClockAdvanced after its readable datagrams and
+        // before the due snapshot. Ingress only updates the book evidence.
+        let contexts: Vec<_> = self
+            .rings
+            .values()
+            .map(|work| work.ring.context())
+            .collect();
+        let mut effects = Vec::new();
+        for context in contexts {
+            effects.extend(self.arm_book_maintenance(context)?);
+        }
+        Ok(effects)
+    }
+
+    fn arm_book_maintenance(&mut self, context: GenerationContext) -> Result<Effects, StepError> {
+        let Some(work) = self
+            .rings
+            .get(&context.ring)
+            .filter(|work| work.ring.accepts(context))
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(at) = work.ring.book().next_maintenance() else {
+            return Ok(Vec::new());
+        };
+        let previous = work.book_maintenance;
+        if previous.is_some_and(
+            |deadline| matches!(deadline.at, DeadlineAt::Calendar(earlier) if earlier <= at),
+        ) {
+            return Ok(Vec::new());
+        }
+        let next = self.arm_at(
+            DeadlineScope::Ring(context),
+            DeadlineAt::Calendar(at),
+            Task::BookMaintenance(context.ring),
+        )?;
+        self.rings
+            .get_mut(&context.ring)
+            .expect("ring")
+            .book_maintenance = Some(next);
+        let mut effects = Vec::new();
+        if let Some(previous) = previous {
+            self.deadlines.remove(&previous.token);
+            effects.push(Effect::CancelDeadline(previous.token));
+        }
+        effects.push(Effect::ArmDeadline(next));
+        Ok(effects)
+    }
+
+    fn maintain_book(
+        &mut self,
+        key: RingKey,
+        token: DeadlineToken,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let now = self.current_wall();
+        let work = self.rings.get_mut(&key).expect("ring");
+        let Some(owned) = work
+            .book_maintenance
+            .filter(|deadline| deadline.token == token)
+        else {
+            return Ok(Vec::new());
+        };
+        if matches!(owned.at, DeadlineAt::Calendar(at) if now < at) {
+            self.deadlines.insert(token, Task::BookMaintenance(key));
+            return Ok(vec![Effect::ArmDeadline(owned)]);
+        }
+        work.book_maintenance = None;
+        let context = work.ring.context();
+        let probes = work.ring.book().due_probes(now);
+        let mut effects = Vec::new();
+        for probe in probes {
+            match self.send_request(
+                key,
+                probe.peer,
+                Verb::Ping,
+                Pending::BookMaintenance(probe),
+                None,
+                entropy,
+            ) {
+                Ok(effect) => effects.push(effect),
+                Err(error) => {
+                    // A failed step cannot release its partially built batch.
+                    for effect in effects {
+                        if let Effect::Send(envelope) = effect {
+                            self.attempts.remove(&envelope.metadata.request);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        self.rings
+            .get_mut(&key)
+            .expect("ring")
+            .ring
+            .start_due_probes(now);
+        effects.extend(self.arm_book_maintenance(context)?);
+        Ok(effects)
+    }
+
     fn deadline(
         &mut self,
         token: DeadlineToken,
@@ -7891,6 +8067,7 @@ impl Node {
             Task::Census(cohort) => self.commit_census(cohort, entropy),
             Task::Wake(key, shelf) => self.advance_wake_group(key, shelf, token, entropy),
             Task::ReaderIndex(id) => self.resume_index_burst(id, token, entropy),
+            Task::BookMaintenance(key) => self.maintain_book(key, token, entropy),
             Task::Refresh(key) => {
                 let work = self.rings.get_mut(&key).ok_or(StepError::InvalidInput)?;
                 let context = work.ring.context();
@@ -8095,7 +8272,7 @@ impl Node {
             }
             Input::NetworkCompletion(completion) => self.completion(completion, entropy)?,
             Input::Deadline(token) => self.deadline(token, entropy, read)?,
-            Input::ClockAdvanced => Vec::new(),
+            Input::ClockAdvanced => self.book_calendar()?,
             Input::Durable(transaction) => {
                 self.finish_durable(transaction, clock, entropy, read)?
             }
@@ -8183,6 +8360,11 @@ mod observation_tests {
     mod p2_registration_join {
         use super::*;
         include!("p2_registration_join.rs");
+    }
+
+    mod p2_book_maintenance {
+        use super::*;
+        include!("p2_book_maintenance.rs");
     }
 
     fn c16_interrupted_inventory(
@@ -12813,6 +12995,21 @@ mod observation_tests {
                 self.hold_ordered(count, received).into_iter().collect()
             }
 
+            fn calendar_before_expiry(&mut self, before: ClockSample) {
+                // Service the ordinary calendar after readable requests and
+                // before deliberately crossing the archive cut.
+                let effects = self
+                    .node
+                    .step(Input::ClockAdvanced, before, &mut self.entropy)
+                    .unwrap();
+                for effect in effects {
+                    assert!(matches!(effect, Effect::ArmDeadline(Deadline {
+                        token: DeadlineToken { scope: DeadlineScope::Ring(context), .. },
+                        at: DeadlineAt::Calendar(at),
+                    }) if self.node.context_for(context.ring) == Some(context) && at > before.wall));
+                }
+            }
+
             fn hold_ordered(&mut self, count: usize, received: WallTime) -> Vec<Digest> {
                 let cohort = Node::network_epoch(ClockSample {
                     wall: received,
@@ -13029,6 +13226,7 @@ mod observation_tests {
             );
             assert_eq!(first, ordered[..v0::BATCH]);
 
+            holder.calendar_before_expiry(before);
             let cutoff = clock(ttl + Duration::from_secs(2), 5);
             let erase = holder
                 .node
@@ -13110,6 +13308,7 @@ mod observation_tests {
             assert!(first.iter().all(|id| old.contains(id) || live.contains(id)));
 
             let late = holder.hold(1, before.wall);
+            holder.calendar_before_expiry(before);
             let cutoff = clock(ttl + Duration::from_secs(2), 5);
             let erase = holder
                 .node

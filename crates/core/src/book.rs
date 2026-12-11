@@ -1,6 +1,10 @@
 //! Old-wins XOR buckets, with explicit incumbent probing and stale-probe fencing.
-use crate::contract::{AddressFamily, Peer};
+use crate::contract::{AddressFamily, Peer, WallTime};
 use crate::seats::{NodeId, class_of, xor_distance};
+use std::time::Duration;
+
+const T_GOOD: Duration = Duration::from_secs(2 * 60 * 60);
+const T_PROBE: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Contact {
@@ -33,13 +37,60 @@ pub enum Observation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probe {
     bucket: usize,
-    incumbent: Peer,
+    incumbent: ProbeWitness,
     newcomer: Contact,
+    newcomer_good: Option<WallTime>,
 }
 
 impl Probe {
     pub fn incumbent(&self) -> Peer {
-        self.incumbent
+        self.incumbent.peer
+    }
+}
+
+/// A pair can leave and be filed again. Evidence can also change at the same
+/// wall time, so neither equality of the pair nor equality of time is a fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProbeWitness {
+    pub(crate) peer: Peer,
+    incarnation: u64,
+    evidence: u64,
+}
+
+#[derive(Debug)]
+struct Entry {
+    contact: Contact,
+    incarnation: u64,
+    evidence: u64,
+    filed_at: Option<WallTime>,
+    last_good: Option<WallTime>,
+    next_probe: Option<WallTime>,
+    maintenance_pending: bool,
+}
+
+impl Entry {
+    fn witness(&self) -> ProbeWitness {
+        ProbeWitness {
+            peer: self.contact.peer,
+            incarnation: self.incarnation,
+            evidence: self.evidence,
+        }
+    }
+
+    fn record_good(&mut self, at: WallTime) {
+        let at = self.last_good.map_or(at, |previous| previous.max(at));
+        self.evidence = self
+            .evidence
+            .checked_add(1)
+            .expect("book evidence exhausted");
+        self.last_good = Some(at);
+        self.next_probe = Some(WallTime(at.0.saturating_add(T_PROBE)));
+        self.contact.first_hand = true;
+        self.contact.namer = None;
+    }
+
+    fn next_due(&self) -> Option<WallTime> {
+        self.next_probe.filter(|_| !self.maintenance_pending)
     }
 }
 
@@ -48,7 +99,11 @@ pub struct Book {
     own_id: NodeId,
     family: AddressFamily,
     capacity: usize,
-    buckets: Vec<Vec<Contact>>,
+    buckets: Vec<Vec<Entry>>,
+    next_incarnation: u64,
+    // A lower bound: extending or removing an entry may leave one early
+    // calendar wake. Only the due scan examines all the buckets.
+    next_maintenance: Option<WallTime>,
 }
 
 pub fn bucket_index(own: &NodeId, other: &NodeId) -> Option<usize> {
@@ -65,12 +120,18 @@ impl Book {
             own_id,
             family,
             capacity,
-            buckets: vec![Vec::new(); 256],
+            buckets: (0..256).map(|_| Vec::new()).collect(),
+            next_incarnation: 0,
+            next_maintenance: None,
         }
     }
 
     pub fn contacts(&self) -> Vec<Contact> {
-        self.buckets.iter().flatten().copied().collect()
+        self.buckets
+            .iter()
+            .flatten()
+            .map(|entry| entry.contact)
+            .collect()
     }
 
     pub fn nearest(&self, target: &NodeId, limit: usize) -> Vec<Peer> {
@@ -86,11 +147,33 @@ impl Book {
 
     pub(crate) fn forget_contact(&mut self, peer: Peer) {
         if let Some(index) = bucket_index(&self.own_id, &peer.id) {
-            self.buckets[index].retain(|contact| contact.peer != peer);
+            self.buckets[index].retain(|entry| entry.contact.peer != peer);
         }
     }
 
     pub fn observe_contact(&mut self, contact: Contact) -> Observation {
+        self.observe(contact, None, None)
+    }
+
+    pub(crate) fn observe_at(
+        &mut self,
+        contact: Contact,
+        now: WallTime,
+        direct: bool,
+    ) -> Observation {
+        self.observe(
+            contact,
+            Some(now),
+            (direct && contact.first_hand).then_some(now),
+        )
+    }
+
+    fn observe(
+        &mut self,
+        contact: Contact,
+        now: Option<WallTime>,
+        good: Option<WallTime>,
+    ) -> Observation {
         let peer = contact.peer;
         let family_matches = matches!(
             (self.family, peer.pointer),
@@ -104,50 +187,182 @@ impl Book {
             return Observation::Rejected;
         };
         let bucket = &mut self.buckets[index];
-        let incumbent = if let Some(found) = bucket.iter_mut().find(|old| old.peer.id == peer.id) {
-            if found.peer.pointer == peer.pointer {
-                if contact.first_hand {
-                    found.first_hand = true;
-                    found.namer = None;
+        let incumbent =
+            if let Some(found) = bucket.iter_mut().find(|old| old.contact.peer.id == peer.id) {
+                if found.contact.peer.pointer == peer.pointer {
+                    if contact.first_hand {
+                        found.contact.first_hand = true;
+                        found.contact.namer = None;
+                    }
+                    if let Some(at) = good {
+                        found.record_good(at);
+                        let next = found.next_due();
+                        self.note_due(next);
+                    }
+                    return Observation::Refreshed;
                 }
-                return Observation::Refreshed;
-            }
-            // Second-pointer claim MUST probe even when the bucket is sparse.
-            found.peer
-        } else if bucket.len() < self.capacity {
-            bucket.push(contact);
-            return Observation::Filed;
-        } else {
-            bucket[0].peer
-        };
+                // Second-pointer claim MUST probe even when the bucket is sparse.
+                found.witness()
+            } else if bucket.len() < self.capacity {
+                self.file(index, contact, now, good);
+                return Observation::Filed;
+            } else {
+                bucket[0].witness()
+            };
         Observation::Probe(Box::new(Probe {
             bucket: index,
             incumbent,
             newcomer: contact,
+            newcomer_good: good,
         }))
     }
 
     pub fn finish_probe(&mut self, probe: Probe, alive: bool) -> Observation {
-        if alive {
-            return Observation::Rejected;
-        }
+        self.finish_admission(probe, alive, None)
+    }
+
+    pub(crate) fn finish_admission(
+        &mut self,
+        probe: Probe,
+        alive: bool,
+        now: Option<WallTime>,
+    ) -> Observation {
         let bucket = &mut self.buckets[probe.bucket];
-        // A second outstanding probe cannot evict a replacement admitted earlier.
-        let Some(index) = bucket
-            .iter()
-            .position(|contact| contact.peer == probe.incumbent)
-        else {
+        let Some(index) = bucket.iter().position(|entry| {
+            entry.contact.peer == probe.incumbent.peer
+                && entry.incarnation == probe.incumbent.incarnation
+        }) else {
             return Observation::Rejected;
         };
+        let incumbent = &mut bucket[index];
+        if alive {
+            if let Some(at) = now {
+                incumbent.record_good(at);
+                let next = incumbent.next_due();
+                self.note_due(next);
+            }
+            return Observation::Rejected;
+        }
+        if incumbent.evidence != probe.incumbent.evidence {
+            return Observation::Rejected;
+        }
         bucket.remove(index);
         if !bucket
             .iter()
-            .any(|contact| contact.peer.id == probe.newcomer.peer.id)
+            .any(|entry| entry.contact.peer.id == probe.newcomer.peer.id)
         {
-            bucket.push(probe.newcomer);
+            self.file(probe.bucket, probe.newcomer, now, probe.newcomer_good);
         }
         Observation::Filed
     }
+
+    fn file(
+        &mut self,
+        bucket: usize,
+        contact: Contact,
+        now: Option<WallTime>,
+        good: Option<WallTime>,
+    ) {
+        let next_probe = now.map(|at| WallTime(at.0.saturating_add(T_PROBE)));
+        self.buckets[bucket].push(Entry {
+            contact,
+            incarnation: self.next_incarnation,
+            evidence: 0,
+            filed_at: now,
+            last_good: good,
+            next_probe,
+            maintenance_pending: false,
+        });
+        self.next_incarnation = self
+            .next_incarnation
+            .checked_add(1)
+            .expect("book incarnation exhausted");
+        self.note_due(next_probe);
+    }
+
+    fn note_due(&mut self, at: Option<WallTime>) {
+        if let Some(at) = at {
+            self.next_maintenance = Some(self.next_maintenance.map_or(at, |next| next.min(at)));
+        }
+    }
+
+    pub(crate) fn next_maintenance(&self) -> Option<WallTime> {
+        self.next_maintenance
+    }
+
+    pub(crate) fn due_probes(&self, now: WallTime) -> Vec<ProbeWitness> {
+        self.buckets
+            .iter()
+            .flatten()
+            .filter_map(|entry| {
+                entry
+                    .next_due()
+                    .filter(|at| *at <= now)
+                    .map(|_| entry.witness())
+            })
+            .collect()
+    }
+
+    /// Called only after the mover effects for the entire due batch exist.
+    pub(crate) fn start_due_probes(&mut self, now: WallTime) {
+        for entry in self.buckets.iter_mut().flatten() {
+            if entry.next_due().is_some_and(|at| at <= now) {
+                entry.maintenance_pending = true;
+                entry.next_probe = Some(WallTime(now.0.saturating_add(T_PROBE)));
+            }
+        }
+        self.next_maintenance = self
+            .buckets
+            .iter()
+            .flatten()
+            .filter_map(Entry::next_due)
+            .min();
+    }
+
+    pub(crate) fn finish_maintenance(
+        &mut self,
+        witness: ProbeWitness,
+        now: WallTime,
+        result: MaintenanceResult,
+    ) {
+        let Some(bucket) = bucket_index(&self.own_id, &witness.peer.id) else {
+            return;
+        };
+        let entries = &mut self.buckets[bucket];
+        let Some(index) = entries.iter().position(|entry| {
+            entry.contact.peer == witness.peer
+                && entry.incarnation == witness.incarnation
+                && entry.maintenance_pending
+        }) else {
+            return;
+        };
+        let entry = &mut entries[index];
+        entry.maintenance_pending = false;
+        if entry.evidence == witness.evidence {
+            match result {
+                MaintenanceResult::Pong => entry.record_good(now),
+                MaintenanceResult::NonAnswer
+                    if entry
+                        .last_good
+                        .or(entry.filed_at)
+                        .is_some_and(|last| now.0.saturating_sub(last.0) >= T_GOOD) =>
+                {
+                    entries.remove(index);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let next = entry.next_due();
+        self.note_due(next);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MaintenanceResult {
+    Pong,
+    NonAnswer,
+    Inconclusive,
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
 //! Lookup arithmetic and generation-fenced connection/family lifecycle.
-use crate::book::{Book, Contact};
-use crate::contract::{Entropy, EntropyError, Generation, GenerationContext, Peer, RingKey};
+use crate::book::{Book, Contact, MaintenanceResult, Observation, Probe, ProbeWitness};
+use crate::contract::{
+    Entropy, EntropyError, Generation, GenerationContext, Peer, RingKey, WallTime,
+};
 use crate::seats::{NodeId, xor_distance};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -349,6 +351,43 @@ impl Ring {
             return crate::book::Observation::Rejected;
         }
         self.book.finish_probe(probe, alive)
+    }
+    pub(crate) fn observe_book_contact(
+        &mut self,
+        context: GenerationContext,
+        contact: Contact,
+        now: WallTime,
+        direct: bool,
+    ) -> Observation {
+        if !self.accepts(context) {
+            return Observation::Rejected;
+        }
+        self.book.observe_at(contact, now, direct)
+    }
+    pub(crate) fn finish_admission(
+        &mut self,
+        context: GenerationContext,
+        probe: Probe,
+        alive: bool,
+        now: WallTime,
+    ) {
+        if self.accepts(context) {
+            self.book.finish_admission(probe, alive, Some(now));
+        }
+    }
+    pub(crate) fn start_due_probes(&mut self, now: WallTime) {
+        self.book.start_due_probes(now);
+    }
+    pub(crate) fn finish_book_maintenance(
+        &mut self,
+        context: GenerationContext,
+        probe: ProbeWitness,
+        now: WallTime,
+        result: MaintenanceResult,
+    ) {
+        if self.accepts(context) {
+            self.book.finish_maintenance(probe, now, result);
+        }
     }
     pub(crate) fn forget_contact(&mut self, context: GenerationContext, peer: Peer) {
         if self.accepts(context) {
