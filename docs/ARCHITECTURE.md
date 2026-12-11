@@ -224,6 +224,15 @@ release foreground slots but must retain background reply ownership. No
 new core acknowledgement verb, reader fast-fail timer or retry timer is
 introduced by this seam.
 
+The mover binds a partial reply to the exact outbound transfer matched by
+authenticated OPEN, even when a carried reply uses a different session.
+It shares that request's original give-up, including across same-ask GET
+rounds. Neither an OPEN retry nor part progress renews the lifetime. A
+completed reply releases its reservation; refusal, abandonment and session
+or generation retirement release any remaining parts owned by that transfer.
+Incoming requests keep their own fixed assembly timeout. Readable parts are
+applied to retained state before expiry maintenance, not after reclamation.
+
 For a carried GET recognition successor, the driver lends core the mover's
 authenticated inbound round and session. Core applies the existing helper
 admission before offering the successor with its exact older reverse handle.
