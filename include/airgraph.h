@@ -12,6 +12,9 @@
  * PIECE_ARRIVED: blob_id (reference), piece_kind, index, count.
  * CONTENT_FLAGGED: id (author cert digest).
  * CENSUS_PRESSURE: cohort, count (shelf keys), payload (weighted sum).
+ * REGISTRANTS_PER_SHELF: connection_id, ring_family, network_epoch,
+ * shelf, shelf_depth, count (observed distinct tenant registrations).
+ * Normal signal with no command id or payload; does not require trace.
  * POLL_WARNING: payload (length-delimited UTF-8 detail), no command id;
  * returned independently of trace, with AG_OK. Release like other events.
  * TRANSFER_ADMISSION: request (wire token), index (round), count (0 duplicate,
@@ -113,6 +116,8 @@
 #define AG_PUBLISH_FULL 28
 
 #define AG_PAYLOAD_CONFLICT 29
+
+#define AG_REGISTRANTS_PER_SHELF 30
 
 #define AG_REQUEST_CONTEXT 1
 

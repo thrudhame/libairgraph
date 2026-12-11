@@ -500,6 +500,11 @@ fn event_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
         AG_CENSUS_PRESSURE => {
             json!({"event":"census_pressure", "cohort":v.cohort, "shelf_keys":v.count, "weighted_sum":hex(data)})
         }
+        AG_REGISTRANTS_PER_SHELF => json!({
+            "event":"registrants_per_shelf", "connection_id":v.connection_id,
+            "ring_family":v.ring_family, "edition":v.network_epoch,
+            "shelf":hex(&v.shelf), "depth":v.shelf_depth, "count":v.count,
+        }),
         _ => return Ok(None),
     };
     let mut row = row;
