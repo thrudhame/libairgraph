@@ -213,3 +213,88 @@ fn wrong_clock_stale_bad_signature_and_established_replacement_stay_fenced() {
         original
     );
 }
+
+#[test]
+fn a12_held_import_command_authenticates_once() {
+    use crate::identity::bundle_import_checks::{Counts, measure};
+    use crate::identity::p3_bundle_sharer::a12_wrapped_bundle;
+
+    let signer = private_receive_fixture();
+    let now = at_epoch_two(&signer);
+    let fp = author_fingerprint(&signer.writers[0].card.persona_pub).unwrap();
+    let initial = bundle(&signer, 2, signer.clock, 2);
+    let bare = bundle(&signer, 3, signer.clock, 1);
+    let mut observed = Vec::new();
+    for hops in [0, 1, 2, 4] {
+        let held = verify_import_bundle(&initial, fp, None).unwrap();
+        let (mut node, mut entropy) = offline();
+        node.restore_archive(Snapshot::with_conversation(held, None), now)
+            .unwrap();
+        let command = import(a12_wrapped_bundle(&bare, hops), fp);
+        let (result, counts) = measure(|| node.step(command, now, &mut entropy));
+        println!("held-command hops={hops} {counts:?}");
+        assert!(matches!(result.unwrap().as_slice(), [Effect::Persist(_)]));
+        let installed = &node.state.conversations[&signer.conv_id].knowledge;
+        assert_eq!(installed.generation, 3);
+        assert_eq!(installed.encoded(), Some(bare.as_slice()));
+        observed.push((hops, counts));
+    }
+    for (hops, counts) in observed {
+        assert_eq!(
+            counts,
+            Counts {
+                decodes: 1,
+                validations: 1,
+                signatures: hops + 2
+            }
+        );
+    }
+}
+
+#[test]
+fn a12_held_import_command_authenticates_before_state_rejection() {
+    use crate::identity::p3_bundle_sharer::a12_wrapped_bundle;
+
+    let signer = private_receive_fixture();
+    let id = signer.conv_id;
+    let now = at_epoch_two(&signer);
+    let fp = author_fingerprint(&signer.writers[0].card.persona_pub).unwrap();
+    let held = verify_import_bundle(&bundle(&signer, 2, signer.clock, 2), fp, None).unwrap();
+    let original = held.runtime_value();
+    let (mut node, mut entropy) = offline();
+    node.restore_archive(Snapshot::with_conversation(held, None), now)
+        .unwrap();
+    let wrong_clock = FamilyClock::new(4, 2, 8192).unwrap();
+    for hops in 0..=4 {
+        for (generation, family, expected) in [
+            (2, signer.clock, None),
+            (3, wrong_clock, Some(IdentityError::EpochLength)),
+        ] {
+            for corrupt in [false, true] {
+                let mut bytes = bundle(&signer, generation, family, 1);
+                if corrupt {
+                    *bytes.last_mut().unwrap() ^= 1;
+                }
+                let bytes = a12_wrapped_bundle(&bytes, hops);
+                let expected = if corrupt {
+                    Some(IdentityError::Signature)
+                } else {
+                    expected
+                };
+                let result = node.step(import(bytes, fp), now, &mut entropy);
+                match expected {
+                    Some(error) => assert_eq!(
+                        result.unwrap_err(),
+                        StepError::CommandRejected(CommandRejection::Import(error))
+                    ),
+                    None => assert!(result.unwrap().is_empty()),
+                }
+                assert!(node.pending.is_none());
+                assert_eq!(
+                    node.state.conversations[&id].knowledge.runtime_value(),
+                    original
+                );
+            }
+        }
+    }
+}
