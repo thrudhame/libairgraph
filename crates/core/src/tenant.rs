@@ -174,6 +174,27 @@ pub(crate) mod get_serving_work {
 pub type ReadBoxBody<'a> = dyn FnMut([u8; 32]) -> Option<Vec<u8>> + 'a;
 
 #[cfg(test)]
+pub(crate) mod merge_membership_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WORK: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn record(id_reads: usize, rows_collected: usize) {
+        if let Some((reads, rows)) = WORK.get() {
+            WORK.set(Some((reads + id_reads, rows + rows_collected)));
+        }
+    }
+
+    pub(crate) fn observe<T>(f: impl FnOnce() -> T) -> (T, (usize, usize)) {
+        assert!(WORK.replace(Some((0, 0))).is_none());
+        let result = f();
+        (result, WORK.take().unwrap())
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod verify_box_work {
     use std::cell::Cell;
 
@@ -218,6 +239,8 @@ impl VerifiedBox {
         }
     }
     pub fn id(&self) -> NodeId {
+        #[cfg(test)]
+        merge_membership_work::record(1, 0);
         self.id
     }
     pub fn placement(&self) -> Shelf {
@@ -561,7 +584,17 @@ impl Tenant {
         self.shelf
     }
     pub fn ids(&self) -> Vec<NodeId> {
+        #[cfg(test)]
+        merge_membership_work::record(0, self.boxes.len());
         self.boxes.keys().copied().collect()
+    }
+    pub(crate) fn contains_id(&self, id: &NodeId) -> bool {
+        self.boxes.contains_key(id)
+    }
+    pub(crate) fn primary_is(&self, boxed: &VerifiedBox) -> bool {
+        self.boxes
+            .get(&boxed.id)
+            .is_some_and(|held| &held.first == boxed)
     }
     pub(crate) fn holds_exact(&self, boxed: &VerifiedBox) -> bool {
         self.boxes.get(&boxed.id()).is_some_and(|held| {
@@ -574,6 +607,8 @@ impl Tenant {
         self.boxes.is_empty()
     }
     pub fn boxes(&self) -> Vec<&VerifiedBox> {
+        #[cfg(test)]
+        merge_membership_work::record(0, self.boxes.len());
         self.boxes.values().map(|held| &held.first).collect()
     }
     pub fn serve_prefix(&self, shelf: Shelf) -> Vec<&VerifiedBox> {

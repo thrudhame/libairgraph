@@ -22,8 +22,9 @@ use crate::receiver::{
 };
 use crate::recognition_history::{ArchiveHistory, RecentSets, ServingLifetime};
 use crate::recovery::{
-    ArchiveHandoff, AuthorIntent, ExaminedScope, ExaminedScopes, PersistAction, PreparedArchive,
-    ProcessProof, PublicationResult, SavedRing, Snapshot, encode_persist, exact_operation_bytes,
+    ArchiveHandoff, AuthorIntent, ExaminedScope, ExaminedScopes, HeldBox, PersistAction,
+    PreparedArchive, ProcessProof, PublicationResult, SavedRing, Snapshot, encode_persist,
+    exact_operation_bytes,
 };
 use crate::registration::{Ladder, Registrations};
 use crate::ring::{Lookup, NamedLookup, OwnIdWalk, Ring, RingPhase};
@@ -1355,9 +1356,44 @@ impl RestoredWriter {
     }
 }
 
+/// Runtime keys over `Snapshot::held`; the vector alone owns the rows.
+#[derive(Default)]
+struct HoldingIndex {
+    shelf_ids: HashSet<(Shelf, NodeId)>,
+    first_exact: HashMap<(NodeId, [u8; 32]), usize>,
+}
+
+impl HoldingIndex {
+    fn insert(&mut self, index: usize, shelf: Shelf, boxed: &VerifiedBox) {
+        let id = boxed.id();
+        self.shelf_ids.insert((shelf, id));
+        // First vector row, not the minimum wall stamp; clocks can go back.
+        self.first_exact
+            .entry((id, boxed.body_hash()))
+            .or_insert(index);
+    }
+
+    fn rebuild(&mut self, held: &[HeldBox]) {
+        self.shelf_ids.clear();
+        self.first_exact.clear();
+        for (index, (shelf, boxed, _)) in held.iter().enumerate() {
+            self.insert(index, *shelf, boxed);
+        }
+    }
+
+    fn contains(&self, shelf: Shelf, id: NodeId) -> bool {
+        self.shelf_ids.contains(&(shelf, id))
+    }
+
+    fn original<'a>(&self, held: &'a [HeldBox], id: NodeId, hash: [u8; 32]) -> Option<&'a HeldBox> {
+        self.first_exact.get(&(id, hash)).map(|&index| &held[index])
+    }
+}
+
 pub struct Node {
     config: NodeConfig,
     state: Snapshot,
+    holding_index: HoldingIndex,
     rings: HashMap<RingKey, RingWork>,
     tenants: BTreeMap<Shelf, Tenant>,
     tenant_expiry: BTreeSet<(WallTime, Shelf)>,
@@ -1393,7 +1429,7 @@ pub struct Node {
     rejoin_pending: bool,
     scrub_pending: bool,
     placed_outbox: BTreeSet<TransactionId>,
-    new_archive_boxes: Option<Vec<crate::recovery::HeldBox>>,
+    new_archive_boxes: Option<Vec<HeldBox>>,
     reference_fact_mode: bool,
     archive_checkpoint: Option<PendingArchive>,
     store_room: Option<(u64, u64)>,
@@ -1438,6 +1474,7 @@ impl Node {
         Ok(Self {
             config,
             state: Snapshot::default(),
+            holding_index: HoldingIndex::default(),
             rings: HashMap::new(),
             tenants: BTreeMap::new(),
             tenant_expiry: BTreeSet::new(),
@@ -1915,13 +1952,14 @@ impl Node {
         self.own_pull_consumers.clear();
         self.own_history_turn = None;
         self.state = state;
+        self.holding_index.rebuild(&self.state.held);
         self.snapshot_expiry = self.state.next_expiry(self.current_wall(), Self::ttl());
         self.expiry_imported = false;
         self.expiry_examined = false;
         self.restore_tenants();
     }
 
-    fn hold_box(&mut self, row: crate::recovery::HeldBox) {
+    fn hold_box(&mut self, row: HeldBox) {
         let (shelf, boxed, received) = row;
         let boxed = if let Some(new) = &mut self.new_archive_boxes {
             if !boxed.is_archived() {
@@ -1939,12 +1977,14 @@ impl Node {
                 }
             }
         }
+        self.holding_index
+            .insert(self.state.held.len(), shelf, &boxed);
         self.state.held.push((shelf, boxed, received));
         self.note_custody_expiry(received);
     }
 
     // Promotion from a durable custody pin still needs a serving reference.
-    fn place_held_box(&mut self, row: crate::recovery::HeldBox) {
+    fn place_held_box(&mut self, row: HeldBox) {
         if row.1.is_archived()
             && let Some(new) = &mut self.new_archive_boxes
         {
@@ -3952,11 +3992,7 @@ impl Node {
                 ));
                 effects.extend(self.cascade_merge(shelf, result.new_boxes, true, entropy)?);
             }
-            if self.tenants[&shelf]
-                .boxes()
-                .into_iter()
-                .any(|held| held == &holding)
-            {
+            if self.tenants[&shelf].primary_is(&holding) {
                 self.placed_outbox.insert(entry.transaction);
             }
         }
@@ -5387,9 +5423,7 @@ impl Node {
                 let mut slots = self.archive_tenant_slots();
                 let mut admission = Vec::new();
                 for boxed in verified {
-                    if !self.state.held.iter().any(|(shelf, existing, _)| {
-                        *shelf == ask.shelf && existing.id() == boxed.id()
-                    }) {
+                    if !self.holding_index.contains(ask.shelf, boxed.id()) {
                         if slots == 0 {
                             read_only.push(boxed);
                             continue;
@@ -5410,7 +5444,7 @@ impl Node {
                 let all_admitted = all_valid && merged.rejected == 0 && read_only.is_empty();
                 let new: Vec<_> = new
                     .into_iter()
-                    .filter(|boxed| self.tenants[&ask.shelf].ids().contains(&boxed.id()))
+                    .filter(|boxed| self.tenants[&ask.shelf].contains_id(&boxed.id()))
                     .collect();
                 for boxed in &new {
                     self.hold_box((ask.shelf, boxed.clone(), now));
@@ -5849,11 +5883,7 @@ impl Node {
         if !self.requires_process(&hash) {
             return;
         }
-        let held = self
-            .state
-            .held
-            .iter()
-            .find(|(_, held, _)| held.id() == blob && held.body_hash() == hash);
+        let held = self.holding_index.original(&self.state.held, blob, hash);
         let received = held.map_or(wall, |(_, _, received)| *received);
         let work = BodyWork {
             // Archive holdings already defer custody to the body lane. Keep
@@ -7048,8 +7078,12 @@ impl Node {
             // replaces it, so that stale bound cannot trigger another sweep.
             self.snapshot_expiry = self.state.next_expiry(clock.wall, Self::ttl());
         }
+        let held_compacted = before.0 != self.state.held.len();
+        if held_compacted {
+            self.holding_index.rebuild(&self.state.held);
+        }
         self.expire_tenants(clock.wall);
-        if (before.0 != self.state.held.len()
+        if (held_compacted
             || before.2 != self.state.census.records.len()
             || (previous_wall != clock.wall
                 && self.state.conversations.values().any(|conv| {
@@ -9584,7 +9618,7 @@ mod observation_tests {
         node.state
             .process_coverage
             .record(hash, conv_id, proof(received));
-        node.state.held.push((boxed.placement(), boxed, received));
+        node.hold_box((boxed.placement(), boxed, received));
         for imported in [None, Some(conv_id)] {
             node.stage_retained_entries(true, imported, &mut |_| {
                 panic!("covered body must not be read")
@@ -10106,9 +10140,7 @@ mod observation_tests {
             .certificate_burns
             .record_fork(certs[&a[1].stream_index], conv_id, a[1].position);
         for entry in [&a[0], &a[1], &b[0]] {
-            node.state
-                .held
-                .push((entry.boxed.placement(), entry.boxed.clone(), now.wall));
+            node.hold_box((entry.boxed.placement(), entry.boxed.clone(), now.wall));
             node.queue_received_box(&entry.boxed, &[], [0; 32]);
         }
         r1_stage_scanners(&mut node, &mut entropy);
@@ -11280,6 +11312,8 @@ mod observation_tests {
         send
     }
 
+    mod p3_merge_membership;
+
     mod p3_ordered_expiry {
         use super::*;
         use crate::expiry_work;
@@ -12270,9 +12304,12 @@ mod observation_tests {
             let query = holder_query(&start, seed, target);
             if relinquish {
                 let held = std::mem::take(&mut node.state.held);
+                node.holding_index.rebuild(&node.state.held);
                 node.restore_tenants();
                 assert!(!node.tenants.contains_key(&shelf));
-                node.state.held = held;
+                for row in held {
+                    node.hold_box(row);
+                }
                 node.restore_tenants();
                 assert!(node.tenants.contains_key(&shelf));
             } else {
