@@ -9178,6 +9178,8 @@ mod observation_tests {
     use super::*;
     use crate::recovery::{PersistOperation, decode_persist};
 
+    mod p3_bundle_generation;
+
     mod p2_registration_join {
         use super::*;
         include!("p2_registration_join.rs");
