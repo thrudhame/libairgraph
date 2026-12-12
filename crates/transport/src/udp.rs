@@ -542,6 +542,8 @@ struct Queued {
     body: BoundedBytes,
     wire: PendingKey,
     reply_path: Option<ValidatedPath>,
+    reply_ingress: Option<MessageKey>,
+    priority_delayed: bool,
     result_proof: Option<CarriedResultProof>,
     relay: Option<RelayReturn>,
     open: MessageOpen,
@@ -560,6 +562,12 @@ struct RelayReturn {
     upstream: ValidatedPath,
     final_peer: Peer,
     birth: RelayBirth,
+}
+
+#[derive(Debug)]
+struct ReplyGrant {
+    ingress: MessageKey,
+    remaining: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -995,6 +1003,10 @@ pub struct UdpMover {
     handshakes: HashMap<SocketAddr, HandshakeAttempt>,
     queued: VecDeque<Queued>,
     queued_bytes: usize,
+    reply_grant: Option<ReplyGrant>,
+    // The exact forwarded ingress retains room for its ordinary terminal
+    // refusal even after its downstream body or session is released.
+    relay_refusals: HashSet<MessageKey>,
     outgoing_bytes: usize,
     outgoing_active: usize,
     outgoing: HashMap<MessageKey, Outbound>,
@@ -1035,6 +1047,8 @@ impl UdpMover {
             handshakes: HashMap::new(),
             queued: VecDeque::new(),
             queued_bytes: 0,
+            reply_grant: None,
+            relay_refusals: HashSet::new(),
             outgoing_bytes: 0,
             outgoing_active: 0,
             outgoing: HashMap::new(),
@@ -1253,6 +1267,8 @@ impl UdpMover {
         self.retired_completions.clear();
         self.queued.clear();
         self.queued_bytes = 0;
+        self.reply_grant = None;
+        self.relay_refusals.clear();
         self.outgoing_bytes = 0;
         self.outgoing_active = 0;
         self.outgoing.clear();
@@ -1400,6 +1416,7 @@ impl UdpMover {
             || self.incoming.iter().any(|(key, incoming)| {
                 (key.session == id || incoming.path.path().session() == id)
                     && (self.assembly.pending(key)
+                        || self.assembly.dispatch_pending(key)
                         || self
                             .queued
                             .iter()
@@ -1412,6 +1429,84 @@ impl UdpMover {
     }
     fn has_session_budget(&self, id: [u8; 16]) -> bool {
         self.session_active_sends(id) < MAX_SESSION_MESSAGES
+    }
+    fn can_promote(&self, id: [u8; 16]) -> bool {
+        self.outgoing_active < MAX_SESSION_MESSAGES && self.has_session_budget(id)
+    }
+
+    fn send_bytes_used(&self) -> usize {
+        self.queued_bytes
+            + self.outgoing_bytes
+            + self.relay_refusals.len() * Response::EMPTY_REFUSAL_BYTES
+            + self.reply_grant.as_ref().map_or(0, |grant| grant.remaining)
+    }
+
+    fn reply_credit(&self, ingress: MessageKey) -> usize {
+        self.reply_grant
+            .as_ref()
+            .filter(|grant| grant.ingress == ingress)
+            .map_or(0, |grant| grant.remaining)
+            + usize::from(self.relay_refusals.contains(&ingress)) * Response::EMPTY_REFUSAL_BYTES
+    }
+
+    pub(crate) fn completed_request(&self) -> Option<(NetworkMetadata, &[u8])> {
+        let (key, bytes) = self.assembly.completed_head()?;
+        (!key.reply).then(|| {
+            (
+                self.incoming.get(&key).expect("charged ingress").metadata,
+                bytes,
+            )
+        })
+    }
+
+    pub(crate) fn dispatch_ingress(
+        &mut self,
+        request_bound: usize,
+        now: Duration,
+    ) -> Result<Option<MoverOutput>, MoverError> {
+        let Some((key, bytes)) = self.assembly.completed_head() else {
+            return Ok(None);
+        };
+        let incoming = self.incoming.get(&key).ok_or(MoverError::UnknownRequest)?;
+        let reservation = if key.reply {
+            incoming.reply_to.and_then(|owner| {
+                self.outgoing.get(&owner.request).and_then(|work| {
+                    let relay = work.relay?;
+                    Some((
+                        relay.ingress,
+                        if owner.from_carrier {
+                            Response::EMPTY_REFUSAL_BYTES
+                        } else {
+                            bytes.len().max(Response::EMPTY_REFUSAL_BYTES)
+                        },
+                    ))
+                })
+            })
+        } else {
+            Some((key, request_bound))
+        };
+        if let Some((ingress, bound)) = reservation {
+            debug_assert!(self.reply_grant.is_none());
+            let extra = bound.saturating_sub(self.reply_credit(ingress));
+            if extra > REASSEMBLY_BYTES.saturating_sub(self.send_bytes_used()) {
+                return Ok(None);
+            }
+            self.reply_grant = Some(ReplyGrant {
+                ingress,
+                remaining: extra,
+            });
+        }
+        let (key, bytes) = self.assembly.take_completed().expect("peeked ingress");
+        let mut output = MoverOutput::default();
+        if let Err(error) = self.dispatch_completed(key, bytes, now, &mut output) {
+            self.finish_ingress_dispatch();
+            return Err(error);
+        }
+        Ok(Some(output))
+    }
+
+    pub(crate) fn finish_ingress_dispatch(&mut self) {
+        self.reply_grant = None;
     }
     fn session_active_sends(&self, id: [u8; 16]) -> usize {
         self.session_sent.get(&id).copied().unwrap_or(0)
@@ -1699,6 +1794,8 @@ impl UdpMover {
                 round,
             },
             reply_path,
+            reply_ingress: reply.then(|| *ingress.expect("validated reply ingress").0),
+            priority_delayed: false,
             result_proof,
             relay,
             open: MessageOpen {
@@ -1748,11 +1845,14 @@ impl UdpMover {
         let (released_bytes, released_slots, same_route) =
             self.relay_slot_credit(replaced, target, now);
         let occupied = self.outbound_transfers() - released_slots;
+        let credit = candidate
+            .reply_ingress
+            .map_or(0, |key| self.reply_credit(key))
+            .min(body_len);
         let bytes = self
-            .queued_bytes
-            .checked_add(self.outgoing_bytes)
-            .and_then(|n| n.checked_sub(released_bytes))
-            .and_then(|n| n.checked_add(body_len))
+            .send_bytes_used()
+            .checked_sub(released_bytes)
+            .and_then(|n| n.checked_add(body_len - credit))
             .ok_or(MoverError::InvalidState)?;
         let queue_full = bytes > REASSEMBLY_BYTES || occupied >= MAX_SESSION_MESSAGES;
         if let Some(admission) = self.queued_collision(&candidate, now, queue_full) {
@@ -1785,18 +1885,10 @@ impl UdpMover {
         {
             Some(("rounds", self.rounds.len(), tracking_limit))
         } else if bytes > REASSEMBLY_BYTES {
-            Some((
-                "queue_bytes",
-                self.queued_bytes + self.outgoing_bytes,
-                REASSEMBLY_BYTES,
-            ))
-        } else if occupied >= MAX_SESSION_MESSAGES
-            && candidate
-                .reply_path
-                .is_none_or(|path| self.has_session_budget(path.session()))
-        {
-            // Preserve the aggregate guard except for replies waiting on a
-            // full bound session. They still count toward the byte budget.
+            Some(("queue_bytes", self.send_bytes_used(), REASSEMBLY_BYTES))
+        } else if occupied >= MAX_SESSION_MESSAGES && !reply && released_slots == 0 {
+            // A waiting authenticated reply is not an active slot. Only a
+            // fresh non-reply enqueue must fit the existing aggregate guard.
             Some(("queue_count", occupied, MAX_SESSION_MESSAGES))
         } else if candidate.reply_path.is_some() {
             self.reclaim_sessions(now);
@@ -1840,10 +1932,38 @@ impl UdpMover {
                 self.close_relay_ingress(old.ingress);
             }
         }
+        let owns_ingress_slot = candidate.reply_ingress.is_some_and(|key| {
+            self.reply_grant
+                .as_ref()
+                .is_some_and(|grant| grant.ingress == key)
+                || self.relay_refusals.contains(&key)
+        });
         if let Some(key) = close_ingress {
             self.close_relay_ingress(key);
         }
+        if let Some(key) = candidate.reply_ingress {
+            if let Some(grant) = self
+                .reply_grant
+                .as_mut()
+                .filter(|grant| grant.ingress == key)
+            {
+                grant.remaining = grant.remaining.saturating_sub(body_len);
+            }
+            if owns_ingress_slot {
+                self.assembly.retain_for_queued_reply(key);
+            }
+        }
         if let (Some(key), Some(relay)) = (relay_ingress, relay) {
+            if let Some(grant) = self
+                .reply_grant
+                .as_mut()
+                .filter(|grant| grant.ingress == key)
+            {
+                let refusal = Response::EMPTY_REFUSAL_BYTES;
+                debug_assert!(grant.remaining >= refusal);
+                grant.remaining -= refusal;
+                self.relay_refusals.insert(key);
+            }
             let inbound = self.incoming.get_mut(&key).expect("admitted relay ingress");
             inbound.relay_birth = Some(relay.birth);
             if inbound.forward {
@@ -1891,7 +2011,10 @@ impl UdpMover {
         if self.observations.is_some() {
             let session = self.queued_key(&candidate, now).map(|key| key.session);
             let reason = match session {
-                Some(id) if self.has_session_budget(id) => "session_available",
+                Some(_) if reply && self.outgoing_active >= MAX_SESSION_MESSAGES => {
+                    "aggregate_budget"
+                }
+                Some(id) if self.can_promote(id) => "session_available",
                 Some(_) => "session_budget",
                 None => "handshake_pending",
             };
@@ -1913,14 +2036,23 @@ impl UdpMover {
                 });
             if let Some(events) = &mut self.observations {
                 let fact = candidate.observe("mover_queued", reason, linked_session);
-                events.push(if reason == "session_budget" {
+                events.push(if matches!(reason, "session_budget" | "aggregate_budget") {
                     fact.occupancy(MAX_SESSION_MESSAGES, MAX_SESSION_MESSAGES)
                 } else {
                     fact
                 });
             }
         }
-        self.queued.push_back(candidate);
+        if reply {
+            let after_replies = self
+                .queued
+                .iter()
+                .take_while(|work| work.wire.reply)
+                .count();
+            self.queued.insert(after_replies, candidate);
+        } else {
+            self.queued.push_back(candidate);
+        }
         Ok(QueueAdmission::Queued)
     }
 
@@ -2034,6 +2166,7 @@ impl UdpMover {
     }
 
     fn close_relay_ingress(&mut self, key: MessageKey) {
+        self.relay_refusals.remove(&key);
         self.assembly.release_request(key);
         if let Some(successor) = self.relay_successor(key) {
             self.retire_relay_slot(successor);
@@ -2148,6 +2281,10 @@ impl UdpMover {
     }
 
     fn validated_reply_key(&self, queued: &Queued, now: Duration) -> Option<MessageKey> {
+        let (ingress, incoming) = self.incoming.resolve(queued.metadata.reverse_path?)?;
+        if Some(*ingress) != queued.reply_ingress || !self.is_live_path(incoming.path.path(), now) {
+            return None;
+        }
         let path = queued.reply_path?;
         let target = queued.wire.target;
         let session = self.sessions.get(&path.session())?;
@@ -2324,7 +2461,7 @@ impl UdpMover {
         now: Duration,
     ) -> Result<MoverOutput, MoverError> {
         let mut send = IngressSend::None;
-        let mut output = self.apply_datagram(bytes, observed, wall_secs, now, &mut send)?;
+        let mut output = self.apply_datagram(bytes, observed, wall_secs, now, &mut send, false)?;
         if !matches!(send, IngressSend::None) {
             output.append(self.progress_sends(now)?);
         }
@@ -2348,7 +2485,7 @@ impl UdpMover {
         now: Duration,
     ) -> Result<MoverOutput, MoverError> {
         let mut send = IngressSend::None;
-        let mut output = self.apply_datagram(bytes, observed, wall_secs, now, &mut send)?;
+        let mut output = self.apply_datagram(bytes, observed, wall_secs, now, &mut send, true)?;
         if let IngressSend::Acknowledged(key) = send
             && let Some(outgoing) = self.outgoing.get(&key)
             && !request_expired(outgoing.born, now)
@@ -2368,6 +2505,7 @@ impl UdpMover {
         wall_secs: u64,
         now: Duration,
         send_progress: &mut IngressSend,
+        defer_completed: bool,
     ) -> Result<MoverOutput, MoverError> {
         if self.socket.is_none() {
             return Err(MoverError::Offline);
@@ -2559,7 +2697,9 @@ impl UdpMover {
                 *send_progress = IngressSend::Progress;
                 Ok(output)
             }
-            FrameKind::RequestPart | FrameKind::ReplyPart => self.receive_part(&authenticated, now),
+            FrameKind::RequestPart | FrameKind::ReplyPart => {
+                self.receive_part(&authenticated, now, defer_completed)
+            }
             FrameKind::SelectiveAck => {
                 if frame.payload.len() != 19 {
                     return Err(MoverError::InvalidState);
@@ -3054,6 +3194,7 @@ impl UdpMover {
         &mut self,
         authenticated: &AuthenticatedFrame,
         now: Duration,
+        defer_completed: bool,
     ) -> Result<MoverOutput, MoverError> {
         let frame = authenticated.frame();
         let reply = frame.kind == FrameKind::ReplyPart;
@@ -3105,84 +3246,99 @@ impl UdpMover {
             session.control(FrameKind::SelectiveAck, frame.token, payload, now)?;
         output.packet(session.peer(), acknowledgement)?;
         if let Some(bytes) = bytes {
-            let response = if reply {
-                Some(Response::decode(&bytes)?)
-            } else {
-                None
-            };
-            let decoded = if reply {
-                None
-            } else {
-                Some(decode_verb(&bytes)?)
-            };
-            let forward = decoded
-                .as_ref()
-                .is_some_and(|verb| matches!(verb, Verb::Forward { .. }));
-            let incoming = self
-                .incoming
-                .get_mut(&key)
-                .ok_or(MoverError::UnknownRequest)?;
-            if incoming.open.recipient_id == [0; 32]
-                && !matches!(decoded, Some(Verb::FindNode { .. } | Verb::Ping))
-            {
-                return Err(MoverError::WrongPeer);
+            let incoming = self.incoming.get(&key).ok_or(MoverError::UnknownRequest)?;
+            let reply_to = incoming.reply_to;
+            let opened_at = incoming.opened_at;
+            if key.reply {
+                Response::decode(&bytes)?;
             }
-            if incoming.body_delivered {
-                return Err(MoverError::Replay);
+            if let Some(owner) = reply_to.filter(|owner| !owner.from_carrier) {
+                // Authenticated semantic bytes release the exact send's body
+                // independently of when the owner can dispatch the result.
+                self.release_outgoing_body(owner.request);
             }
-            incoming.body_delivered = true;
-            incoming.forward = forward;
-            if forward {
-                self.assembly.retain_request(
+            if defer_completed {
+                self.assembly.defer_completed(
                     key,
-                    incoming
-                        .opened_at
-                        .saturating_add(Duration::from_secs(REQUEST_LIFETIME_SECS)),
+                    bytes,
+                    reply_to.map(|owner| owner.request),
+                    opened_at,
                 );
-            }
-            if let Some(owner) = incoming.reply_to.filter(|owner| owner.from_carrier) {
-                // A carrier's refusal is a mover outcome for the original ask,
-                // never a semantic answer impersonating the final recipient.
-                if !matches!(response, Some(Response::Refused { .. })) {
-                    return Err(MoverError::WrongPeer);
-                }
-                incoming.reply_to = None;
-                let Some(outcome) =
-                    self.requester_disposition(owner.request, NetworkOutcome::Refused, true, now)
-                else {
-                    return Ok(output);
-                };
-                let original = self
-                    .remove_outgoing(owner.request)
-                    .ok_or(MoverError::UnknownRequest)?;
-                self.record_failed_reach(
-                    original.metadata,
-                    owner.request.round,
-                    Some(original.born),
-                );
-                output
-                    .events
-                    .push(MoverEvent::Completion(NetworkCompletion {
-                        metadata: original.metadata,
-                        outcome,
-                    }));
             } else {
-                let envelope = NetworkEnvelope {
-                    metadata: incoming.metadata,
-                    body: BoundedBytes::new(bytes, ByteLimit(REASSEMBLY_BYTES))
-                        .map_err(|_| MoverError::Limit)?,
-                };
-                if let Some(owner) = incoming.reply_to {
-                    // The authenticated reply answers this exact send. Free
-                    // its body before core effects can queue a continuation,
-                    // but leave correlation to finish_request and do not
-                    // synthesize a delivery receipt.
-                    self.release_outgoing_body(owner.request);
-                }
-                output.events.push(MoverEvent::Network(envelope));
+                self.dispatch_completed(key, bytes, now, &mut output)?;
             }
         }
         Ok(output)
+    }
+
+    fn dispatch_completed(
+        &mut self,
+        key: MessageKey,
+        bytes: Vec<u8>,
+        now: Duration,
+        output: &mut MoverOutput,
+    ) -> Result<(), MoverError> {
+        let decoded = if key.reply {
+            None
+        } else {
+            Some(decode_verb(&bytes)?)
+        };
+        let forward = decoded
+            .as_ref()
+            .is_some_and(|verb| matches!(verb, Verb::Forward { .. }));
+        let incoming = self
+            .incoming
+            .get_mut(&key)
+            .ok_or(MoverError::UnknownRequest)?;
+        if incoming.open.recipient_id == [0; 32]
+            && !matches!(decoded, Some(Verb::FindNode { .. } | Verb::Ping))
+        {
+            return Err(MoverError::WrongPeer);
+        }
+        if incoming.body_delivered {
+            return Err(MoverError::Replay);
+        }
+        incoming.body_delivered = true;
+        incoming.forward = forward;
+        if forward {
+            self.assembly.retain_request(
+                key,
+                incoming
+                    .opened_at
+                    .saturating_add(Duration::from_secs(REQUEST_LIFETIME_SECS)),
+            );
+        }
+        if let Some(owner) = incoming.reply_to.filter(|owner| owner.from_carrier) {
+            // A carrier's refusal is a mover outcome for the original ask,
+            // never a semantic answer impersonating the final recipient.
+            if !matches!(Response::decode(&bytes)?, Response::Refused { .. }) {
+                return Err(MoverError::WrongPeer);
+            }
+            incoming.reply_to = None;
+            let Some(outcome) =
+                self.requester_disposition(owner.request, NetworkOutcome::Refused, true, now)
+            else {
+                return Ok(());
+            };
+            let original = self
+                .remove_outgoing(owner.request)
+                .ok_or(MoverError::UnknownRequest)?;
+            self.record_failed_reach(original.metadata, owner.request.round, Some(original.born));
+            output
+                .events
+                .push(MoverEvent::Completion(NetworkCompletion {
+                    metadata: original.metadata,
+                    outcome,
+                }));
+        } else {
+            let envelope = NetworkEnvelope {
+                metadata: incoming.metadata,
+                body: BoundedBytes::new(bytes, ByteLimit(REASSEMBLY_BYTES))
+                    .map_err(|_| MoverError::Limit)?,
+            };
+            output.events.push(MoverEvent::Network(envelope));
+        }
+        Ok(())
     }
 
     fn accept_result_bytes(&mut self, key: MessageKey, bytes: &[u8], now: Duration) -> bool {
@@ -3557,7 +3713,7 @@ impl UdpMover {
         self.incoming.iter().any(|(reply, incoming)| {
             incoming.reply_to.is_some_and(|owner| owner.request == key)
                 && on(reply)
-                && self.assembly.pending(reply)
+                && (self.assembly.pending(reply) || self.assembly.dispatch_pending(reply))
                 && self
                     .sessions
                     .get(&reply.session)
@@ -3675,6 +3831,8 @@ impl UdpMover {
                 round: key.round,
             },
             reply_path: None,
+            reply_ingress: None,
+            priority_delayed: false,
             result_proof: outgoing.result_proof,
             relay: outgoing.relay,
             origin: outgoing.origin,
@@ -3702,6 +3860,16 @@ impl UdpMover {
     }
 
     fn remove_ingress(&mut self, key: MessageKey) -> Option<NetworkCompletion> {
+        self.assembly.cancel_completed(key);
+        self.relay_refusals.remove(&key);
+        self.queued.retain(|work| {
+            if work.reply_ingress == Some(key) {
+                self.queued_bytes -= work.body.len();
+                false
+            } else {
+                true
+            }
+        });
         let abandoned = self.relay_successor(key).and_then(|slot| {
             let metadata = match slot {
                 RelaySlot::Queued(index) => self.queued[index].metadata,
@@ -3868,8 +4036,11 @@ impl UdpMover {
         }
         self.reset_slot_refusal_if_room();
         let mut wait = VecDeque::new();
-        while let Some(queued) = self.queued.pop_front() {
+        while let Some(mut queued) = self.queued.pop_front() {
             if queued.retry_expired(now) || self.queued_lifetime_expired(&queued, now) {
+                if let Some(key) = queued.reply_ingress {
+                    self.assembly.release_request(key);
+                }
                 self.queued_bytes -= queued.body.len();
                 output.events.extend(
                     abandoned_send(queued.metadata, queued.wire.reply).map(MoverEvent::Completion),
@@ -3898,15 +4069,21 @@ impl UdpMover {
                 output.events.push(MoverEvent::TransferAdmission(
                     original.collision(key, &queued),
                 ));
+                if let Some(key) = queued.reply_ingress {
+                    self.assembly.release_request(key);
+                }
                 continue;
             }
-            let Some(key) = key.filter(|key| self.has_session_budget(key.session)) else {
+            let Some(key) = key.filter(|key| self.can_promote(key.session)) else {
                 if let Some(path) = queued.reply_path {
                     if key.is_some() {
                         wait.push_back(queued);
                         continue;
                     }
                     self.queued_bytes -= queued.body.len();
+                    if let Some(key) = queued.reply_ingress {
+                        self.assembly.release_request(key);
+                    }
                     if let Some(events) = &mut self.observations {
                         events.push(queued.observe(
                             "mover_retired",
@@ -3914,6 +4091,11 @@ impl UdpMover {
                             Some(path.session()),
                         ));
                     }
+                    continue;
+                }
+                if key.is_some() {
+                    queued.priority_delayed = true;
+                    wait.push_back(queued);
                     continue;
                 }
                 let route = if queued.origin.initial_request {
@@ -3924,7 +4106,12 @@ impl UdpMover {
                 let (ensured, reason) = match route {
                     Ok(ensured) => (ensured, "session_slots"),
                     Err(_) if queued.retry_born.is_some() => (false, "handshake_error"),
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        wait.push_back(queued);
+                        wait.append(&mut self.queued);
+                        self.queued = wait;
+                        return Err(error);
+                    }
                 };
                 if ensured {
                     wait.push_back(queued);
@@ -3951,6 +4138,9 @@ impl UdpMover {
                 .ok_or(MoverError::Unvalidated)?
                 .rtt();
             let window = SendWindow::new(queued.body.as_slice(), rtt)?;
+            if let Some(key) = queued.reply_ingress {
+                self.assembly.release_request(key);
+            }
             self.queued_bytes -= queued.body.len();
             self.outgoing_bytes += queued.body.len();
             self.outgoing_active += 1;
@@ -4348,9 +4538,11 @@ impl UdpMover {
             Some(o.last.and_then(|last| last.checked_add(rto)).unwrap_or(now))
         });
         let reroutes = self.queued.iter().filter_map(|queued| {
-            if self
-                .validated_reply_key(queued, now)
-                .is_some_and(|key| self.has_session_budget(key.session))
+            if (queued.wire.reply || queued.priority_delayed)
+                && !self.queued_lifetime_expired(queued, now)
+                && self
+                    .queued_key(queued, now)
+                    .is_some_and(|key| self.can_promote(key.session))
             {
                 return Some(now);
             }
@@ -4470,6 +4662,266 @@ pub(crate) mod tests {
         mover.activate(context, [2; 32]).unwrap();
         let (metadata, session) = seed_reply_test(&mut mover, NOW);
         (mover, metadata, session)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn custody_same_session_waiting_replies_promote_one_at_a_time_in_order() {
+        let (mut mover, a, session) = transfer_pair();
+        let filler = |serial| NetworkEnvelope {
+            metadata: NetworkMetadata {
+                request: RequestToken {
+                    id: RequestId([serial; 32]),
+                    ..a.request
+                },
+                origin: a.recipient,
+                recipient: a.origin,
+                reverse_path: None,
+                ..a
+            },
+            body: BoundedBytes::new(Verb::Ping.encode().unwrap(), ByteLimit(64)).unwrap(),
+        };
+        for serial in 10..73 {
+            mover.queue(filler(serial), NOW).unwrap();
+        }
+        mover.tick(NOW).unwrap();
+        // This local send was accepted before either reply. Its body remains
+        // queued while both replies take the first available reservations.
+        mover.queue(filler(73), NOW).unwrap();
+        let mut b = a;
+        b.request.id = RequestId([2; 32]);
+        let path =
+            ReversePath::direct(b.request, b.origin, &mover.sessions[&session], NOW).unwrap();
+        b.reverse_path = Some(path.token());
+        let key = |metadata: NetworkMetadata, reply, round| MessageKey {
+            session,
+            reply,
+            token: metadata.request.id.0,
+            round,
+        };
+        mover
+            .incoming
+            .insert(key(b, false, 7), delivered_request(b, path, 7, NOW))
+            .unwrap();
+        let initial_bytes = mover.outgoing_bytes;
+        let unqueued = filler(80);
+        assert_eq!(mover.outbound_transfers(), MAX_SESSION_MESSAGES);
+        for ask in [a, b] {
+            mover.queue(response(ask, Response::Pong), NOW).unwrap();
+        }
+        mover.queue(response(a, Response::Pong), NOW).unwrap();
+        assert!(matches!(
+            mover.queue(response(a, Response::Accepted), NOW),
+            Err(MoverError::Conflict)
+        ));
+        assert!(matches!(mover.queue(unqueued, NOW), Err(MoverError::Limit)));
+        assert_eq!(mover.outgoing_bytes, initial_bytes);
+        assert_eq!(mover.queued.len(), 3);
+        mover.tick(NOW).unwrap();
+        assert!(mover.outgoing.contains_key(&key(a, true, 7)));
+        assert_eq!(mover.outgoing_active, MAX_SESSION_MESSAGES);
+        assert_eq!(mover.queued.len(), 2);
+        assert!(
+            mover.next_deadline(NOW).is_some_and(|next| next > NOW),
+            "a blocked FIFO cannot spin"
+        );
+        let local = key(filler(73).metadata, false, 0);
+        mover
+            .remove_outgoing(key(filler(10).metadata, false, 0))
+            .unwrap();
+        assert_eq!(mover.next_deadline(NOW), Some(NOW));
+        mover.tick(NOW).unwrap();
+        assert!(mover.outgoing.contains_key(&key(b, true, 7)));
+        assert!(!mover.outgoing.contains_key(&local));
+        assert_eq!(mover.queued.len(), 1);
+        assert_eq!(mover.outgoing_active, MAX_SESSION_MESSAGES);
+        mover
+            .remove_outgoing(key(filler(11).metadata, false, 0))
+            .unwrap();
+        mover.tick(NOW).unwrap();
+        assert!(mover.outgoing.contains_key(&local));
+        assert_eq!(mover.outgoing_active, MAX_SESSION_MESSAGES);
+        assert_eq!(mover.session_sent[&session], MAX_SESSION_MESSAGES);
+        assert_eq!(mover.queued_bytes, 0);
+        assert_eq!(mover.outgoing_bytes, initial_bytes + 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn custody_generated_reply_waits_past_request_assembly_cut() {
+        let (mut mover, ask, session) = transfer_pair();
+        let cut = NOW + Duration::from_secs(REQUEST_LIFETIME_SECS);
+        let before = cut - Duration::from_millis(1);
+        let (ingress, _) = mover.incoming.resolve(ask.reverse_path.unwrap()).unwrap();
+        let ingress = *ingress;
+        for serial in 10..74 {
+            let filler = NetworkEnvelope {
+                metadata: NetworkMetadata {
+                    request: RequestToken {
+                        id: RequestId([serial; 32]),
+                        ..ask.request
+                    },
+                    origin: ask.recipient,
+                    recipient: ask.origin,
+                    reverse_path: None,
+                    ..ask
+                },
+                body: BoundedBytes::new(Verb::Ping.encode().unwrap(), ByteLimit(64)).unwrap(),
+            };
+            mover.queue(filler, before).unwrap();
+        }
+        mover.tick(before).unwrap();
+        assert_eq!(mover.outgoing_active, MAX_SESSION_MESSAGES);
+        mover.reply_grant = Some(ReplyGrant {
+            ingress,
+            remaining: 2,
+        });
+        mover.queue(response(ask, Response::Pong), before).unwrap();
+        mover.finish_ingress_dispatch();
+        assert_eq!(mover.assembly.active_messages(), 1);
+        assert_eq!(mover.queued_bytes, 2);
+
+        mover.tick(cut).unwrap();
+        assert!(mover.sessions[&session].is_current(cut));
+        assert_eq!(mover.outgoing_active, MAX_SESSION_MESSAGES);
+        assert_eq!(
+            mover.queued_bytes, 2,
+            "the old receive deadline cannot retire a generated reply"
+        );
+        assert_eq!(mover.assembly.active_messages(), 1);
+        assert_eq!(mover.assembly.next_deadline(), None);
+
+        let released = MessageKey {
+            session,
+            token: [10; 32],
+            reply: false,
+            round: 0,
+        };
+        mover.remove_outgoing(released).unwrap();
+        let output = mover.tick(cut).unwrap();
+        let [packet] = output.datagrams.as_slice() else {
+            panic!("expected one promoted reply")
+        };
+        let frame = decode_frame(&packet.bytes).unwrap();
+        assert_eq!(
+            (frame.kind, frame.session, frame.token),
+            (FrameKind::ReplyOpen, session, ingress.token)
+        );
+        assert_eq!(mover.queued_bytes, 0);
+        assert_eq!(mover.assembly.active_messages(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn custody_byte_block_keeps_ingress_charge_and_original_deadline() {
+        for release in [true, false] {
+            let (mut mover, mut metadata, session) = transfer_pair();
+            mover.sessions.insert(
+                session,
+                Session::slot_fixture(session, metadata.origin.pointer, NOW),
+            );
+            metadata.request.id = RequestId([9; 32]);
+            let bytes = Verb::Ping.encode().unwrap();
+            let key = MessageKey {
+                session,
+                token: metadata.request.id.0,
+                reply: false,
+                round: 0,
+            };
+            let path = ReversePath::direct(
+                metadata.request,
+                metadata.origin,
+                &mover.sessions[&session],
+                NOW,
+            )
+            .unwrap();
+            let open = MessageOpen {
+                sender_id: metadata.origin.id,
+                recipient_id: metadata.recipient.id,
+                forwarded_for: None,
+                carrier_id: None,
+                body_bytes: bytes.len(),
+                round: 0,
+            };
+            mover
+                .admit_incoming(
+                    key,
+                    IncomingOpen {
+                        metadata,
+                        open,
+                        reply_to: None,
+                        opened_at: NOW,
+                        result_proof: None,
+                    },
+                    path,
+                    NOW,
+                )
+                .unwrap();
+            let original_deadline = mover.assembly.next_deadline().unwrap();
+            let mut payload = key.round.to_be_bytes().to_vec();
+            payload.extend_from_slice(&bytes);
+            let mut peer = Session::slot_fixture(session, metadata.origin.pointer, NOW);
+            let part = peer
+                .sign_frame(
+                    Frame {
+                        kind: FrameKind::RequestPart,
+                        session,
+                        sequence: 0,
+                        token: key.token,
+                        part_index: 0,
+                        part_count: 1,
+                        payload,
+                        mac: None,
+                    },
+                    NOW,
+                )
+                .unwrap()
+                .encode()
+                .unwrap();
+            mover.fill_queue_byte_budget_for_test();
+            let receive = mover
+                .ingest_ready(&part, metadata.origin.pointer, 300, NOW)
+                .unwrap();
+            assert!(receive.events.is_empty());
+            assert_eq!(
+                decode_frame(&receive.datagrams[0].bytes).unwrap().kind,
+                FrameKind::SelectiveAck
+            );
+            assert!(mover.dispatch_ingress(2, NOW).unwrap().is_none());
+            assert_eq!(mover.assembly.reserved_bytes(), bytes.len());
+            assert_eq!(mover.assembly.active_messages(), 1);
+            assert_eq!(mover.assembly.next_deadline(), Some(original_deadline));
+            assert_eq!(mover.send_bytes_used(), REASSEMBLY_BYTES);
+            if release {
+                mover.queued_bytes -= 2;
+                let output = mover.dispatch_ingress(2, NOW).unwrap().unwrap();
+                let [MoverEvent::Network(input)] = output.events.as_slice() else {
+                    panic!("exact PING not dispatched")
+                };
+                assert_eq!(input.body.as_slice(), bytes);
+                assert_eq!(mover.assembly.reserved_bytes(), 0);
+                mover
+                    .queue(response(input.metadata, Response::Pong), NOW)
+                    .unwrap();
+                mover.finish_ingress_dispatch();
+                assert_eq!(mover.send_bytes_used(), REASSEMBLY_BYTES);
+                assert_eq!(mover.assembly.active_messages(), 1);
+                // Restore the synthetic queued-byte filler to zero before
+                // progressing the sole real send.
+                mover.queued_bytes = 2;
+                mover.tick(NOW).unwrap();
+                assert_eq!(mover.outgoing_bytes, 2);
+                assert_eq!(mover.assembly.active_messages(), 0);
+            } else {
+                mover.tick(original_deadline).unwrap();
+                assert!(
+                    mover
+                        .dispatch_ingress(2, original_deadline)
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(mover.assembly.reserved_bytes(), 0);
+                assert_eq!(mover.assembly.active_messages(), 0);
+                assert!(!mover.incoming.contains_key(&key));
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -8369,6 +8369,25 @@ impl CoreStep for Node {
 }
 
 impl Node {
+    /// Size before dispatch, without reading archive bodies or constructing a
+    /// response. Adapter supplies only exact authenticated request ingress.
+    #[doc(hidden)]
+    pub fn request_reply_bytes(&self, metadata: NetworkMetadata, bytes: &[u8]) -> usize {
+        let Ok(verb) = airgraph_wire::schema::decode_verb(bytes) else {
+            return 0;
+        };
+        if let Verb::Index { shelf, epoch } = verb
+            && let Some(work) = self.rings.get(&metadata.request.context.ring)
+        {
+            // A calendar boundary can clear a listing (or make the empty
+            // next edition current), but does not add directory entries.
+            return work
+                .directory
+                .index_reply_bytes(Shelf::from_placement(shelf), epoch);
+        }
+        Response::reply_bound(&verb)
+    }
+
     /// The driver lends a hash resolver only for the current step. The core
     /// retains no storage handle or body cache.
     pub fn step_with_archive(

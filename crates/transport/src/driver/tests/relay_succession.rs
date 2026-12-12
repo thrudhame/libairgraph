@@ -1,8 +1,9 @@
 use super::*;
 use airgraph_core::{census::make_heartbeat, tenant::Shelf};
+use airgraph_crypto::digest::hash_canonical;
 use airgraph_wire::{
     mover_frame::{FrameKind, decode_frame},
-    recognition::{Bloom, Recognition},
+    recognition::{Bloom, Recognition, fingerprint_from_digest, set_fingerprint_preimage},
     schema::{Response, Verb, decode_verb},
     v0,
 };
@@ -157,6 +158,207 @@ async fn admit_at_the_occupied_limit(relay: &mut Node, reader: &mut UdpMover, as
         tokio::task::yield_now().await;
     }
     panic!("the real relay did not admit the continued GET");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn depth4_index_and_get_return_semantic_replies_under_shared_send_pressure() {
+    let root = tempfile::tempdir().unwrap();
+    let ring = context(0).ring;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let pointer = socket.local_addr().unwrap();
+    drop(socket);
+    let mut hub = network_node(
+        root.path().join("hub"),
+        RingConfig {
+            key: ring,
+            pointer,
+            seeds: vec![],
+        },
+    );
+    hub.start().await.unwrap();
+    make_join_due(&mut hub, ring);
+    let NodeEvent::LocalReady { epoch, .. } =
+        hub.poll_event(Duration::ZERO).await.unwrap().unwrap().event
+    else {
+        panic!("hub did not become ready")
+    };
+    hub.enable_observations();
+    let ctx = hub.core.context_for(ring).unwrap();
+    let holder = hub.core.peer_for(ring).unwrap();
+    let mut reader = UdpMover::offline("127.0.0.1:0".parse().unwrap()).unwrap();
+    let origin = Peer {
+        id: [4; 32],
+        pointer: reader.start().unwrap(),
+    };
+    reader.activate(ctx, origin.id).unwrap();
+    let shelf = Shelf::cut(4, holder.id).unwrap().placement();
+    let snapshot = fingerprint_from_digest(hash_canonical(&set_fingerprint_preimage([])).unwrap());
+    let cases = [
+        (
+            Verb::Index { shelf, epoch },
+            Response::Listing {
+                entries: vec![],
+                holder: None,
+            },
+        ),
+        (
+            Verb::Get {
+                shelf,
+                recognition: Recognition::Fingerprint(snapshot),
+            },
+            Response::Data(Verb::Data {
+                shelf,
+                snapshot,
+                boxes: vec![],
+            }),
+        ),
+    ];
+    let ping = Verb::Ping.encode().unwrap();
+    let now = hub.clock.monotonic().0;
+    // Warm the exact authenticated reader path before filling the global
+    // outstanding-send slots. The filler has its own route, not this session.
+    let warm = metadata(ctx, origin, holder, 2);
+    reader.queue(send(warm, ping.clone()), now).unwrap();
+    let mut peers = [reader];
+    let pong = exchange(&mut hub, &mut peers, 0, warm.request.id).await;
+    assert_eq!(
+        Response::decode(pong.body.as_slice()).unwrap(),
+        Response::Pong
+    );
+    while let Some(packet) = hub.movers[&ring].try_datagram().unwrap() {
+        hub.ingest_received(ring, Ok(packet)).await.unwrap();
+    }
+    // Do not sample before the just-established session's birth when
+    // enqueueing later asks on that session.
+    let now = hub.clock.monotonic().0;
+    let filler_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let filler = Peer {
+        id: [17; 32],
+        pointer: filler_socket.local_addr().unwrap(),
+    };
+    let mover = hub.movers.get_mut(&ring).unwrap();
+    assert_eq!(mover.outbound_transfers(), 0);
+    for slot in 0..v0::MAX_SESSION_MESSAGES {
+        let unrelated = metadata(ctx, holder, filler, u8::try_from(slot + 16).unwrap());
+        mover.queue(send(unrelated, ping.clone()), now).unwrap();
+    }
+    assert_eq!(mover.outbound_transfers(), v0::MAX_SESSION_MESSAGES);
+    let mut expected = Vec::new();
+    for (i, (verb, response)) in cases.into_iter().enumerate() {
+        let ask = metadata(ctx, origin, holder, u8::try_from(i + 3).unwrap());
+        peers[0]
+            .queue(send(ask, verb.encode().unwrap()), hub.clock.monotonic().0)
+            .unwrap();
+        admit_at_the_occupied_limit(&mut hub, &mut peers[0], ask.request).await;
+        let clock = hub.clock.sample().unwrap();
+        let mut delivered = false;
+        while let Some(DatagramRead::Received(bytes, from)) = peers[0].try_datagram().unwrap() {
+            let output = peers[0]
+                .ingest(&bytes, from, clock.wall.0.as_secs(), clock.monotonic.0)
+                .unwrap();
+            for event in output.events {
+                assert!(
+                    !matches!(event, MoverEvent::Network(_)),
+                    "no reply has promoted yet"
+                );
+                delivered |= matches!(event, MoverEvent::Completion(done)
+                    if done.metadata.request == ask.request && done.outcome == NetworkOutcome::FinalDelivered);
+            }
+        }
+        assert!(
+            delivered,
+            "the request's ordinary receipt is not its semantic result"
+        );
+        expected.push((ask.request, verb, response));
+    }
+    let facts = request_path_facts(&hub);
+    let kept = expected
+        .iter()
+        .filter(|(ask, verb, _)| {
+            let reply = facts.iter().find(|fact| {
+                fact.token == Some(ask.id.0)
+                    && fact.reply == Some(true)
+                    && matches!(fact.stage, "mover_queued" | "mover_refused")
+            });
+            eprintln!(
+                "depth-4 {verb:?}: FinalDelivered; {:?}",
+                reply.map(|fact| (fact.stage, fact.reason, fact.occupied, fact.bound))
+            );
+            reply.is_some_and(|fact| fact.stage == "mover_queued")
+        })
+        .count();
+    assert_eq!(
+        kept,
+        expected.len(),
+        "authenticated depth-4 replies were not kept at the {}/{} send cut",
+        v0::MAX_SESSION_MESSAGES,
+        v0::MAX_SESSION_MESSAGES
+    );
+    // Promotion is ordered; parallel wire transfers can complete in either
+    // order. The reader must consume both, not silently swallow its neighbor
+    // while the harness waits for a selected token.
+    let mut awaiting = expected
+        .iter()
+        .map(|(ask, _, response)| (*ask, response))
+        .collect::<std::collections::HashMap<_, _>>();
+    for _ in 0..128 {
+        hub.flush_movers().await.unwrap();
+        let clock = hub.clock.sample().unwrap();
+        let reader = &mut peers[0];
+        while let Some(DatagramRead::Received(bytes, from)) = reader.try_datagram().unwrap() {
+            let output =
+                match reader.ingest(&bytes, from, clock.wall.0.as_secs(), clock.monotonic.0) {
+                    Ok(output) => output,
+                    Err(error) if peer_rejection(&error) => {
+                        let frame = decode_frame(&bytes).unwrap();
+                        eprintln!(
+                            "reader rejected {:?} token {}: {error:?}",
+                            frame.kind, frame.token[0]
+                        );
+                        continue;
+                    }
+                    Err(error) => panic!("reader mover failed: {error:?}"),
+                };
+            reader.dispatch(&output.datagrams).await.unwrap();
+            for event in output.events {
+                if let MoverEvent::Network(answer) = event {
+                    let response = awaiting
+                        .remove(&answer.metadata.request)
+                        .expect("exact result once");
+                    assert_eq!(answer.metadata.origin, holder);
+                    assert_eq!(&Response::decode(answer.body.as_slice()).unwrap(), response);
+                    let finish = reader
+                        .finish_request(answer.metadata, true, clock.monotonic.0)
+                        .unwrap();
+                    reader.dispatch(&finish.datagrams).await.unwrap();
+                }
+            }
+        }
+        while let Some(packet) = hub.movers[&ring].try_datagram().unwrap() {
+            hub.ingest_received(ring, Ok(packet)).await.unwrap();
+        }
+        if awaiting.is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        awaiting.is_empty(),
+        "missing exact semantic replies: {awaiting:?}"
+    );
+    let promoted: Vec<_> = request_path_facts(&hub)
+        .into_iter()
+        .filter(|fact| fact.stage == "transfer_reserved" && fact.reply == Some(true))
+        .map(|fact| fact.token.unwrap())
+        .filter(|token| expected.iter().any(|(ask, _, _)| ask.id.0 == *token))
+        .collect();
+    assert_eq!(
+        promoted,
+        expected
+            .iter()
+            .map(|(ask, _, _)| ask.id.0)
+            .collect::<Vec<_>>()
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

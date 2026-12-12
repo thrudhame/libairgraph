@@ -738,6 +738,49 @@ pub enum Response {
 }
 
 impl Response {
+    /// Canonical `[1, []]`, also the fallback for an owned relay failure.
+    pub const EMPTY_REFUSAL_BYTES: usize = 3;
+
+    pub fn listing_bytes(depths: impl ExactSizeIterator<Item = u16>, holder: bool) -> usize {
+        let head = cbor_head_bytes(depths.len());
+        let entries = depths.map(|depth| 1 + 2 + KEY_BYTES + cbor_head_bytes(depth.into()));
+        // Outer tuple, tag, array head, entries, holder bstr or null.
+        entries.fold(
+            2 + head + if holder { 2 + KEY_BYTES } else { 1 },
+            usize::saturating_add,
+        )
+    }
+
+    pub fn reply_bound(request: &Verb) -> usize {
+        match request {
+            // Tuple and variant, DATA tuple and fields, BATCH fixed-width bstrs.
+            Verb::Get { .. } => *std::sync::OnceLock::get_or_init(&MAX_DATA_REPLY, || {
+                let bytes = derive_box_geometry()
+                    .expect("fixed wire geometry")
+                    .box_bytes;
+                2 + 2
+                    + 3
+                    + 2
+                    + KEY_BYTES
+                    + 1
+                    + FINGERPRINT_BYTES
+                    + cbor_head_bytes(BATCH)
+                    + BATCH * (cbor_head_bytes(bytes) + bytes)
+            }),
+            Verb::FindNode { .. } => {
+                // Each node is [ [ family, bstr(ipv6), port ], bstr(id) ].
+                2 + cbor_head_bytes(K_REPLY) + K_REPLY * (1 + 1 + 1 + 1 + 16 + 3 + 2 + KEY_BYTES)
+            }
+            Verb::Register { .. } | Verb::Deposit { .. } => {
+                2 + cbor_head_bytes(K_REPLY) + K_REPLY * (2 + KEY_BYTES)
+            }
+            Verb::Ping => 2,
+            Verb::Forward { .. } => Self::EMPTY_REFUSAL_BYTES,
+            Verb::Wake { .. } | Verb::Data { .. } => 0,
+            Verb::Index { .. } => REASSEMBLY_BYTES, // Live cardinality is owned by core.
+        }
+    }
+
     pub fn value(&self) -> Value {
         let (kind, fields) = match self {
             Self::Accepted => (0, vec![]),
@@ -856,6 +899,18 @@ impl Response {
             }
             _ => Err(WireError::Schema("reply kind")),
         }
+    }
+}
+
+static MAX_DATA_REPLY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+fn cbor_head_bytes(value: usize) -> usize {
+    match value {
+        0..=23 => 1,
+        24..=0xff => 2,
+        0x100..=0xffff => 3,
+        0x1_0000..=0xffff_ffff => 5,
+        _ => 9,
     }
 }
 
