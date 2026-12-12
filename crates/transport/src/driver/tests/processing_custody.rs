@@ -475,6 +475,41 @@ fn message_rows(node: &mut Node) -> Vec<MessageRow> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn c23_c15_reopen_retries_only_unconsumed_original_and_compacts_at_expiry() {
+    check_c15_ack_reopen(open).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn c23_c15_reopen_with_zero_join_jitter() {
+    check_c15_ack_reopen(open_with_zero_join_jitter).await;
+}
+
+struct ZeroJoinJitter(std::array::IntoIter<u64, 2>);
+
+impl Entropy for ZeroJoinJitter {
+    fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+        if bytes.len() == 8
+            && let Some(sample) = self.0.next()
+        {
+            bytes.copy_from_slice(&sample.to_be_bytes());
+            Ok(())
+        } else {
+            OsEntropy.fill(bytes)
+        }
+    }
+}
+
+fn open_with_zero_join_jitter(path: PathBuf, create: bool, now: u64) -> Result<Node, DriverError> {
+    // On this one-ring reopen, the initial pull phase is sampled first, then
+    // join jitter. Defer the pull cadence while making the join immediately due.
+    Node::open_with_test_entropy(
+        options(path, create),
+        0,
+        Arc::new(AtomicU64::new(now)),
+        Box::new(ZeroJoinJitter([1, 0].into_iter())),
+    )
+}
+
+async fn check_c15_ack_reopen(reopen_online: fn(PathBuf, bool, u64) -> Result<Node, DriverError>) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("node");
     let (knowledge, mut author) = receipt_author();
@@ -543,8 +578,7 @@ async fn c23_c15_reopen_retries_only_unconsumed_original_and_compacts_at_expiry(
     node.start().await.unwrap();
     let mut offered = Vec::new();
     while !recovered(&node).batch.marker_durable {
-        let input = next_processing_input(&mut node);
-        node.input(input).unwrap();
+        node.advance_calendar().unwrap();
         offered.extend(message_rows(&mut node));
     }
     assert_eq!(offered.len(), 2);
@@ -572,7 +606,7 @@ async fn c23_c15_reopen_retries_only_unconsumed_original_and_compacts_at_expiry(
     assert_eq!(receipt_files(&path), receipts_before);
     drop(node);
 
-    let mut node = open(path.clone(), false, RECEIVED + 10).unwrap();
+    let mut node = reopen_online(path.clone(), false, RECEIVED + 10).unwrap();
     assert_eq!(recovered(&node).acknowledged, [consumed].into());
     node.set_airplane(false).await.unwrap();
     let before_retry = node.durable.store.recover_metadata().unwrap();
@@ -581,9 +615,9 @@ async fn c23_c15_reopen_retries_only_unconsumed_original_and_compacts_at_expiry(
     assert_eq!(receipt_files(&path).len(), 1);
     assert_eq!(recovered(&node).acknowledged, [consumed].into());
     let second_id = retry.1;
-    let input = next_processing_input(&mut node);
-    node.input(input).unwrap();
+    node.advance_calendar().unwrap();
     assert_eq!(message_rows(&mut node), [retry]);
+    assert!(node.durable.processing.is_empty());
     assert!(
         node.durable.store.recover_metadata().unwrap() == before_retry,
         "retry reprocessed exact body or rewrote progress"

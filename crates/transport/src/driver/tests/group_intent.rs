@@ -213,7 +213,7 @@ fn c23_preparation_failure_fences_its_exact_pending_author_intent() {
     let clock = node.clock.sample().unwrap();
     assert_eq!(
         node.core
-            .step(Input::Durable(exact), clock, &mut node.entropy)
+            .step(Input::Durable(exact), clock, node.entropy.as_mut())
             .unwrap_err(),
         StepError::InvalidInput
     );
