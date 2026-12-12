@@ -7,7 +7,7 @@ use crate::{
 use airgraph_wire::mover_frame::{Frame, FrameKind, SelectiveAck};
 use airgraph_wire::schema::Digest;
 use airgraph_wire::v0::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -75,10 +75,33 @@ pub enum Assembly {
 #[derive(Debug, Default)]
 pub struct Reassembler {
     pending: HashMap<MessageKey, Partial>,
+    completed: VecDeque<Completed>,
     finished: HashMap<MessageKey, (usize, ValidatedPath)>,
-    retained_requests: HashMap<MessageKey, Duration>,
+    retained_requests: HashMap<MessageKey, RetainedRequest>,
     used: HashSet<MessageKey>,
     reserved: usize,
+}
+
+#[derive(Debug)]
+struct Completed {
+    key: MessageKey,
+    lifetime: AssemblyLifetime,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+enum RetainedRequest {
+    RelayUntil(Duration),
+    QueuedReply,
+}
+
+impl RetainedRequest {
+    fn deadline(&self) -> Option<Duration> {
+        match self {
+            Self::RelayUntil(at) => Some(*at),
+            Self::QueuedReply => None,
+        }
+    }
 }
 
 impl Reassembler {
@@ -89,11 +112,19 @@ impl Reassembler {
         self.pending
             .values()
             .filter_map(|p| p.lifetime.deadline())
-            .chain(self.retained_requests.values().copied())
+            .chain(self.completed.iter().filter_map(|p| p.lifetime.deadline()))
+            .chain(
+                self.retained_requests
+                    .values()
+                    .filter_map(RetainedRequest::deadline),
+            )
             .min()
     }
     pub(crate) fn pending(&self, key: &MessageKey) -> bool {
         self.pending.contains_key(key)
+    }
+    pub(crate) fn dispatch_pending(&self, key: &MessageKey) -> bool {
+        self.completed.iter().any(|p| &p.key == key)
     }
     pub(crate) fn owns_pending_reply(
         &self,
@@ -101,19 +132,69 @@ impl Reassembler {
         path: ValidatedPath,
         request: MessageKey,
     ) -> bool {
-        self.pending.get(&key).is_some_and(|partial| {
-            partial.path == path && partial.lifetime == AssemblyLifetime::ReplyTo(request)
-        })
+        let lifetime = AssemblyLifetime::ReplyTo(request);
+        self.pending
+            .get(&key)
+            .is_some_and(|partial| partial.path == path && partial.lifetime == lifetime)
+            || (self.finished.get(&key).is_some_and(|(_, p)| *p == path)
+                && self
+                    .completed
+                    .iter()
+                    .any(|p| p.key == key && p.lifetime == lifetime))
     }
     pub(crate) fn active_messages(&self) -> usize {
-        self.pending.len() + self.retained_requests.len()
+        self.pending.len() + self.completed.len() + self.retained_requests.len()
+    }
+
+    /// Transfer the charge just released by receive(), before returning to
+    /// an owner that can admit another OPEN. Keep the existing replay record.
+    pub(crate) fn defer_completed(
+        &mut self,
+        key: MessageKey,
+        bytes: Vec<u8>,
+        reply_to: Option<MessageKey>,
+        opened_at: Duration,
+    ) {
+        debug_assert!(self.finished.contains_key(&key));
+        self.reserved += bytes.len();
+        debug_assert!(self.reserved <= REASSEMBLY_BYTES);
+        self.completed.push_back(Completed {
+            key,
+            lifetime: match reply_to {
+                Some(request) => AssemblyLifetime::ReplyTo(request),
+                None => AssemblyLifetime::Request(
+                    opened_at.saturating_add(Duration::from_secs(REQUEST_LIFETIME_SECS)),
+                ),
+            },
+            bytes,
+        });
+    }
+
+    pub(crate) fn completed_head(&self) -> Option<(MessageKey, &[u8])> {
+        let head = self.completed.front()?;
+        Some((head.key, &head.bytes))
+    }
+
+    pub(crate) fn take_completed(&mut self) -> Option<(MessageKey, Vec<u8>)> {
+        let head = self.completed.pop_front()?;
+        self.reserved -= head.bytes.len();
+        Some((head.key, head.bytes))
     }
 
     /// Move a just-completed request's existing admission to its carrier
     /// owner. Assembly bytes have already been released.
     pub(crate) fn retain_request(&mut self, key: MessageKey, deadline: Duration) {
         debug_assert!(!key.reply && !self.pending.contains_key(&key));
-        self.retained_requests.insert(key, deadline);
+        self.retained_requests
+            .insert(key, RetainedRequest::RelayUntil(deadline));
+    }
+
+    /// Keep the exact count charge, not the receive assembly deadline. The
+    /// reply's body and reverse owner are now the mover send queue's custody.
+    pub(crate) fn retain_for_queued_reply(&mut self, key: MessageKey) {
+        debug_assert!(!key.reply && !self.pending.contains_key(&key));
+        self.retained_requests
+            .insert(key, RetainedRequest::QueuedReply);
     }
 
     pub(crate) fn release_request(&mut self, key: MessageKey) {
@@ -202,6 +283,7 @@ impl Reassembler {
         let session_count = self
             .pending
             .keys()
+            .chain(self.completed.iter().map(|item| &item.key))
             .chain(self.retained_requests.keys())
             .filter(|k| k.session == key.session)
             .count();
@@ -282,8 +364,10 @@ impl Reassembler {
     pub fn expire(&mut self, now: Duration) -> Vec<MessageKey> {
         let mut expired =
             self.reclaim_partial(|_, p| p.lifetime.deadline().is_some_and(|at| now >= at));
-        self.retained_requests.retain(|key, at| {
-            if now >= *at {
+        expired
+            .extend(self.reclaim_completed(|p| p.lifetime.deadline().is_some_and(|at| now >= at)));
+        self.retained_requests.retain(|key, retained| {
+            if retained.deadline().is_some_and(|at| now >= at) {
                 expired.push(*key);
                 false
             } else {
@@ -295,7 +379,10 @@ impl Reassembler {
     pub(crate) fn retire_replies_to(&mut self, request: MessageKey) -> Vec<MessageKey> {
         // Keep used keys until session retirement; cancellation cannot reopen
         // a discarded prefix even if another route later matches the OPEN.
-        self.reclaim_partial(|_, p| p.lifetime == AssemblyLifetime::ReplyTo(request))
+        let lifetime = AssemblyLifetime::ReplyTo(request);
+        let mut retired = self.reclaim_partial(|_, p| p.lifetime == lifetime);
+        retired.extend(self.reclaim_completed(|p| p.lifetime == lifetime));
+        retired
     }
     pub(crate) fn reject_completed_reply(&mut self, reply: MessageKey) {
         debug_assert!(reply.reply);
@@ -306,6 +393,7 @@ impl Reassembler {
     }
     pub fn retire_session(&mut self, session: [u8; 16]) {
         self.reclaim_partial(|k, _| k.session == session);
+        self.reclaim_completed(|p| p.key.session == session);
         self.finished.retain(|k, _| k.session != session);
         self.retained_requests.retain(|k, _| k.session != session);
         self.used.retain(|k| k.session != session);
@@ -318,6 +406,28 @@ impl Reassembler {
         if let Some(partial) = self.pending.remove(&key) {
             self.reserved -= partial.length;
         }
+        self.cancel_completed(key);
+    }
+
+    pub(crate) fn cancel_completed(&mut self, key: MessageKey) {
+        self.reclaim_completed(|p| p.key == key);
+    }
+
+    fn reclaim_completed(
+        &mut self,
+        mut matches: impl FnMut(&Completed) -> bool,
+    ) -> Vec<MessageKey> {
+        let mut removed = Vec::new();
+        self.completed.retain(|item| {
+            if matches(item) {
+                self.reserved -= item.bytes.len();
+                removed.push(item.key);
+                false
+            } else {
+                true
+            }
+        });
+        removed
     }
     fn reclaim_partial(
         &mut self,

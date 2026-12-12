@@ -2117,8 +2117,34 @@ impl Node {
                 collect_mover_observations(&mut self.events, ring, mover);
             }
             self.handle_output(ring, before, output?).await?;
+            self.dispatch_ingress(ring).await?;
         }
         Ok(())
+    }
+
+    async fn dispatch_ingress(&mut self, ring: RingKey) -> Result<(), DriverError> {
+        loop {
+            let Some(mover) = self.movers.get_mut(&ring) else {
+                return Ok(());
+            };
+            let before = mover.active_context();
+            let now = self.clock.monotonic().0;
+            let bound = mover.completed_request().map_or(0, |(metadata, bytes)| {
+                self.core.request_reply_bytes(metadata, bytes)
+            });
+            match mover.dispatch_ingress(bound, now) {
+                Ok(Some(output)) => {
+                    let result = self.handle_output(ring, before, output).await;
+                    if let Some(mover) = self.movers.get_mut(&ring) {
+                        mover.finish_ingress_dispatch();
+                    }
+                    result?;
+                }
+                Ok(None) => return Ok(()),
+                Err(error) if peer_rejection(&error) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
     fn ready_datagram(&mut self) -> Option<ReadyDatagram> {
         #[cfg(test)]
@@ -2171,7 +2197,10 @@ impl Node {
                     collect_mover_observations(&mut self.events, ring, mover);
                 }
                 match ingested {
-                    Ok(output) => self.handle_output(ring, before, output).await?,
+                    Ok(output) => {
+                        self.handle_output(ring, before, output).await?;
+                        self.dispatch_ingress(ring).await?;
+                    }
                     Err(error) if peer_rejection(&error) => {
                         if self.observe
                             && let Some(fact) =

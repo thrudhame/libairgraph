@@ -262,6 +262,22 @@ cancellation releases the reservation early; the sender's original give-up
 is independent. Readable parts are applied to retained state before expiry
 maintenance, not after reclamation.
 
+In the driver, authenticated complete ingress that cannot yet be dispatched
+keeps its receive byte and count charge in FIFO order, with the original
+receive deadline or exact requester ownership. Before lending that input to
+core, the driver reserves room for its possible reply in the existing mover
+send byte budget and holds that credit through the ordered effects and durable
+completions. An admitted relay also retains credit for its terminal refusal.
+
+A generated reply waiting for a send slot is no longer receive assembly. Its
+encoded body counts against the send byte budget, and its exact ingress keeps
+the receive count charge until promotion or reverse owner retirement. It has
+no extra waiting deadline. The requester still gives up on its own original
+clock; the responder does not infer that from elapsed time. The mover promotes
+these replies in arrival order ahead of queued local sends, within the same
+active send bounds, without evicting active work or extending a relay
+successor's inherited lifetime.
+
 For a carried GET recognition successor, the driver lends core the mover's
 authenticated inbound round and session. Core applies the existing helper
 admission before offering the successor with its exact older reverse handle.

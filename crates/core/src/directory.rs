@@ -315,6 +315,21 @@ impl Directory {
                 .map(|_| self.own.id),
         })
     }
+    pub(crate) fn index_reply_bytes(&self, shelf: Shelf, epoch: u64) -> usize {
+        let holder = self.epoch == epoch
+            && self
+                .references
+                .get(&shelf)
+                .is_some_and(|ids| !ids.is_empty());
+        let entries = self.listings.get(&shelf).filter(|_| self.epoch == epoch);
+        match entries {
+            Some(entries) => airgraph_wire::schema::Response::listing_bytes(
+                entries.iter().map(|entry| entry.write_depth),
+                holder,
+            ),
+            None => airgraph_wire::schema::Response::listing_bytes(std::iter::empty(), holder),
+        }
+    }
     pub fn held_deposits(&self, shelf: Shelf) -> Vec<&VerifiedBox> {
         self.references
             .get(&shelf)
