@@ -36,7 +36,7 @@ use crate::wake::Cascade;
 use airgraph_crypto::digest::hash_canonical;
 use airgraph_wire::codec::{Value, decode_strict, encode_canonical};
 use airgraph_wire::recognition::{
-    Bloom, Fingerprint, Recognition, RecognitionAsk, RecognitionSelection, RecognitionShelf,
+    Bloom, Fingerprint, Recognition, RecognitionChallenge, RecognitionSelection, RecognitionShelf,
     bloom_preimage, fingerprint_from_digest, set_fingerprint_preimage,
     set_fingerprint_preimage_from_keys,
 };
@@ -1197,7 +1197,7 @@ struct ReaderDataDisposition {
 
 struct LiveRecognition {
     expires: MonotonicTime,
-    ask: RecognitionAsk,
+    challenge: RecognitionChallenge,
     sweep: Option<ServingSweep>,
 }
 
@@ -4304,38 +4304,21 @@ impl Node {
         let ring = metadata.request.context.ring;
         let key = (metadata.request, metadata.origin, shelf);
         let now = self.last_clock.monotonic;
-        let mismatched = self.recognition.get(&key).filter(|live| {
-            now < live.expires
-                && matches!(&recognition, Recognition::Bloom { bloom, .. } if !live.ask.accepts_bloom(bloom))
-        });
-        if mismatched.is_some_and(|live| live.sweep.is_some()) {
-            return Ok(vec![
-                self.reply(metadata, Response::Refused { closer: Vec::new() })?,
-            ]);
-        }
-        // A wrong-salt repeat does not take custody of the real ask. For
-        // ordinary recognition it still follows the existing selection/refusal path.
-        let live = if mismatched.is_some() {
-            None
-        } else {
-            self.recognition
-                .remove(&key)
-                .filter(|live| now < live.expires)
-        };
-        let mut live = live.unwrap_or_else(|| LiveRecognition {
-            expires: MonotonicTime(
-                now.0
-                    .saturating_add(Duration::from_secs(v0::REQUEST_LIFETIME_SECS)),
-            ),
-            ask: RecognitionAsk::new(metadata.request.id.0),
-            sweep: None,
-        });
-        if live.sweep.is_some() {
-            if matches!(&recognition, Recognition::Bloom { .. }) {
-                return self.serve_sweep(key, live, metadata, read, entropy);
+        let token = metadata.request.id.0;
+        if let Some(live) = self.recognition.get(&key) {
+            if now >= live.expires {
+                self.recognition.remove(&key);
+            } else if live.sweep.is_some() {
+                // Only the recognized same-ask repeat can take the existing cut.
+                if matches!(&recognition, Recognition::Bloom { bloom, .. } if live.challenge.accepts_bloom(bloom))
+                {
+                    let live = self.recognition.remove(&key).expect("matching sweep owner");
+                    return self.serve_sweep(key, live, metadata, read, entropy);
+                }
+                return Ok(vec![
+                    self.reply(metadata, Response::Refused { closer: Vec::new() })?,
+                ]);
             }
-            let response = Response::Refused { closer: Vec::new() };
-            return Ok(vec![self.reply(metadata, response)?]);
         }
         let RingWork {
             directory,
@@ -4362,33 +4345,69 @@ impl Node {
         );
         let mut salt = [0; 16];
         entropy.fill(&mut salt).map_err(StepError::Entropy)?;
-        let selection = live.ask.select(
-            metadata.request.id.0,
-            &recognition,
-            RecognitionShelf {
-                fingerprint: snapshot,
-                randomized_ids: &ids,
-                history: &history,
-            },
-            salt,
-            |salt, id| hash_canonical(&bloom_preimage(salt, id)).expect("canonical array"),
-        );
-        let response = match selection {
-            // Only an existing challenge can admit a Bloom via select(). Its
-            // budget and expiry already own the finite cut, if one is needed.
-            Ok(RecognitionSelection::Challenge { salt, .. })
-                if self.recognition.len() < v0::MAX_SESSIONS * v0::MAX_SESSION_MESSAGES =>
+
+        let mut fresh_challenge = RecognitionChallenge::new(token);
+        let live = self.recognition.get_mut(&key);
+        if let Recognition::Bloom { bloom, .. } = &recognition
+            && bloom.has_high_false_positive_risk()
+        {
+            // Validate before taking the challenge. The finite cursor, not a
+            // discarded ordinary Bloom selection, owns the exact progress.
+            if let Some(live) = live
+                && live
+                    .challenge
+                    .validate_bloom(token, ids.len(), bloom)
+                    .is_ok()
             {
-                self.recognition.insert(key, live);
-                Response::RecognitionChallenge { salt }
-            }
-            Ok(RecognitionSelection::Boxes(_)) if high_risk_salt(&recognition).is_some() => {
                 self.archive_history.order_for_sweep(ring, shelf, &mut ids);
                 live.sweep = Some(ServingSweep {
                     snapshot,
                     cursor: InventoryCursor::from_shuffled_ids(ids),
                 });
+                let live = self
+                    .recognition
+                    .remove(&key)
+                    .expect("validated sweep owner");
                 return self.serve_sweep(key, live, metadata, read, entropy);
+            }
+            return Ok(vec![
+                self.reply(metadata, Response::Refused { closer: Vec::new() })?,
+            ]);
+        }
+        let selection = live
+            .map_or(&mut fresh_challenge, |live| &mut live.challenge)
+            .select_terminal(
+                token,
+                &recognition,
+                RecognitionShelf {
+                    fingerprint: snapshot,
+                    randomized_ids: &ids,
+                    history: &history,
+                },
+                salt,
+                |salt, id| hash_canonical(&bloom_preimage(salt, id)).expect("canonical array"),
+            );
+        let response = match selection {
+            Ok(RecognitionSelection::Challenge { salt, .. }) => {
+                if !self.recognition.contains_key(&key) {
+                    if self.recognition.len() >= v0::MAX_SESSIONS * v0::MAX_SESSION_MESSAGES {
+                        return Ok(vec![
+                            self.reply(metadata, Response::Refused { closer: Vec::new() })?,
+                        ]);
+                    }
+                    self.recognition.insert(
+                        key,
+                        LiveRecognition {
+                            expires: MonotonicTime(
+                                now.0
+                                    .saturating_add(Duration::from_secs(v0::REQUEST_LIFETIME_SECS)),
+                            ),
+                            challenge: fresh_challenge,
+                            sweep: None,
+                        },
+                    );
+                }
+                Response::RecognitionChallenge { salt }
             }
             Ok(RecognitionSelection::Boxes(ids)) => Response::Data(Verb::Data {
                 shelf: shelf.placement(),
@@ -4404,7 +4423,12 @@ impl Node {
             }),
             _ => Response::Refused { closer: Vec::new() },
         };
-        Ok(vec![self.reply(metadata, response)?])
+        let terminal = matches!(response, Response::Data(_));
+        let send = self.reply(metadata, response)?;
+        if terminal {
+            self.recognition.remove(&key);
+        }
+        Ok(vec![send])
     }
 
     fn serve_sweep(
@@ -15399,6 +15423,17 @@ mod observation_tests {
                 clock: ClockSample,
                 recognition: Recognition,
             ) -> Option<Response> {
+                self.get_bytes_on(ring, token, clock, recognition)
+                    .map(|bytes| Response::decode(&bytes).unwrap())
+            }
+
+            fn get_bytes_on(
+                &mut self,
+                ring: RingKey,
+                token: u8,
+                clock: ClockSample,
+                recognition: Recognition,
+            ) -> Option<Vec<u8>> {
                 self.serial += 1;
                 self.reads.clear();
                 let metadata = NetworkMetadata {
@@ -15440,7 +15475,7 @@ mod observation_tests {
                 let reply = only_send(&effects);
                 assert_eq!(reply.metadata.request, metadata.request);
                 assert_eq!(reply.metadata.reverse_path, metadata.reverse_path);
-                Some(Response::decode(reply.body.as_slice()).unwrap())
+                Some(reply.body.as_slice().to_vec())
             }
 
             fn bloom(
@@ -15527,6 +15562,182 @@ mod observation_tests {
             fingerprint_from_digest(
                 hash_canonical(&set_fingerprint_preimage(ids.iter().copied())).unwrap(),
             )
+        }
+
+        #[test]
+        fn p3_selection_cursor_terminal_data_matches_progressive_first_reply() {
+            use airgraph_wire::recognition::{RecognitionAsk, SnapshotHistory};
+
+            let now = clock(Duration::from_secs(10), 1);
+            let mut holder = Holder::new(now);
+            let ids = holder.hold(v0::BATCH + 4, now.wall);
+            let cut = fingerprint(&ids);
+            let known_ids: BTreeSet<_> = ids.iter().take(2).copied().collect();
+            let known = fingerprint(&known_ids);
+            let ring = holder.node.config.rings[0].key;
+            let history = &mut holder.node.rings.get_mut(&ring).unwrap().histories;
+            history
+                .entry(holder.shelf)
+                .or_default()
+                .remember(known, known_ids.iter().copied());
+            let mut exact = SnapshotHistory::default();
+            exact.remember(known, known_ids.iter().copied());
+            exact.remember(cut, ids.iter().copied());
+
+            let assert_data = |holder: &mut Holder,
+                               token: u8,
+                               request: Recognition,
+                               ask: &mut RecognitionAsk,
+                               count: usize| {
+                let mut entropy = FixtureEntropy(holder.entropy.0);
+                let mut randomized_ids: Vec<_> = ids.iter().copied().collect();
+                shuffle(&mut randomized_ids, &mut entropy).unwrap();
+                let mut salt = [0; v0::BLOOM_SALT_BYTES];
+                entropy.fill(&mut salt).unwrap();
+                let RecognitionSelection::Boxes(selected) = ask
+                    .select(
+                        [token; 32],
+                        &request,
+                        RecognitionShelf {
+                            fingerprint: cut,
+                            randomized_ids: &randomized_ids,
+                            history: &exact,
+                        },
+                        salt,
+                        |salt, id| hash_canonical(&bloom_preimage(salt, id)).unwrap(),
+                    )
+                    .unwrap()
+                else {
+                    panic!("progressive first reply must be DATA")
+                };
+                assert_eq!(selected.len(), count);
+                let hashes: Vec<_> = selected
+                    .iter()
+                    .map(|id| {
+                        holder.node.tenants[&holder.shelf]
+                            .visible_member(holder.shelf, id)
+                            .unwrap()
+                            .body_hash()
+                    })
+                    .collect();
+                let expected = Response::Data(Verb::Data {
+                    shelf: holder.shelf.placement(),
+                    snapshot: cut,
+                    boxes: hashes
+                        .iter()
+                        .map(|hash| holder.bodies[hash].clone())
+                        .collect(),
+                })
+                .encode()
+                .unwrap();
+                let actual = holder.get_bytes_on(ring, token, now, request).unwrap();
+                assert_eq!(actual, expected);
+                assert_eq!(holder.reads, hashes);
+                assert_eq!(holder.entropy.0, entropy.0);
+                assert!(holder.node.recognition.is_empty(), "DATA is terminal");
+            };
+
+            assert_data(
+                &mut holder,
+                1,
+                Recognition::Fingerprint(known),
+                &mut RecognitionAsk::new([1; 32]),
+                v0::BATCH,
+            );
+            assert_data(
+                &mut holder,
+                2,
+                Recognition::Fingerprint(cut),
+                &mut RecognitionAsk::new([2; 32]),
+                0,
+            );
+
+            let unknown = fingerprint(&BTreeSet::from([ids.iter().next().copied().unwrap()]));
+            let Some(Response::RecognitionChallenge { salt }) =
+                holder.get(3, now, Recognition::Fingerprint(unknown))
+            else {
+                panic!("unknown inventory must receive a challenge");
+            };
+            assert_eq!(
+                holder.get(3, now, Recognition::Fingerprint(unknown)),
+                Some(Response::RecognitionChallenge { salt })
+            );
+            let mut bloom = Bloom::empty(salt);
+            for id in &known_ids {
+                bloom.insert_digest(&hash_canonical(&bloom_preimage(&salt, id)).unwrap());
+            }
+            assert!(!bloom.has_high_false_positive_risk());
+            let mut wrong = bloom.clone();
+            wrong.salt[0] ^= 1;
+            let fallback = |bloom| Recognition::Bloom {
+                fingerprint: unknown,
+                bloom: Box::new(bloom),
+            };
+            for (token, request) in [(4, fallback(bloom.clone())), (3, fallback(wrong))] {
+                assert_eq!(
+                    holder.get(token, now, request),
+                    Some(Response::Refused { closer: vec![] })
+                );
+                assert!(holder.reads.is_empty());
+                assert_eq!(holder.node.recognition.len(), 1);
+            }
+            let mut ask = RecognitionAsk::new([3; 32]);
+            assert_eq!(
+                ask.select(
+                    [3; 32],
+                    &Recognition::Fingerprint(unknown),
+                    RecognitionShelf {
+                        fingerprint: cut,
+                        randomized_ids: &[],
+                        history: &exact
+                    },
+                    salt,
+                    |_, _| unreachable!()
+                )
+                .unwrap(),
+                RecognitionSelection::Challenge {
+                    token: [3; 32],
+                    salt
+                }
+            );
+            assert_data(&mut holder, 3, fallback(bloom.clone()), &mut ask, v0::BATCH);
+            assert_eq!(
+                holder.get(3, now, fallback(bloom)),
+                Some(Response::Refused { closer: vec![] })
+            );
+
+            let history = &mut holder.node.rings.get_mut(&ring).unwrap().histories;
+            history
+                .get_mut(&holder.shelf)
+                .unwrap()
+                .remember(cut, known_ids);
+            assert!(
+                matches!(
+                    holder.get(5, now, Recognition::Fingerprint(cut)),
+                    Some(Response::RecognitionChallenge { .. })
+                ),
+                "an ambiguous matching short fingerprint still needs a challenge"
+            );
+            assert!(holder.reads.is_empty());
+        }
+
+        #[test]
+        fn p3_selection_cursor_refused_repeat_keeps_finite_owner() {
+            let now = clock(Duration::from_secs(10), 1);
+            let mut holder = Holder::new(now);
+            let ids = holder.hold(v0::BATCH + 2, now.wall);
+            let cut = fingerprint(&ids);
+            let bloom = holder.high_risk(1, now);
+            let first = holder.data(1, now, bloom.clone(), cut);
+            assert_eq!(first.len(), v0::BATCH);
+            assert_eq!(
+                holder.get(1, now, Recognition::Fingerprint(cut)),
+                Some(Response::Refused { closer: vec![] })
+            );
+            assert_eq!(
+                holder.data(1, now, bloom, cut),
+                ids.difference(&first).copied().collect()
+            );
         }
 
         #[test]
@@ -16016,7 +16227,7 @@ mod observation_tests {
         }
 
         #[test]
-        fn r1_holder_pages_do_not_renew_the_original_challenge_expiry() {
+        fn p3_selection_cursor_pages_do_not_renew_the_original_challenge_expiry() {
             let start = clock(Duration::from_secs(10), 7);
             let mut holder = Holder::new(start);
             let ids = holder.hold(2 * v0::BATCH + 1, start.wall);

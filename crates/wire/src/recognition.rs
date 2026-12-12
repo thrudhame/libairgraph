@@ -195,13 +195,130 @@ pub struct RecognitionShelf<'a> {
     pub history: &'a SnapshotHistory,
 }
 
-/// One instance belongs to one live ask. The owner bounds how many asks exist
-/// and supplies a fresh randomized shelf order and OS-random salt. No RNG or
-/// cryptography lives in wire. An ask's local batch state never crosses tokens.
+/// A same-ask Bloom challenge, without any selection progress. The caller
+/// bounds the live challenges and supplies the randomized order and fresh salt.
+#[derive(Debug)]
+pub struct RecognitionChallenge {
+    token: Digest,
+    salt: Option<[u8; BLOOM_SALT_BYTES]>,
+}
+
+enum SelectionBasis<'a> {
+    Challenge([u8; BLOOM_SALT_BYTES]),
+    Matching,
+    Difference(KnownIds<'a>),
+}
+
+enum KnownIds<'a> {
+    Exact(&'a BTreeSet<Digest>),
+    Bloom(&'a Bloom),
+}
+
+impl KnownIds<'_> {
+    fn contains(
+        &self,
+        id: &Digest,
+        salted_digest: &mut impl FnMut(&[u8; BLOOM_SALT_BYTES], &Digest) -> Digest,
+    ) -> bool {
+        match self {
+            Self::Exact(ids) => ids.contains(id),
+            Self::Bloom(bloom) => bloom.contains_digest(&salted_digest(&bloom.salt, id)),
+        }
+    }
+}
+
+impl RecognitionChallenge {
+    pub fn new(token: Digest) -> Self {
+        Self { token, salt: None }
+    }
+
+    /// Only this ask's issued challenge can authorize a Bloom continuation.
+    pub fn accepts_bloom(&self, bloom: &Bloom) -> bool {
+        self.salt == Some(bloom.salt)
+    }
+
+    fn check_inventory(&self, token: Digest, count: usize) -> Result<(), WireError> {
+        if token != self.token {
+            return Err(WireError::Schema("recognition ask token"));
+        }
+        if count > MAX_RECOGNITION_PROGRESS_IDS {
+            return Err(WireError::ResourceLimit);
+        }
+        Ok(())
+    }
+
+    /// Check the shared token, inventory cap and salt without filtering IDs.
+    /// A caller opening a finite sweep need not perform ordinary selection.
+    pub fn validate_bloom(
+        &self,
+        token: Digest,
+        count: usize,
+        bloom: &Bloom,
+    ) -> Result<(), WireError> {
+        self.check_inventory(token, count)?;
+        if !self.accepts_bloom(bloom) {
+            return Err(WireError::Schema("unsolicited/wrong-salt fallback"));
+        }
+        Ok(())
+    }
+
+    fn basis<'a>(
+        &mut self,
+        token: Digest,
+        request: &'a Recognition,
+        shelf: RecognitionShelf<'a>,
+        fresh_salt: [u8; BLOOM_SALT_BYTES],
+    ) -> Result<SelectionBasis<'a>, WireError> {
+        let count = shelf.randomized_ids.len();
+        Ok(match request {
+            Recognition::Fingerprint(fp) => {
+                self.check_inventory(token, count)?;
+                match shelf.history.resolve(fp) {
+                    None => SelectionBasis::Challenge(*self.salt.get_or_insert(fresh_salt)),
+                    Some(_) if *fp == shelf.fingerprint => SelectionBasis::Matching,
+                    Some(ids) => SelectionBasis::Difference(KnownIds::Exact(ids)),
+                }
+            }
+            Recognition::Bloom { bloom, .. } => {
+                self.validate_bloom(token, count, bloom)?;
+                // Bloom replaces fingerprint recognition, even if the holder's
+                // own short fingerprint is the ambiguous one.
+                SelectionBasis::Difference(KnownIds::Bloom(bloom))
+            }
+        })
+    }
+
+    /// Select a single terminal DATA batch from the supplied randomized shelf.
+    /// The shelf contains unique IDs. No cursor or sent-ID state is kept.
+    pub fn select_terminal(
+        &mut self,
+        token: Digest,
+        request: &Recognition,
+        shelf: RecognitionShelf<'_>,
+        fresh_salt: [u8; BLOOM_SALT_BYTES],
+        mut salted_digest: impl FnMut(&[u8; BLOOM_SALT_BYTES], &Digest) -> Digest,
+    ) -> Result<RecognitionSelection, WireError> {
+        Ok(match self.basis(token, request, shelf, fresh_salt)? {
+            SelectionBasis::Challenge(salt) => RecognitionSelection::Challenge { token, salt },
+            SelectionBasis::Matching => RecognitionSelection::Boxes(Vec::new()),
+            SelectionBasis::Difference(known) => RecognitionSelection::Boxes(
+                shelf
+                    .randomized_ids
+                    .iter()
+                    .filter(|id| !known.contains(id, &mut salted_digest))
+                    .take(BATCH)
+                    .copied()
+                    .collect(),
+            ),
+        })
+    }
+}
+
+/// Progressive selection for a single live ask. No local batch state crosses
+/// tokens. The owner supplies the randomized shelf and fresh salt.
 #[derive(Debug)]
 pub struct RecognitionAsk {
-    token: Digest,
-    challenge: Option<[u8; BLOOM_SALT_BYTES]>,
+    challenge: RecognitionChallenge,
     cursor: usize,
     sent: BTreeSet<Digest>,
 }
@@ -209,8 +326,7 @@ pub struct RecognitionAsk {
 impl RecognitionAsk {
     pub fn new(token: Digest) -> Self {
         Self {
-            token,
-            challenge: None,
+            challenge: RecognitionChallenge::new(token),
             cursor: 0,
             sent: BTreeSet::new(),
         }
@@ -218,8 +334,9 @@ impl RecognitionAsk {
 
     /// Only this ask's issued challenge can authorize a Bloom continuation.
     pub fn accepts_bloom(&self, bloom: &Bloom) -> bool {
-        self.challenge == Some(bloom.salt)
+        self.challenge.accepts_bloom(bloom)
     }
+
     pub fn select(
         &mut self,
         token: Digest,
@@ -228,40 +345,18 @@ impl RecognitionAsk {
         fresh_salt: [u8; BLOOM_SALT_BYTES],
         mut salted_digest: impl FnMut(&[u8; BLOOM_SALT_BYTES], &Digest) -> Digest,
     ) -> Result<RecognitionSelection, WireError> {
-        if token != self.token {
-            return Err(WireError::Schema("recognition ask token"));
-        }
-        let randomized_ids = shelf.randomized_ids;
-        if randomized_ids.len() > MAX_RECOGNITION_PROGRESS_IDS {
-            return Err(WireError::ResourceLimit);
-        }
-        let known = shelf.history.resolve(&request.fingerprint());
-        let bloom = match request {
-            Recognition::Fingerprint(_) if known.is_none() => {
-                let salt = *self.challenge.get_or_insert(fresh_salt);
+        let known = match self.challenge.basis(token, request, shelf, fresh_salt)? {
+            SelectionBasis::Challenge(salt) => {
                 return Ok(RecognitionSelection::Challenge { token, salt });
             }
-            Recognition::Fingerprint(fp) if *fp == shelf.fingerprint => {
-                return Ok(RecognitionSelection::Boxes(vec![]));
-            }
-            Recognition::Fingerprint(_) => None,
-            Recognition::Bloom { bloom, .. } => {
-                if !self.accepts_bloom(bloom) {
-                    return Err(WireError::Schema("unsolicited/wrong-salt fallback"));
-                }
-                Some(bloom.as_ref())
-            }
+            SelectionBasis::Matching => return Ok(RecognitionSelection::Boxes(Vec::new())),
+            SelectionBasis::Difference(known) => known,
         };
+        let randomized_ids = shelf.randomized_ids;
         let mut selected = Vec::new();
         for offset in 0..randomized_ids.len() {
             let id = randomized_ids[(self.cursor + offset) % randomized_ids.len()];
-            // A fallback replaces fingerprint recognition. In particular, the
-            // holder's own short fingerprint can be the ambiguous one.
-            let seen = match bloom {
-                Some(b) => b.contains_digest(&salted_digest(&b.salt, &id)),
-                None => known.is_some_and(|ids| ids.contains(&id)),
-            };
-            if !seen && !self.sent.contains(&id) {
+            if !known.contains(&id, &mut salted_digest) && !self.sent.contains(&id) {
                 selected.push(id);
                 if selected.len() == BATCH {
                     break;
@@ -320,6 +415,81 @@ mod tests {
         assert!(!with_occupancy(1722).has_high_false_positive_risk());
         assert!(with_occupancy(1723).has_high_false_positive_risk());
         assert!(with_occupancy(BLOOM_BITS).has_high_false_positive_risk());
+    }
+
+    #[test]
+    fn p3_selection_cursor_terminal_selection_does_not_advance_progress() {
+        let token = [7; 32];
+        let salt = [8; 16];
+        let mut ask = RecognitionAsk::new(token);
+        let ids: Vec<_> = (0..BATCH + 2).rev().map(|i| [i as u8; 32]).collect();
+        let mut history = SnapshotHistory::default();
+        history.remember([1; 16], [ids[0]]);
+        let shelf = RecognitionShelf {
+            fingerprint: [2; 16],
+            randomized_ids: &ids,
+            history: &history,
+        };
+        let request = Recognition::Fingerprint([1; 16]);
+        let expected = RecognitionSelection::Boxes(ids[1..=BATCH].to_vec());
+        for _ in 0..2 {
+            assert_eq!(
+                ask.challenge
+                    .select_terminal(token, &request, shelf, salt, |_, _| unreachable!())
+                    .unwrap(),
+                expected
+            );
+            assert_eq!((ask.cursor, ask.sent.len()), (0, 0));
+        }
+        assert_eq!(
+            ask.select(token, &request, shelf, salt, |_, _| unreachable!())
+                .unwrap(),
+            expected
+        );
+        assert_eq!((ask.cursor, ask.sent.len()), (BATCH, BATCH));
+        assert_eq!(
+            ask.select(token, &request, shelf, salt, |_, _| unreachable!())
+                .unwrap(),
+            RecognitionSelection::Boxes(vec![ids[BATCH + 1]])
+        );
+    }
+
+    #[test]
+    fn p3_selection_cursor_finite_admission_uses_the_same_cap_and_salt() {
+        let token = [7; 32];
+        let salt = [8; 16];
+        let mut challenge = RecognitionChallenge::new(token);
+        let bloom = Bloom::from_bits(salt, [255; BLOOM_BYTES]);
+        let cap = MAX_RECOGNITION_PROGRESS_IDS;
+        assert!(challenge.validate_bloom(token, cap, &bloom).is_err());
+        let shelf = RecognitionShelf {
+            fingerprint: [2; 16],
+            randomized_ids: &[],
+            history: &SnapshotHistory::default(),
+        };
+        assert_eq!(
+            challenge
+                .select_terminal(
+                    token,
+                    &Recognition::Fingerprint([1; 16]),
+                    shelf,
+                    salt,
+                    |_, _| unreachable!()
+                )
+                .unwrap(),
+            RecognitionSelection::Challenge { token, salt }
+        );
+        assert_eq!(
+            challenge.validate_bloom(token, cap + 1, &bloom),
+            Err(WireError::ResourceLimit)
+        );
+        assert!(challenge.validate_bloom([9; 32], cap, &bloom).is_err());
+        assert!(
+            challenge
+                .validate_bloom(token, cap, &Bloom::empty([9; 16]))
+                .is_err()
+        );
+        assert!(challenge.validate_bloom(token, cap, &bloom).is_ok());
     }
 
     #[test]
