@@ -5,7 +5,7 @@ use crate::identity::Knowledge;
 use crate::piece_history::PieceHistory;
 use crate::receiver::Reader;
 use crate::stream::{Position, Tip, erase_value};
-use crate::tenant::{Shelf, VerifiedBox};
+use crate::tenant::{BoxReadError, Shelf, VerifiedBox};
 use airgraph_crypto::Secret;
 use airgraph_wire::codec::{Value, WireError, decode_strict, encode_canonical};
 use airgraph_wire::schema::{DeviceCert, b, tuple};
@@ -2144,15 +2144,13 @@ fn parse_snapshot(
             let placement = Shelf::from_value(&fields[1])?;
             let archived = VerifiedBox::transfer_restore(&item[2], placement)?;
             if let Some(resolve) = resolve.as_deref_mut() {
-                let exact = archived
-                    .materialize(resolve)
-                    .ok_or(WireError::Schema("missing committed box"))?;
-                let verified = VerifiedBox::verify(exact.bytes().to_vec(), placement)
-                    .map_err(|_| WireError::Schema("committed box"))?;
-                if verified.id() != archived.id() || verified.placement() != placement {
-                    return Err(WireError::Schema("committed box metadata"));
-                }
-                verified
+                archived.materialize(resolve).map_err(|error| {
+                    WireError::Schema(match error {
+                        BoxReadError::Bytes => "missing committed box",
+                        BoxReadError::Outer => "committed box",
+                        BoxReadError::Metadata => "committed box metadata",
+                    })
+                })?
             } else {
                 archived
             }

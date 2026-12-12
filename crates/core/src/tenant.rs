@@ -1,8 +1,12 @@
 //! Held-shelf state. Receipt TTL and union-in are independent of ring identity.
 use crate::contract::WallTime;
 use crate::seats::{NodeId, padded_prefix};
+use airgraph_crypto::{
+    CryptoError,
+    digest::{body_hash, verify_outer_postage},
+};
 use airgraph_wire::codec::{Value, WireError};
-use airgraph_wire::schema::{b, tuple};
+use airgraph_wire::schema::{BoxFrame, b, tuple};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,35 +78,65 @@ fn shelf_codec_rejects_a_nonzero_padding_bit() {
     assert!(Shelf::from_value(&Value::Array(vec![Value::Uint(9), b(&[0xff; 32])])).is_err());
 }
 
-/// Only crate verification code constructs these. Public input bytes must pass
-/// outer signature/postage and prefix verification before reaching policy.
+/// Inline bytes carry proof of their exact outer envelope. An archived box
+/// is only a descriptor; its metadata alone establishes no receive proof.
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), derive(Clone))]
 pub struct VerifiedBox {
-    pub(crate) id: NodeId,
-    pub(crate) placement: Shelf,
-    bytes: Arc<Vec<u8>>,
+    id: NodeId,
+    placement: Shelf,
     hash: [u8; 32],
-    archive: Option<usize>,
+    body: BoxBody,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BoxBody {
+    Checked(Arc<Vec<u8>>),
+    Archived(usize),
+    #[cfg(test)]
+    Fixture(Arc<Vec<u8>>),
+}
+
+/// A temporary parsed view for all seal trials of one checked work item.
+/// No scanner or inventory retains this outer frame.
+pub(crate) struct CheckedFrame(BoxFrame);
+
+impl CheckedFrame {
+    pub(crate) fn wire_piece(&self) -> &[u8] {
+        &self.0.wire_piece
+    }
+
+    fn verify(bytes: &[u8], shelf: Option<Shelf>) -> Result<(Self, NodeId), CryptoError> {
+        let frame = BoxFrame::decode(bytes).map_err(|_| CryptoError::InvalidEncoding)?;
+        let requested = shelf.map_or(frame.placement, Shelf::placement);
+        #[cfg(test)]
+        verify_box_work::record(|work| work.outer += 1);
+        let id = verify_outer_postage(&frame, &requested)?;
+        Ok((Self(frame), id))
+    }
+
+    pub(crate) fn verify_original(bytes: &[u8], hash: [u8; 32]) -> Result<Self, CryptoError> {
+        if body_hash(bytes) != hash {
+            return Err(CryptoError::Authentication);
+        }
+        Self::verify(bytes, None).map(|(frame, _)| frame)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum BoxReadError {
+    Bytes,
+    Outer,
+    Metadata,
 }
 
 #[cfg(test)]
 impl Clone for VerifiedBox {
     fn clone(&self) -> Self {
         get_serving_work::record(|work| work.descriptor_clones += 1);
-        let Self {
-            id,
-            placement,
-            bytes,
-            hash,
-            archive,
-        } = self;
         Self {
-            id: *id,
-            placement: *placement,
-            bytes: Arc::clone(bytes),
-            hash: *hash,
-            archive: *archive,
+            body: self.body.clone(),
+            ..*self
         }
     }
 }
@@ -139,24 +173,48 @@ pub(crate) mod get_serving_work {
 
 pub type ReadBoxBody<'a> = dyn FnMut([u8; 32]) -> Option<Vec<u8>> + 'a;
 
-impl VerifiedBox {
-    pub fn verify(bytes: Vec<u8>, shelf: Shelf) -> Result<Self, airgraph_crypto::CryptoError> {
-        let frame = airgraph_wire::schema::BoxFrame::decode(&bytes)
-            .map_err(|_| airgraph_crypto::CryptoError::InvalidEncoding)?;
-        let id = airgraph_crypto::digest::verify_outer_postage(&frame, &shelf.placement())?;
-        Ok(Self::inline(
-            id,
-            Shelf::from_placement(frame.placement),
-            bytes,
-        ))
+#[cfg(test)]
+pub(crate) mod verify_box_work {
+    use std::cell::Cell;
+
+    #[derive(Default, Debug, Clone, Copy)]
+    pub(crate) struct Work {
+        pub outer: usize,
+        pub seals: usize,
     }
+
+    thread_local! { static WORK: Cell<Work> = const { Cell::new(Work { outer: 0, seals: 0 }) }; }
+
+    pub(crate) fn record(f: impl FnOnce(&mut Work)) {
+        WORK.with(|work| {
+            let mut counts = work.get();
+            f(&mut counts);
+            work.set(counts);
+        });
+    }
+
+    pub(crate) fn take() -> Work {
+        WORK.take()
+    }
+}
+
+impl VerifiedBox {
+    pub fn verify(bytes: Vec<u8>, shelf: Shelf) -> Result<Self, CryptoError> {
+        let (frame, id) = CheckedFrame::verify(&bytes, Some(shelf))?;
+        Ok(Self {
+            id,
+            placement: Shelf::from_placement(frame.0.placement),
+            hash: body_hash(&bytes),
+            body: BoxBody::Checked(Arc::new(bytes)),
+        })
+    }
+    #[cfg(test)]
     pub(crate) fn inline(id: NodeId, placement: Shelf, bytes: Vec<u8>) -> Self {
         Self {
             id,
             placement,
-            hash: airgraph_crypto::digest::body_hash(&bytes),
-            bytes: Arc::new(bytes),
-            archive: None,
+            hash: body_hash(&bytes),
+            body: BoxBody::Fixture(Arc::new(bytes)),
         }
     }
     pub fn id(&self) -> NodeId {
@@ -166,19 +224,25 @@ impl VerifiedBox {
         self.placement
     }
     pub fn bytes(&self) -> &[u8] {
-        assert!(self.archive.is_none(), "archived box requires a body read");
-        &self.bytes
+        match &self.body {
+            BoxBody::Checked(bytes) => bytes,
+            #[cfg(test)]
+            BoxBody::Fixture(bytes) => bytes,
+            BoxBody::Archived(_) => panic!("archived box requires a body read"),
+        }
     }
     #[cfg(test)]
     pub(crate) fn into_bytes(self) -> Vec<u8> {
-        assert!(!self.is_archived(), "archived box requires a body read");
-        Arc::unwrap_or_clone(self.bytes)
+        match self.body {
+            BoxBody::Checked(bytes) | BoxBody::Fixture(bytes) => Arc::unwrap_or_clone(bytes),
+            BoxBody::Archived(_) => panic!("archived box requires a body read"),
+        }
     }
     pub fn body_hash(&self) -> [u8; 32] {
         self.hash
     }
     pub fn into_archive(self) -> Self {
-        if self.archive.is_some() {
+        if self.is_archived() {
             return self;
         }
         self.archive_descriptor()
@@ -196,54 +260,91 @@ impl VerifiedBox {
             id,
             placement,
             hash,
-            archive: Some(len),
-            bytes: Arc::default(),
+            body: BoxBody::Archived(len),
         }
     }
     pub fn is_archived(&self) -> bool {
-        self.archive.is_some()
+        matches!(self.body, BoxBody::Archived(_))
     }
     pub(crate) fn byte_len(&self) -> usize {
-        self.archive.unwrap_or(self.bytes.len())
+        match self.body {
+            BoxBody::Archived(len) => len,
+            _ => self.bytes().len(),
+        }
     }
-    pub(crate) fn materialize(&self, read: &mut ReadBoxBody<'_>) -> Option<Self> {
-        match self.archive {
-            None => Some(self.clone()),
-            Some(len) => {
-                let bytes = self.read_archived_body(len, read)?;
-                Some(Self {
-                    bytes: Arc::new(bytes),
-                    archive: None,
-                    ..self.clone()
-                })
-            }
+    pub(crate) fn materialize(&self, read: &mut ReadBoxBody<'_>) -> Result<Self, BoxReadError> {
+        let BoxBody::Archived(len) = self.body else {
+            return Ok(self.clone());
+        };
+        let (bytes, _) = self.read_checked_frame(len, read)?;
+        Ok(Self {
+            body: BoxBody::Checked(Arc::new(bytes)),
+            ..*self
+        })
+    }
+
+    pub(crate) fn checked_frame(&self) -> Result<CheckedFrame, BoxReadError> {
+        if let BoxBody::Checked(bytes) = &self.body {
+            // Same immutable bytes checked at ingress; parse for this work
+            // item without storing another copy of the ciphertext in custody.
+            return BoxFrame::decode(bytes)
+                .map(CheckedFrame)
+                .map_err(|_| BoxReadError::Outer);
+        }
+        Err(BoxReadError::Outer)
+    }
+
+    pub(crate) fn open_frame(
+        &self,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<CheckedFrame, BoxReadError> {
+        match self.body {
+            BoxBody::Archived(len) => self.read_checked_frame(len, read).map(|(_, frame)| frame),
+            _ => self.checked_frame(),
         }
     }
 
+    fn read_checked_frame(
+        &self,
+        len: usize,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<(Vec<u8>, CheckedFrame), BoxReadError> {
+        let bytes = self
+            .read_archived_body(len, read)
+            .ok_or(BoxReadError::Bytes)?;
+        // Decode/verify against its recorded prefix; match the full padded
+        // placement as well. A matching short ID or prefix is not custody.
+        let (frame, id) =
+            CheckedFrame::verify(&bytes, Some(self.placement)).map_err(|_| BoxReadError::Outer)?;
+        if id != self.id || Shelf::from_placement(frame.0.placement) != self.placement {
+            return Err(BoxReadError::Metadata);
+        }
+        Ok((bytes, frame))
+    }
+
     pub(crate) fn read_body(&self, read: &mut ReadBoxBody<'_>) -> Option<Vec<u8>> {
-        match self.archive {
-            None => Some(self.bytes.as_ref().clone()),
-            Some(len) => self.read_archived_body(len, read),
+        match self.body {
+            BoxBody::Archived(len) => self.read_archived_body(len, read),
+            _ => Some(self.bytes().to_vec()),
         }
     }
 
     fn read_archived_body(&self, len: usize, read: &mut ReadBoxBody<'_>) -> Option<Vec<u8>> {
         let bytes = read(self.hash)?;
-        (bytes.len() == len && airgraph_crypto::digest::body_hash(&bytes) == self.hash)
-            .then_some(bytes)
+        (bytes.len() == len && body_hash(&bytes) == self.hash).then_some(bytes)
     }
 
     /// Transport between core and its persistence adapter. Archived rows
     /// carry metadata; newly admitted rows carry their incoming bytes.
     pub(crate) fn transfer_value(&self) -> Value {
-        match self.archive {
-            None => b(&self.bytes),
-            Some(len) => Value::Array(vec![
+        match self.body {
+            BoxBody::Archived(len) => Value::Array(vec![
                 b(&self.id),
                 self.placement.value(),
                 b(&self.hash),
                 Value::Uint(len as u64),
             ]),
+            _ => b(self.bytes()),
         }
     }
 
@@ -263,6 +364,99 @@ impl VerifiedBox {
             usize::try_from(fields[3].uint()?).map_err(|_| WireError::ResourceLimit)?,
         ))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn p3_verify_box_descriptor_never_grants_proof_for_length_hash_id_or_prefix() {
+    use crate::contract::{Entropy, EntropyError};
+
+    struct Sequence(u64);
+    impl Entropy for Sequence {
+        fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+            for chunk in bytes.chunks_mut(32) {
+                self.0 += 1;
+                let hash = body_hash(&self.0.to_be_bytes());
+                chunk.copy_from_slice(&hash[..chunk.len()]);
+            }
+            Ok(())
+        }
+    }
+
+    let boxed = crate::census::make_heartbeat(0, 4, &mut Sequence(0)).unwrap();
+    let full = boxed.placement();
+    let shorter = Shelf::cut(full.depth() - 1, full.key()).unwrap();
+    let mut other_key = full.key();
+    other_key[0] ^= 0x80;
+    let wrong_prefix = Shelf::cut(full.depth(), other_key).unwrap();
+    let shelf = Shelf::cut(0, [0; 32]).unwrap();
+    let bytes = boxed.bytes();
+    let hash = boxed.body_hash();
+    let id = boxed.id();
+    let exact = boxed.archive_descriptor();
+    let mut bad_signature = BoxFrame::decode(bytes).unwrap();
+    bad_signature.outer_sig[0] ^= 1;
+    let bad_signature = bad_signature.encode();
+    verify_box_work::take();
+    assert!(exact.checked_frame().is_err());
+    assert!(matches!(
+        exact.materialize(&mut |_| None),
+        Err(BoxReadError::Bytes)
+    ));
+    assert!(matches!(
+        exact.open_frame(&mut |_| Some(bad_signature.clone())),
+        Err(BoxReadError::Bytes)
+    ));
+    assert!(matches!(
+        VerifiedBox::archive_reference(id, full, hash, bytes.len() - 1)
+            .open_frame(&mut |_| Some(bytes.to_vec())),
+        Err(BoxReadError::Bytes)
+    ));
+    assert_eq!(verify_box_work::take().outer, 0);
+
+    for (descriptor, readback, metadata) in [
+        (
+            VerifiedBox::archive_reference([9; 32], full, hash, bytes.len()),
+            bytes,
+            true,
+        ),
+        (
+            VerifiedBox::archive_reference(id, shorter, hash, bytes.len()),
+            bytes,
+            true,
+        ),
+        (
+            VerifiedBox::archive_reference(id, wrong_prefix, hash, bytes.len()),
+            bytes,
+            false,
+        ),
+        (
+            VerifiedBox::archive_reference(id, full, body_hash(&bad_signature), bytes.len()),
+            bad_signature.as_slice(),
+            false,
+        ),
+    ] {
+        let restored = VerifiedBox::transfer_restore(&descriptor.transfer_value(), shelf).unwrap();
+        assert!(restored.checked_frame().is_err());
+        let hydrated = restored.materialize(&mut |requested| {
+            assert_eq!(requested, body_hash(readback));
+            Some(readback.to_vec())
+        });
+        assert!(
+            matches!(hydrated, Err(BoxReadError::Metadata)) && metadata
+                || matches!(hydrated, Err(BoxReadError::Outer)) && !metadata
+        );
+        assert_eq!(verify_box_work::take().outer, 1);
+    }
+    assert!(VerifiedBox::transfer_restore(&b(&bad_signature), shelf).is_err());
+    assert!(VerifiedBox::verify(bytes.to_vec(), wrong_prefix).is_err());
+    assert_eq!(verify_box_work::take().outer, 2);
+
+    let materialized = exact.materialize(&mut |_| Some(bytes.to_vec())).unwrap();
+    assert_eq!(materialized, boxed);
+    assert_eq!(verify_box_work::take().outer, 1);
+    assert!(materialized.clone().checked_frame().is_ok());
+    assert_eq!(verify_box_work::take().outer, 0);
 }
 
 /// One actual tenant reference, not a wire arrival or a serving observation.

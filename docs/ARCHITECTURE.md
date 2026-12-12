@@ -373,6 +373,11 @@ ID. This local state is distinct from the portable signed bundle and from the
 store's outer framing. The M2a runtime does not migrate or reset version-1 M1
 stores. Preserve old test state separately and provision a new state directory.
 
+Outer verification travels with the exact immutable inline box bytes. Receive
+work shares one checked frame across its stream trials; an archive descriptor
+must first resolve to bytes matching its length, hash, ID and placement and
+pass outer verification. Parsed frames do not become a body cache.
+
 The archive body is the single durable copy of an exact box, including at the
 own commit boundary. Core and the journal keep position/digest metadata and
 the body address. Placement activates a holding for that existing body under
