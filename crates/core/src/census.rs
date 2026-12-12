@@ -13,6 +13,37 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(test)]
+pub(crate) mod page_work {
+    use std::cell::Cell;
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Work {
+        pub(crate) lookups: usize,
+        pub(crate) shelf_touches: usize,
+        pub(crate) derivations: usize,
+        pub(crate) trials: usize,
+    }
+
+    thread_local! {
+        static WORK: Cell<Work> = const { Cell::new(Work {
+            lookups: 0, shelf_touches: 0, derivations: 0, trials: 0,
+        }) };
+    }
+
+    pub(super) fn record(update: impl FnOnce(&mut Work)) {
+        WORK.with(|work| {
+            let mut counts = work.take();
+            update(&mut counts);
+            work.set(counts);
+        });
+    }
+
+    pub(crate) fn take() -> Work {
+        WORK.with(Cell::take)
+    }
+}
+
 /// Little-endian accumulator internally; the event/state boundary uses canonical
 /// big-endian bytes. Protocol depths through 256 cannot fit in a u128 counter.
 #[derive(Debug, Default)]
@@ -122,6 +153,8 @@ impl Census {
         self.finalized && !self.keys.is_empty()
     }
     pub fn observe_shelf(&mut self, network_epoch: u64, depth: u16, key: NodeId) -> bool {
+        #[cfg(test)]
+        page_work::record(|work| work.shelf_touches += 1);
         if self.finalized
             || self.cohort.checked_add(1) != Some(network_epoch)
             || depth != self.read_depth
@@ -230,22 +263,57 @@ pub struct CensusState {
 
 impl CensusState {
     pub fn observe_read(&mut self, network_epoch: u64, read: Shelf, gap_cap: u16) -> bool {
+        self.observe_page(network_epoch, read, gap_cap, &[]).0
+    }
+
+    /// Count one eligible read and trial each outer-verified envelope received
+    /// on that page. The caller supplies inline boxes, not retained holdings.
+    /// Returns whether the page added a distinct shelf or authenticated content.
+    pub fn observe_data(
+        &mut self,
+        network_epoch: u64,
+        read: Shelf,
+        gap_cap: u16,
+        boxes: &[VerifiedBox],
+    ) -> bool {
+        let (new_shelf, new_content) = self.observe_page(network_epoch, read, gap_cap, boxes);
+        new_shelf || new_content
+    }
+
+    fn observe_page(
+        &mut self,
+        network_epoch: u64,
+        read: Shelf,
+        gap_cap: u16,
+        boxes: &[VerifiedBox],
+    ) -> (bool, bool) {
         let Some(cohort) = network_epoch.checked_sub(1) else {
-            return false;
+            return (false, false);
         };
-        if !self
+        #[cfg(test)]
+        page_work::record(|work| work.lookups += 1);
+        let index = self
             .samples
             .iter()
-            .any(|sample| sample.cohort == cohort && sample.read_depth == read.depth())
-        {
-            self.samples
-                .push(Census::new(cohort, read.depth(), gap_cap));
+            .position(|sample| sample.cohort == cohort && sample.read_depth == read.depth())
+            .unwrap_or_else(|| {
+                let index = self.samples.len();
+                self.samples
+                    .push(Census::new(cohort, read.depth(), gap_cap));
+                index
+            });
+        let sample = &mut self.samples[index];
+        let key_bytes = read.key();
+        let new_shelf = sample.observe_shelf(network_epoch, read.depth(), key_bytes);
+        let mut seal = None;
+        let mut new_content = false;
+        for boxed in boxes {
+            if let Ok((_, depth)) = open_heartbeat_with_key(boxed, cohort, key_bytes, &mut seal) {
+                new_content |=
+                    sample.count_cohort(network_epoch, key_bytes, boxed.id(), cohort, depth);
+            }
         }
-        self.samples
-            .iter_mut()
-            .find(|sample| sample.cohort == cohort && sample.read_depth == read.depth())
-            .expect("sample inserted")
-            .observe_shelf(network_epoch, read.depth(), read.key())
+        (new_shelf, new_content)
     }
     pub fn value(&self) -> Value {
         self.checkpoint(false)
@@ -389,20 +457,8 @@ impl CensusState {
         boxed: &VerifiedBox,
         gap_cap: u16,
     ) -> bool {
-        let Some(cohort) = network_epoch.checked_sub(1) else {
-            return false;
-        };
-        self.observe_read(network_epoch, read, gap_cap);
-        let sample = self
-            .samples
-            .iter_mut()
-            .find(|sample| sample.cohort == cohort && sample.read_depth == read.depth())
-            .expect("sample inserted");
-        sample.observe_shelf(network_epoch, read.depth(), read.key());
-        let Ok((_, depth)) = open_heartbeat(boxed, cohort, read.key()) else {
-            return false;
-        };
-        sample.count_cohort(network_epoch, read.key(), boxed.id(), cohort, depth)
+        self.observe_page(network_epoch, read, gap_cap, std::slice::from_ref(boxed))
+            .1
     }
 }
 
@@ -525,6 +581,17 @@ pub fn open_heartbeat(
     cohort: u64,
     key_bytes: NodeId,
 ) -> Result<([u8; 16], u16), CryptoError> {
+    open_heartbeat_with_key(boxed, cohort, key_bytes, &mut None)
+}
+
+fn open_heartbeat_with_key(
+    boxed: &VerifiedBox,
+    cohort: u64,
+    key_bytes: NodeId,
+    seal: &mut Option<Result<Secret<32>, CryptoError>>,
+) -> Result<([u8; 16], u16), CryptoError> {
+    #[cfg(test)]
+    page_work::record(|work| work.trials += 1);
     let frame = BoxFrame::decode(boxed.bytes()).map_err(|_| CryptoError::InvalidEncoding)?;
     let container = decode_strict(&frame.wire_piece).map_err(|_| CryptoError::Authentication)?;
     let fields = tuple(&container, 3).map_err(|_| CryptoError::InvalidEncoding)?;
@@ -538,12 +605,19 @@ pub fn open_heartbeat(
     {
         return Err(CryptoError::InvalidEncoding);
     }
-    let key = derive_secret(
-        "airgraph:census-seal:v0",
-        vec![Value::Uint(cohort), b(&key_bytes)],
-    )?;
+    let key = seal
+        .get_or_insert_with(|| {
+            #[cfg(test)]
+            page_work::record(|work| work.derivations += 1);
+            derive_secret(
+                "airgraph:census-seal:v0",
+                vec![Value::Uint(cohort), b(&key_bytes)],
+            )
+        })
+        .as_ref()
+        .map_err(|error| *error)?;
     let plaintext = aead_open(
-        &key,
+        key,
         &[],
         fields[2]
             .bytes()
