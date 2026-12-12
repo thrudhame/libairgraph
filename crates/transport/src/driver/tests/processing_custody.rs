@@ -193,15 +193,15 @@ fn data_checkpoint(node: &mut Node, batch: &ProducedEffects) -> DurableCompletio
     let [Effect::Persist(persist)] = batch.effects.as_slice() else {
         panic!("expected one unreleased typed checkpoint")
     };
-    let facts = node
+    let archive = node
         .core
-        .take_archive_fact_delta(persist.transaction)
+        .take_archive_checkpoint(persist.transaction)
         .unwrap();
-    node.durable.execute(persist, facts, node.fence).unwrap()
+    node.durable.execute_archive(archive, node.fence).unwrap()
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn group_commit_data_and_each_process_receipt_hold_back_messages() {
+async fn c23_group_commit_data_and_each_process_receipt_hold_back_messages() {
     use airgraph_crypto::digest::hash_canonical;
     use airgraph_wire::recognition::{fingerprint_from_digest, set_fingerprint_preimage};
 
@@ -257,6 +257,7 @@ async fn group_commit_data_and_each_process_receipt_hold_back_messages() {
     let ask = initial_get(&mut node, peer, shelf);
     assert!(message_rows(&mut node).is_empty());
     assert_eq!(node.durable.store.box_files().unwrap().count(), 0);
+    take_persist_work();
     let data = Response::Data(Verb::Data {
         shelf: shelf.placement(),
         snapshot: fingerprint_from_digest(
@@ -352,6 +353,11 @@ async fn group_commit_data_and_each_process_receipt_hold_back_messages() {
                 b"second grouped message".to_vec()
             ),
         ]
+    );
+    assert_eq!(
+        take_persist_work(),
+        (0, 0),
+        "DATA/PROCESS/marker: live decodes, snapshot copies"
     );
 }
 
@@ -468,7 +474,7 @@ fn message_rows(node: &mut Node) -> Vec<MessageRow> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn c15_reopen_retries_only_unconsumed_original_and_compacts_at_expiry() {
+async fn c23_c15_reopen_retries_only_unconsumed_original_and_compacts_at_expiry() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("node");
     let (knowledge, mut author) = receipt_author();
@@ -549,7 +555,9 @@ async fn c15_reopen_retries_only_unconsumed_original_and_compacts_at_expiry() {
             .any(|row| row.1 == consumed && row.3 == b"consumed original")
     );
     let root_before = node.durable.store.reference_fact_root().unwrap();
+    take_persist_work();
     node.acknowledge(consumed).await.unwrap();
+    let compact_work = take_persist_work();
     let root_after = node.durable.store.reference_fact_root().unwrap();
     assert_eq!(root_before, root_after);
     let counters_before = node.durable.store.recover_metadata().unwrap();
@@ -622,7 +630,9 @@ async fn c15_reopen_retries_only_unconsumed_original_and_compacts_at_expiry() {
     assert!(node.durable.store.recover_metadata().unwrap() == before_retry);
     let before_mixed = std::fs::read(path.join("current.agstore")).unwrap();
     let before_mixed_files = receipt_files(&path);
+    take_persist_work();
     node.acknowledge(second_id).await.unwrap();
+    let mixed_work = take_persist_work();
     assert_ne!(
         std::fs::read(path.join("current.agstore")).unwrap(),
         before_mixed
@@ -668,6 +678,11 @@ async fn c15_reopen_retries_only_unconsumed_original_and_compacts_at_expiry() {
         1
     );
     assert!(node.durable.store.usage().unwrap().reference_bytes < before_expiry);
+    assert_eq!(
+        (compact_work, mixed_work),
+        ((0, 0), (0, 0)),
+        "compact/mixed ACK: live decodes, snapshot copies"
+    );
     let after_expiry = node.durable.store.recover_metadata().unwrap();
     let receipts_at_expiry = receipt_files(&path);
     node.acknowledge(consumed).await.unwrap();

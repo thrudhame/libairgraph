@@ -199,11 +199,11 @@ async fn r1_real_empty_between_gets_retires_observed_membership() {
                 _ => None,
             })
             .expect("new deposit must enter the ordinary durability path");
-        let facts = node
+        let archive = node
             .core
-            .take_archive_fact_delta(persist.transaction)
+            .take_archive_checkpoint(persist.transaction)
             .unwrap();
-        let completion = node.durable.execute(&persist, facts, node.fence).unwrap();
+        let completion = node.durable.execute_archive(archive, node.fence).unwrap();
         let effects = node.finish_durable(completion).unwrap().unwrap().effects;
         assert!(
             effects

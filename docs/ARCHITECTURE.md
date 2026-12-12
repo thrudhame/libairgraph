@@ -339,6 +339,16 @@ mark. A backend failure becomes `Input::PersistenceFailed` with the same id
 and `PersistenceFailure::{Io, Corrupt, UnsupportedVersion}` classification;
 it never becomes an acknowledgement. OS details stay in adapter diagnostics.
 
+The generic `Persist` byte envelope and its strict decoder remain available.
+At that same ordered effect, the live file driver takes the core's prepared
+reference image, operation, fact delta and upload custody once for the exact
+pending token. Core encodes the image before converting or releasing body
+custody; the driver installs it without decoding the live byte envelope or
+restoring its snapshot. Compact receipt writes still require an identical
+installed inline image apart from the advancing transaction field, and a
+fallback installs the already prepared image. Restore and erase cleanup are
+separate reads of installed state, not part of preparing the live checkpoint.
+
 The later core's required ordering is:
 
 | # | Boundary | What may happen next |
