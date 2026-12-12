@@ -6,6 +6,11 @@ use airgraph_wire::codec::{Value, WireError};
 use airgraph_wire::schema::{b, tuple};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
+thread_local! {
+    static REGISTRATION_SHELF_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ListingEntry {
     pub id: NodeId,
@@ -34,6 +39,7 @@ pub struct Directory {
     own: Peer,
     seat_count: usize,
     registration_limit: usize,
+    registration_count: usize,
     deposit_budget: usize,
     used: usize,
     listings: BTreeMap<Shelf, BTreeSet<ListingEntry>>,
@@ -154,6 +160,8 @@ impl Directory {
             }
             directory.listings.insert(shelf, entries);
         }
+        // Count only the final sets: later rows for a shelf replace earlier sets.
+        directory.registration_count = directory.count_registrations();
         for deposit in fields[4].array()? {
             let pair = deposit.array()?;
             if !matches!(pair.len(), 2 | 4) {
@@ -213,6 +221,7 @@ impl Directory {
             own,
             seat_count,
             registration_limit,
+            registration_count: 0,
             deposit_budget,
             used: 0,
             listings: BTreeMap::new(),
@@ -257,11 +266,23 @@ impl Directory {
         {
             return Admission::Duplicate;
         }
-        if self.listings.values().map(BTreeSet::len).sum::<usize>() >= self.registration_limit {
+        if self.registration_count >= self.registration_limit {
             return Admission::Capacity;
         }
-        self.listings.entry(shelf).or_default().insert(entry);
+        if self.listings.entry(shelf).or_default().insert(entry) {
+            self.registration_count += 1;
+        }
         Admission::Accepted
+    }
+    fn count_registrations(&self) -> usize {
+        self.listings
+            .values()
+            .map(|entries| {
+                #[cfg(test)]
+                REGISTRATION_SHELF_VISITS.with(|visits| visits.set(visits.get() + 1));
+                entries.len()
+            })
+            .sum()
     }
     pub fn admit_deposit(
         &mut self,
@@ -353,6 +374,7 @@ impl Directory {
         if epoch != self.epoch {
             self.epoch = epoch;
             self.listings.clear();
+            self.registration_count = 0;
             self.deposits.clear();
             self.references.clear();
             self.used = 0;
@@ -409,6 +431,164 @@ mod tests {
             pointer: "192.0.2.1:1700".parse().unwrap(),
         }
     }
+
+    fn shelf(number: u16) -> Shelf {
+        let mut key = [0; 32];
+        key[..2].copy_from_slice(&number.to_be_bytes());
+        Shelf::new(16, key).unwrap()
+    }
+
+    fn register(directory: &mut Directory, shelf: Shelf, depth: u16) -> Admission {
+        directory.register_validated_sender(
+            shelf,
+            directory.epoch(),
+            peer(),
+            OriginValidation::ReturnRoutable,
+            depth,
+            &[],
+        )
+    }
+
+    #[test]
+    fn p3_directory_count_register_visits_no_other_shelves_for_quota() {
+        let visits = [0_u16, 1, 32, 256].map(|existing| {
+            let mut directory = Directory::new(1, peer(), 16, 257, 0);
+            for number in 0..existing {
+                assert_eq!(
+                    register(&mut directory, shelf(number), 16),
+                    Admission::Accepted
+                );
+            }
+            REGISTRATION_SHELF_VISITS.set(0);
+            let target = shelf(existing);
+            assert_eq!(register(&mut directory, target, 16), Admission::Accepted);
+            assert_eq!(
+                directory.index(target, 1).unwrap().entries,
+                [ListingEntry {
+                    id: peer().id,
+                    write_depth: 16
+                }]
+            );
+            REGISTRATION_SHELF_VISITS.get()
+        });
+        println!("quota shelf visits with 0/1/32/256 existing shelves: {visits:?}");
+        assert_eq!(visits, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn p3_directory_count_quota_and_deposits_survive_reopen_until_epoch_turn() {
+        let first = shelf(0);
+        let second = shelf(1);
+        let other = shelf(2);
+        let mut directory = Directory::new(1, peer(), 16, 3, 1);
+        assert_eq!(register(&mut directory, first, 16), Admission::Accepted);
+        assert_eq!(register(&mut directory, first, 17), Admission::Accepted);
+        assert_eq!(register(&mut directory, second, 16), Admission::Accepted);
+        assert_eq!(register(&mut directory, first, 16), Admission::Duplicate);
+        assert_eq!(register(&mut directory, other, 16), Admission::Capacity);
+        assert!(directory.index(other, 1).unwrap().entries.is_empty());
+
+        let boxed = VerifiedBox::archive_reference([1; 32], first, [2; 32], 1);
+        assert_eq!(
+            directory.admit_deposit(first, 1, boxed.clone(), &[]),
+            Admission::Accepted
+        );
+        let snapshot = directory.snapshot();
+        let mut directory = Directory::restore(&snapshot, 16, 3, 1).unwrap();
+        assert_eq!(directory.snapshot(), snapshot);
+        let replacement = Peer {
+            id: [9; 32],
+            ..peer()
+        };
+        directory.replace_identity(replacement);
+        directory.turn(1);
+        assert_eq!(register(&mut directory, first, 16), Admission::Duplicate);
+        assert_eq!(register(&mut directory, second, 17), Admission::Capacity);
+        assert_eq!(
+            directory.index(first, 1).unwrap(),
+            Listing {
+                entries: [16, 17]
+                    .map(|write_depth| ListingEntry {
+                        id: peer().id,
+                        write_depth
+                    })
+                    .to_vec(),
+                holder: Some(replacement.id),
+            }
+        );
+        assert_eq!(directory.used(), 1);
+        assert_eq!(directory.held_deposits(first), [&boxed]);
+        assert_eq!(
+            directory.admit_deposit(first, 1, boxed, &[]),
+            Admission::Duplicate
+        );
+        assert_eq!(
+            directory.admit_deposit(first, 1, VerifiedBox::inline([3; 32], first, vec![7]), &[]),
+            Admission::Capacity
+        );
+
+        directory.turn(2);
+        assert_eq!(directory.used(), 0);
+        assert!(directory.index(first, 1).is_none());
+        assert_eq!(
+            directory.index(first, 2).unwrap(),
+            Listing {
+                entries: vec![],
+                holder: None
+            }
+        );
+        assert_eq!(register(&mut directory, first, 16), Admission::Accepted);
+        assert_eq!(register(&mut directory, second, 16), Admission::Accepted);
+        assert_eq!(register(&mut directory, other, 16), Admission::Accepted);
+        assert_eq!(register(&mut directory, other, 17), Admission::Capacity);
+    }
+
+    #[test]
+    fn p3_directory_count_restore_uses_final_sets_even_above_the_limit() {
+        let first = shelf(0);
+        let second = shelf(1);
+        let other = shelf(2);
+        let row = |shelf: Shelf, depths: &[u16]| {
+            Value::Array(vec![
+                shelf.value(),
+                Value::Array(
+                    depths
+                        .iter()
+                        .map(|&depth| {
+                            Value::Array(vec![b(&peer().id), Value::Uint(u64::from(depth))])
+                        })
+                        .collect(),
+                ),
+            ])
+        };
+        let Value::Array(mut fields) = Directory::new(1, peer(), 16, 4, 0).snapshot() else {
+            unreachable!("directory snapshot is an array");
+        };
+        fields[3] = Value::Array(vec![
+            row(first, &[16, 17, 20]),
+            row(second, &[16]),
+            row(first, &[17, 17, 18]),
+        ]);
+        let snapshot = Value::Array(fields);
+        let mut directory = Directory::restore(&snapshot, 16, 4, 0).unwrap();
+        assert_eq!(
+            directory.index(first, 1).unwrap().entries,
+            [17, 18].map(|write_depth| ListingEntry {
+                id: peer().id,
+                write_depth
+            })
+        );
+        assert_eq!(register(&mut directory, other, 16), Admission::Accepted);
+        assert_eq!(register(&mut directory, other, 17), Admission::Capacity);
+
+        let mut over_limit = Directory::restore(&snapshot, 16, 2, 0).unwrap();
+        assert_eq!(register(&mut over_limit, first, 17), Admission::Duplicate);
+        assert_eq!(register(&mut over_limit, first, 16), Admission::Capacity);
+        assert_eq!(register(&mut over_limit, other, 16), Admission::Capacity);
+        over_limit.turn(2);
+        assert_eq!(register(&mut over_limit, first, 16), Admission::Accepted);
+    }
+
     #[test]
     fn tenant_blind_capacity_is_door_only_and_editions_are_current_only() {
         let shelf = Shelf::new(4, [0; 32]).unwrap();
