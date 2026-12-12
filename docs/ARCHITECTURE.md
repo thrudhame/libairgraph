@@ -419,7 +419,11 @@ durably before removing an unreferenced body. Recovery rebuilds the catalog
 from the file names and verified contents;
 the image is not a catalog. Census checkpoints name their bodies by hash.
 Core selects holdings by metadata and the driver lends one body read at a time;
-the serving path has no application body cache. The 8 MiB soak measuring line
+the serving path has no application body cache. The reader maintains paid-key
+membership from actual tenant-owner admissions and expiry. Local pulls hash
+only demanded changes to their canonical ID set. That set includes withheld
+tenant holdings but never an indexer's mailbox or a serving-history cut.
+The 8 MiB soak measuring line
 counts logical on-disk bytes in the image (including the journal), bodies and
 holding references, including orphan deposits, without double-counting the
 journal. At the line the node stops merging new tenant holdings and reports a

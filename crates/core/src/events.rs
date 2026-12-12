@@ -29,7 +29,9 @@ use crate::registration::{Ladder, Registrations};
 use crate::ring::{Lookup, NamedLookup, OwnIdWalk, Ring, RingPhase};
 use crate::seats::{NodeId, class_of, seat_members, stripe_member};
 use crate::stream::{Position, erase_value, stream_shelf};
-use crate::tenant::{ReadBoxBody, Shelf, Tenant, VerifiedBox};
+use crate::tenant::{
+    MergeResult, ReadBoxBody, ReaderMembership, ReaderProjection, Shelf, Tenant, VerifiedBox,
+};
 use crate::wake::Cascade;
 use airgraph_crypto::digest::hash_canonical;
 use airgraph_wire::codec::{Value, decode_strict, encode_canonical};
@@ -41,7 +43,7 @@ use airgraph_wire::schema::{NodeInfo, Response, Verb, b, tuple};
 use airgraph_wire::v0;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -773,8 +775,33 @@ struct RingWork {
     join: Option<OwnIdWalk>,
     book_maintenance: Option<Deadline>,
     directory: Directory,
-    histories: BTreeMap<Shelf, RecentSets>,
+    histories: BTreeMap<Shelf, RingHistory>,
     helper: Helper,
+}
+
+#[derive(Debug, Default)]
+struct RingHistory {
+    sets: RecentSets,
+    last_reader_cut: Option<Weak<()>>,
+}
+
+impl RingHistory {
+    fn remember(&mut self, fingerprint: Fingerprint, ids: impl IntoIterator<Item = NodeId>) {
+        self.last_reader_cut = None;
+        self.sets.remember(fingerprint, ids);
+    }
+
+    fn remember_reader(&mut self, fingerprint: Fingerprint, projection: &mut ReaderProjection) {
+        let cut = Arc::downgrade(&projection.observation());
+        if !self
+            .last_reader_cut
+            .as_ref()
+            .is_some_and(|last| last.ptr_eq(&cut))
+        {
+            self.sets.remember(fingerprint, projection.ids());
+            self.last_reader_cut = Some(cut);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1297,6 +1324,7 @@ pub struct Node {
     state: Snapshot,
     rings: HashMap<RingKey, RingWork>,
     tenants: BTreeMap<Shelf, Tenant>,
+    reader_membership: ReaderMembership,
     attempts: HashMap<RequestToken, Attempt>,
     deadlines: HashMap<DeadlineToken, Task>,
     asks: AskPool,
@@ -1372,6 +1400,7 @@ impl Node {
             state: Snapshot::default(),
             rings: HashMap::new(),
             tenants: BTreeMap::new(),
+            reader_membership: ReaderMembership::default(),
             attempts: HashMap::new(),
             deadlines: HashMap::new(),
             asks: AskPool::new(v0::DEVICE_CONNECTIONS),
@@ -2151,11 +2180,14 @@ impl Node {
     }
     fn restore_tenants(&mut self) {
         self.tenants.clear();
+        self.reader_membership = ReaderMembership::default();
         for (shelf, boxed, received) in &self.state.held {
             self.tenants
                 .entry(*shelf)
                 .or_insert_with(|| Tenant::new(*shelf, Self::ttl(), self.config.tenant_capacity))
-                .restore_owner(boxed.clone(), *received);
+                .restore_owner(boxed.clone(), *received, |owner| {
+                    self.reader_membership.admit(owner)
+                });
         }
         self.cascades.retain(|(_, _, shelf), wake| {
             if self.tenants.contains_key(shelf) {
@@ -2529,29 +2561,75 @@ impl Node {
         self.last_clock.wall
     }
     fn fingerprint(&mut self, ring: RingKey, shelf: Shelf) -> Result<Fingerprint, StepError> {
-        let ids: Vec<_> = self
-            .shelf_boxes(shelf)
-            .into_iter()
-            .map(|boxed| boxed.id())
-            .collect();
-        let fingerprint = fingerprint_from_digest(
-            hash_canonical(&set_fingerprint_preimage(ids.clone()))
-                .map_err(|_| StepError::InvalidInput)?,
-        );
+        let tracked = self.tenants.contains_key(&shelf)
+            || self.pulls.values().any(|discovery| {
+                discovery.pull.shelf == shelf
+                    && discovery.pull.phase() != crate::pull::PullPhase::Complete
+            });
+        Self::reader_fingerprint(
+            &mut self.reader_membership,
+            &mut self.rings,
+            self.new_archive_boxes.is_none(),
+            ring,
+            shelf,
+            tracked,
+        )
+    }
+
+    fn reader_fingerprint(
+        membership: &mut ReaderMembership,
+        rings: &mut HashMap<RingKey, RingWork>,
+        observe: bool,
+        ring: RingKey,
+        shelf: Shelf,
+        tracked: bool,
+    ) -> Result<Fingerprint, StepError> {
         // The archive path keeps durable serving cuts and observations of the
         // actual serving view. A reader calculation omits the ring mailbox
         // and can include a withheld box; it is not a serving observation.
-        if self.new_archive_boxes.is_none() {
-            self.rings
-                .get_mut(&ring)
-                .expect("reader ring")
-                .histories
-                .entry(shelf)
-                .or_default()
-                .remember(fingerprint, ids);
-        }
-        Ok(fingerprint)
+        membership.read(shelf, tracked, |projection| {
+            let digest = projection.digest()?;
+            if observe {
+                rings
+                    .get_mut(&ring)
+                    .expect("reader ring")
+                    .histories
+                    .entry(shelf)
+                    .or_default()
+                    .remember_reader(digest, projection);
+            }
+            Ok(digest)
+        })
     }
+
+    fn prune_reader_projections(&mut self) {
+        let live: HashSet<_> = self
+            .pulls
+            .values()
+            .map(|discovery| discovery.pull.shelf)
+            .collect();
+        self.reader_membership
+            .retain(|shelf| self.tenants.contains_key(&shelf) || live.contains(&shelf));
+    }
+
+    fn merge_tenant(
+        &mut self,
+        shelf: Shelf,
+        boxes: Vec<VerifiedBox>,
+        received: WallTime,
+    ) -> MergeResult {
+        self.tenants
+            .entry(shelf)
+            .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
+            .merge_with_owners(boxes, received, |owner| self.reader_membership.admit(owner))
+    }
+
+    fn expire_tenants(&mut self, now: WallTime) {
+        for tenant in self.tenants.values_mut() {
+            tenant.expire_with_owners(now, |owner| self.reader_membership.expire(owner));
+        }
+    }
+
     fn advance_pulls(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
         let mut effects = self.resume_waiters(entropy)?;
         let mut ids: Vec<_> = self.pulls.keys().copied().collect();
@@ -2618,10 +2696,18 @@ impl Node {
                     .pull
                     .discover_members(&[], false);
             }
-            let fingerprint = self.fingerprint(key, target)?;
             let mut examined = HashSet::new();
             loop {
-                let asks = self.pulls[&id].pull.resume_pull(fingerprint);
+                let asks = self.pulls[&id].pull.resume_pull_with(|| {
+                    Self::reader_fingerprint(
+                        &mut self.reader_membership,
+                        &mut self.rings,
+                        self.new_archive_boxes.is_none(),
+                        key,
+                        target,
+                        true,
+                    )
+                })?;
                 let mut missed = false;
                 for ask in asks {
                     // Queued intents had their turn in FIFO order above.
@@ -2683,8 +2769,12 @@ impl Node {
         // begin_pulls, even if they reuse a pull whose gate is already open.
         // Keep terminal pulls here until their final placement opportunity.
         effects.extend(self.reconcile_outbox(entropy)?);
+        let count = self.pulls.len();
         self.pulls
             .retain(|_, discovery| discovery.pull.phase() != crate::pull::PullPhase::Complete);
+        if self.pulls.len() != count {
+            self.prune_reader_projections();
+        }
         self.prune_ask_observations();
         for key in repeat {
             effects.extend(self.send_registration_jobs(key, None, entropy)?);
@@ -3385,6 +3475,7 @@ fn empty_fingerprint() -> Result<Fingerprint, StepError> {
 impl Node {
     /// Held tenant boxes are shared across rings. The reader's local view
     /// does not borrow content from an indexer's separate mailbox.
+    #[cfg(test)]
     fn shelf_boxes(&self, shelf: Shelf) -> Vec<VerifiedBox> {
         let mut boxes = BTreeMap::new();
         for tenant in self.tenants.values() {
@@ -3757,11 +3848,7 @@ impl Node {
             let shelf = Shelf::cut(self.config.read_depth, entry.boxed.placement().key())
                 .ok_or(StepError::InvalidInput)?;
             let holding = self.holding(&entry.boxed);
-            let result = self
-                .tenants
-                .entry(shelf)
-                .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
-                .merge_verified(vec![holding.clone()], entry.received);
+            let result = self.merge_tenant(shelf, vec![holding.clone()], entry.received);
             if result.new_boxes > 0 {
                 self.place_held_box((shelf, entry.boxed.clone(), entry.received));
                 self.withhold_merge(shelf, &[entry.boxed.id()], entropy)?;
@@ -3809,11 +3896,7 @@ impl Node {
                 self.state.census.records[index].released = true;
                 continue;
             }
-            let result = self
-                .tenants
-                .entry(shelf)
-                .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
-                .merge_verified(vec![record.boxed.clone()], record.received);
+            let result = self.merge_tenant(shelf, vec![record.boxed.clone()], record.received);
             if result.new_boxes > 0 {
                 let id = record.boxed.id();
                 self.place_held_box((shelf, record.boxed, record.received));
@@ -4167,7 +4250,7 @@ impl Node {
             .or_default();
         let mut ids: Vec<_> = boxes.iter().map(VerifiedBox::id).collect();
         history.remember(snapshot, ids.iter().copied());
-        let history = history.matching(
+        let history = history.sets.matching(
             self.archive_history.for_shelf(ring, shelf),
             recognition.fingerprint(),
         );
@@ -5191,17 +5274,12 @@ impl Node {
                     admission.push(self.holding(&boxed));
                 }
                 let merged = if admission.is_empty() {
-                    crate::tenant::MergeResult {
+                    MergeResult {
                         new_boxes: 0,
                         rejected: 0,
                     }
                 } else {
-                    self.tenants
-                        .entry(ask.shelf)
-                        .or_insert_with(|| {
-                            Tenant::new(ask.shelf, Self::ttl(), self.config.tenant_capacity)
-                        })
-                        .merge_verified(admission, now)
+                    self.merge_tenant(ask.shelf, admission, now)
                 };
                 let all_admitted = all_valid && merged.rejected == 0 && read_only.is_empty();
                 let new: Vec<_> = new
@@ -6667,6 +6745,7 @@ impl Node {
         self.observe_retired_asks(None);
         self.attempts.clear();
         self.pulls.clear();
+        self.prune_reader_projections();
         self.own_pull_consumers.clear();
         for writer in self.restored_writers.values_mut() {
             for pass in writer.rings.values_mut() {
@@ -6725,6 +6804,7 @@ impl Node {
         }
         self.pulls
             .retain(|_, discovery| discovery.pull.context != context);
+        self.prune_reader_projections();
         if let Some(inventory) = &mut self.reconnect_inventory {
             inventory.retire_ring(context.ring);
         }
@@ -6806,9 +6886,7 @@ impl Node {
             self.state.census.records.len(),
         );
         self.scrub_pending |= self.state.erase_expired(clock.wall, Self::ttl());
-        for tenant in self.tenants.values_mut() {
-            tenant.expire(clock.wall);
-        }
+        self.expire_tenants(clock.wall);
         if (before.0 != self.state.held.len()
             || before.2 != self.state.census.records.len()
             || (previous_wall != clock.wall
@@ -10148,9 +10226,8 @@ mod observation_tests {
         let shelf = Shelf::cut(0, [0; 32]).unwrap();
         let orphan = make_heartbeat(0, 1, &mut entropy).unwrap();
         let ordinary = make_heartbeat(0, 1, &mut entropy).unwrap();
-        let mut tenant = Tenant::new(shelf, Node::ttl(), usize::MAX);
-        tenant.merge_verified(vec![ordinary.clone()], node.current_wall());
-        node.tenants.insert(shelf, tenant);
+        node.config.tenant_capacity = usize::MAX;
+        node.merge_tenant(shelf, vec![ordinary.clone()], node.current_wall());
         assert_eq!(
             node.admit_deposit_batch(first, [3; 32], shelf, 0, vec![orphan.bytes().to_vec()]),
             Ok((Some(Response::Accepted), true)),
@@ -10239,10 +10316,9 @@ mod observation_tests {
         let [first, second] = [metadata(50), metadata(51)];
         let exact = inline.bytes().to_vec();
         let digest = inline.body_hash();
-        let mut tenant = Tenant::new(shelf, Node::ttl(), usize::MAX);
         let received = node.current_wall();
-        tenant.merge_verified(vec![inline.into_archive()], received);
-        node.tenants.insert(shelf, tenant);
+        node.config.tenant_capacity = usize::MAX;
+        node.merge_tenant(shelf, vec![inline.into_archive()], received);
         let absent = empty_fingerprint().unwrap();
         node.rings
             .get_mut(&ring)
@@ -10692,6 +10768,189 @@ mod observation_tests {
             panic!("expected one send: {effects:?}")
         };
         send
+    }
+
+    mod p3_shelf_fingerprint {
+        use super::*;
+        use crate::tenant::shelf_fingerprint_work as work;
+
+        fn legacy(node: &Node, shelf: Shelf) -> Fingerprint {
+            fingerprint_from_digest(
+                hash_canonical(&set_fingerprint_preimage(
+                    node.shelf_boxes(shelf).iter().map(VerifiedBox::id),
+                ))
+                .unwrap(),
+            )
+        }
+
+        #[test]
+        fn index_only_advance_has_no_fingerprint_input() {
+            let (mut node, mut entropy, _, _) = pull_input();
+            work::take();
+            let effects = node.advance_pulls(&mut entropy).unwrap();
+            assert!(matches!(
+                airgraph_wire::decode_verb(only_send(&effects).body.as_slice()).unwrap(),
+                Verb::Index { .. }
+            ));
+            assert_eq!(work::take(), [0, 0, 0]);
+        }
+
+        #[test]
+        fn terminal_advance_has_no_fingerprint_input() {
+            let (mut node, mut entropy, id, _) = pull_input();
+            let own = node.peer_for(node.config.rings[0].key).unwrap().id;
+            let pull = &mut node.pulls.get_mut(&id).unwrap().pull;
+            pull.index_issued(own);
+            pull.holder_failed(own);
+            work::take();
+            assert!(node.advance_pulls(&mut entropy).unwrap().is_empty());
+            assert!(!node.pulls.contains_key(&id));
+            assert_eq!(work::take(), [0, 0, 0]);
+        }
+
+        #[test]
+        fn unchanged_reader_digest_does_not_project_or_hash_again() {
+            let (mut node, _, _, shelf) = pull_input();
+            let ring = node.config.rings[0].key;
+            work::take();
+            let digest = node.fingerprint(ring, shelf).unwrap();
+            assert_eq!(digest, empty_fingerprint().unwrap());
+            assert_eq!(work::take(), [1, 1, 0]);
+            assert_eq!(node.fingerprint(ring, shelf).unwrap(), digest);
+            assert_eq!(work::take(), [0, 0, 0]);
+        }
+
+        #[test]
+        fn get_uses_one_lazy_hash_after_a_matching_admission() {
+            let (mut node, mut entropy, id, shelf) = pull_input();
+            let ring = node.config.rings[0].key;
+            let own = node.peer_for(ring).unwrap().id;
+            let original = node.fingerprint(ring, shelf).unwrap();
+            work::take();
+            let unrelated = Shelf::cut(4, [0x90; 32]).unwrap();
+            let rejector = Shelf::cut(10, shelf.key()).unwrap();
+            let nonmember = VerifiedBox::inline([3; 32], unrelated, vec![3]);
+            let now = node.current_wall();
+            assert_eq!(
+                node.merge_tenant(rejector, vec![nonmember.clone()], now)
+                    .rejected,
+                1
+            );
+            assert_eq!(
+                node.merge_tenant(unrelated, vec![nonmember], now).new_boxes,
+                1
+            );
+            assert_eq!(node.fingerprint(ring, shelf).unwrap(), original);
+            assert_eq!(work::take(), [0, 0, 0]);
+
+            let paid = Shelf::cut(2, shelf.key()).unwrap();
+            let member = VerifiedBox::inline([2; 32], paid, vec![2]);
+            assert_eq!(
+                node.merge_tenant(paid, vec![member.clone(), member], now)
+                    .new_boxes,
+                1
+            );
+            node.tenants
+                .get_mut(&paid)
+                .unwrap()
+                .withhold_boxes(&[[2; 32]]);
+            assert!(node.visible_boxes(ring, shelf).is_empty());
+            assert_eq!(work::take(), [0, 0, 1]);
+            let expected = legacy(&node, shelf);
+            assert_ne!(expected, original);
+            node.pulls.get_mut(&id).unwrap().pull.index_issued(own);
+            let effects = node.advance_pulls(&mut entropy).unwrap();
+            assert!(matches!(
+                airgraph_wire::decode_verb(only_send(&effects).body.as_slice()).unwrap(),
+                Verb::Get { shelf: target, recognition: Recognition::Fingerprint(digest) }
+                if target == shelf.placement() && digest == expected
+            ));
+            assert_eq!(work::take(), [0, 1, 0]);
+            assert_eq!(node.fingerprint(ring, shelf).unwrap(), expected);
+            assert_eq!(work::take(), [0, 0, 0]);
+            // Cached membership must not survive loss of the only local pull.
+            node.cancel_network();
+            assert_eq!(node.fingerprint(ring, shelf).unwrap(), expected);
+            assert_eq!(work::take(), [1, 1, 0]);
+            assert_eq!(node.fingerprint(ring, shelf).unwrap(), expected);
+            assert_eq!(work::take(), [1, 1, 0]);
+        }
+
+        #[test]
+        fn reopened_additional_owners_age_out_independently() {
+            let (mut node, mut entropy, _, _) = pull_input();
+            let ring = node.config.rings[0].key;
+            let shorter = Shelf::cut(3, [0; 32]).unwrap();
+            let longer = Shelf::cut(12, [0; 32]).unwrap();
+            let paid = Shelf::cut(4, [0; 32]).unwrap();
+            let other_paid = Shelf::cut(8, [1; 32]).unwrap();
+            let id = [7; 32];
+            let a = VerifiedBox::inline(id, paid, vec![7]).into_archive();
+            let b = VerifiedBox::inline(id, other_paid, vec![8]).into_archive();
+            let wall = |second| WallTime(Duration::from_secs(second));
+            let mut state = Snapshot::default();
+            state.held.extend([
+                (shorter, a.clone(), wall(1)),
+                (shorter, a, wall(2)),
+                (shorter, b, wall(3)),
+            ]);
+            node.restore_archive(state, node.last_clock).unwrap();
+            node.tenants
+                .insert(longer, Tenant::new(longer, Node::ttl(), 1024));
+            work::take();
+            let single = legacy(&node, shorter);
+            let empty = empty_fingerprint().unwrap();
+            assert_ne!(single, empty);
+            assert_eq!(legacy(&node, longer), single);
+            assert_eq!(node.fingerprint(ring, shorter).unwrap(), single);
+            assert_eq!(node.fingerprint(ring, longer).unwrap(), single);
+            assert_eq!(work::take(), [2, 2, 0]);
+
+            let mut clock = node.last_clock;
+            for (sec, expected, updates, hashes) in [
+                (1, [single, single], 2, 0),
+                (2, [single, empty], 2, 1),
+                (3, [empty, empty], 1, 1),
+            ] {
+                let previous = clock.wall;
+                clock.wall = WallTime(wall(sec).0 + Node::ttl());
+                node.calendar(previous, clock, &mut entropy).unwrap();
+                assert_eq!(work::take(), [0, 0, updates]);
+                for (target, digest) in [shorter, longer].into_iter().zip(expected) {
+                    assert_eq!(legacy(&node, target), digest);
+                    assert_eq!(node.fingerprint(ring, target).unwrap(), digest);
+                }
+                assert_eq!(work::take(), [0, hashes, 0]);
+            }
+            assert!(
+                node.rings[&ring].histories.is_empty(),
+                "reader cuts are not serving history"
+            );
+        }
+
+        #[test]
+        fn ring_mailbox_is_not_reader_membership() {
+            let (mut node, mut entropy, _, _) = pull_input();
+            let ring = node.config.rings[0].key;
+            node.config.deposit_capacity = usize::MAX;
+            node.config.tenant_capacity = usize::MAX;
+            node.initialize_rings(node.last_clock, &mut entropy)
+                .unwrap();
+            let shelf = Shelf::cut(0, [0; 32]).unwrap();
+            let orphan = make_heartbeat(0, 1, &mut entropy).unwrap();
+            let held = make_heartbeat(0, 1, &mut entropy).unwrap();
+            node.merge_tenant(shelf, vec![held], node.current_wall());
+            let digest = node.fingerprint(ring, shelf).unwrap();
+            work::take();
+            assert_eq!(
+                node.admit_deposit_batch(ring, [3; 32], shelf, 0, vec![orphan.bytes().to_vec()]),
+                Ok((Some(Response::Accepted), true)),
+            );
+            assert_eq!(node.visible_boxes(ring, shelf).len(), 2);
+            assert_eq!(node.fingerprint(ring, shelf).unwrap(), digest);
+            assert_eq!(digest, legacy(&node, shelf));
+            assert_eq!(work::take(), [0, 0, 0]);
+        }
     }
 
     fn split_index_indicator(mut effects: Effects) -> (NodeEvent, Effects) {
@@ -11254,12 +11513,7 @@ mod observation_tests {
     fn wake_merge_fixture(node: &mut Node, shelf: Shelf, serial: u8, writer: bool) -> Effects {
         let now = node.current_wall();
         let boxed = VerifiedBox::inline([serial; 32], shelf, vec![serial]);
-        let added = node
-            .tenants
-            .entry(shelf)
-            .or_insert_with(|| Tenant::new(shelf, Node::ttl(), usize::MAX))
-            .merge_verified(vec![boxed], now)
-            .new_boxes;
+        let added = node.merge_tenant(shelf, vec![boxed], now).new_boxes;
         node.cascade_merge(shelf, added, writer, &mut WakeEntropy)
             .unwrap()
     }
@@ -11654,12 +11908,11 @@ mod observation_tests {
         let index = only_send(&sends).metadata.request;
         assert_eq!(node.asks.waiter_count(id), 1);
         if fingerprint_changes {
-            let mut tenant = Tenant::new(shelf, Node::ttl(), 1024);
-            tenant.merge_verified(
+            node.merge_tenant(
+                shelf,
                 vec![VerifiedBox::inline([91; 32], shelf, vec![1])],
                 node.current_wall(),
             );
-            node.tenants.insert(shelf, tenant);
         }
         let current = node.fingerprint(ring, shelf).unwrap();
         assert_eq!(current != before, fingerprint_changes);
@@ -11783,12 +12036,11 @@ mod observation_tests {
                     started: HashSet::new(),
                 },
             );
-            let mut tenant = Tenant::new(shelf, Node::ttl(), 1024);
-            tenant.merge_verified(
+            node.merge_tenant(
+                shelf,
                 vec![VerifiedBox::inline([92; 32], shelf, vec![1])],
                 node.current_wall(),
             );
-            node.tenants.insert(shelf, tenant);
             let empty = empty_fingerprint().unwrap();
             assert_ne!(node.fingerprint(context.ring, shelf).unwrap(), empty);
             let index = Ask {
@@ -12955,12 +13207,11 @@ mod observation_tests {
                 "ready waiter must not start while holder width is full"
             );
             assert_eq!(node.asks.waiter_count(id), 2);
-            let mut tenant = Tenant::new(shelf, Node::ttl(), 1024);
-            tenant.merge_verified(
+            node.merge_tenant(
+                shelf,
                 vec![VerifiedBox::inline([91; 32], shelf, vec![1])],
                 node.current_wall(),
             );
-            node.tenants.insert(shelf, tenant);
             let current = node.fingerprint(ring, shelf).unwrap();
             assert_ne!(before, current);
             let next = step_completion(
@@ -14431,9 +14682,8 @@ mod observation_tests {
             reader.hold_box((shelf, boxed.archive_descriptor(), reader.current_wall()));
         }
         reader.restore_tenants();
-        let mut tenant = Tenant::new(shelf, Node::ttl(), usize::MAX);
-        tenant.merge_verified(inventory[..common].to_vec(), holder.current_wall());
-        holder.tenants.insert(shelf, tenant);
+        holder.config.tenant_capacity = usize::MAX;
+        holder.merge_tenant(shelf, inventory[..common].to_vec(), holder.current_wall());
         let request = reader.advance_pulls(&mut entropy).unwrap();
         let first = only_send(&request);
         let serve =
@@ -14490,11 +14740,7 @@ mod observation_tests {
             .expect("an actual valid absent box is a Bloom false positive");
         assert!(!inventory.iter().any(|held| held.id() == missing.id()));
         let now = holder.current_wall();
-        holder
-            .tenants
-            .get_mut(&shelf)
-            .unwrap()
-            .merge_verified(vec![missing.clone()], now);
+        holder.merge_tenant(shelf, vec![missing.clone()], now);
 
         let expected: BTreeSet<_> = inventory[..common]
             .iter()
@@ -14882,9 +15128,8 @@ mod observation_tests {
 
         let shelf = Shelf::cut(0, [0; 32]).unwrap();
         let boxed = make_heartbeat(0, 1, &mut holder_entropy).unwrap();
-        let mut tenant = Tenant::new(shelf, Node::ttl(), usize::MAX);
-        tenant.merge_verified(vec![boxed], holder.current_wall());
-        holder.tenants.insert(shelf, tenant);
+        holder.config.tenant_capacity = usize::MAX;
+        holder.merge_tenant(shelf, vec![boxed], holder.current_wall());
         let fingerprint = empty_fingerprint().unwrap();
         let get = |recognition| Verb::Get {
             shelf: shelf.placement(),
