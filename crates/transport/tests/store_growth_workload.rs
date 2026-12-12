@@ -37,6 +37,8 @@ use tokio::sync::{mpsc, oneshot};
 
 const LIMIT: ByteLimit = ByteLimit(64 * 1024 * 1024);
 const MEASURING_LINE: u64 = 64 * 1024 * 1024 * 1024;
+// Both shipped profiles use k_min = 4. Exercise separate family/epoch shelves.
+const PROFILE_DEPTH: u16 = 4;
 const WINDOW: u64 = 128 * 3600;
 const WINDOWS: usize = 2;
 const BUCKETS: usize = 8;
@@ -158,8 +160,8 @@ impl Endpoint {
                         ask_while_discovering: true,
                         withhold: false,
                     },
-                    read_depth: 0,
-                    minimum_depth: 0,
+                    read_depth: PROFILE_DEPTH,
+                    minimum_depth: PROFILE_DEPTH,
                     tenant_capacity: usize::MAX,
                     deposit_capacity: usize::MAX,
                     registration_capacity: 1024,
