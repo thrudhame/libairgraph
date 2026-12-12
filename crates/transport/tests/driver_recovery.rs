@@ -7,7 +7,7 @@ use airgraph_core::contract::*;
 use airgraph_core::identity::{
     WriterRow, author_fingerprint, mint_device_cert, sign_knowledge_bundle, verify_import_bundle,
 };
-use airgraph_core::recovery::Snapshot;
+use airgraph_core::recovery::{STATE_SCHEMA, Snapshot};
 use airgraph_core::stream::Tip;
 use airgraph_crypto::digest::{LocalHashPurpose, body_hash, derive32, hash_canonical, hash_local};
 use airgraph_crypto::{Secret, kem::derive_pq_companion, sign::public_key};
@@ -328,6 +328,37 @@ fn a06_actual_schema_17_store_requires_reprovision_without_repair() {
     let error = Node::open(options(&root, pointer(), false))
         .err()
         .expect("schema 17 must require re-provisioning");
+    assert!(matches!(
+        error,
+        airgraph_transport::DriverError::UnsupportedStoreSchema
+    ));
+    assert_eq!(error.to_string(), "unsupported store schema, re-provision");
+    assert_eq!(store_tree_files(&root), expected);
+}
+
+#[test]
+fn actual_schema_18_census_store_requires_reprovision_before_repair() {
+    // Generated using ec7e464's unmodified schema-18 encoder and FileStore.
+    // Contains two posting markers, a finalized sample with dedup sets, and
+    // an open sample. Do not simulate this by relabelling a schema-19 image.
+    let fixture = include_str!("fixtures/schema-18-census-store.hex");
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("node");
+    let mut expected = copy_stopped_store_fixture(&root, fixture);
+    let staging = b"interrupted schema 18 write".to_vec();
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        file.mode(0o600);
+    }
+    std::io::Write::write_all(&mut file.open(root.join("current.next")).unwrap(), &staging)
+        .unwrap();
+    expected.insert("current.next".into(), staging);
+    let error = Node::open(options(&root, pointer(), false))
+        .err()
+        .expect("schema 18 must require re-provisioning");
     assert!(matches!(
         error,
         airgraph_transport::DriverError::UnsupportedStoreSchema
@@ -726,7 +757,7 @@ async fn actual_author_reserve_commit_and_restart_preserve_exact_ciphertext() {
     let exact = before.outbox[0].exact.as_slice().to_vec();
     let image = std::fs::read(path.join("current.agstore")).unwrap();
     assert_eq!(&image[8..12], &3u32.to_be_bytes());
-    let journal = FileStore::open_for_schema(&path, OpenMode::Existing, 18)
+    let journal = FileStore::open_for_schema(&path, OpenMode::Existing, STATE_SCHEMA.0)
         .unwrap()
         .recover_metadata()
         .unwrap();

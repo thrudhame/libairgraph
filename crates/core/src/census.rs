@@ -84,21 +84,17 @@ impl Weight {
 }
 
 #[derive(Debug)]
-pub struct Census {
+struct Census {
     cohort: u64,
     read_depth: u16,
     gap_cap: u16,
     keys: BTreeSet<NodeId>,
     seen: BTreeSet<NodeId>,
     weight: Weight,
-    finalized: bool,
 }
 
 impl Census {
-    pub fn cohort(&self) -> u64 {
-        self.cohort
-    }
-    pub fn value(&self) -> Value {
+    fn value(&self) -> Value {
         Value::Array(vec![
             Value::Uint(self.cohort),
             Value::Uint(u64::from(self.read_depth)),
@@ -106,23 +102,14 @@ impl Census {
             Value::Array(self.keys.iter().map(|key| b(key)).collect()),
             Value::Array(self.seen.iter().map(|id| b(id)).collect()),
             b(&self.weight.bytes()),
-            Value::Bool(self.finalized),
         ])
     }
-    pub fn restore(value: &Value) -> Result<Self, WireError> {
-        let fields = tuple(value, 7)?;
-        let depth =
-            u16::try_from(fields[1].uint()?).map_err(|_| WireError::Schema("census depth"))?;
+    fn restore(value: &Value) -> Result<Self, WireError> {
+        let fields = tuple(value, 6)?;
         let gap = u16::try_from(fields[2].uint()?).map_err(|_| WireError::Schema("census gap"))?;
-        if depth > 256 {
-            return Err(WireError::Schema("census depth"));
-        }
-        let Value::Bool(finalized) = fields[6] else {
-            return Err(WireError::Schema("census finalized"));
-        };
         Ok(Self {
             cohort: fields[0].uint()?,
-            read_depth: depth,
+            read_depth: read_depth(&fields[1])?,
             gap_cap: gap,
             keys: fields[3]
                 .array()?
@@ -135,10 +122,9 @@ impl Census {
                 .map(Value::fixed)
                 .collect::<Result<_, _>>()?,
             weight: Weight::restore(fields[5].bytes()?)?,
-            finalized,
         })
     }
-    pub fn new(cohort: u64, read_depth: u16, gap_cap: u16) -> Self {
+    fn new(cohort: u64, read_depth: u16, gap_cap: u16) -> Self {
         Self {
             cohort,
             read_depth,
@@ -146,94 +132,120 @@ impl Census {
             keys: BTreeSet::new(),
             seen: BTreeSet::new(),
             weight: Weight::default(),
-            finalized: false,
         }
     }
-    pub fn has_count(&self) -> bool {
-        self.finalized && !self.keys.is_empty()
-    }
-    pub fn observe_shelf(&mut self, network_epoch: u64, depth: u16, key: NodeId) -> bool {
+    fn observe_shelf(&mut self, key: NodeId) -> bool {
         #[cfg(test)]
         page_work::record(|work| work.shelf_touches += 1);
-        if self.finalized
-            || self.cohort.checked_add(1) != Some(network_epoch)
-            || depth != self.read_depth
-        {
-            return false;
-        }
         self.keys.insert(key)
     }
     /// Called after actual AEAD and census r/depth exact-key verification.
     /// The key must be one read at this estimate's depth during e+1.
-    pub fn count_cohort(
-        &mut self,
-        network_epoch: u64,
-        key: NodeId,
-        blob_id: NodeId,
-        posted_cohort: u64,
-        posted_depth: u16,
-    ) -> bool {
-        if self.finalized
-            || posted_cohort != self.cohort
-            || self.cohort.checked_add(1) != Some(network_epoch)
-            || !self.keys.contains(&key)
-            || self.seen.contains(&blob_id)
-        {
+    fn count(&mut self, key: NodeId, blob_id: NodeId, posted_depth: u16) -> bool {
+        if posted_depth > 256 || !self.keys.contains(&key) || !self.seen.insert(blob_id) {
             return false;
         }
         let exponent = posted_depth
             .max(self.read_depth)
             .min(self.read_depth.saturating_add(self.gap_cap));
-        if posted_depth > 256 {
-            return false;
-        }
         self.weight.add_power(exponent);
-        self.seen.insert(blob_id);
         true
     }
-    pub fn finalize(&mut self, network_epoch: u64) -> Option<(Vec<u8>, usize)> {
-        if self.finalized
-            || self
-                .cohort
-                .checked_add(2)
-                .is_none_or(|end| network_epoch < end)
-        {
-            return None;
+    fn finish(self) -> CensusResult {
+        CensusResult {
+            cohort: self.cohort,
+            read_depth: self.read_depth,
+            weighted_sum: self.weight.bytes(),
+            shelf_keys: self.keys.len(),
         }
-        self.finalized = true;
-        (!self.keys.is_empty()).then_some((self.weight.bytes(), self.keys.len()))
+    }
+}
+
+fn read_depth(value: &Value) -> Result<u16, WireError> {
+    match value.uint()? {
+        depth @ 0..=256 => Ok(depth as u16),
+        _ => Err(WireError::Schema("census depth")),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CensusResult {
+    pub cohort: u64,
+    pub read_depth: u16,
+    weighted_sum: Vec<u8>,
+    shelf_keys: usize,
+}
+
+impl CensusResult {
+    /// The exact estimate, represented as weighted sum / distinct shelf keys.
+    /// Do not round a fractional estimate or narrow a full-depth weight.
+    pub fn estimate(&self) -> (&[u8], usize) {
+        (&self.weighted_sum, self.shelf_keys)
+    }
+
+    fn value(&self) -> Value {
+        Value::Array(vec![
+            Value::Uint(self.cohort),
+            Value::Uint(u64::from(self.read_depth)),
+            b(&self.weighted_sum),
+            Value::Uint(self.shelf_keys as u64),
+        ])
+    }
+
+    fn restore(value: &Value) -> Result<Self, WireError> {
+        let fields = tuple(value, 4)?;
+        let weighted_sum = fields[2].bytes()?;
+        Weight::restore(weighted_sum)?;
+        let shelf_keys = usize::try_from(fields[3].uint()?)
+            .ok()
+            .filter(|&keys| keys != 0)
+            .ok_or(WireError::Schema("census distinct shelf keys"))?;
+        Ok(Self {
+            cohort: fields[0].uint()?,
+            read_depth: read_depth(&fields[1])?,
+            weighted_sum: weighted_sum.to_vec(),
+            shelf_keys,
+        })
     }
 }
 
 #[derive(Debug, Default)]
 pub struct HeartbeatMemory {
-    posted: BTreeSet<u64>,
+    posted_through: Option<u64>,
 }
 
 impl HeartbeatMemory {
     pub fn value(&self) -> Value {
-        Value::Array(
-            self.posted
-                .iter()
-                .map(|cohort| Value::Uint(*cohort))
-                .collect(),
-        )
+        self.posted_through.map_or(Value::Null, Value::Uint)
     }
     pub fn restore(value: &Value) -> Result<Self, WireError> {
         Ok(Self {
-            posted: value
-                .array()?
-                .iter()
-                .map(Value::uint)
-                .collect::<Result<_, _>>()?,
+            posted_through: optional(value, Value::uint)?,
         })
     }
     /// Record only with the durable heartbeat bytes. Ring turns never clear it.
     pub fn record_committed(&mut self, cohort: u64) -> bool {
-        self.posted.insert(cohort)
+        if self.blocks_post(cohort) {
+            return false;
+        }
+        self.posted_through = Some(cohort);
+        true
     }
-    pub fn posted(&self, cohort: u64) -> bool {
-        self.posted.contains(&cohort)
+
+    /// Rollback never reopens earlier posting windows, even if they were skipped.
+    pub fn blocks_post(&self, cohort: u64) -> bool {
+        self.posted_through.is_some_and(|posted| cohort <= posted)
+    }
+}
+
+fn optional<T>(
+    value: &Value,
+    restore: impl FnOnce(&Value) -> Result<T, WireError>,
+) -> Result<Option<T>, WireError> {
+    if *value == Value::Null {
+        Ok(None)
+    } else {
+        restore(value).map(Some)
     }
 }
 
@@ -256,12 +268,32 @@ impl HeartbeatRecord {
 #[derive(Debug, Default)]
 pub struct CensusState {
     pub memory: HeartbeatMemory,
-    pub samples: Vec<Census>,
+    open: Option<Census>,
+    latest: Option<CensusResult>,
+    previous: Option<CensusResult>,
     pub records: Vec<HeartbeatRecord>,
     references: Vec<([u8; 32], u64, WallTime, bool)>,
 }
 
 impl CensusState {
+    pub fn latest(&self) -> Option<&CensusResult> {
+        self.latest.as_ref()
+    }
+
+    pub fn previous(&self) -> Option<&CensusResult> {
+        self.previous.as_ref()
+    }
+
+    pub fn finalize(&mut self, network_epoch: u64) -> Option<&CensusResult> {
+        let end = self.open.as_ref()?.cohort.checked_add(2)?;
+        if network_epoch < end {
+            return None;
+        }
+        let result = self.open.take()?.finish();
+        self.previous = self.latest.replace(result);
+        self.latest()
+    }
+
     pub fn observe_read(&mut self, network_epoch: u64, read: Shelf, gap_cap: u16) -> bool {
         self.observe_page(network_epoch, read, gap_cap, &[]).0
     }
@@ -292,25 +324,24 @@ impl CensusState {
         };
         #[cfg(test)]
         page_work::record(|work| work.lookups += 1);
-        let index = self
-            .samples
-            .iter()
-            .position(|sample| sample.cohort == cohort && sample.read_depth == read.depth())
-            .unwrap_or_else(|| {
-                let index = self.samples.len();
-                self.samples
-                    .push(Census::new(cohort, read.depth(), gap_cap));
-                index
-            });
-        let sample = &mut self.samples[index];
+        if self.latest().is_some_and(|latest| cohort <= latest.cohort) {
+            return (false, false);
+        }
+        let sample = self
+            .open
+            .get_or_insert_with(|| Census::new(cohort, read.depth(), gap_cap));
+        // Pin the sample's original depth, including across reopen. Calendar
+        // closes the previous open cohort before admitting a later one's DATA.
+        if (sample.cohort, sample.read_depth) != (cohort, read.depth()) {
+            return (false, false);
+        }
         let key_bytes = read.key();
-        let new_shelf = sample.observe_shelf(network_epoch, read.depth(), key_bytes);
+        let new_shelf = sample.observe_shelf(key_bytes);
         let mut seal = None;
         let mut new_content = false;
         for boxed in boxes {
             if let Ok((_, depth)) = open_heartbeat_with_key(boxed, cohort, key_bytes, &mut seal) {
-                new_content |=
-                    sample.count_cohort(network_epoch, key_bytes, boxed.id(), cohort, depth);
+                new_content |= sample.count(key_bytes, boxed.id(), depth);
             }
         }
         (new_shelf, new_content)
@@ -321,7 +352,7 @@ impl CensusState {
     pub(crate) fn checkpoint(&self, archive: bool) -> Value {
         Value::Array(vec![
             self.memory.value(),
-            Value::Array(self.samples.iter().map(Census::value).collect()),
+            self.open.as_ref().map_or(Value::Null, Census::value),
             Value::Array(
                 self.records
                     .iter()
@@ -351,22 +382,37 @@ impl CensusState {
                     )
                     .collect(),
             ),
+            Value::Array(vec![
+                self.latest().map_or(Value::Null, CensusResult::value),
+                self.previous().map_or(Value::Null, CensusResult::value),
+            ]),
         ])
     }
     pub fn restore(value: &Value) -> Result<Self, WireError> {
-        let fields = tuple(value, 3)?;
+        let fields = tuple(value, 4)?;
         let memory = HeartbeatMemory::restore(&fields[0])?;
-        let samples = fields[1]
-            .array()?
-            .iter()
-            .map(Census::restore)
-            .collect::<Result<_, _>>()?;
+        let open = optional(&fields[1], Census::restore)?;
+        let results = tuple(&fields[3], 2)?;
+        let latest = optional(&results[0], CensusResult::restore)?;
+        let previous = optional(&results[1], CensusResult::restore)?;
+        if open.as_ref().is_some_and(|sample| {
+            sample.keys.is_empty()
+                || latest
+                    .as_ref()
+                    .is_some_and(|last| sample.cohort <= last.cohort)
+        }) || previous.as_ref().is_some_and(|prior| {
+            latest
+                .as_ref()
+                .is_none_or(|last| prior.cohort >= last.cohort)
+        }) {
+            return Err(WireError::Schema("census sample order"));
+        }
         let mut records = Vec::new();
         let mut references = Vec::new();
         for value in fields[2].array()? {
             let record = tuple(value, 4)?;
             let cohort = record[0].uint()?;
-            if !memory.posted(cohort) {
+            if !memory.blocks_post(cohort) {
                 return Err(WireError::Schema("heartbeat marker"));
             }
             let received = WallTime(Duration::from_secs(record[2].uint()?));
@@ -392,7 +438,9 @@ impl CensusState {
         }
         Ok(Self {
             memory,
-            samples,
+            open,
+            latest,
+            previous,
             records,
             references,
         })
@@ -657,16 +705,19 @@ mod tests {
     use super::*;
     #[test]
     fn never_combines_depths_and_remembers_heartbeat_across_ring_turns() {
-        let mut census = Census::new(3, 4, 2);
-        assert!(!census.observe_shelf(4, 5, [1; 32]));
-        assert!(census.observe_shelf(4, 4, [0; 32]));
-        assert!(census.count_cohort(4, [0; 32], [2; 32], 3, 8));
-        assert!(!census.count_cohort(4, [0; 32], [2; 32], 3, 8));
-        assert_eq!(census.finalize(5), Some((vec![64], 1)));
+        let mut census = CensusState::default();
+        assert!(census.observe_read(4, Shelf::cut(4, [0; 32]).unwrap(), 2));
+        assert!(!census.observe_read(4, Shelf::cut(5, [0; 32]).unwrap(), 2));
+        let sample = census.open.as_mut().unwrap();
+        assert!(sample.count([0; 32], [2; 32], 8));
+        assert!(!sample.count([0; 32], [2; 32], 8));
+        let result = census.finalize(5).unwrap();
+        assert_eq!(result.read_depth, 4);
+        assert_eq!(result.estimate(), (&[64][..], 1));
         let mut memory = HeartbeatMemory::default();
         assert!(memory.record_committed(3));
         assert!(!memory.record_committed(3));
-        assert!(memory.posted(3));
+        assert!(memory.blocks_post(3));
     }
     #[test]
     fn weights_cover_full_protocol_depth_and_carry_without_machine_word_caps() {

@@ -1896,7 +1896,7 @@ fn late_durable_write(census: bool) {
         let [record] = durable.census.records.as_slice() else {
             panic!("one committed heartbeat")
         };
-        assert!(durable.census.memory.posted(record.cohort));
+        assert!(durable.census.memory.blocks_post(record.cohort));
         assert_eq!(record.read_shelf(), Some(shelf));
         &record.boxed
     } else {
@@ -3411,26 +3411,17 @@ fn genuine_census_exact_key_cohort_dedup_and_persistent_marker() {
     let read = Shelf::new(5, key).unwrap();
     let mut state = CensusState::default();
     assert!(!state.observe_box(3, read, &boxed, 2));
+    // Even a wrong-cohort box registers the shelf read; the core calendar
+    // closes that sample before dispatching the next epoch's DATA.
+    let result = state.finalize(4).unwrap();
+    assert_eq!(result.cohort, 2);
+    assert_eq!(result.estimate(), (&[0][..], 1));
     assert!(state.observe_box(4, read, &boxed, 2));
     assert!(!state.observe_box(4, read, &boxed, 2));
-    assert!(
-        state
-            .samples
-            .iter_mut()
-            .find(|sample| sample.cohort() == 3)
-            .unwrap()
-            .finalize(4)
-            .is_none()
-    );
-    assert_eq!(
-        state
-            .samples
-            .iter_mut()
-            .find(|sample| sample.cohort() == 3)
-            .unwrap()
-            .finalize(5),
-        Some((vec![32], 1))
-    );
+    assert!(state.finalize(4).is_none());
+    let result = state.finalize(5).unwrap();
+    assert_eq!(result.cohort, 3);
+    assert_eq!(result.estimate(), (&[32][..], 1));
     state.memory.record_committed(3);
     state.records.push(HeartbeatRecord {
         cohort: 3,
@@ -3439,7 +3430,7 @@ fn genuine_census_exact_key_cohort_dedup_and_persistent_marker() {
         released: false,
     });
     let restored = CensusState::restore(&state.value()).unwrap();
-    assert!(restored.memory.posted(3));
+    assert!(restored.memory.blocks_post(3));
     assert_eq!(restored.records[0].boxed.bytes(), boxed.bytes());
     assert_eq!(restored.records[0].read_shelf().unwrap().depth(), 4);
     let span = airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600;
@@ -3467,7 +3458,7 @@ fn node_census_persists_once_then_pulls_before_merge_and_survives_pointer_rejoin
     );
     kernel.command(0, Command::Start);
     kernel.until(|kernel| ready(kernel, 0));
-    kernel.until(|kernel| kernel.recovered(0).census.memory.posted(1));
+    kernel.until(|kernel| kernel.recovered(0).census.memory.blocks_post(1));
     let state = kernel.recovered(0);
     let exact = state.census.records[0].boxed.bytes().to_vec();
     let id = state.census.records[0].boxed.id();
@@ -3494,7 +3485,7 @@ fn node_census_persists_once_then_pulls_before_merge_and_survives_pointer_rejoin
     let state = kernel.recovered(0);
     assert_eq!(state.census.records.len(), 1);
     assert_eq!(state.census.records[0].boxed.bytes(), exact);
-    assert!(state.census.memory.posted(1));
+    assert!(state.census.memory.blocks_post(1));
     kernel.restart(0, network_config(3, Vec::new()));
     kernel.command(0, Command::Start);
     let before = kernel.events.len();

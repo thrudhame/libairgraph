@@ -4384,7 +4384,7 @@ impl Node {
         let cohort = Self::network_epoch(self.last_clock);
         if !self.online
             || self.state.airplane
-            || self.state.census.memory.posted(cohort)
+            || self.state.census.memory.blocks_post(cohort)
             || self
                 .deadlines
                 .values()
@@ -4407,7 +4407,7 @@ impl Node {
         entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
         if cohort != Self::network_epoch(self.last_clock)
-            || self.state.census.memory.posted(cohort)
+            || self.state.census.memory.blocks_post(cohort)
             || !self
                 .rings
                 .values()
@@ -4421,13 +4421,7 @@ impl Node {
         if self.current_wall().0 == Duration::from_secs(cohort * span) {
             return self.schedule_census(entropy);
         }
-        let read_depth = if self
-            .state
-            .census
-            .samples
-            .iter()
-            .any(|sample| sample.has_count())
-        {
+        let read_depth = if self.state.census.latest().is_some() {
             self.config.read_depth
         } else {
             self.config.minimum_depth
@@ -7497,16 +7491,14 @@ impl Node {
             self.retire_pending_plaintext(clock.wall);
         }
         let epoch = Self::network_epoch(clock);
-        for sample in &mut self.state.census.samples {
-            let cohort = sample.cohort();
-            if let Some((weighted_sum, shelf_keys)) = sample.finalize(epoch) {
-                self.calendar_events.push(NodeEvent::CensusPressure {
-                    cohort,
-                    weighted_sum,
-                    shelf_keys,
-                });
-                self.scrub_pending = true;
-            }
+        if let Some(result) = self.state.census.finalize(epoch) {
+            let (weighted_sum, shelf_keys) = result.estimate();
+            self.calendar_events.push(NodeEvent::CensusPressure {
+                cohort: result.cohort,
+                weighted_sum: weighted_sum.to_vec(),
+                shelf_keys,
+            });
+            self.scrub_pending = true;
         }
         let changed: Vec<_> = self
             .rings
@@ -15001,10 +14993,9 @@ mod observation_tests {
             let work = crate::census::page_work::take();
             assert_eq!(reads, 0, "archive body reads during empty DATA");
             let mut saved = reader.acknowledge_checkpoint(effects);
-            assert_eq!(saved.census.samples.len(), 1);
-            let sample = &mut saved.census.samples[0];
-            assert_eq!(sample.cohort(), COHORT);
-            assert_eq!(sample.finalize(COHORT + 2), Some((vec![0], 1)));
+            let result = saved.census.finalize(COHORT + 2).unwrap();
+            assert_eq!(result.cohort, COHORT);
+            assert_eq!(result.estimate(), (&[0][..], 1));
             assert_eq!(work, expected_work(0));
         }
 
@@ -15015,6 +15006,233 @@ mod observation_tests {
                 derivations: usize::from(trials != 0),
                 trials,
             }
+        }
+
+        #[test]
+        fn census_retirement_keeps_fifty_epoch_checkpoints_bounded() {
+            let (mut node, mut entropy, _, _) = pull_input();
+            let base = 2000;
+            node.rings.clear();
+            let mut lengths = Vec::new();
+            for epoch in base..base + 50 {
+                assert!(node.state.census.memory.record_committed(epoch));
+                let heartbeat = make_heartbeat(epoch - 1, 1, &mut entropy).unwrap();
+                let shelf = heartbeat.placement();
+                let mut key = shelf.key();
+                key[0] ^= 0x80;
+                let other = Shelf::cut(1, key).unwrap();
+                assert!(node.state.census.observe_box(epoch, shelf, &heartbeat, 0));
+                assert!(node.state.census.observe_read(epoch, other, 0));
+                let inline = node.state.encode(ByteLimit(8 << 20)).unwrap();
+                let archive = node
+                    .state
+                    .encode_reference_state(ByteLimit(8 << 20))
+                    .unwrap();
+                for (index, image) in [&inline, &archive].into_iter().enumerate() {
+                    let value = decode_strict(image.bytes.as_slice()).unwrap();
+                    let census = &value.array().unwrap()[10];
+                    let fields = census.array().unwrap();
+                    assert_eq!(fields.len(), 4);
+                    assert_eq!(fields[0], Value::Uint(epoch));
+                    let open = fields[1].array().unwrap();
+                    assert_eq!((open.len(), open[0].uint().unwrap()), (6, epoch - 1));
+                    assert_eq!(open[3].array().unwrap().len(), 2);
+                    assert_eq!(open[4].array().unwrap().len(), 1);
+                    assert!(fields[2].array().unwrap().is_empty()); // Independent body custody.
+                    let finals = fields[3].array().unwrap();
+                    assert_eq!(finals.len(), 2);
+                    for (slot, summary) in finals.iter().enumerate() {
+                        if epoch < base + 1 + slot as u64 {
+                            assert_eq!(*summary, Value::Null);
+                        } else {
+                            assert_eq!(
+                                summary.array().unwrap(),
+                                &[
+                                    Value::Uint(epoch - 2 - slot as u64),
+                                    Value::Uint(1),
+                                    b(&[2]),
+                                    Value::Uint(2),
+                                ]
+                            );
+                        }
+                    }
+                    lengths.push((index, encode_canonical(census).len(), image.bytes.len()));
+                }
+                if epoch == base + 49 {
+                    let after_inline = Snapshot::decode(inline).unwrap();
+                    let mut after_archive = Snapshot::decode_reference_state(archive, |_| {
+                        panic!("sample metadata needs no body lookup")
+                    })
+                    .unwrap();
+                    assert_eq!(after_inline.census.value(), node.state.census.value());
+                    assert_eq!(after_archive.census.value(), node.state.census.value());
+                    assert!(after_archive.census.memory.blocks_post(epoch));
+                    assert!(!after_archive.census.memory.blocks_post(epoch + 1));
+                    assert!(
+                        !after_archive
+                            .census
+                            .observe_box(epoch, shelf, &heartbeat, 0)
+                    );
+                    assert!(!after_archive.census.observe_read(epoch, other, 0));
+                    assert!(!after_archive.census.observe_read(epoch - 30, shelf, 0));
+                    assert!(after_archive.census.finalize(epoch).is_none());
+                    assert_eq!(
+                        after_archive.census.latest().unwrap().estimate(),
+                        (&[2][..], 2)
+                    );
+                    assert_eq!(
+                        after_archive.census.previous().unwrap().estimate(),
+                        (&[2][..], 2)
+                    );
+                    node.state.census = after_archive.census;
+                }
+                node.calendar(node.last_clock.wall, census_clock(epoch + 1), &mut entropy)
+                    .unwrap();
+                let Effect::Emit(event) = Node::emit(node.calendar_events.pop().unwrap(), None)
+                else {
+                    unreachable!();
+                };
+                assert!(matches!(
+                    decode_event(&event).unwrap(),
+                    NodeEvent::CensusPressure { cohort, weighted_sum, shelf_keys: 2 }
+                        if cohort == epoch - 1 && weighted_sum == [2]
+                ));
+                assert!(node.calendar_events.is_empty());
+                assert!(!node.state.census.observe_read(epoch, shelf, 0));
+            }
+            eprintln!(
+                "census and whole checkpoint bytes (inline, archive): warm={:?} epoch50={:?}",
+                &lengths[4..6],
+                &lengths[98..100]
+            );
+            assert!(
+                lengths[4..]
+                    .chunks_exact(2)
+                    .all(|bytes| bytes == &lengths[4..6]),
+                "checkpoint grew across identical sample shapes"
+            );
+            let latest = node.state.census.latest().unwrap().cohort;
+            node.calendar(node.last_clock.wall, census_clock(base + 54), &mut entropy)
+                .unwrap();
+            assert!(
+                node.calendar_events.is_empty(),
+                "no new estimate without shelf reads"
+            );
+            assert_eq!(node.state.census.latest().unwrap().cohort, latest);
+        }
+
+        fn census_clock(epoch: u64) -> ClockSample {
+            ClockSample {
+                wall: WallTime(Duration::from_secs(
+                    epoch * v0::NETWORK_EPOCH_HOURS * 3600 + 1,
+                )),
+                monotonic: MonotonicTime(Duration::ZERO),
+            }
+        }
+
+        fn census_ready_at(node: &mut Node, entropy: &mut Sequence, clock: ClockSample) {
+            node.last_clock = clock;
+            node.rings.clear();
+            node.pulls.clear();
+            node.initialize_rings(clock, entropy).unwrap();
+            let ring = &mut node.rings.values_mut().next().unwrap().ring;
+            assert!(ring.joined(ring.context()));
+            assert!(ring.registrations_scheduled(ring.context()));
+        }
+
+        #[test]
+        fn census_retirement_rollback_skips_seen_and_unposted_epochs_then_recovers() {
+            let mut reader = Reader::new();
+            let node = &mut reader.node;
+            let entropy = &mut reader.entropy;
+            let newest = COHORT + 1;
+            let earlier = newest - 2;
+            // This witness reopens the inline checkpoint. Archive body
+            // resolution and admission have separate custody controls.
+            node.new_archive_boxes = None;
+            node.config.read_depth = 3;
+            let mut first_clock = census_clock(earlier);
+            first_clock.wall.0 += Duration::from_secs(30);
+            census_ready_at(node, entropy, first_clock);
+            let effects = node.commit_census(earlier, entropy).unwrap();
+            node.step(persistence_receipt(effects), node.last_clock, entropy)
+                .unwrap();
+            census_ready_at(node, entropy, census_clock(newest));
+            let effects = node.commit_census(newest, entropy).unwrap();
+            assert!(!effects.is_empty(), "initial post must commit");
+            let PersistOperation::Replace { state } = checkpoint(&effects) else {
+                panic!("expected heartbeat checkpoint");
+            };
+            let saved = Snapshot::decode(state).unwrap();
+            let [first, last] = saved.census.records.as_slice() else {
+                panic!("expected exactly the two committed heartbeats");
+            };
+            assert_eq!((first.cohort, last.cohort), (earlier, newest));
+            assert_eq!(last.boxed.placement().depth(), 2);
+            node.step(persistence_receipt(effects), node.last_clock, entropy)
+                .unwrap();
+            node.state.census = saved.census;
+            for epoch in [newest, newest - 1, earlier] {
+                node.last_clock = census_clock(epoch);
+                assert!(
+                    node.schedule_census(entropy).unwrap().is_empty(),
+                    "scheduled at or behind watermark: {epoch}"
+                );
+                assert!(node.commit_census(epoch, entropy).unwrap().is_empty());
+            }
+            assert_eq!(node.state.census.records.len(), 2);
+            census_ready_at(node, entropy, census_clock(newest + 1));
+            let shelf = Shelf::cut(1, [0; 32]).unwrap();
+            assert!(node.state.census.observe_read(newest, shelf, 0));
+            assert!(node.state.census.finalize(newest + 1).is_some());
+            assert!(!node.schedule_census(entropy).unwrap().is_empty());
+            let effects = node.commit_census(newest + 1, entropy).unwrap();
+            let PersistOperation::Replace { state } = checkpoint(&effects) else {
+                panic!("expected a forward heartbeat checkpoint");
+            };
+            let saved = Snapshot::decode(state).unwrap();
+            let forward = saved.census.records.last().unwrap();
+            assert_eq!(forward.cohort, newest + 1);
+            assert_eq!(forward.boxed.placement().depth(), 4);
+            assert!(saved.census.memory.blocks_post(newest + 1));
+        }
+
+        #[test]
+        fn census_retirement_does_not_shorten_heartbeat_custody() {
+            let (mut node, mut entropy, _, _) = pull_input();
+            node.rings.clear();
+            let posted = census_clock(COHORT).wall;
+            let boxed = make_heartbeat(COHORT, 1, &mut entropy).unwrap();
+            let exact = boxed.id();
+            let ref_hash = boxed.body_hash();
+            assert!(node.state.census.memory.record_committed(COHORT));
+            node.hold_census_record(HeartbeatRecord {
+                cohort: COHORT,
+                boxed,
+                received: posted,
+                released: false,
+            });
+            assert!(
+                node.state
+                    .census
+                    .observe_read(COHORT + 1, Shelf::cut(1, [0; 32]).unwrap(), 0)
+            );
+            let mut turn = census_clock(COHORT + 2);
+            turn.wall.0 -= Duration::from_secs(1);
+            node.calendar(posted, turn, &mut entropy).unwrap();
+            let expiry = turn.wall.0.as_secs() + 1;
+            assert_eq!(
+                node.state.census.body_references(),
+                [(ref_hash, expiry)].into()
+            );
+            assert_eq!(node.state.census.records[0].boxed.id(), exact);
+            assert!(node.state.census.latest().is_some());
+            node.calendar(turn.wall, census_clock(COHORT + 2), &mut entropy)
+                .unwrap();
+            assert!(node.state.census.records.is_empty());
+            assert!(node.state.census.body_references().is_empty());
+            assert!(node.state.census.memory.blocks_post(COHORT));
+            assert!(node.state.census.latest().is_some());
         }
 
         #[test]
@@ -15067,15 +15285,11 @@ mod observation_tests {
                     .any(|(_, boxed, _)| boxed.id() == bad_outer.id())
             );
             assert_eq!(reopened.census.value(), saved.census.value());
-            assert_eq!(saved.census.samples.len(), 1);
-            let sample = &mut saved.census.samples[0];
-            assert_eq!(sample.cohort(), COHORT);
-            assert_eq!(sample.finalize(COHORT + 1), None);
-            assert_eq!(sample.finalize(COHORT + 2), Some((vec![4], 1)));
-            assert_eq!(
-                reopened.census.samples[0].finalize(COHORT + 2),
-                Some((vec![4], 1))
-            );
+            assert!(saved.census.finalize(COHORT + 1).is_none());
+            let result = saved.census.finalize(COHORT + 2).unwrap();
+            assert_eq!(result.cohort, COHORT);
+            assert_eq!(result.estimate(), (&[4][..], 1));
+            assert_eq!(reopened.census.finalize(COHORT + 2), Some(result));
             assert_eq!(work, expected_work(3));
         }
 
@@ -15092,7 +15306,7 @@ mod observation_tests {
             let page = std::slice::from_ref(&heartbeat);
             page_work::take();
             assert!(!census.observe_data(0, shelf, 0, page));
-            assert!(census.samples.is_empty());
+            assert_eq!(census.value(), CensusState::default().value());
             assert_eq!(page_work::take(), page_work::Work::default());
 
             assert!(!census.observe_box(epoch, shelf, &wrong_cohort, 0));
@@ -15104,7 +15318,10 @@ mod observation_tests {
             let other = Shelf::cut(shelf.depth(), [0x80; 32]).unwrap();
             assert!(census.observe_read(epoch, other, 0));
             assert!(!census.observe_read(epoch, other, 0));
-            assert_eq!(census.samples[0].finalize(COHORT + 2), Some((vec![2], 2)));
+            assert_eq!(
+                census.finalize(COHORT + 2).unwrap().estimate(),
+                (&[2][..], 2)
+            );
         }
 
         #[test]
@@ -15121,11 +15338,10 @@ mod observation_tests {
                 saved.held.is_empty(),
                 "no tenant admission at the store line"
             );
-            assert_eq!(saved.census.samples.len(), 1);
-            let mut sample =
-                crate::census::Census::restore(&saved.census.samples[0].value()).unwrap();
-            assert_eq!(sample.cohort(), COHORT);
-            assert_eq!(sample.finalize(COHORT + 2), Some((vec![4], 1)));
+            let mut census = crate::census::CensusState::restore(&saved.census.value()).unwrap();
+            let result = census.finalize(COHORT + 2).unwrap();
+            assert_eq!(result.cohort, COHORT);
+            assert_eq!(result.estimate(), (&[4][..], 1));
 
             // Continue using the decoded checkpoint accumulator. The same box
             // is still absent from the tenant, so a new GET can fetch it again.
@@ -15149,10 +15365,9 @@ mod observation_tests {
             let (effects, reads) = reader.data(second_key, &[]);
             assert_eq!(reads, 0);
             let mut saved = reader.acknowledge_checkpoint(effects);
-            assert_eq!(saved.census.samples.len(), 1);
             assert_eq!(
-                saved.census.samples[0].finalize(COHORT + 2),
-                Some((vec![4], 2))
+                saved.census.finalize(COHORT + 2).unwrap().estimate(),
+                (&[4][..], 2)
             );
         }
     }
