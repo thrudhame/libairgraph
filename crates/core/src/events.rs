@@ -2705,7 +2705,11 @@ impl Node {
                         own_shelves.entry(shelf).or_default().insert(conv_id);
                     }
                 }
-                if let Some(tip) = &row.tip {
+                // Only the initial reconnect inventory or the exact restored
+                // writer's unmapped pass can discover unheld historical shelves.
+                if (reconnect || own)
+                    && let Some(tip) = &row.tip
+                {
                     for epoch in knowledge.clock.recovery_epochs(wall).rev() {
                         if epoch < tip.epoch {
                             break;
@@ -2738,9 +2742,11 @@ impl Node {
         }
         shelves.extend(
             self.tenants
-                .keys()
-                .filter(|shelf| !shelves.contains(shelf))
-                .copied()
+                .iter()
+                .filter_map(|(&shelf, tenant)| {
+                    // A former live shelf can leave an empty tenant record.
+                    (tenant.next_expiry().is_some() && !shelves.contains(&shelf)).then_some(shelf)
+                })
                 .collect::<Vec<_>>(),
         );
         let (context, epoch, own, book) = {
@@ -2752,9 +2758,8 @@ impl Node {
                 work.ring.book().nearest(&[0; 32], usize::MAX),
             )
         };
-        // Only the ordinary pair and retained boxes have tenancy before a
-        // merge. Older shelves are read in the current directory edition and
-        // can retry on ordinary cadence if their holders are still rejoining.
+        // Recovery-only shelves use the current directory edition without
+        // creating tenancy. Already active work proceeds in advance_pulls.
         historical.retain(|shelf| !shelves.contains(shelf));
         for (shelf, tenant) in shelves
             .into_iter()
@@ -11518,6 +11523,245 @@ mod observation_tests {
 
     mod p3_merge_membership;
 
+    mod p3_recovery_shelves {
+        use super::*;
+        use airgraph_crypto::Secret;
+
+        const REMOTE: u8 = 61;
+
+        fn node() -> (Node, Sequence, RingKey) {
+            let (mut node, entropy, key) = wake_node(1);
+            node.last_clock.wall = WallTime(Duration::from_secs(3 * 7200));
+            node.config.read_depth = 16;
+            node.config.minimum_depth = 16;
+            wake_contact(&mut node, key, holder_peer(REMOTE));
+            assert_eq!(
+                node.rings[&key].ring.book().nearest(&[0; 32], 1),
+                [holder_peer(REMOTE)]
+            );
+            (node, entropy, key)
+        }
+
+        fn shelf(knowledge: &crate::identity::Knowledge, writer: u8, epoch: u64) -> Shelf {
+            stream_shelf(&knowledge.secret, &[writer; 16], epoch, 16).unwrap()
+        }
+
+        // Published grants retain old receive roots in steady state. This
+        // isolates shelf discovery from the separate private-root wipe.
+        fn published(seed: u8) -> crate::identity::Knowledge {
+            use crate::identity::{author_fingerprint, sign_knowledge_bundle};
+
+            let fixture = private_receive_fixture();
+            let bytes = sign_knowledge_bundle(
+                [seed; 32],
+                1,
+                &Secret::new([seed; 32]),
+                fixture.clock,
+                &fixture.writers,
+                &Secret::new([11; 32]),
+                0,
+            )
+            .unwrap();
+            let fingerprint = author_fingerprint(&fixture.writers[0].card.persona_pub).unwrap();
+            verify_import_bundle(&bytes, fingerprint, None).unwrap()
+        }
+
+        fn cadence(node: &mut Node, entropy: &mut Sequence) -> Effects {
+            let Effect::ArmDeadline(deadline) = node.arm_pull_cadence(Duration::ZERO).unwrap()
+            else {
+                panic!("pull deadline");
+            };
+            node.step(Input::Deadline(deadline.token), node.last_clock, entropy)
+                .unwrap()
+        }
+
+        fn queries(node: &Node, effects: &Effects) -> BTreeMap<Shelf, (PullId, NetworkMetadata)> {
+            wake_requests(effects)
+                .filter_map(|(send, verb)| {
+                    let Pending::Discover(id) = node.attempts.get(&send.metadata.request)?.purpose
+                    else {
+                        return None;
+                    };
+                    let shelf = node.pulls[&id].pull.shelf;
+                    assert_eq!(
+                        verb,
+                        Verb::FindNode {
+                            target: shelf.key()
+                        }
+                    );
+                    Some((shelf, (id, send.metadata)))
+                })
+                .collect()
+        }
+
+        #[test]
+        fn cadence_pulls_only_live_pair_and_exact_custody_but_reconnect_adds_history() {
+            for reconnect in [false, true] {
+                let (mut node, mut entropy, key) = node();
+                let knowledge = published(3);
+                let retained = shelf(&knowledge, 10, 1);
+                let empty = shelf(&knowledge, 10, 0);
+                let old_unheld = shelf(&knowledge, 20, 1);
+                let live =
+                    [10, 20].map(|writer| [2, 3].map(|epoch| shelf(&knowledge, writer, epoch)));
+                let expected: BTreeSet<_> = if reconnect {
+                    [10, 20]
+                        .into_iter()
+                        .flat_map(|writer| {
+                            (0..=3)
+                                .map(|epoch| shelf(&knowledge, writer, epoch))
+                                .collect::<Vec<_>>()
+                        })
+                        .collect()
+                } else {
+                    live.into_iter().flatten().chain([retained]).collect()
+                };
+                let mut snapshot = Snapshot::with_conversation(knowledge, None);
+                // An exact persisted tenant owner and an empty tenant left by a past live pair.
+                snapshot.held.push((
+                    retained,
+                    VerifiedBox::inline([90; 32], retained, vec![90]),
+                    node.current_wall(),
+                ));
+                node.install_restored(snapshot);
+                node.tenants.insert(
+                    empty,
+                    Tenant::new(empty, Node::ttl(), node.config.tenant_capacity),
+                );
+                if reconnect {
+                    node.reconnect_inventory = Some(ReconnectInventory::new([key]));
+                }
+
+                let effects = cadence(&mut node, &mut entropy);
+                let sent = queries(&node, &effects);
+                assert_eq!(
+                    sent.keys().copied().collect::<BTreeSet<_>>(),
+                    expected,
+                    "exact shelf lookups on cadence (reconnect={reconnect})"
+                );
+                assert_eq!(node.next_pull as usize, expected.len());
+                assert!(node.tenants[&retained].contains_id(&[90; 32]));
+                if reconnect {
+                    assert!(!node.tenants.contains_key(&old_unheld));
+                    let (old_id, old_query) = sent[&old_unheld];
+                    let count = node.next_pull;
+                    assert!(!node.reconnect_inventory_ready());
+                    let tick = cadence(&mut node, &mut entropy);
+                    assert!(queries(&node, &tick).is_empty());
+                    assert_eq!(node.next_pull, count);
+                    assert!(node.attempts.contains_key(&old_query.request));
+                    let reply =
+                        receive_answer(&mut node, old_query, Response::Nodes(vec![]), &mut entropy);
+                    assert!(
+                        wake_requests(&reply).any(|(_, verb)| matches!(verb,
+                            Verb::Index { shelf, .. } if shelf == old_unheld.placement()
+                        )),
+                        "the original historical discovery must still reach INDEX"
+                    );
+                    assert_eq!(node.pulls[&old_id].pull.shelf, old_unheld);
+                    assert!(!node.reconnect_inventory_ready());
+                }
+            }
+        }
+
+        #[test]
+        fn rejoin_remaps_only_the_unfinished_own_writer_without_a_second_inventory() {
+            use crate::author::{Author, LocalIdentity, WriterIdentity};
+            let (mut node, mut entropy, key) = node();
+            let knowledge = published(3);
+            let owner = knowledge.conv_id;
+            let row = &knowledge.writers[0];
+            assert_eq!(row.stream_index, [10; 16]);
+            let author = Author::new(
+                WriterIdentity {
+                    local: Arc::new(LocalIdentity {
+                        persona_seed: Secret::new([10; 32]),
+                        device_seed: Secret::new([11; 32]),
+                        cert: row.cert,
+                    }),
+                    stream_index: row.stream_index,
+                },
+                row.tip.as_ref().unwrap().advance(3, 3).unwrap(),
+                None,
+                vec![],
+            );
+            let other = published(4);
+            let live: BTreeSet<_> = [&knowledge, &other]
+                .into_iter()
+                .flat_map(|knowledge| {
+                    [10, 20]
+                        .into_iter()
+                        .flat_map(move |writer| [2, 3].map(|epoch| shelf(knowledge, writer, epoch)))
+                })
+                .collect();
+            let own_old = [0, 1].map(|epoch| shelf(&knowledge, 10, epoch));
+            let own_shelves = [0, 1, 2, 3].map(|epoch| shelf(&knowledge, 10, epoch));
+            let mut snapshot = Snapshot::with_conversation(knowledge, Some(author));
+            snapshot.conversations.insert(
+                other.conv_id,
+                crate::recovery::Conversation::new(other, None),
+            );
+            node.install_restored(snapshot);
+            node.reconnect_inventory = Some(ReconnectInventory::new([key]));
+            let old_context = node.context_for(key).unwrap();
+            let first = cadence(&mut node, &mut entropy);
+            let sent = queries(&node, &first);
+            let original = &node.restored_writers[&owner].rings[&key];
+            assert_eq!(original.context, Some(old_context));
+            assert_eq!(
+                original.pending,
+                own_shelves.map(|shelf| sent[&shelf].0).into()
+            );
+            assert!(!node.reconnect_inventory_ready());
+            let batch = (node.state.batch.number, node.state.batch.marker_durable);
+
+            let effects = node
+                .step(
+                    observed_pointer_input(old_context, holder_peer(3).pointer).unwrap(),
+                    node.last_clock,
+                    &mut entropy,
+                )
+                .unwrap();
+            assert!(node.reconnect_inventory.is_none());
+            assert!(node.restored_writers[&owner].rings[&key].pending.is_empty());
+            let effects = node
+                .step(persistence_receipt(effects), node.last_clock, &mut entropy)
+                .unwrap();
+            assert!(effects.iter().any(|effect| matches!(effect, Effect::ArmDeadline(deadline) if matches!(node.deadlines[&deadline.token], Task::Join(_)))));
+            let new_context = node.context_for(key).unwrap();
+            assert_ne!(new_context, old_context);
+            let ring = &mut node.rings.get_mut(&key).unwrap().ring;
+            assert!(ring.joined(new_context));
+            assert!(ring.registrations_scheduled(new_context));
+            wake_contact(&mut node, key, holder_peer(REMOTE));
+
+            let effects = cadence(&mut node, &mut entropy);
+            let remapped = queries(&node, &effects);
+            assert_eq!(
+                remapped.keys().copied().collect::<BTreeSet<_>>(),
+                live.into_iter().chain(own_old).collect(),
+                "only the exact restored writer row may add historical lookups on rejoin"
+            );
+            let pass = &node.restored_writers[&owner].rings[&key];
+            assert_eq!(pass.context, Some(new_context));
+            assert_eq!(
+                pass.pending,
+                own_shelves.map(|shelf| remapped[&shelf].0).into()
+            );
+            assert!(pass.pending.iter().all(|id| {
+                !node.pulls[id]
+                    .pull
+                    .reconnect_may_include(holder_peer(REMOTE).id)
+            }));
+            assert!(!node.restored_writers[&owner].pulls_terminal());
+            assert!(node.reconnect_inventory.is_none());
+            assert_eq!(
+                (node.state.batch.number, node.state.batch.marker_durable),
+                batch
+            );
+        }
+    }
+
     mod p3_ordered_expiry {
         use super::*;
         use crate::expiry_work;
@@ -12529,6 +12773,62 @@ mod observation_tests {
         }
     }
 
+    fn follow_fixture_shelf(
+        node: &mut Node,
+        key: RingKey,
+        shelf: Shelf,
+        peer: Peer,
+        entropy: &mut Sequence,
+    ) {
+        use crate::identity::{author_fingerprint, sign_knowledge_bundle};
+        use airgraph_crypto::Secret;
+
+        let fixture = private_receive_fixture();
+        let row = &fixture.writers[0];
+        let epoch = fixture.clock.epoch(node.current_wall());
+        // Follow a genuine stream at the exact existing test prefix, without
+        // preloading a box that would change recognition or the no-merge case.
+        let secret = (0..=u16::MAX)
+            .map(|seed| {
+                let mut bytes = [3; 32];
+                bytes[..2].copy_from_slice(&seed.to_le_bytes());
+                Secret::new(bytes)
+            })
+            .find(|secret| {
+                stream_shelf(secret, &row.stream_index, epoch, shelf.depth()).unwrap() == shelf
+            })
+            .expect("test grant matching the fixture shelf");
+        let grant = sign_knowledge_bundle(
+            fixture.conv_id,
+            1,
+            &secret,
+            fixture.clock,
+            std::slice::from_ref(row),
+            &Secret::new([11; 32]),
+            0,
+        )
+        .unwrap();
+        let knowledge = verify_import_bundle(
+            &grant,
+            author_fingerprint(&row.card.persona_pub).unwrap(),
+            None,
+        )
+        .unwrap();
+        node.config.read_depth = shelf.depth();
+        node.state.conversations.insert(
+            knowledge.conv_id,
+            crate::recovery::Conversation::new(knowledge, None),
+        );
+        // Leave the separate registration discovery in flight so the tests'
+        // exact Send assertions continue to observe only the reader exchange.
+        wake_contact(node, key, peer);
+        let registration = node.begin_registrations(key, entropy).unwrap();
+        assert!(wake_requests(&registration).any(|(send, _)| matches!(
+            node.attempts[&send.metadata.request].purpose,
+            Pending::RegDiscover(_)
+        )));
+    }
+
     #[test]
     fn b04_ancestor_only_wake_pulls_held_prefix_from_deeper_writer() {
         let (mut writer, mut writer_entropy, key) = wake_node(10);
@@ -12546,6 +12846,7 @@ mod observation_tests {
         reader
             .tenants
             .insert(parent, Tenant::new(parent, Node::ttl(), usize::MAX));
+        follow_fixture_shelf(&mut reader, key, parent, writer_peer, &mut reader_entropy);
         let directory = &mut writer.rings.get_mut(&key).unwrap().directory;
         assert_eq!(
             directory.register_validated_sender(
@@ -12794,6 +13095,13 @@ mod observation_tests {
         reader
             .tenants
             .insert(shelf, Tenant::new(shelf, Node::ttl(), usize::MAX));
+        follow_fixture_shelf(
+            &mut reader,
+            key,
+            shelf,
+            writer.peer_for(key).unwrap(),
+            &mut reader_entropy,
+        );
         let mut signal = |fingerprint| {
             let Effect::Send(send) = writer
                 .send_request(
@@ -17553,7 +17861,13 @@ mod observation_tests {
         // independent observation of the same ID at its new pointer.
         let mut target = target;
         target.pointer.set_port(9001);
-        wake_contact(&mut node, index.request.context.ring, target);
+        follow_fixture_shelf(
+            &mut node,
+            index.request.context.ring,
+            shelf,
+            target,
+            &mut entropy,
+        );
 
         let Effect::ArmDeadline(cadence) = node.arm_pull_cadence(Duration::ZERO).unwrap() else {
             panic!("expected pull cadence");
