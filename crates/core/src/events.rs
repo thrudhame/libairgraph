@@ -20,7 +20,9 @@ use crate::receiver::{
     EntryAdmission, EntryPosition, EntryScanner, Installation, OpenedPiece, ReceiptMember,
     reopen_receipts,
 };
-use crate::recognition_history::{ArchiveHistory, RecentSets, ServingLifetime};
+use crate::recognition_history::{
+    ArchiveHistory, OrderedIds, RecentSets, ServingCut, ServingLifetime,
+};
 use crate::recovery::{
     ArchiveHandoff, AuthorIntent, ExaminedScope, ExaminedScopes, HeldBox, PersistAction,
     PreparedArchive, ProcessProof, PublicationResult, SavedRing, Snapshot, encode_persist,
@@ -31,15 +33,15 @@ use crate::ring::{Lookup, NamedLookup, OwnIdWalk, Ring, RingPhase};
 use crate::seats::{NodeId, class_of, seat_members, stripe_member};
 use crate::stream::{Position, erase_value, stream_shelf};
 use crate::tenant::{
-    MergeResult, ReadBoxBody, ReaderMembership, ReaderProjection, Shelf, Tenant, VerifiedBox,
+    MergeResult, ReadBoxBody, ReaderMembership, ReaderProjection, Shelf, Tenant, TenantOwner,
+    VerifiedBox,
 };
 use crate::wake::Cascade;
 use airgraph_crypto::digest::hash_canonical;
 use airgraph_wire::codec::{Value, decode_strict, encode_canonical};
 use airgraph_wire::recognition::{
-    Bloom, Fingerprint, Recognition, RecognitionChallenge, RecognitionSelection, RecognitionShelf,
+    Bloom, Fingerprint, KnownIds, Recognition, RecognitionChallenge, SelectionBasis,
     bloom_preimage, fingerprint_from_digest, set_fingerprint_preimage,
-    set_fingerprint_preimage_from_keys,
 };
 use airgraph_wire::schema::{NodeInfo, Response, Verb, b, tuple};
 use airgraph_wire::v0;
@@ -777,20 +779,52 @@ struct RingWork {
     join: Option<OwnIdWalk>,
     book_maintenance: Option<Deadline>,
     directory: Directory,
-    histories: BTreeMap<Shelf, RingHistory>,
+    histories: RingHistories,
     helper: Helper,
 }
 
 #[derive(Debug, Default)]
 struct RingHistory {
     sets: RecentSets,
+    current: Option<ServingCut>,
     last_reader_cut: Option<Weak<()>>,
 }
 
 impl RingHistory {
+    #[cfg(test)]
     fn remember(&mut self, fingerprint: Fingerprint, ids: impl IntoIterator<Item = NodeId>) {
         self.last_reader_cut = None;
         self.sets.remember(fingerprint, ids);
+    }
+
+    fn observe_serving(
+        &mut self,
+        archive: Option<&RecentSets>,
+        build: impl FnOnce() -> OrderedIds,
+    ) -> &ServingCut {
+        let cut = self.current.get_or_insert_with(|| {
+            #[cfg(test)]
+            crate::tenant::get_serving_work::record(|work| work.serving_hashes += 1);
+            let mut cut = ServingCut::new(build());
+            self.sets.share(&mut cut);
+            if let Some(archive) = archive {
+                archive.share(&mut cut);
+            }
+            cut
+        });
+        self.last_reader_cut = None;
+        self.sets.remember_cut(cut.clone());
+        cut
+    }
+
+    fn invalidate_if_changed(&mut self, id: NodeId, visible: impl FnOnce() -> bool) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|cut| cut.ids.binary_search(&id).is_ok() != visible())
+        {
+            self.current = None;
+        }
     }
 
     fn remember_reader(&mut self, fingerprint: Fingerprint, projection: &mut ReaderProjection) {
@@ -802,6 +836,64 @@ impl RingHistory {
         {
             self.sets.remember(fingerprint, projection.ids());
             self.last_reader_cut = Some(cut);
+        }
+    }
+}
+
+/// The existing ring observer, indexed by demanded depth and padded key
+/// as in the reader observer. No entries are created by visibility changes.
+#[derive(Debug, Default)]
+struct RingHistories(BTreeMap<u16, BTreeMap<NodeId, RingHistory>>);
+
+impl RingHistories {
+    fn entry(
+        &mut self,
+        shelf: Shelf,
+    ) -> std::collections::btree_map::Entry<'_, NodeId, RingHistory> {
+        self.0.entry(shelf.depth()).or_default().entry(shelf.key())
+    }
+
+    fn get_mut(&mut self, shelf: &Shelf) -> Option<&mut RingHistory> {
+        self.0.get_mut(&shelf.depth())?.get_mut(&shelf.key())
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(Shelf) -> bool) {
+        self.0.retain(|&depth, by_key| {
+            by_key.retain(|&key, _| keep(Shelf::new(depth, key).expect("observer key")));
+            !by_key.is_empty()
+        });
+    }
+
+    fn clear_current(&mut self) {
+        for observer in self.0.values_mut().flat_map(|by_key| by_key.values_mut()) {
+            observer.current = None;
+        }
+    }
+
+    fn tenant_delta(
+        &mut self,
+        owner: TenantOwner,
+        tenants: &BTreeMap<Shelf, Tenant>,
+        directory: &Directory,
+    ) {
+        for (&depth, by_key) in &mut self.0 {
+            let shelf = Shelf::cut(depth, owner.paid.key()).expect("observer depth");
+            if let Some(observer) = by_key.get_mut(&shelf.key()) {
+                observer.invalidate_if_changed(owner.id, || {
+                    ServingView {
+                        tenants,
+                        directory,
+                        shelf,
+                    }
+                    .owner(&owner.id)
+                    .is_some()
+                });
+            }
         }
     }
 }
@@ -1240,21 +1332,27 @@ struct ServingView<'a> {
 }
 
 impl<'a> ServingView<'a> {
-    fn visible_boxes(self) -> BTreeMap<NodeId, &'a VerifiedBox> {
-        let mut boxes = BTreeMap::new();
+    fn visible_members(&self) -> impl Iterator<Item = &'a VerifiedBox> {
         // First covering tenant owner wins, in paid-shelf order, then only
         // this request ring's orphan mailbox may supply the remaining IDs.
-        for boxed in self
-            .tenants
+        self.tenants
             .values()
             .flat_map(|tenant| tenant.visible_members(self.shelf))
             .chain(self.directory.deposited_members(self.shelf))
-        {
-            boxes.entry(boxed.id()).or_insert_with(|| {
-                #[cfg(test)]
-                crate::tenant::get_serving_work::record(|work| work.projected += 1);
-                boxed
-            });
+    }
+
+    fn ids(&self) -> OrderedIds {
+        let set: BTreeSet<_> = self.visible_members().map(VerifiedBox::id).collect();
+        #[cfg(test)]
+        crate::tenant::get_serving_work::record(|work| work.projected += set.len());
+        set.into_iter().collect()
+    }
+
+    #[cfg(test)]
+    fn visible_boxes(&self) -> BTreeMap<NodeId, &'a VerifiedBox> {
+        let mut boxes = BTreeMap::new();
+        for boxed in self.visible_members() {
+            boxes.entry(boxed.id()).or_insert(boxed);
         }
         boxes
     }
@@ -1262,10 +1360,63 @@ impl<'a> ServingView<'a> {
     fn member(&self, id: &NodeId) -> Option<&'a VerifiedBox> {
         #[cfg(test)]
         crate::tenant::get_serving_work::record(|work| work.selected.push(*id));
+        self.owner(id)
+    }
+
+    fn owner(&self, id: &NodeId) -> Option<&'a VerifiedBox> {
         self.tenants
             .values()
             .find_map(|tenant| tenant.visible_member(self.shelf, id))
             .or_else(|| self.directory.deposited_member(self.shelf, id))
+    }
+}
+
+/// Uniform selection without shuffling or cloning the current shelf. The
+/// reservoir holds at most BATCH missing IDs, then randomizes only its result.
+fn sample_serving_difference(
+    ids: &[NodeId],
+    known: KnownIds<'_>,
+    entropy: &mut dyn Entropy,
+) -> Result<Vec<NodeId>, StepError> {
+    let mut selected = Vec::new();
+    let mut salted = |salt: &[u8; v0::BLOOM_SALT_BYTES], id: &NodeId| {
+        hash_canonical(&bloom_preimage(salt, id)).expect("canonical array")
+    };
+    for (index, id) in ids
+        .iter()
+        .filter(|id| !known.contains(id, &mut salted))
+        .enumerate()
+    {
+        if index < v0::BATCH {
+            selected.push(*id);
+        } else {
+            let index = serving_index(index + 1, entropy)?;
+            if let Some(slot) = selected.get_mut(index) {
+                *slot = *id;
+            }
+        }
+    }
+    #[cfg(test)]
+    if selected.len() > 1 {
+        crate::tenant::get_serving_work::record(|work| work.shuffled_ids += selected.len());
+    }
+    for end in (1..selected.len()).rev() {
+        selected.swap(end, serving_index(end + 1, entropy)?);
+    }
+    Ok(selected)
+}
+
+fn serving_index(bound: usize, entropy: &mut dyn Entropy) -> Result<usize, StepError> {
+    // Reject the final incomplete interval instead of taking a biased modulo.
+    let bound = bound as u64;
+    let limit = u64::MAX - u64::MAX % bound;
+    loop {
+        let mut bytes = [0; 8];
+        entropy.fill(&mut bytes).map_err(StepError::Entropy)?;
+        let draw = u64::from_be_bytes(bytes);
+        if draw < limit {
+            return Ok((draw % bound) as usize);
+        }
     }
 }
 
@@ -1900,7 +2051,7 @@ impl Node {
         if let Some(previous) = removals_since {
             for (&ring, work) in &mut self.rings {
                 work.histories
-                    .retain(|&shelf, _| !self.archive_history.retired_since(ring, shelf, previous));
+                    .retain(|shelf| !self.archive_history.retired_since(ring, shelf, previous));
             }
         }
     }
@@ -2268,7 +2419,7 @@ impl Node {
                     book_maintenance: None,
                     ring,
                     directory,
-                    histories: BTreeMap::new(),
+                    histories: RingHistories::default(),
                     helper,
                 },
             );
@@ -2277,6 +2428,9 @@ impl Node {
         Ok(())
     }
     fn restore_tenants(&mut self) {
+        for work in self.rings.values_mut() {
+            work.histories.clear_current();
+        }
         self.tenants.clear();
         self.tenant_expiry.clear();
         self.reader_membership = ReaderMembership::default();
@@ -2518,9 +2672,7 @@ impl Node {
         // Withholding is a local live choice: release the previous random
         // contribution at the next existing wake/pull opportunity, not a timer
         // or a new serving floor. Both M1 recipes leave it disabled.
-        for tenant in self.tenants.values_mut() {
-            tenant.release_withheld();
-        }
+        self.release_serving_withhold();
         let wall = self.current_wall();
         let mut shelves = Vec::new();
         let mut historical = Vec::new();
@@ -2727,8 +2879,11 @@ impl Node {
             .entry(shelf)
             .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity));
         let previous = tenant.next_expiry();
-        let result =
-            tenant.merge_with_owners(boxes, received, |owner| self.reader_membership.admit(owner));
+        let mut admitted = Vec::new();
+        let result = tenant.merge_with_owners(boxes, received, |owner| {
+            self.reader_membership.admit(owner);
+            admitted.push(owner);
+        });
         let next = tenant.next_expiry();
         if next != previous {
             if let Some(previous) = previous {
@@ -2738,6 +2893,7 @@ impl Node {
                 self.tenant_expiry.insert((next, shelf));
             }
         }
+        self.tenant_serving_deltas(admitted);
         result
     }
 
@@ -2754,11 +2910,25 @@ impl Node {
             }
         }
         // Keep B25's per-shelf observer order as well as per-ID owner order.
+        let mut removed = Vec::new();
         for shelf in due {
             let tenant = self.tenants.get_mut(&shelf).expect("due tenant");
-            tenant.expire_with_owners(now, |owner| self.reader_membership.expire(owner));
+            tenant.expire_with_owners(now, |owner| {
+                self.reader_membership.expire(owner);
+                removed.push(owner);
+            });
             if let Some(expiry) = tenant.next_expiry() {
                 self.tenant_expiry.insert((expiry, shelf));
+            }
+        }
+        self.tenant_serving_deltas(removed);
+    }
+
+    fn tenant_serving_deltas(&mut self, owners: Vec<TenantOwner>) {
+        for owner in owners {
+            for work in self.rings.values_mut() {
+                work.histories
+                    .tenant_delta(owner, &self.tenants, &work.directory);
             }
         }
     }
@@ -3644,10 +3814,24 @@ impl Node {
                 selected.push(*id);
             }
         }
-        if let Some(tenant) = self.tenants.get_mut(&shelf) {
-            tenant.withhold_boxes(&selected);
-        }
+        self.withhold_tenant_boxes(shelf, &selected);
         Ok(())
+    }
+
+    fn withhold_tenant_boxes(&mut self, shelf: Shelf, ids: &[NodeId]) {
+        if let Some(tenant) = self.tenants.get_mut(&shelf) {
+            let mut hidden = Vec::new();
+            tenant.withhold_with_owners(ids, |owner| hidden.push(owner));
+            self.tenant_serving_deltas(hidden);
+        }
+    }
+
+    fn release_serving_withhold(&mut self) {
+        let mut shown = Vec::new();
+        for tenant in self.tenants.values_mut() {
+            tenant.release_with_owners(|owner| shown.push(owner));
+        }
+        self.tenant_serving_deltas(shown);
     }
     fn registration_ladders(&self) -> Result<BTreeSet<Ladder>, StepError> {
         let mut ladders = BTreeSet::new();
@@ -4361,26 +4545,17 @@ impl Node {
             histories,
             ..
         } = self.rings.get_mut(&ring).expect("request ring");
-        let boxes = ServingView {
+        let view = ServingView {
             tenants: &self.tenants,
             directory,
             shelf,
-        }
-        .visible_boxes();
-        let mut ids: Vec<_> = boxes.keys().copied().collect();
-        shuffle(&mut ids, entropy)?;
-        let snapshot = fingerprint_from_digest(
-            hash_canonical(&set_fingerprint_preimage_from_keys(boxes.keys()))
-                .map_err(|_| StepError::InvalidInput)?,
-        );
+        };
         let history = histories.entry(shelf).or_default();
-        history.remember(snapshot, ids.iter().copied());
-        let history = history.sets.matching(
-            self.archive_history.for_shelf(ring, shelf),
-            recognition.fingerprint(),
-        );
-        let mut salt = [0; 16];
-        entropy.fill(&mut salt).map_err(StepError::Entropy)?;
+        let archive = self
+            .archive_history
+            .for_observer(ring, shelf, &history.sets);
+        let cut = history.observe_serving(archive, || view.ids()).clone();
+        let snapshot = cut.fingerprint;
 
         let mut fresh_challenge = RecognitionChallenge::new(token);
         let live = self.recognition.get_mut(&key);
@@ -4392,9 +4567,13 @@ impl Node {
             if let Some(live) = live
                 && live
                     .challenge
-                    .validate_bloom(token, ids.len(), bloom)
+                    .validate_bloom(token, cut.ids.len(), bloom)
                     .is_ok()
             {
+                let mut ids = cut.ids.to_vec();
+                #[cfg(test)]
+                crate::tenant::get_serving_work::record(|work| work.shuffled_ids += ids.len());
+                shuffle(&mut ids, entropy)?;
                 self.archive_history.order_for_sweep(ring, shelf, &mut ids);
                 live.sweep = Some(ServingSweep {
                     snapshot,
@@ -4410,27 +4589,26 @@ impl Node {
                 self.reply(metadata, Response::Refused { closer: Vec::new() })?,
             ]);
         }
-        let selection = live
-            .map_or(&mut fresh_challenge, |live| &mut live.challenge)
-            .select_terminal(
-                token,
-                &recognition,
-                RecognitionShelf {
-                    fingerprint: snapshot,
-                    randomized_ids: &ids,
-                    history: &history,
-                },
-                salt,
-                |salt, id| hash_canonical(&bloom_preimage(salt, id)).expect("canonical array"),
-            );
+        let selection = live.map_or(&fresh_challenge, |live| &live.challenge).basis(
+            token,
+            &recognition,
+            cut.ids.len(),
+            snapshot,
+            |fp| history.sets.matching(archive, *fp).map(KnownIds::Sorted),
+        );
         let response = match selection {
-            Ok(RecognitionSelection::Challenge { salt, .. }) => {
-                if !self.recognition.contains_key(&key) {
+            Ok(SelectionBasis::Challenge(previous)) => {
+                let salt = if let Some(salt) = previous {
+                    salt
+                } else {
                     if self.recognition.len() >= v0::MAX_SESSIONS * v0::MAX_SESSION_MESSAGES {
                         return Ok(vec![
                             self.reply(metadata, Response::Refused { closer: Vec::new() })?,
                         ]);
                     }
+                    let mut salt = [0; v0::BLOOM_SALT_BYTES];
+                    entropy.fill(&mut salt).map_err(StepError::Entropy)?;
+                    fresh_challenge.issue_salt(salt);
                     self.recognition.insert(
                         key,
                         LiveRecognition {
@@ -4442,19 +4620,21 @@ impl Node {
                             sweep: None,
                         },
                     );
-                }
+                    salt
+                };
                 Response::RecognitionChallenge { salt }
             }
-            Ok(RecognitionSelection::Boxes(ids)) => Response::Data(Verb::Data {
+            Ok(SelectionBasis::Matching) => Response::Data(Verb::Data {
                 shelf: shelf.placement(),
                 snapshot,
-                boxes: ids
+                boxes: Vec::new(),
+            }),
+            Ok(SelectionBasis::Difference(known)) => Response::Data(Verb::Data {
+                shelf: shelf.placement(),
+                snapshot,
+                boxes: sample_serving_difference(&cut.ids, known, entropy)?
                     .iter()
-                    .filter_map(|id| {
-                        #[cfg(test)]
-                        crate::tenant::get_serving_work::record(|work| work.selected.push(*id));
-                        boxes.get(id).and_then(|boxed| boxed.read_body(read))
-                    })
+                    .filter_map(|id| view.member(id).and_then(|boxed| boxed.read_body(read)))
                     .collect(),
             }),
             _ => Response::Refused { closer: Vec::new() },
@@ -4600,12 +4780,7 @@ impl Node {
                 continue;
             };
             let holding = self.holding(&boxed);
-            let result = self
-                .rings
-                .get_mut(&key)
-                .expect("ring")
-                .directory
-                .admit_deposit(shelf, epoch, holding.clone(), &book);
+            let result = self.admit_serving_deposit(key, shelf, epoch, holding.clone(), &book);
             match result {
                 Admission::Accepted => {
                     changed = true;
@@ -4642,6 +4817,25 @@ impl Node {
             }
         }
         Ok((response, changed))
+    }
+
+    fn admit_serving_deposit(
+        &mut self,
+        key: RingKey,
+        shelf: Shelf,
+        epoch: u64,
+        boxed: VerifiedBox,
+        book: &[Peer],
+    ) -> Admission {
+        let id = boxed.id();
+        let work = self.rings.get_mut(&key).expect("ring");
+        let admission = work.directory.admit_deposit(shelf, epoch, boxed, book);
+        if admission == Admission::Accepted
+            && let Some(observer) = work.histories.get_mut(&shelf)
+        {
+            observer.invalidate_if_changed(id, || true);
+        }
+        admission
     }
 
     fn dispatch_request(
@@ -6940,6 +7134,7 @@ impl Node {
         self.asks = AskPool::new(v0::DEVICE_CONNECTIONS);
         for work in self.rings.values_mut() {
             work.ring.suspend();
+            work.histories.clear_current();
             work.helper.invalidate();
             work.book_maintenance = None;
         }
@@ -7150,7 +7345,15 @@ impl Node {
             self.retire_pull_context(old);
             let work = self.rings.get_mut(&key).expect("ring");
             let pointer = work.ring.peer().pointer;
-            work.directory.turn(epoch);
+            work.directory.turn_with_references(epoch, |shelf, id| {
+                if let Some(observer) = work.histories.get_mut(&shelf) {
+                    observer.invalidate_if_changed(id, || {
+                        self.tenants
+                            .values()
+                            .any(|tenant| tenant.visible_member(shelf, &id).is_some())
+                    });
+                }
+            });
             work.helper.invalidate();
             self.registration_lookups
                 .retain(|(ring, _), _| *ring != key);
@@ -7835,6 +8038,7 @@ impl Node {
             None,
         );
         work.directory.replace_identity(work.ring.peer());
+        work.histories.clear_current();
         work.join = None;
         self.observe_retired_asks(Some(context));
         self.retire_pull_context(context);
@@ -15355,6 +15559,7 @@ mod observation_tests {
 
     mod holder_inventory {
         use super::*;
+        use airgraph_wire::recognition::{RecognitionSelection, RecognitionShelf};
         use airgraph_wire::schema::Digest;
 
         struct FixtureEntropy(u64);
@@ -15602,12 +15807,45 @@ mod observation_tests {
         }
 
         #[test]
+        fn p3_serving_recognition_uniform_sampler_preserves_the_inventory() {
+            struct Draws(VecDeque<u64>);
+            impl Entropy for Draws {
+                fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+                    bytes.copy_from_slice(
+                        &self
+                            .0
+                            .pop_front()
+                            .expect("one configured draw")
+                            .to_be_bytes(),
+                    );
+                    Ok(())
+                }
+            }
+
+            let mut draws = Draws(VecDeque::from([u64::MAX, 1]));
+            assert_eq!(serving_index(3, &mut draws).unwrap(), 1);
+            assert!(draws.0.is_empty());
+            let ids: Vec<_> = (0..v0::BATCH + 2).map(|n| [n as u8; 32]).collect();
+            let original = ids.clone();
+            let mut draws = Draws(VecDeque::from(vec![0; v0::BATCH]));
+            let selected =
+                sample_serving_difference(&ids, KnownIds::Sorted(&ids[..1]), &mut draws).unwrap();
+            assert_eq!(selected.len(), v0::BATCH);
+            assert_eq!(
+                selected.iter().copied().collect::<BTreeSet<_>>(),
+                ids[2..].iter().copied().collect()
+            );
+            assert!(draws.0.is_empty());
+            assert_eq!(ids, original);
+        }
+
+        #[test]
         fn p3_selection_cursor_terminal_data_matches_progressive_first_reply() {
             use airgraph_wire::recognition::{RecognitionAsk, SnapshotHistory};
 
             let now = clock(Duration::from_secs(10), 1);
             let mut holder = Holder::new(now);
-            let ids = holder.hold(v0::BATCH + 4, now.wall);
+            let ids = holder.hold(v0::BATCH + 2, now.wall);
             let cut = fingerprint(&ids);
             let known_ids: BTreeSet<_> = ids.iter().take(2).copied().collect();
             let known = fingerprint(&known_ids);
@@ -15626,11 +15864,8 @@ mod observation_tests {
                                request: Recognition,
                                ask: &mut RecognitionAsk,
                                count: usize| {
-                let mut entropy = FixtureEntropy(holder.entropy.0);
                 let mut randomized_ids: Vec<_> = ids.iter().copied().collect();
-                shuffle(&mut randomized_ids, &mut entropy).unwrap();
-                let mut salt = [0; v0::BLOOM_SALT_BYTES];
-                entropy.fill(&mut salt).unwrap();
+                shuffle(&mut randomized_ids, &mut FixtureEntropy(holder.entropy.0)).unwrap();
                 let RecognitionSelection::Boxes(selected) = ask
                     .select(
                         [token; 32],
@@ -15640,7 +15875,7 @@ mod observation_tests {
                             randomized_ids: &randomized_ids,
                             history: &exact,
                         },
-                        salt,
+                        [0; v0::BLOOM_SALT_BYTES],
                         |salt, id| hash_canonical(&bloom_preimage(salt, id)).unwrap(),
                     )
                     .unwrap()
@@ -15648,7 +15883,12 @@ mod observation_tests {
                     panic!("progressive first reply must be DATA")
                 };
                 assert_eq!(selected.len(), count);
-                let hashes: Vec<_> = selected
+                let actual = holder.ordered_data(token, now, request, cut);
+                assert_eq!(
+                    actual.iter().copied().collect::<BTreeSet<_>>(),
+                    selected.into_iter().collect(),
+                );
+                let hashes: Vec<_> = actual
                     .iter()
                     .map(|id| {
                         holder.node.tenants[&holder.shelf]
@@ -15657,20 +15897,7 @@ mod observation_tests {
                             .body_hash()
                     })
                     .collect();
-                let expected = Response::Data(Verb::Data {
-                    shelf: holder.shelf.placement(),
-                    snapshot: cut,
-                    boxes: hashes
-                        .iter()
-                        .map(|hash| holder.bodies[hash].clone())
-                        .collect(),
-                })
-                .encode()
-                .unwrap();
-                let actual = holder.get_bytes_on(ring, token, now, request).unwrap();
-                assert_eq!(actual, expected);
                 assert_eq!(holder.reads, hashes);
-                assert_eq!(holder.entropy.0, entropy.0);
                 assert!(holder.node.recognition.is_empty(), "DATA is terminal");
             };
 
@@ -15778,6 +16005,290 @@ mod observation_tests {
         }
 
         #[test]
+        fn p3_serving_recognition_reuses_current_and_archive_cuts() {
+            use crate::recognition_history::ServingProjection;
+            use crate::tenant::get_serving_work::{Work, observe};
+
+            let now = clock(Duration::from_secs(10), 1);
+            let mut holder = Holder::new(now);
+            holder.node.config.tenant_capacity = usize::MAX;
+            let known = holder.hold(4 * v0::BATCH, now.wall);
+            let seen = fingerprint(&known);
+            let mut facts: Vec<_> = known
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| ServingLifetime {
+                    id,
+                    projection: ServingProjection::Shared { paid: holder.shelf },
+                    admitted: i as u64 + 1,
+                    removed: None,
+                })
+                .collect();
+            holder
+                .node
+                .set_archive_recognition(Some(facts.clone()), None);
+            assert!(
+                holder
+                    .ordered_data(1, now, Recognition::Fingerprint(seen), seen)
+                    .is_empty()
+            );
+
+            let (empty, matched) =
+                observe(|| holder.ordered_data(2, now, Recognition::Fingerprint(seen), seen));
+            assert!(empty.is_empty() && holder.reads.is_empty());
+            let (challenge, unknown) =
+                observe(|| holder.get(3, now, Recognition::Fingerprint([200; 16])));
+            assert!(matches!(
+                challenge,
+                Some(Response::RecognitionChallenge { .. })
+            ));
+            assert!(holder.reads.is_empty());
+
+            let other = RingKey {
+                connection: ConnectionId(999),
+                family: AddressFamily::Ipv4,
+            };
+            let first_unrelated = facts.len() as u64 + 1;
+            facts.extend((0..64).map(|i| ServingLifetime {
+                id: [i; 32],
+                projection: ServingProjection::Mailbox {
+                    ring: other,
+                    shelf: holder.shelf,
+                },
+                admitted: first_unrelated + u64::from(i),
+                removed: None,
+            }));
+            holder.node.set_archive_recognition(Some(facts), None);
+            let (same, unrelated) =
+                observe(|| holder.ordered_data(4, now, Recognition::Fingerprint(seen), seen));
+            assert!(same.is_empty() && holder.reads.is_empty());
+
+            let inserted = holder.hold(1, now.wall);
+            let new = fingerprint(&known.union(&inserted).copied().collect());
+            let (data, changed) =
+                observe(|| holder.ordered_data(5, now, Recognition::Fingerprint(seen), new));
+            assert_eq!(data, inserted.iter().copied().collect::<Vec<_>>());
+            assert_eq!(holder.reads.len(), 1);
+            let (data, one) =
+                observe(|| holder.ordered_data(6, now, Recognition::Fingerprint(seen), new));
+            assert_eq!(data, inserted.iter().copied().collect::<Vec<_>>());
+            assert_eq!((&one.selected, holder.reads.len()), (&data, 1));
+            assert_eq!(changed.serving_hashes, 1);
+
+            let counts = |work: &Work| {
+                [
+                    work.projected,
+                    work.serving_hashes,
+                    work.known_ids_copied,
+                    work.archive_rebuilds,
+                    work.shuffled_ids,
+                ]
+            };
+            let observed = [
+                counts(&matched),
+                counts(&unknown),
+                counts(&unrelated),
+                counts(&one),
+            ];
+            eprintln!("GET projected/hash/known copies/archive rebuild/shuffled: {observed:?}");
+            assert_eq!(
+                observed, [[0; 5]; 4],
+                "unchanged GET must reuse exact ID and archive cuts"
+            );
+        }
+
+        #[test]
+        fn p3_serving_recognition_paid_key_visibility_deltas() {
+            use crate::tenant::get_serving_work::observe;
+
+            let now = clock(Duration::from_secs(10), 1);
+            let epoch = Node::network_epoch(now);
+            let mut holder = Holder::new(now);
+            holder.node.config.tenant_capacity = usize::MAX;
+            let first = make_heartbeat(epoch, 1, &mut holder.entropy).unwrap();
+            let paid = first.placement();
+            // The requested depth is longer than the paid depth. Its padded
+            // key still depends on this tenant, not on the opposite prefix.
+            holder.shelf = Shelf::cut(16, paid.key()).unwrap();
+            let sibling = Shelf::cut(1, [!paid.key()[0]; 32]).unwrap();
+            let mut targets = vec![first];
+            let mut unrelated = Vec::new();
+            while targets.len() < 2 || unrelated.len() < 64 {
+                let boxed = make_heartbeat(epoch, 1, &mut holder.entropy).unwrap();
+                if holder.shelf.covers(boxed.placement()) && targets.len() < 2 {
+                    targets.push(boxed);
+                } else if sibling.covers(boxed.placement()) && unrelated.len() < 64 {
+                    unrelated.push(boxed);
+                }
+            }
+            let [first, second]: [VerifiedBox; 2] = targets.try_into().unwrap();
+            let (first_id, second_id) = (first.id(), second.id());
+            let first_fp = fingerprint(&BTreeSet::from([first_id]));
+            let second_fp = fingerprint(&BTreeSet::from([second_id]));
+            let both = fingerprint(&BTreeSet::from([first_id, second_id]));
+            let empty = empty_fingerprint().unwrap();
+            let (first_hash, second_hash) = (first.body_hash(), second.body_hash());
+            for boxed in [&first, &second] {
+                holder
+                    .bodies
+                    .insert(boxed.body_hash(), boxed.bytes().to_vec());
+            }
+            assert!(
+                holder
+                    .ordered_data(1, now, Recognition::Fingerprint(empty), empty)
+                    .is_empty()
+            );
+            assert_eq!(
+                holder
+                    .node
+                    .merge_tenant(paid, vec![first.into_archive()], now.wall)
+                    .new_boxes,
+                1
+            );
+            assert_eq!(
+                holder.ordered_data(2, now, Recognition::Fingerprint(empty), first_fp),
+                [first_id]
+            );
+            assert_eq!(holder.reads, [first_hash]);
+            assert_eq!(
+                holder
+                    .node
+                    .merge_tenant(sibling, unrelated, now.wall)
+                    .new_boxes,
+                64
+            );
+            let (same, work) = observe(|| {
+                holder.ordered_data(3, now, Recognition::Fingerprint(first_fp), first_fp)
+            });
+            assert!(same.is_empty() && holder.reads.is_empty());
+            assert_eq!(
+                (work.projected, work.serving_hashes, work.shuffled_ids),
+                (0, 0, 0)
+            );
+
+            let later = WallTime(now.wall.0 + Duration::from_secs(1));
+            assert_eq!(
+                holder
+                    .node
+                    .merge_tenant(paid, vec![second.into_archive()], later)
+                    .new_boxes,
+                1
+            );
+            assert_eq!(
+                holder.ordered_data(4, now, Recognition::Fingerprint(first_fp), both),
+                [second_id]
+            );
+            assert_eq!(holder.reads, [second_hash]);
+            holder.node.withhold_tenant_boxes(paid, &[second_id]);
+            assert!(
+                holder
+                    .ordered_data(5, now, Recognition::Fingerprint(first_fp), first_fp)
+                    .is_empty()
+            );
+            assert!(holder.reads.is_empty());
+            holder.node.release_serving_withhold();
+            assert_eq!(
+                holder.ordered_data(6, now, Recognition::Fingerprint(first_fp), both),
+                [second_id]
+            );
+            assert_eq!(holder.reads, [second_hash]);
+            holder
+                .node
+                .expire_tenants(WallTime(now.wall.0 + Node::ttl()));
+            assert_eq!(
+                holder.ordered_data(7, now, Recognition::Fingerprint(first_fp), second_fp),
+                [second_id]
+            );
+            assert_eq!(holder.reads, [second_hash]);
+        }
+
+        #[test]
+        fn p3_serving_recognition_ordinal_changes_and_authoritative_empty() {
+            use crate::recognition_history::ServingProjection;
+            use crate::tenant::get_serving_work::observe;
+
+            let now = clock(Duration::from_secs(10), 1);
+            let mut holder = Holder::new(now);
+            let ids = holder.hold(1, now.wall);
+            let id = *ids.first().unwrap();
+            let seen = fingerprint(&ids);
+            let empty = empty_fingerprint().unwrap();
+            let first = ServingLifetime {
+                id,
+                projection: ServingProjection::Shared { paid: holder.shelf },
+                admitted: 1,
+                removed: None,
+            };
+            holder.node.set_archive_recognition(Some(vec![first]), None);
+            assert!(
+                holder
+                    .ordered_data(1, now, Recognition::Fingerprint(seen), seen)
+                    .is_empty()
+            );
+
+            let second = ServingLifetime {
+                admitted: 2,
+                ..first
+            };
+            holder
+                .node
+                .set_archive_recognition(Some(vec![first, second]), None);
+            let (same, work) =
+                observe(|| holder.ordered_data(2, now, Recognition::Fingerprint(seen), seen));
+            assert!(same.is_empty() && holder.reads.is_empty());
+            assert_eq!((work.serving_hashes, work.archive_rebuilds), (0, 1));
+            holder.node.withhold_tenant_boxes(holder.shelf, &[id]);
+            let entropy_before = holder.entropy.0;
+            assert!(
+                holder
+                    .ordered_data(3, now, Recognition::Fingerprint(seen), empty)
+                    .is_empty()
+            );
+            assert_eq!(holder.entropy.0, entropy_before);
+
+            holder
+                .node
+                .expire_tenants(WallTime(now.wall.0 + Node::ttl()));
+            holder.node.set_archive_recognition(
+                Some(vec![
+                    ServingLifetime {
+                        removed: Some(3),
+                        ..first
+                    },
+                    ServingLifetime {
+                        removed: Some(4),
+                        ..second
+                    },
+                ]),
+                Some(2),
+            );
+            let (challenge, work) = observe(|| holder.get(4, now, Recognition::Fingerprint(seen)));
+            assert!(matches!(
+                challenge,
+                Some(Response::RecognitionChallenge { .. })
+            ));
+            assert_eq!(
+                (
+                    work.archive_rebuilds,
+                    work.shuffled_ids,
+                    holder.entropy.0 - entropy_before
+                ),
+                (1, 0, 1)
+            );
+            assert_eq!(
+                holder.get(4, now, Recognition::Fingerprint(seen)),
+                challenge
+            );
+            assert_eq!(holder.entropy.0 - entropy_before, 1);
+            assert!(holder.reads.is_empty());
+            assert!(
+                holder
+                    .ordered_data(5, now, Recognition::Fingerprint(empty), empty)
+                    .is_empty()
+            );
+        }
+
+        #[test]
         fn p3_get_serving_does_not_clone_the_shelf() {
             use crate::tenant::get_serving_work::observe;
 
@@ -15797,8 +16308,6 @@ mod observation_tests {
                 observe(|| holder.ordered_data(2, now, Recognition::Fingerprint(cut), cut));
             assert!(empty.is_empty());
             assert!(holder.reads.is_empty());
-            let mut expected: Vec<_> = ids.into_iter().collect();
-            shuffle(&mut expected, &mut FixtureEntropy(holder.entropy.0)).unwrap();
             // Scope the observer to the GET step, not validation of the reply.
             let (data, data_work) = observe(|| {
                 holder.ordered_data(
@@ -15811,7 +16320,8 @@ mod observation_tests {
                     cut,
                 )
             });
-            assert_eq!(data, expected[..v0::BATCH]);
+            assert_eq!(data.len(), v0::BATCH);
+            assert!(data.iter().all(|id| ids.contains(id)));
             let selected_hashes: Vec<_> = data
                 .iter()
                 .map(|id| {
@@ -15833,13 +16343,13 @@ mod observation_tests {
                     empty_work.projected,
                     data_work.projected
                 ],
-                [4 * v0::BATCH; 3]
+                [4 * v0::BATCH, 0, 0]
             );
             assert!(challenge_work.selected.is_empty());
             assert!(empty_work.selected.is_empty());
             assert_eq!(data_work.selected, data);
             eprintln!(
-                "GET challenge/empty/batch: projected=128/128/128, clones=0/0/0, lookups=0/0/32, archive reads=0/0/32"
+                "GET challenge/empty/batch: projected=128/0/0, clones=0/0/0, lookups=0/0/32, archive reads=0/0/32"
             );
             assert_eq!(
                 [
@@ -16016,19 +16526,19 @@ mod observation_tests {
             }
             let cut = fingerprint(&BTreeSet::from([id]));
             let empty = empty_fingerprint().unwrap();
-            for (token, ring, expected) in [
-                (1, first, Some(&ordinary)),
-                (2, second, Some(&ordinary)),
-                (3, first, Some(&orphan)),
-                (4, second, None),
+            for (token, ring, expected, rebuild) in [
+                (1, first, Some(&ordinary), true),
+                (2, second, Some(&ordinary), true),
+                (3, first, Some(&orphan), false),
+                (4, second, None, true),
+                (5, first, Some(&ordinary), false),
+                (6, second, Some(&ordinary), true),
             ] {
                 if token == 3 {
-                    holder
-                        .node
-                        .tenants
-                        .get_mut(&shelf)
-                        .unwrap()
-                        .withhold_boxes(&[id]);
+                    holder.node.withhold_tenant_boxes(shelf, &[id]);
+                }
+                if token == 5 {
+                    holder.node.release_serving_withhold();
                 }
                 holder
                     .node
@@ -16066,7 +16576,8 @@ mod observation_tests {
                         .into_iter()
                         .collect::<Vec<_>>()
                 );
-                assert_eq!(work.projected, usize::from(expected.is_some()));
+                assert_eq!(work.serving_hashes, usize::from(rebuild));
+                assert_eq!(work.projected, usize::from(rebuild && expected.is_some()));
                 assert_eq!(
                     work.selected,
                     expected

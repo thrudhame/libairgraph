@@ -427,7 +427,10 @@ Core selects holdings by metadata and the driver lends one body read at a time;
 GET selection borrows visible tenant and request-ring mailbox descriptors and
 shuffles IDs, not bodies. A finite continuation looks up its selected IDs in
 current custody before it reads their bytes. The serving path has no application
-body cache. The reader maintains paid-key
+body cache. The ring's shelf observer can reuse an unchanged ordered ID cut
+and digest. Archive lifetimes can supply recognition and ordering, not current
+custody; two unequal cuts with the same short fingerprint stay ambiguous.
+The reader maintains paid-key
 membership from actual tenant-owner admissions and expiry. Local pulls hash
 only demanded changes to their canonical ID set. That set includes withheld
 tenant holdings but never an indexer's mailbox or a serving-history cut.
