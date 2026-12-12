@@ -783,6 +783,12 @@ struct RingWork {
     helper: Helper,
 }
 
+struct ReaderPullRing {
+    context: GenerationContext,
+    epoch: u64,
+    candidates: Vec<Peer>,
+}
+
 #[derive(Debug, Default)]
 struct RingHistory {
     sets: RecentSets,
@@ -2651,27 +2657,56 @@ impl Node {
         Ok(effects)
     }
 
+    fn reader_pull_ring(&self, key: RingKey) -> Option<ReaderPullRing> {
+        let ring = &self.rings.get(&key)?.ring;
+        if !self.online || self.state.airplane || ring.phase() != RingPhase::Ready {
+            return None;
+        }
+        let own = ring.peer();
+        Some(ReaderPullRing {
+            context: ring.context(),
+            epoch: ring.epoch(),
+            candidates: ring
+                .book()
+                .nearest(&[0; 32], usize::MAX)
+                .into_iter()
+                .filter(|peer| peer.id != own.id)
+                .collect(),
+        })
+    }
+
+    fn begin_held_shelf_pull(
+        &mut self,
+        key: RingKey,
+        shelf: Shelf,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let Some(ring) = self.reader_pull_ring(key) else {
+            return Ok(Vec::new());
+        };
+        if !self.tenants.contains_key(&shelf) {
+            return Ok(Vec::new());
+        }
+        // A WAKE is a pull of its held shelf, not a ring-wide opportunity.
+        self.ensure_reader_pull(&ring, shelf, true, false, entropy)?;
+        self.advance_pulls(entropy)
+    }
+
     fn begin_reader_pulls(
         &mut self,
         key: RingKey,
         entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
-        if !self.online
-            || self.state.airplane
-            || self
-                .rings
-                .get(&key)
-                .is_none_or(|work| work.ring.phase() != RingPhase::Ready)
-        {
+        let Some(ring) = self.reader_pull_ring(key) else {
             return Ok(Vec::new());
-        }
+        };
         let reconnect = self
             .reconnect_inventory
             .as_mut()
             .is_some_and(|inventory| inventory.begin_ring(key));
         // Withholding is a local live choice: release the previous random
-        // contribution at the next existing wake/pull opportunity, not a timer
-        // or a new serving floor. Both M1 recipes leave it disabled.
+        // contribution at the next ring-wide pull opportunity, not a timer or
+        // a new serving floor. Both M1 recipes leave it disabled.
         self.release_serving_withhold();
         let wall = self.current_wall();
         let mut shelves = Vec::new();
@@ -2749,15 +2784,6 @@ impl Node {
                 })
                 .collect::<Vec<_>>(),
         );
-        let (context, epoch, own, book) = {
-            let work = &self.rings[&key];
-            (
-                work.ring.context(),
-                work.ring.epoch(),
-                work.ring.peer(),
-                work.ring.book().nearest(&[0; 32], usize::MAX),
-            )
-        };
         // Recovery-only shelves use the current directory edition without
         // creating tenancy. Already active work proceeds in advance_pulls.
         historical.retain(|shelf| !shelves.contains(shelf));
@@ -2767,57 +2793,71 @@ impl Node {
             .chain(historical.into_iter().map(|shelf| (shelf, false)))
         {
             let owners = own_shelves.remove(&shelf).unwrap_or_default();
-            if let Some((&id, _)) = self.pulls.iter().find(|(_, discovery)| {
-                discovery.pull.context == context
-                    && discovery.pull.shelf == shelf
-                    && discovery.pull.phase() != crate::pull::PullPhase::Complete
-            }) {
-                self.track_own_pull(key, id, owners);
-                continue;
-            }
-            if tenant {
-                self.tenants
-                    .entry(shelf)
-                    .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
-                    .begin_pull();
-            }
-            let id = PullId(self.next_pull);
-            self.next_pull = self
-                .next_pull
-                .checked_add(1)
-                .ok_or(StepError::InvalidInput)?;
-            let mut known = self
-                .known_holders
-                .get(&shelf_ring_key(key, shelf))
-                .cloned()
-                .unwrap_or_default();
-            shuffle(&mut known, entropy)?;
-            let mut pull = Pull::new(id, context, shelf, epoch, self.config.levers, known);
-            if reconnect {
-                pull.track_reconnect();
-                self.reconnect_inventory
-                    .as_mut()
-                    .expect("open reconnect")
-                    .track(id);
-            }
-            let candidates: Vec<_> = book
-                .iter()
-                .filter(|peer| peer.id != own.id)
-                .copied()
-                .collect();
-            self.pulls.insert(
-                id,
-                Discovery::new(Lookup::new(shelf.key(), candidates), pull),
-            );
+            let id = self.ensure_reader_pull(&ring, shelf, tenant, reconnect, entropy)?;
             self.track_own_pull(key, id, owners);
         }
         for writer in self.restored_writers.values_mut() {
             if let Some(pass) = writer.rings.get_mut(&key) {
-                pass.context.get_or_insert(context);
+                pass.context.get_or_insert(ring.context);
             }
         }
         self.advance_pulls(entropy)
     }
+
+    fn ensure_reader_pull(
+        &mut self,
+        ring: &ReaderPullRing,
+        shelf: Shelf,
+        tenant: bool,
+        reconnect: bool,
+        entropy: &mut dyn Entropy,
+    ) -> Result<PullId, StepError> {
+        if let Some((&id, _)) = self.pulls.iter().find(|(_, discovery)| {
+            discovery.pull.context == ring.context
+                && discovery.pull.shelf == shelf
+                && discovery.pull.phase() != crate::pull::PullPhase::Complete
+        }) {
+            return Ok(id);
+        }
+        if tenant {
+            self.tenants
+                .entry(shelf)
+                .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
+                .begin_pull();
+        }
+        let id = PullId(self.next_pull);
+        self.next_pull = self
+            .next_pull
+            .checked_add(1)
+            .ok_or(StepError::InvalidInput)?;
+        let mut known = self
+            .known_holders
+            .get(&shelf_ring_key(ring.context.ring, shelf))
+            .cloned()
+            .unwrap_or_default();
+        shuffle(&mut known, entropy)?;
+        let mut pull = Pull::new(
+            id,
+            ring.context,
+            shelf,
+            ring.epoch,
+            self.config.levers,
+            known,
+        );
+        if reconnect {
+            pull.track_reconnect();
+            self.reconnect_inventory
+                .as_mut()
+                .expect("open reconnect")
+                .track(id);
+        }
+        self.pulls.insert(
+            id,
+            Discovery::new(Lookup::new(shelf.key(), ring.candidates.clone()), pull),
+        );
+        Ok(id)
+    }
+
     fn current_wall(&self) -> WallTime {
         self.last_clock.wall
     }
@@ -3070,7 +3110,7 @@ impl Node {
                     .get_mut(&target)
                     .is_some_and(Tenant::finish_pull)
             {
-                repeat.insert(key);
+                repeat.insert((key, target));
             }
         }
         // Both exact-commit acknowledgements reach this pass through
@@ -3084,9 +3124,8 @@ impl Node {
             self.prune_reader_projections();
         }
         self.prune_ask_observations();
-        for key in repeat {
-            effects.extend(self.send_registration_jobs(key, None, entropy)?);
-            effects.extend(self.begin_pulls(key, entropy)?);
+        for (key, shelf) in repeat {
+            effects.extend(self.begin_held_shelf_pull(key, shelf, entropy)?);
         }
         effects.extend(self.schedule_open_entries()?);
         Ok(effects)
@@ -5031,8 +5070,7 @@ impl Node {
                     .get_mut(&shelf)
                     .is_some_and(|tenant| tenant.offer_wake(shelf, fingerprint))
                 {
-                    effects.extend(self.send_registration_jobs(key, None, entropy)?);
-                    effects.extend(self.begin_pulls(key, entropy)?);
+                    effects.extend(self.begin_held_shelf_pull(key, shelf, entropy)?);
                 }
             }
             Verb::Forward {
@@ -13172,6 +13210,218 @@ mod observation_tests {
         for wake in [&original, &pending, &coalesced] {
             assert!(wake_deliver(&mut reader, &mut reader_entropy, wake).is_empty());
         }
+    }
+
+    fn b06_hold(node: &mut Node, shelf: Shelf, serial: u8) -> NodeId {
+        let id = [serial; 32];
+        let loaded = VerifiedBox::inline(id, shelf, vec![serial]);
+        assert_eq!(
+            node.merge_tenant(shelf, vec![loaded], node.current_wall())
+                .new_boxes,
+            1
+        );
+        id
+    }
+
+    fn b06_other_shelves(shelf: Shelf) -> [Shelf; 2] {
+        [0x40, 0x80].map(|bit| {
+            let mut different = shelf.key();
+            different[0] ^= bit;
+            Shelf::cut(shelf.depth(), different).unwrap()
+        })
+    }
+
+    fn b06_registration_retry(node: &mut Node, key: RingKey, shelf: Shelf, peer: Peer) {
+        let context = node.context_for(key).unwrap();
+        let seats = seat_members(&shelf.key(), &[peer], v0::N_IDX);
+        node.registrations
+            .refresh_seats(context, 0, shelf, shelf.depth() + 1, peer.id, &seats);
+        assert_eq!(node.registrations.eligible(context, None).len(), 1);
+    }
+
+    fn b06_send_wake(
+        writer: &mut Node,
+        key: RingKey,
+        recipient: Peer,
+        shelf: Shelf,
+        serial: u8,
+    ) -> Box<NetworkEnvelope> {
+        let Effect::Send(send) = writer
+            .send_request(
+                key,
+                recipient,
+                Verb::Wake {
+                    shelf: shelf.placement(),
+                    fingerprint: [serial; 16],
+                },
+                Pending::Carry,
+                None,
+                &mut WakeEntropy,
+            )
+            .unwrap()
+        else {
+            panic!("WAKE send");
+        };
+        send
+    }
+
+    fn b06_assert_one_pull(
+        reader: &Node,
+        effects: &Effects,
+        key: RingKey,
+        shelf: Shelf,
+        allocated: u64,
+    ) {
+        let lookups: Vec<_> = wake_requests(effects)
+            .filter_map(|(_, verb)| match verb {
+                Verb::FindNode { target } => Some(target),
+                _ => None,
+            })
+            .collect();
+        let registrations = wake_requests(effects)
+            .filter(|(_, verb)| matches!(verb, Verb::Register { .. }))
+            .count();
+        let mut pulls: Vec<_> = reader
+            .pulls
+            .values()
+            .map(|discovery| (discovery.pull.context, discovery.pull.shelf))
+            .collect();
+        pulls.sort_by_key(|(_, shelf)| *shelf);
+        assert_eq!(
+            (reader.next_pull, pulls, lookups, registrations),
+            (
+                allocated,
+                vec![(reader.context_for(key).unwrap(), shelf)],
+                vec![shelf.key()],
+                0
+            ),
+            "WAKE must create only its exact shelf pull and send no registration",
+        );
+        assert_eq!(
+            reader
+                .registrations
+                .eligible(reader.context_for(key).unwrap(), None)
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn b06_wake_starts_only_the_named_held_shelf_without_registration() {
+        let (mut writer, _, key) = wake_node(10);
+        let (mut reader, mut entropy, _) = wake_node(40);
+        let peer = writer.peer_for(key).unwrap();
+        let shelf = Shelf::cut(3, [0xc0; 32]).unwrap();
+        let [other, third] = b06_other_shelves(shelf);
+        b06_hold(&mut reader, shelf, 1);
+        b06_hold(&mut reader, other, 2);
+        b06_hold(&mut reader, third, 3);
+        b06_registration_retry(&mut reader, key, other, peer);
+        let wake = b06_send_wake(&mut writer, key, reader.peer_for(key).unwrap(), shelf, 1);
+        let next = reader.next_pull;
+        let effects = wake_deliver(&mut reader, &mut entropy, &wake);
+        b06_assert_one_pull(&reader, &effects, key, shelf, next + 1);
+    }
+
+    fn b06_coalesced_wake(merge: bool) {
+        let (mut writer, mut writer_entropy, key) = wake_node(10);
+        let (mut reader, mut entropy, _) = wake_node(40);
+        let peer = writer.peer_for(key).unwrap();
+        let recipient = reader.peer_for(key).unwrap();
+        let boxed = make_heartbeat(0, 5, &mut writer_entropy).unwrap();
+        let shelf = Shelf::cut(3, boxed.placement().key()).unwrap();
+        let [other, third] = b06_other_shelves(shelf);
+        let kept = b06_hold(&mut reader, shelf, 1);
+        let original = b06_send_wake(&mut writer, key, recipient, shelf, 1);
+        let effects = wake_deliver(&mut reader, &mut entropy, &original);
+        let first = *reader.pulls.keys().next().unwrap();
+        let allocated = reader.next_pull;
+        let find = wake_requests(&effects)
+            .find_map(|(send, verb)| {
+                (verb
+                    == Verb::FindNode {
+                        target: shelf.key(),
+                    })
+                .then_some(send.metadata)
+            })
+            .expect("first exact lookup");
+        let index = receive_answer(&mut reader, find, Response::Nodes(vec![]), &mut entropy);
+        let index = wake_requests(&index)
+            .find_map(|(send, verb)| {
+                (verb
+                    == Verb::Index {
+                        shelf: shelf.placement(),
+                        epoch: 0,
+                    })
+                .then_some(send.metadata)
+            })
+            .expect("first exact index request");
+        let get = receive_answer(
+            &mut reader,
+            index,
+            Response::Listing {
+                entries: vec![],
+                holder: Some(peer.id),
+            },
+            &mut entropy,
+        );
+        let get = wake_requests(&get)
+            .find_map(|(send, verb)| {
+                matches!(verb, Verb::Get { shelf: target, .. } if target == shelf.placement())
+                    .then_some(send.metadata)
+            })
+            .expect("first exact get request");
+
+        // Make the other shelves and retry eligible only after the first pull
+        // starts, so this test can expose the repeat bug on its own.
+        b06_hold(&mut reader, other, 2);
+        b06_hold(&mut reader, third, 3);
+        b06_registration_retry(&mut reader, key, other, peer);
+        for serial in [2, 3, 3] {
+            let pending = b06_send_wake(&mut writer, key, recipient, shelf, serial);
+            assert!(wake_deliver(&mut reader, &mut entropy, &pending).is_empty());
+            assert!(reader.pulls.keys().copied().eq([first]));
+            assert_eq!(reader.next_pull, allocated);
+        }
+
+        let ids = std::iter::once(kept).chain(merge.then_some(boxed.id()));
+        let snapshot =
+            fingerprint_from_digest(hash_canonical(&set_fingerprint_preimage(ids)).unwrap());
+        let effects = receive_answer(
+            &mut reader,
+            get,
+            Response::Data(Verb::Data {
+                shelf: shelf.placement(),
+                snapshot,
+                boxes: if merge {
+                    vec![boxed.bytes().to_vec()]
+                } else {
+                    vec![]
+                },
+            }),
+            &mut entropy,
+        );
+        let effects = if merge {
+            let receipt = persistence_receipt(effects);
+            reader
+                .step(receipt, reader.last_clock, &mut entropy)
+                .unwrap()
+        } else {
+            effects
+        };
+        assert_eq!(reader.tenants[&shelf].contains_id(&boxed.id()), merge);
+        assert!(!reader.pulls.contains_key(&first));
+        b06_assert_one_pull(&reader, &effects, key, shelf, allocated + 1);
+    }
+
+    #[test]
+    fn b06_coalesced_wake_repeats_the_same_shelf_without_merge() {
+        b06_coalesced_wake(false);
+    }
+
+    #[test]
+    fn b06_coalesced_wake_repeats_the_same_shelf_with_merge() {
+        b06_coalesced_wake(true);
     }
 
     #[test]
