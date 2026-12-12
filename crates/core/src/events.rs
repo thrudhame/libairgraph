@@ -992,14 +992,71 @@ impl ContactResolution {
 
 type AskTraceKey = (GenerationContext, NodeId, ResolutionWaiter);
 
+type DirectoryQuery = (GenerationContext, Peer, NodeId);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectoryConsumer {
+    Reader(PullId),
+    Registration(Ladder),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DirectorySubscriber {
+    consumer: DirectoryConsumer,
+    namer: Option<Peer>,
+}
+
+#[derive(Debug, Clone)]
+struct DirectoryFlight {
+    query: DirectoryQuery,
+    active: Vec<DirectorySubscriber>,
+    // Different continuations cannot borrow one another's named routes. Run
+    // them serially, after the one shared direct leg reported unreachable.
+    fallbacks: Vec<DirectorySubscriber>,
+    // Late arrivals that cannot use the current carrier still need their own
+    // fresh direct observation when this flight is over.
+    waiting: Vec<DirectorySubscriber>,
+}
+
+impl DirectoryFlight {
+    fn attach(&mut self, via: Option<(Peer, u8)>, subscriber: DirectorySubscriber) {
+        let next = if via.is_none_or(|(carrier, _)| subscriber.namer == Some(carrier)) {
+            &mut self.active
+        } else {
+            &mut self.waiting
+        };
+        next.push(subscriber);
+    }
+
+    fn next_carrier(&mut self) -> Option<Peer> {
+        let carrier = self.fallbacks.first()?.namer.expect("named fallback");
+        self.fallbacks.retain(|subscriber| {
+            if subscriber.namer == Some(carrier) {
+                self.active.push(*subscriber);
+                false
+            } else {
+                true
+            }
+        });
+        Some(carrier)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(DirectoryConsumer) -> bool) -> bool {
+        self.active.retain(|subscriber| keep(subscriber.consumer));
+        self.fallbacks
+            .retain(|subscriber| keep(subscriber.consumer));
+        self.waiting.retain(|subscriber| keep(subscriber.consumer));
+        !self.active.is_empty() || !self.fallbacks.is_empty() || !self.waiting.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Pending {
     Join {
         bootstrap: bool,
     },
-    Discover(PullId),
+    Directory(Box<DirectoryFlight>),
     ResolveContact(NodeId),
-    RegDiscover(Ladder),
     CopyFind(CopyKey, Shelf),
     Register,
     Reader,
@@ -1559,6 +1616,7 @@ pub struct Node {
     expiry_examined: bool,
     reader_membership: ReaderMembership,
     attempts: HashMap<RequestToken, Attempt>,
+    directory_flights: HashMap<DirectoryQuery, RequestToken>,
     deadlines: HashMap<DeadlineToken, Task>,
     asks: AskPool,
     pulls: HashMap<PullId, Discovery>,
@@ -1640,6 +1698,7 @@ impl Node {
             expiry_examined: false,
             reader_membership: ReaderMembership::default(),
             attempts: HashMap::new(),
+            directory_flights: HashMap::new(),
             deadlines: HashMap::new(),
             asks: AskPool::new(v0::DEVICE_CONNECTIONS),
             pulls: HashMap::new(),
@@ -2978,6 +3037,74 @@ impl Node {
         }
     }
 
+    fn query_directory(
+        &mut self,
+        key: RingKey,
+        peer: Peer,
+        target: NodeId,
+        subscriber: DirectorySubscriber,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Option<Effect>, StepError> {
+        let context = self.context_for(key).ok_or(StepError::InvalidInput)?;
+        let query = (context, peer, target);
+        if let Some(token) = self.directory_flights.get(&query) {
+            let attempt = self.attempts.get_mut(token).expect("live directory flight");
+            let Pending::Directory(flight) = &mut attempt.purpose else {
+                unreachable!();
+            };
+            flight.attach(attempt.via, subscriber);
+            return Ok(None);
+        }
+        self.start_directory_query(query, vec![subscriber], entropy)
+            .map(Some)
+    }
+
+    fn start_directory_query(
+        &mut self,
+        query @ (context, peer, target): DirectoryQuery,
+        active: Vec<DirectorySubscriber>,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effect, StepError> {
+        let effect = self.send_request(
+            context.ring,
+            peer,
+            Verb::FindNode { target },
+            Pending::Directory(Box::new(DirectoryFlight {
+                query,
+                active,
+                fallbacks: Vec::new(),
+                waiting: Vec::new(),
+            })),
+            None,
+            entropy,
+        )?;
+        let Effect::Send(send) = &effect else {
+            unreachable!()
+        };
+        self.directory_flights.insert(query, send.metadata.request);
+        Ok(effect)
+    }
+
+    fn prune_directory_owners(&mut self) {
+        self.directory_flights.retain(|&(context, peer, _), token| {
+            let attempt = self.attempts.get_mut(token).expect("live directory flight");
+            let Pending::Directory(flight) = &mut attempt.purpose else {
+                unreachable!()
+            };
+            let live = flight.retain(|consumer| match consumer {
+                DirectoryConsumer::Reader(id) => self.pulls.contains_key(&id),
+                DirectoryConsumer::Registration(ladder) => self
+                    .registration_lookups
+                    .get(&(context.ring, ladder))
+                    .is_some_and(|work| !work.excluded.contains(&peer)),
+            });
+            if !live {
+                self.attempts.remove(token);
+            }
+            live
+        });
+    }
+
     fn advance_pulls(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
         let mut effects = self.resume_waiters(entropy)?;
         let mut ids: Vec<_> = self.pulls.keys().copied().collect();
@@ -3003,14 +3130,14 @@ impl Node {
                 )
             };
             for peer in next {
-                effects.push(self.send_request(
+                effects.extend(self.query_directory(
                     key,
                     peer,
-                    Verb::FindNode {
-                        target: target.key(),
+                    target.key(),
+                    DirectorySubscriber {
+                        consumer: DirectoryConsumer::Reader(id),
+                        namer: None,
                     },
-                    Pending::Discover(id),
-                    None,
                     entropy,
                 )?);
             }
@@ -3121,6 +3248,7 @@ impl Node {
         self.pulls
             .retain(|_, discovery| discovery.pull.phase() != crate::pull::PullPhase::Complete);
         if self.pulls.len() != count {
+            self.prune_directory_owners();
             self.prune_reader_projections();
         }
         self.prune_ask_observations();
@@ -3947,14 +4075,10 @@ impl Node {
     }
 
     fn prune_registration_owners(&mut self) {
-        self.attempts
-            .retain(|token, attempt| match attempt.purpose {
-                Pending::Register => self.registrations.has_attempt(*token),
-                Pending::RegDiscover(ladder) => self
-                    .registration_lookups
-                    .contains_key(&(token.context.ring, ladder)),
-                _ => true,
-            });
+        self.prune_directory_owners();
+        self.attempts.retain(|token, attempt| {
+            !matches!(attempt.purpose, Pending::Register) || self.registrations.has_attempt(*token)
+        });
         self.deadlines.retain(|token, task| {
             if matches!(task, Task::Registrations(_)) && !self.registrations.has_initial(*token) {
                 self.registration_cancellations.push(*token);
@@ -4007,14 +4131,14 @@ impl Node {
                 )
             };
             for (peer, namer) in queries {
-                effects.push(self.send_request(
+                effects.extend(self.query_directory(
                     key,
                     peer,
-                    Verb::FindNode {
-                        target: shelf.key(),
+                    shelf.key(),
+                    DirectorySubscriber {
+                        consumer: DirectoryConsumer::Registration(ladder),
+                        namer,
                     },
-                    Pending::RegDiscover(ladder),
-                    namer,
                     entropy,
                 )?);
             }
@@ -4115,11 +4239,7 @@ impl Node {
             let work = self.registration_discovery(key, ladder);
             work.excluded.insert(job.member);
             work.walk.lookup.forget_peer(job.member);
-            self.attempts.retain(|request, attempt| {
-                request.context != token.context
-                    || !matches!(attempt.purpose, Pending::RegDiscover(active) if active == ladder)
-                    || attempt.metadata.recipient != job.member
-            });
+            self.prune_directory_owners();
         }
         let own = self.rings[&key].ring.peer();
         let contacts = self.rings[&key].ring.book().contacts();
@@ -4764,6 +4884,12 @@ impl Node {
                 || metadata.origin.pointer != peer.pointer
                 || (!matches!(attempt.purpose, Pending::Join { bootstrap: true })
                     && metadata.origin.id != peer.id)
+                || (matches!(attempt.purpose, Pending::Directory(_))
+                    && (metadata.recipient != attempt.metadata.origin
+                        || !attempt.owns_completion(NetworkMetadata {
+                            recipient: metadata.origin,
+                            ..metadata
+                        })))
                 || (matches!(
                     attempt.purpose,
                     Pending::Probe(_) | Pending::BookMaintenance(_) | Pending::HelperProbe(..)
@@ -5346,8 +5472,10 @@ impl Node {
             attempt.purpose,
             Pending::Probe(_) | Pending::BookMaintenance(_) | Pending::HelperProbe(..)
         );
+        let directory = matches!(attempt.purpose, Pending::Directory(_));
         let is_challenge = matches!(response, Response::RecognitionChallenge { .. })
             && !book_probe
+            && !directory
             && !matches!(attempt.purpose, Pending::ResolveContact(_));
         let origin = metadata.origin;
         let namer = match metadata.path {
@@ -5357,7 +5485,9 @@ impl Node {
         let mut effects = Vec::new();
         // A probe may only settle its own filed entry, never observe its
         // response as a fresh candidate after the entry has left the book.
-        if !book_probe {
+        if !book_probe
+            && !matches!(&attempt.purpose, Pending::Directory(flight) if flight.active.is_empty())
+        {
             self.observe_book_contact(
                 token.context,
                 Contact {
@@ -5373,6 +5503,36 @@ impl Node {
             return Ok(effects);
         }
         let mut attempt = self.attempts.remove(&token).expect("owned response");
+        if directory {
+            let Pending::Directory(flight) =
+                std::mem::replace(&mut attempt.purpose, Pending::Carry)
+            else {
+                unreachable!();
+            };
+            let challenge = matches!(response, Response::RecognitionChallenge { .. });
+            let results = match response {
+                Response::Nodes(nodes) if !flight.active.is_empty() => {
+                    Some((self.file_nodes(key, namer, &nodes), namer))
+                }
+                _ => None,
+            };
+            let (reader, registration) = self.apply_directory_result(
+                flight.query,
+                &flight.active,
+                results
+                    .as_ref()
+                    .map(|(peers, namer)| (peers.as_slice(), *namer)),
+            );
+            effects.extend(self.continue_directory_attempt(attempt, *flight, entropy)?);
+            if reader && (results.is_some() || challenge) {
+                effects.extend(self.advance_pulls(entropy)?);
+            }
+            if registration {
+                effects.extend(self.advance_registrations(key, entropy)?);
+            }
+            effects.extend(self.advance_copies(key, entropy)?);
+            return Ok(effects);
+        }
         let finite_get = attempt.finite_get();
         match (attempt.purpose, response) {
             (Pending::Join { bootstrap }, Response::Nodes(nodes)) => {
@@ -5400,14 +5560,6 @@ impl Node {
                 ));
                 effects.extend(self.advance_join(key, entropy)?);
             }
-            (Pending::Discover(id), Response::Nodes(nodes)) => {
-                let peers = self.file_nodes(key, namer, &nodes);
-                if let Some(discovery) = self.pulls.get_mut(&id) {
-                    discovery.lookup.observe_reply(origin.id, &peers);
-                    discovery.lookup.add_candidates(&peers);
-                }
-                effects.extend(self.advance_pulls(entropy)?);
-            }
             (Pending::ResolveContact(target), Response::Nodes(nodes)) => {
                 effects.extend(self.observe_resolution_nodes(
                     (token.context, target),
@@ -5421,18 +5573,6 @@ impl Node {
             (purpose @ Pending::ResolveContact(_), _) => {
                 effects.extend(self.fail_purpose(purpose, attempt.metadata, entropy)?);
                 effects.extend(self.advance_pulls(entropy)?);
-            }
-            (Pending::RegDiscover(ladder), Response::Nodes(nodes)) => {
-                let peers = self.file_nodes(key, namer, &nodes);
-                if let Some(work) = self.registration_lookups.get_mut(&(key, ladder)) {
-                    let peers: Vec<_> = peers
-                        .into_iter()
-                        .filter(|peer| !work.excluded.contains(peer))
-                        .collect();
-                    work.walk.lookup.observe_reply(origin.id, &peers);
-                    work.walk.learn(&peers, namer);
-                }
-                effects.extend(self.advance_registrations(key, entropy)?);
             }
             (Pending::CopyFind(copy, shelf), Response::Nodes(nodes)) => {
                 let peers = self.file_nodes(key, namer, &nodes);
@@ -5924,24 +6064,13 @@ impl Node {
                 }
                 effects.extend(self.advance_join(key, entropy)?);
             }
-            Pending::Discover(id) => {
-                if let Some(discovery) = self.pulls.get_mut(&id) {
-                    discovery.fail_lookup_peer(metadata.recipient.id);
-                }
-            }
+            Pending::Directory(_) => unreachable!("directory result keeps its flight owner"),
             Pending::ResolveContact(target) => {
                 let resolution = (metadata.request.context, target);
                 if let Some(work) = self.contact_resolutions.get_mut(&resolution) {
                     work.lookup.failed(metadata.recipient.id);
                 }
                 effects.extend(self.advance_contact_resolution(resolution, entropy)?);
-            }
-            Pending::RegDiscover(ladder) => {
-                if let Some(work) = self.registration_lookups.get_mut(&(key, ladder)) {
-                    work.excluded.insert(metadata.recipient);
-                    work.walk.lookup.failed(metadata.recipient.id);
-                }
-                effects.extend(self.advance_registrations(key, entropy)?);
             }
             Pending::CopyFind(copy, shelf) => {
                 if let Some(work) = self.copy_work.get_mut(&copy)
@@ -7156,6 +7285,7 @@ impl Node {
     fn cancel_network(&mut self) -> Effects {
         self.observe_retired_asks(None);
         self.attempts.clear();
+        self.directory_flights.clear();
         self.pulls.clear();
         self.prune_reader_projections();
         self.own_pull_consumers.clear();
@@ -7199,6 +7329,8 @@ impl Node {
     fn retire_pull_context(&mut self, context: GenerationContext) {
         self.asks.retire(context);
         self.attempts.retain(|token, _| token.context != context);
+        self.directory_flights
+            .retain(|(ctx, _, _), _| *ctx != context);
         if let Some(work) = self.rings.get_mut(&context.ring)
             && let Some(deadline) = work.book_maintenance.take()
         {
@@ -8539,6 +8671,140 @@ impl Node {
         self.attempts.get_mut(&token).expect("attempt").foreground = false;
     }
 
+    fn apply_directory_result(
+        &mut self,
+        (context, peer, _): DirectoryQuery,
+        active: &[DirectorySubscriber],
+        nodes: Option<(&[Peer], Peer)>,
+    ) -> (bool, bool) {
+        let mut reader = false;
+        let mut registration = false;
+        for subscriber in active {
+            match subscriber.consumer {
+                DirectoryConsumer::Reader(id) => {
+                    if let Some(work) = self.pulls.get_mut(&id) {
+                        if let Some((peers, _)) = nodes {
+                            work.lookup.observe_reply(peer.id, peers);
+                            work.lookup.add_candidates(peers);
+                        } else {
+                            work.fail_lookup_peer(peer.id);
+                        }
+                        reader = true;
+                    }
+                }
+                DirectoryConsumer::Registration(ladder) => {
+                    if let Some(work) = self.registration_lookups.get_mut(&(context.ring, ladder)) {
+                        if let Some((peers, namer)) = nodes {
+                            let peers: Vec<_> = peers
+                                .iter()
+                                .copied()
+                                .filter(|peer| !work.excluded.contains(peer))
+                                .collect();
+                            work.walk.lookup.observe_reply(peer.id, &peers);
+                            work.walk.learn(&peers, namer);
+                        } else {
+                            work.excluded.insert(peer);
+                            work.walk.lookup.failed(peer.id);
+                        }
+                        registration = true;
+                    }
+                }
+            }
+        }
+        (reader, registration)
+    }
+
+    fn continue_directory_attempt(
+        &mut self,
+        mut attempt: Attempt,
+        mut flight: DirectoryFlight,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Option<Effect>, StepError> {
+        flight.active.clear();
+        if let Some(carrier) = flight.next_carrier() {
+            // Keep the original token so that the mover can bind the FORWARD
+            // to the originally dialled destination; it owns the wire round.
+            attempt.via = Some((carrier, v0::MAX_HELPERS));
+            attempt.delivered = false;
+            attempt.purpose = Pending::Directory(Box::new(flight));
+            let effect = attempt.send_current_round()?;
+            self.attempts.insert(attempt.metadata.request, attempt);
+            return Ok(Some(effect));
+        }
+        self.directory_flights.remove(&flight.query);
+        if flight.waiting.is_empty() {
+            Ok(None)
+        } else {
+            self.start_directory_query(flight.query, flight.waiting, entropy)
+                .map(Some)
+        }
+    }
+
+    fn directory_completion(
+        &mut self,
+        completion: NetworkCompletion,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let token = completion.metadata.request;
+        let outcome = completion.outcome;
+        let path_failed = outcome == NetworkOutcome::DirectUnreachable;
+        let attempt = self
+            .attempts
+            .get_mut(&token)
+            .expect("owned directory flight");
+        if completion.metadata.origin != attempt.metadata.origin {
+            return Ok(Vec::new());
+        }
+        match outcome {
+            NetworkOutcome::FinalDelivered => {
+                attempt.delivered = true;
+                attempt.foreground = false;
+            }
+            NetworkOutcome::DirectUnreachable if !attempt.delivered => {}
+            NetworkOutcome::Refused | NetworkOutcome::GaveUp => {}
+            NetworkOutcome::CarrierRefused { by } if matches!(completion.metadata.path, NetworkPath::Carried { carrier } if carrier == by) =>
+                {}
+            _ => return Ok(Vec::new()),
+        }
+        let mut effects = Vec::new();
+        if outcome != NetworkOutcome::FinalDelivered {
+            let mut attempt = self
+                .attempts
+                .remove(&token)
+                .expect("owned directory flight");
+            let Pending::Directory(mut flight) =
+                std::mem::replace(&mut attempt.purpose, Pending::Carry)
+            else {
+                unreachable!();
+            };
+            if path_failed && attempt.via.is_none() {
+                if flight
+                    .active
+                    .iter()
+                    .any(|entry| matches!(entry.consumer, DirectoryConsumer::Reader(_)))
+                {
+                    self.forget_reader_route(token.context, attempt.metadata.recipient);
+                }
+                flight.active.retain(|subscriber| {
+                    if subscriber.namer.is_some() {
+                        flight.fallbacks.push(*subscriber);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            let (_, registration) = self.apply_directory_result(flight.query, &flight.active, None);
+            effects.extend(self.continue_directory_attempt(attempt, *flight, entropy)?);
+            if registration {
+                effects.extend(self.advance_registrations(token.context.ring, entropy)?);
+            }
+        }
+        effects.extend(self.advance_pulls(entropy)?);
+        effects.extend(self.advance_copies(token.context.ring, entropy)?);
+        Ok(effects)
+    }
+
     fn completion(
         &mut self,
         completion: NetworkCompletion,
@@ -8557,6 +8823,9 @@ impl Node {
             .is_none_or(|work| !work.ring.accepts(token.context))
         {
             return Ok(Vec::new());
+        }
+        if matches!(attempt.purpose, Pending::Directory(_)) {
+            return self.directory_completion(completion, entropy);
         }
         if completion.outcome == NetworkOutcome::RelayHopHandedOff {
             if attempt.owns_relay_handoff(completion.metadata)
@@ -8594,8 +8863,7 @@ impl Node {
         let hop = attempt.via.map_or(recipient, |(peer, _)| peer);
         let recover =
             reach && !attempt.delivered && fallback.is_none() && (path_failed || carrier_refused);
-        let retire_path = path_failed
-            && (reach || matches!(purpose, Pending::ResolveContact(_) | Pending::Discover(_)));
+        let retire_path = path_failed && (reach || matches!(purpose, Pending::ResolveContact(_)));
         let mut effects = Vec::new();
         if retire_path {
             self.forget_reader_route(token.context, hop);
@@ -9216,6 +9484,7 @@ mod observation_tests {
     use crate::recovery::{PersistOperation, decode_persist};
 
     mod p3_bundle_generation;
+    mod p3_directory_discovery_reuse;
 
     mod p2_registration_join {
         use super::*;
@@ -11617,10 +11886,19 @@ mod observation_tests {
         fn queries(node: &Node, effects: &Effects) -> BTreeMap<Shelf, (PullId, NetworkMetadata)> {
             wake_requests(effects)
                 .filter_map(|(send, verb)| {
-                    let Pending::Discover(id) = node.attempts.get(&send.metadata.request)?.purpose
+                    let Pending::Directory(flight) =
+                        &node.attempts.get(&send.metadata.request)?.purpose
                     else {
                         return None;
                     };
+                    let id =
+                        flight
+                            .active
+                            .iter()
+                            .find_map(|subscriber| match subscriber.consumer {
+                                DirectoryConsumer::Reader(id) => Some(id),
+                                DirectoryConsumer::Registration(_) => None,
+                            })?;
                     let shelf = node.pulls[&id].pull.shelf;
                     assert_eq!(
                         verb,
@@ -12812,13 +13090,7 @@ mod observation_tests {
         }
     }
 
-    fn follow_fixture_shelf(
-        node: &mut Node,
-        key: RingKey,
-        shelf: Shelf,
-        peer: Peer,
-        entropy: &mut Sequence,
-    ) {
+    fn set_up_followed_shelf(node: &mut Node, key: RingKey, shelf: Shelf, peer: Peer) {
         use crate::identity::{author_fingerprint, sign_knowledge_bundle};
         use airgraph_crypto::Secret;
 
@@ -12858,14 +13130,48 @@ mod observation_tests {
             knowledge.conv_id,
             crate::recovery::Conversation::new(knowledge, None),
         );
-        // Leave the separate registration discovery in flight so the tests'
-        // exact Send assertions continue to observe only the reader exchange.
         wake_contact(node, key, peer);
+    }
+
+    fn follow_fixture_shelf(
+        node: &mut Node,
+        key: RingKey,
+        shelf: Shelf,
+        peer: Peer,
+        entropy: &mut Sequence,
+    ) -> Effects {
+        set_up_followed_shelf(node, key, shelf, peer);
         let registration = node.begin_registrations(key, entropy).unwrap();
         assert!(wake_requests(&registration).any(|(send, _)| matches!(
-            node.attempts[&send.metadata.request].purpose,
-            Pending::RegDiscover(_)
+            &node.attempts[&send.metadata.request].purpose,
+            Pending::Directory(flight) if flight.active.iter().any(|subscriber|
+                matches!(subscriber.consumer, DirectoryConsumer::Registration(_)))
         )));
+        registration
+    }
+
+    fn fixture_directory_query(effects: &Effects, shelf: Shelf, peer: Peer) -> &NetworkEnvelope {
+        wake_requests(effects)
+            .find(|(send, verb)| {
+                send.metadata.recipient == peer
+                    && *verb
+                        == (Verb::FindNode {
+                            target: shelf.key(),
+                        })
+            })
+            .expect("the fixture has an in-flight query for this shelf")
+            .0
+    }
+
+    fn fixture_reader_index(node: &Node, mut effects: Effects) -> Effects {
+        // A shared observation can also finish previously started registration.
+        // Keep the exact reader Send assertion separate from its jitter timers.
+        effects.retain(|effect| {
+            !matches!(effect,
+            Effect::ArmDeadline(deadline)
+                if matches!(node.deadlines.get(&deadline.token), Some(Task::Registrations(_))))
+        });
+        split_index_indicator(effects).1
     }
 
     #[test]
@@ -12885,7 +13191,8 @@ mod observation_tests {
         reader
             .tenants
             .insert(parent, Tenant::new(parent, Node::ttl(), usize::MAX));
-        follow_fixture_shelf(&mut reader, key, parent, writer_peer, &mut reader_entropy);
+        let registration =
+            follow_fixture_shelf(&mut reader, key, parent, writer_peer, &mut reader_entropy);
         let directory = &mut writer.rings.get_mut(&key).unwrap().directory;
         assert_eq!(
             directory.register_validated_sender(
@@ -12934,7 +13241,8 @@ mod observation_tests {
             "ancestor WAKE must name the exact held prefix"
         );
         assert!(reader.pulls.values().map(|d| d.pull.shelf).eq([parent]));
-        let find = only_send(&start);
+        assert!(start.is_empty(), "WAKE attaches without another send");
+        let find = fixture_directory_query(&registration, parent, writer_peer);
         assert_eq!(find.metadata.recipient, writer_peer);
         assert_eq!(
             airgraph_wire::decode_verb(find.body.as_slice()).unwrap(),
@@ -12944,7 +13252,7 @@ mod observation_tests {
         );
         let nodes = wake_deliver(&mut writer, &mut writer_entropy, find);
         let start = wake_deliver(&mut reader, &mut reader_entropy, only_send(&nodes));
-        let (_, start) = split_index_indicator(start);
+        let start = fixture_reader_index(&reader, start);
         let index = only_send(&start);
         assert_eq!(index.metadata.recipient, writer_peer);
         assert_eq!(
@@ -13134,7 +13442,7 @@ mod observation_tests {
         reader
             .tenants
             .insert(shelf, Tenant::new(shelf, Node::ttl(), usize::MAX));
-        follow_fixture_shelf(
+        let registration = follow_fixture_shelf(
             &mut reader,
             key,
             shelf,
@@ -13164,13 +13472,21 @@ mod observation_tests {
         let pending = signal(2);
         let coalesced = signal(3);
         let mut start = wake_deliver(&mut reader, &mut reader_entropy, &original);
+        assert!(
+            start.is_empty(),
+            "initial WAKE attaches without another send"
+        );
         let first = reader.pulls.keys().copied().next().unwrap();
         for wake in [&pending, &pending, &coalesced] {
             assert!(wake_deliver(&mut reader, &mut reader_entropy, wake).is_empty());
             assert!(reader.pulls.keys().copied().eq([first]));
         }
         for expected_repeat in [true, false] {
-            let find = only_send(&start);
+            let find = if expected_repeat {
+                fixture_directory_query(&registration, shelf, writer.peer_for(key).unwrap())
+            } else {
+                only_send(&start)
+            };
             assert_eq!(
                 airgraph_wire::decode_verb(find.body.as_slice()).unwrap(),
                 Verb::FindNode {
@@ -13179,7 +13495,7 @@ mod observation_tests {
             );
             let nodes = wake_deliver(&mut writer, &mut writer_entropy, find);
             let next = wake_deliver(&mut reader, &mut reader_entropy, only_send(&nodes));
-            let (_, next) = split_index_indicator(next);
+            let next = fixture_reader_index(&reader, next);
             let index = only_send(&next);
             assert_eq!(
                 airgraph_wire::decode_verb(index.body.as_slice()).unwrap(),
@@ -18112,13 +18428,7 @@ mod observation_tests {
         // independent observation of the same ID at its new pointer.
         let mut target = target;
         target.pointer.set_port(9001);
-        follow_fixture_shelf(
-            &mut node,
-            index.request.context.ring,
-            shelf,
-            target,
-            &mut entropy,
-        );
+        set_up_followed_shelf(&mut node, index.request.context.ring, shelf, target);
 
         let Effect::ArmDeadline(cadence) = node.arm_pull_cadence(Duration::ZERO).unwrap() else {
             panic!("expected pull cadence");
@@ -18148,7 +18458,7 @@ mod observation_tests {
             &mut entropy,
         );
         // The local INDEX loop also completes while draining NODES.
-        let (_, next_asks) = split_index_indicator(next_asks);
+        let next_asks = fixture_reader_index(&node, next_asks);
         let fresh = only_send(&next_asks);
         assert_eq!(fresh.metadata.recipient, target);
         assert_ne!(fresh.metadata.request, token);
