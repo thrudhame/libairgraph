@@ -17,7 +17,7 @@ use crate::trace::RequestObservation;
 use crate::{IoDetail, MoverError};
 use airgraph_core::contract::*;
 use airgraph_core::events::ForwardRound;
-use airgraph_crypto::digest::hash_raw;
+use airgraph_crypto::digest::{LocalHashPurpose, hash_carried_result, hash_local};
 use airgraph_wire::codec::{Value, decode_strict, encode_canonical};
 use airgraph_wire::mover_frame::{
     CarriedResultProof, Frame, FrameKind, MessageOpen, SelectiveAck, decode_frame,
@@ -758,7 +758,10 @@ impl Outbound {
             self.origin.describe(self.metadata, self.target, &self.open),
             Some(key),
             self.send.as_ref().map_or_else(
-                || self.body_digest == hash_raw(candidate.body.as_slice()),
+                || {
+                    self.body_digest
+                        == hash_local(LocalHashPurpose::TransferBody, candidate.body.as_slice())
+                },
                 |send| send.window.same_body(candidate.body.as_slice()),
             ),
         )
@@ -1697,9 +1700,9 @@ impl UdpMover {
             } else {
                 return Ok(QueueAdmission::AtCapacity(None));
             };
-            let digest = hash_raw(envelope.body.as_slice());
             if incoming.forward {
                 close_ingress = Some(*ingress);
+                let digest = hash_carried_result(envelope.body.as_slice());
                 if let Some((peer, proof)) =
                     self.relay_result(metadata.request, incoming.path.token(), digest)
                 {
@@ -1717,7 +1720,7 @@ impl UdpMover {
                         final_peer: local,
                         token: ingress.token,
                         round: ingress.round,
-                        body_digest: digest,
+                        body_digest: hash_carried_result(envelope.body.as_slice()),
                     },
                     now,
                 )?);
@@ -3354,7 +3357,7 @@ impl UdpMover {
         else {
             return false;
         };
-        let digest = hash_raw(bytes);
+        let digest = hash_carried_result(bytes);
         if request_expired(outgoing.born, now)
             || outgoing.relay.map_or_else(
                 || {
@@ -4161,7 +4164,7 @@ impl UdpMover {
                     open: queued.open,
                     target,
                     origin: queued.origin,
-                    body_digest: hash_raw(queued.body.as_slice()),
+                    body_digest: hash_local(LocalHashPurpose::TransferBody, queued.body.as_slice()),
                     send: Some(SendState {
                         window,
                         admitted: false,

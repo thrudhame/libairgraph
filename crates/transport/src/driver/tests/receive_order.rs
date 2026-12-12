@@ -2,7 +2,7 @@ use super::*;
 use crate::parts::{MessageKey, part_round};
 use crate::udp::Datagram;
 use airgraph_core::{census::make_heartbeat, tenant::Shelf};
-use airgraph_crypto::digest::{hash_canonical, hash_raw};
+use airgraph_crypto::digest::{LocalHashPurpose, hash_canonical, hash_local};
 use airgraph_wire::{
     mover_frame::{FrameKind, MessageOpen, SelectiveAck, decode_frame},
     recognition::{Recognition, fingerprint_from_digest, set_fingerprint_preimage},
@@ -558,7 +558,7 @@ async fn readable_reply_ack(deliver_before_turn: bool) {
     }
     eprintln!(
         "expected DATA hash {:02x?}, {count} parts, token {:?}",
-        hash_raw(&body),
+        hash_local(LocalHashPurpose::TransferBody, &body),
         primary.request
     );
     holder.events.clear();

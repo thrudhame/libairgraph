@@ -4,7 +4,7 @@ use airgraph_core::contract::{
     GenerationContext, NetworkMetadata, NetworkOutcome, NetworkPath, Peer, RequestToken,
 };
 use airgraph_core::recovery::Snapshot;
-use airgraph_crypto::digest::hash_raw;
+use airgraph_crypto::digest::{LocalHashPurpose, hash_local};
 use airgraph_wire::mover_frame::{FrameKind, MessageOpen, decode_frame};
 use std::net::SocketAddr;
 
@@ -232,7 +232,7 @@ pub(crate) fn state_trace(snapshot: &Snapshot) -> impl Iterator<Item = Trace> + 
             conv_id: entry.conv_id,
             entry: entry.entry_id,
             blob: entry.boxed.id(),
-            digest: hash_raw(entry.boxed.bytes()),
+            digest: hash_local(LocalHashPurpose::TraceFrame, entry.boxed.bytes()),
             epoch: entry.position.epoch,
             counter: entry.position.counter,
         }))

@@ -30,6 +30,41 @@ pub fn hash_raw(bytes: &[u8]) -> [u8; 32] {
     personalized_hash(RAW_PERSONAL, bytes)
 }
 
+/// Use-specific labels for digests that are not protocol identities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalHashPurpose {
+    PublishIntent,
+    ExactCommit,
+    TransferBody,
+    TraceFrame,
+}
+
+/// SPEC 5.3 `hash(label, bytes)` with a local purpose label.
+pub fn hash_local(purpose: LocalHashPurpose, bytes: &[u8]) -> [u8; 32] {
+    let label = match purpose {
+        LocalHashPurpose::PublishIntent => "airgraph:local:publish-intent:v0",
+        LocalHashPurpose::ExactCommit => "airgraph:local:exact-commit:v0",
+        LocalHashPurpose::TransferBody => "airgraph:local:transfer-body:v0",
+        LocalHashPurpose::TraceFrame => "airgraph:local:trace-frame:v0",
+    };
+    hash_labeled_bytes(label, bytes)
+}
+
+/// Body digest in the working carried-result authentication transcript.
+pub fn hash_carried_result(body: &[u8]) -> [u8; 32] {
+    hash_labeled_bytes("airgraph:carried-result:v0", body)
+}
+
+fn hash_labeled_bytes(label: &str, bytes: &[u8]) -> [u8; 32] {
+    let mut input = Value::Array(vec![
+        Value::Text(label.into()),
+        Value::Bytes(bytes.to_vec()),
+    ]);
+    let digest = hash_canonical(&input).expect("explicit canonical array");
+    erase_value(&mut input);
+    digest
+}
+
 /// Local archive address; not a protocol identity or a wire hash domain.
 pub fn body_hash(bytes: &[u8]) -> [u8; 32] {
     let result = blake2b_simd::Params::new().hash_length(32).hash(bytes);
@@ -185,6 +220,47 @@ pub(crate) fn erase_value(value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a06_labeled_hashes_match_independent_cbor_and_blake2b_vectors() {
+        use std::collections::BTreeSet;
+        use std::fmt::Write;
+
+        // Independent vectors: 82 78 <label length> <ASCII label> 43 00 41 ff,
+        // digested by Python hashlib.blake2b with the general hash personal.
+        let bytes = [0x00, 0x41, 0xff];
+        let cases = [
+            (
+                hash_local(LocalHashPurpose::PublishIntent, &bytes),
+                "206a99213cf9bf5cfe2a6d07f52b4c01f24cc69b2a4ea28b3859fa80215d56f5",
+            ),
+            (
+                hash_local(LocalHashPurpose::ExactCommit, &bytes),
+                "aa87e3f9b45c5e1f73cc472d853952fcd95212762b5e48645f218e292931f5dc",
+            ),
+            (
+                hash_local(LocalHashPurpose::TransferBody, &bytes),
+                "616ba49c19aef76ef8c5bcbcbb86a0d3e1567b40e5160be5b5c54c54bcad8d3d",
+            ),
+            (
+                hash_local(LocalHashPurpose::TraceFrame, &bytes),
+                "65339eff9fee11ab30b426e9c09b061813c9e52b735f9dbd0e75778ec3100ee6",
+            ),
+            (
+                hash_carried_result(&bytes),
+                "82381faeccb97cd69de2e4844e49604200f1d567b03bca52a29c44d271a622ea",
+            ),
+        ];
+        let mut seen = BTreeSet::from([hash_raw(&bytes)]);
+        for (digest, expected) in cases {
+            assert!(seen.insert(digest));
+            let mut actual = String::new();
+            for byte in digest {
+                write!(actual, "{byte:02x}").unwrap();
+            }
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn canonical_production_requires_explicit_array() {
