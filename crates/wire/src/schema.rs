@@ -442,6 +442,15 @@ pub struct BoxGeometry {
 }
 
 pub fn derive_box_geometry() -> Result<BoxGeometry, WireError> {
+    static GEOMETRY: std::sync::OnceLock<Result<BoxGeometry, WireError>> =
+        std::sync::OnceLock::new();
+    *GEOMETRY.get_or_init(compute_box_geometry)
+}
+
+fn compute_box_geometry() -> Result<BoxGeometry, WireError> {
+    #[cfg(test)]
+    geometry_tests::COMPUTATIONS.set(geometry_tests::COMPUTATIONS.get() + 1);
+
     // Encode the actual full-page shape at widest legal index/count, never an
     // overhead estimate from the historical ladder. Zeroes here measure widths,
     // not production padding or cryptographic material.
@@ -1822,6 +1831,93 @@ fn object_layout(tag: u8) -> Result<&'static [Layout<'static>], WireError> {
         TYPE_CENSUS => &[Uint, Fixed(16), Uint],
         _ => return Err(WireError::Schema("type tag")),
     })
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    thread_local! {
+        pub(super) static COMPUTATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn p3_fixed_geometry_hot_paths_reuse_warmed_geometry() {
+        let geometry = derive_box_geometry().unwrap();
+        let shelf = Placement::new([0x34; KEY_BYTES], 256).unwrap();
+        let frame = BoxFrame {
+            outer_key: [1; KEY_BYTES],
+            outer_sig: [2; 64],
+            placement: shelf,
+            proof: [3; PROOF_BYTES],
+            wire_piece: vec![4; geometry.wire_piece_bytes],
+        };
+        let frame_bytes = frame.encode();
+        let snapshot = [5; FINGERPRINT_BYTES];
+        let reply = Response::Data(Verb::Data {
+            shelf,
+            snapshot,
+            boxes: vec![frame_bytes.clone(); BATCH],
+        });
+        let request = Verb::Get {
+            shelf,
+            recognition: Recognition::Fingerprint(snapshot),
+        };
+
+        COMPUTATIONS.set(0);
+        assert_eq!(BoxFrame::decode(&frame_bytes), Ok(frame));
+        let box_decode = COMPUTATIONS.replace(0);
+        let reply_bytes = reply.encode().unwrap();
+        let data_encode = COMPUTATIONS.replace(0);
+        assert_eq!(Response::decode(&reply_bytes), Ok(reply));
+        let data_decode = COMPUTATIONS.replace(0);
+        // In this focused run the GET bound itself has not been warmed yet.
+        assert_eq!(Response::reply_bound(&request), reply_bytes.len());
+        assert_eq!(Response::reply_bound(&request), reply_bytes.len());
+        let reply_bound = COMPUTATIONS.replace(0);
+        assert_eq!(
+            [box_decode, data_encode, data_decode, reply_bound],
+            [0; 4],
+            "synthetic geometry work after warmup: BoxFrame decode, DATA encode, DATA decode, GET reply bound"
+        );
+    }
+
+    #[test]
+    fn p3_fixed_geometry_matches_uncached_widths_and_keeps_rejections() {
+        let geometry = derive_box_geometry().unwrap();
+        let before = COMPUTATIONS.get();
+        assert_eq!(Ok(geometry), compute_box_geometry());
+        assert_eq!(COMPUTATIONS.get(), before + 1);
+
+        let shelf = Placement::new([0; KEY_BYTES], 0).unwrap();
+        for width in [geometry.wire_piece_bytes - 1, geometry.wire_piece_bytes + 1] {
+            let frame = BoxFrame {
+                outer_key: [0; KEY_BYTES],
+                outer_sig: [0; 64],
+                placement: shelf,
+                proof: [0; PROOF_BYTES],
+                wire_piece: vec![0; width],
+            };
+            let body = frame.encode();
+            assert_eq!(
+                BoxFrame::decode(&body),
+                Err(WireError::Schema("fixed box length"))
+            );
+            let reply = Response::Data(Verb::Data {
+                shelf,
+                snapshot: [0; FINGERPRINT_BYTES],
+                boxes: vec![body],
+            });
+            let error = WireError::Schema("bstr width");
+            assert_eq!(reply.encode(), Err(error));
+            assert_eq!(
+                Response::decode(&encode_canonical(&reply.value())),
+                Err(error)
+            );
+        }
+    }
 }
 
 #[cfg(test)]
