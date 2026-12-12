@@ -8,6 +8,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod shelf_membership;
+#[cfg(test)]
+pub(crate) use shelf_membership::work as shelf_fingerprint_work;
+pub(crate) use shelf_membership::{ReaderMembership, ReaderProjection};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Shelf {
     depth: u16,
@@ -204,6 +209,22 @@ struct HeldBox {
     received: WallTime,
 }
 
+/// One actual tenant reference, not a wire arrival or a serving observation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TenantOwner {
+    paid: Shelf,
+    id: NodeId,
+}
+
+impl From<&VerifiedBox> for TenantOwner {
+    fn from(boxed: &VerifiedBox) -> Self {
+        Self {
+            paid: boxed.placement(),
+            id: boxed.id(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct HeldOwners {
     first: HeldBox,
@@ -217,10 +238,21 @@ impl HeldOwners {
         std::iter::once(&self.first).chain(&self.additional)
     }
 
-    fn expire(&mut self, now: WallTime, ttl: Duration) -> bool {
-        self.additional
-            .retain(|owner| !receipt_expired(owner.received, ttl, now));
+    fn expire(
+        &mut self,
+        now: WallTime,
+        ttl: Duration,
+        removed: &mut impl FnMut(TenantOwner),
+    ) -> bool {
+        self.additional.retain(|owner| {
+            let expired = receipt_expired(owner.received, ttl, now);
+            if expired {
+                removed((&owner.box_bytes).into());
+            }
+            !expired
+        });
         if receipt_expired(self.first.received, ttl, now) {
+            removed((&self.first.box_bytes).into());
             if self.additional.is_empty() {
                 return false;
             }
@@ -315,20 +347,36 @@ impl Tenant {
     pub fn release_withheld(&mut self) {
         self.withheld.clear();
     }
-    pub(crate) fn restore_owner(&mut self, box_bytes: VerifiedBox, received: WallTime) {
+    pub(crate) fn restore_owner(
+        &mut self,
+        box_bytes: VerifiedBox,
+        received: WallTime,
+        mut added: impl FnMut(TenantOwner),
+    ) {
         if let Some(held) = self.boxes.get_mut(&box_bytes.id()) {
             if self.shelf.covers(box_bytes.placement) {
+                let owner = (&box_bytes).into();
                 held.additional.push(HeldBox {
                     box_bytes,
                     received,
                 });
+                added(owner);
             }
         } else {
-            self.merge_verified(vec![box_bytes], received);
+            self.merge_with_owners(vec![box_bytes], received, added);
         }
     }
 
     pub fn merge_verified(&mut self, boxes: Vec<VerifiedBox>, now: WallTime) -> MergeResult {
+        self.merge_with_owners(boxes, now, |_| {})
+    }
+
+    pub(crate) fn merge_with_owners(
+        &mut self,
+        boxes: Vec<VerifiedBox>,
+        now: WallTime,
+        mut added: impl FnMut(TenantOwner),
+    ) -> MergeResult {
         let mut result = MergeResult {
             new_boxes: 0,
             rejected: 0,
@@ -346,6 +394,7 @@ impl Tenant {
                 continue;
             }
             self.used += box_bytes.byte_len();
+            let owner = (&box_bytes).into();
             self.boxes.insert(
                 box_bytes.id,
                 HeldOwners {
@@ -357,11 +406,21 @@ impl Tenant {
                 },
             );
             result.new_boxes += 1;
+            added(owner);
         }
         result
     }
     pub fn expire(&mut self, now: WallTime) {
-        self.boxes.retain(|_, held| held.expire(now, self.ttl));
+        self.expire_with_owners(now, |_| {});
+    }
+
+    pub(crate) fn expire_with_owners(
+        &mut self,
+        now: WallTime,
+        mut removed: impl FnMut(TenantOwner),
+    ) {
+        self.boxes
+            .retain(|_, held| held.expire(now, self.ttl, &mut removed));
         self.withheld.retain(|id| self.boxes.contains_key(id));
         self.used = self
             .boxes

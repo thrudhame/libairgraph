@@ -596,8 +596,18 @@ impl Pull {
     /// Enumerate eligible intents in walk order. Only admitted foreground
     /// ownership consumes width; a candidate may still be resolving or busy.
     pub fn resume_pull(&self, fingerprint: [u8; 16]) -> Vec<Ask> {
+        self.resume_pull_with(|| Ok::<_, std::convert::Infallible>(fingerprint))
+            .expect("infallible fingerprint")
+    }
+
+    /// Only an eligible GET needs a fingerprint. INDEX intents keep their
+    /// original order before GETs, and resume still returns exact asks.
+    pub(crate) fn resume_pull_with<E>(
+        &self,
+        fingerprint: impl FnOnce() -> Result<[u8; 16], E>,
+    ) -> Result<Vec<Ask>, E> {
         if self.phase == PullPhase::Complete {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut asks: Vec<_> = self
             .members
@@ -611,19 +621,18 @@ impl Pull {
             })
             .collect();
         if self.get_enabled() {
-            asks.extend(
-                self.holders
-                    .iter()
-                    .filter(|id| self.holder_pending(**id))
-                    .map(|remote| Ask {
-                        context: self.context,
-                        remote: *remote,
-                        shelf: self.shelf,
-                        kind: AskKind::Get { fingerprint },
-                    }),
-            );
+            let mut holders = self.holders.iter().filter(|id| self.holder_pending(**id));
+            if let Some(first) = holders.next() {
+                let fingerprint = fingerprint()?;
+                asks.extend(std::iter::once(first).chain(holders).map(|remote| Ask {
+                    context: self.context,
+                    remote: *remote,
+                    shelf: self.shelf,
+                    kind: AskKind::Get { fingerprint },
+                }));
+            }
         }
-        asks
+        Ok(asks)
     }
     pub fn holder_issued(&mut self, id: NodeId) {
         self.asked_holders.insert(id);
