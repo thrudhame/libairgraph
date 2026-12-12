@@ -5147,25 +5147,15 @@ impl Node {
                     shelf: ask.shelf,
                     boxes: verified.iter().map(VerifiedBox::id).collect(),
                 });
-                let network_epoch = Self::network_epoch(self.last_clock);
-                let mut census_changed = false;
-                if ask.shelf.depth() == self.config.read_depth {
-                    census_changed = self.state.census.observe_read(
-                        network_epoch,
+                // Census trials belong to fetched envelopes, irrespective of
+                // later admission or stream processing, not to retained holdings.
+                let census_changed = ask.shelf.depth() == self.config.read_depth
+                    && self.state.census.observe_data(
+                        Self::network_epoch(self.last_clock),
                         ask.shelf,
                         v0::CENSUS_GAP_CAP,
+                        &verified,
                     );
-                    // Census trials belong to fetched envelopes, irrespective of
-                    // later admission or stream processing, not to retained holdings.
-                    for boxed in &verified {
-                        census_changed |= self.state.census.observe_box(
-                            network_epoch,
-                            ask.shelf,
-                            boxed,
-                            v0::CENSUS_GAP_CAP,
-                        );
-                    }
-                }
                 let now = self.current_wall();
                 if let Some(seen) = &mut attempt.finite_copy_seen {
                     seen.extend(verified.iter().map(VerifiedBox::id));
@@ -12239,11 +12229,14 @@ mod observation_tests {
 
         impl Reader {
             fn new() -> Self {
+                Self::on_shelf(Shelf::cut(1, [0; 32]).unwrap())
+            }
+
+            fn on_shelf(shelf: Shelf) -> Self {
                 let (mut node, mut entropy, _, _) = pull_input();
                 node.config.read_depth = 1;
                 node.config.minimum_depth = 1;
                 node.config.tenant_capacity = 1024 * 1024;
-                let shelf = Shelf::cut(1, [0; 32]).unwrap();
                 node.last_clock.wall = WallTime(Duration::from_secs(
                     (COHORT + 1) * v0::NETWORK_EPOCH_HOURS * 3600 + 1,
                 ));
@@ -12348,6 +12341,15 @@ mod observation_tests {
             }
 
             fn data(&mut self, shelf: Shelf, boxes: &[VerifiedBox]) -> (Effects, usize) {
+                self.data_with_bad_outer(shelf, boxes, None)
+            }
+
+            fn data_with_bad_outer(
+                &mut self,
+                shelf: Shelf,
+                boxes: &[VerifiedBox],
+                bad_outer: Option<&VerifiedBox>,
+            ) -> (Effects, usize) {
                 let sent = self.first_get(shelf);
                 let ids: BTreeSet<_> = self
                     .node
@@ -12359,15 +12361,23 @@ mod observation_tests {
                 let snapshot = fingerprint_from_digest(
                     hash_canonical(&set_fingerprint_preimage(ids)).unwrap(),
                 );
+                let mut received: Vec<_> =
+                    boxes.iter().map(|boxed| boxed.bytes().to_vec()).collect();
+                if let Some(boxed) = bad_outer {
+                    let mut frame = airgraph_wire::schema::BoxFrame::decode(boxed.bytes()).unwrap();
+                    frame.outer_sig[0] ^= 1;
+                    received.push(frame.encode());
+                }
                 let answer = Response::Data(Verb::Data {
                     shelf: shelf.placement(),
                     snapshot,
-                    boxes: boxes.iter().map(|boxed| boxed.bytes().to_vec()).collect(),
+                    boxes: received,
                 })
                 .encode()
                 .unwrap();
                 let len = answer.len();
                 let mut reads = 0;
+                crate::census::page_work::take();
                 let effects = self
                     .node
                     .step_with_archive(
@@ -12420,27 +12430,113 @@ mod observation_tests {
         fn census_empty_data_does_not_read_held_bodies() {
             let mut reader = Reader::new();
             let (effects, reads) = reader.data(reader.shelf, &[]);
+            let work = crate::census::page_work::take();
             assert_eq!(reads, 0, "archive body reads during empty DATA");
             let mut saved = reader.acknowledge_checkpoint(effects);
             assert_eq!(saved.census.samples.len(), 1);
             let sample = &mut saved.census.samples[0];
             assert_eq!(sample.cohort(), COHORT);
             assert_eq!(sample.finalize(COHORT + 2), Some((vec![0], 1)));
+            assert_eq!(work, expected_work(0));
+        }
+
+        fn expected_work(trials: usize) -> crate::census::page_work::Work {
+            crate::census::page_work::Work {
+                lookups: 1,
+                shelf_touches: 1,
+                derivations: usize::from(trials != 0),
+                trials,
+            }
         }
 
         #[test]
         fn census_first_fetched_data_does_not_read_held_bodies() {
-            let mut reader = Reader::new();
+            let (author, mut entropy, _, _) = pull_input();
+            let ordinary = r1_authored_entries(
+                &private_receive_fixture(),
+                author.current_wall(),
+                10,
+                1,
+                &mut entropy,
+            )
+            .pop()
+            .unwrap()
+            .boxed;
+            let mut reader = Reader::on_shelf(Shelf::cut(1, ordinary.placement().key()).unwrap());
+            reader.node.reference_fact_mode = true;
             let heartbeat = reader.heartbeat(COHORT);
-            let (effects, reads) = reader.data(reader.shelf, std::slice::from_ref(&heartbeat));
+            let bad_outer = reader.heartbeat(COHORT);
+            let (effects, reads) = reader.data_with_bad_outer(
+                reader.shelf,
+                &[heartbeat.clone(), heartbeat.clone(), ordinary.clone()],
+                Some(&bad_outer),
+            );
+            let work = crate::census::page_work::take();
             assert_eq!(reads, 0, "archive body reads during first fetched DATA");
+            let [Effect::Persist(persist)] = effects.as_slice() else {
+                panic!("expected a DATA checkpoint");
+            };
+            let prepared = reader
+                .node
+                .take_archive_checkpoint(persist.transaction)
+                .unwrap()
+                .prepared
+                .unwrap();
+            let PersistOperation::Replace { state: image } = prepared.operation else {
+                panic!("expected an archive replacement checkpoint");
+            };
+            let mut reopened = Snapshot::decode_reference_state(image.into_state(), |_| {
+                panic!("Census sample reopen must not resolve a retained body")
+            })
+            .unwrap();
             let mut saved = reader.acknowledge_checkpoint(effects);
             assert!(saved.held.iter().any(|(_, boxed, _)| boxed == &heartbeat));
+            assert!(saved.held.iter().any(|(_, boxed, _)| boxed == &ordinary));
+            assert!(
+                !saved
+                    .held
+                    .iter()
+                    .any(|(_, boxed, _)| boxed.id() == bad_outer.id())
+            );
+            assert_eq!(reopened.census.value(), saved.census.value());
             assert_eq!(saved.census.samples.len(), 1);
             let sample = &mut saved.census.samples[0];
             assert_eq!(sample.cohort(), COHORT);
             assert_eq!(sample.finalize(COHORT + 1), None);
             assert_eq!(sample.finalize(COHORT + 2), Some((vec![4], 1)));
+            assert_eq!(
+                reopened.census.samples[0].finalize(COHORT + 2),
+                Some((vec![4], 1))
+            );
+            assert_eq!(work, expected_work(3));
+        }
+
+        #[test]
+        fn census_page_and_single_item_observers_report_their_own_changes() {
+            use crate::census::{CensusState, page_work};
+
+            let mut reader = Reader::new();
+            let heartbeat = reader.heartbeat(COHORT);
+            let wrong_cohort = reader.heartbeat(COHORT + 1);
+            let shelf = reader.shelf;
+            let epoch = COHORT + 1;
+            let mut census = CensusState::default();
+            let page = std::slice::from_ref(&heartbeat);
+            page_work::take();
+            assert!(!census.observe_data(0, shelf, 0, page));
+            assert!(census.samples.is_empty());
+            assert_eq!(page_work::take(), page_work::Work::default());
+
+            assert!(!census.observe_box(epoch, shelf, &wrong_cohort, 0));
+            assert!(!census.observe_read(epoch, shelf, 0));
+            assert!(census.observe_data(epoch, shelf, 0, page));
+            assert!(!census.observe_data(epoch, shelf, 0, page));
+            assert!(!census.observe_box(epoch, shelf, &heartbeat, 0));
+
+            let other = Shelf::cut(shelf.depth(), [0x80; 32]).unwrap();
+            assert!(census.observe_read(epoch, other, 0));
+            assert!(!census.observe_read(epoch, other, 0));
+            assert_eq!(census.samples[0].finalize(COHORT + 2), Some((vec![2], 2)));
         }
 
         #[test]
