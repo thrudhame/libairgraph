@@ -149,6 +149,10 @@ pub(crate) mod get_serving_work {
     pub(crate) struct Work {
         pub descriptor_clones: usize,
         pub projected: usize,
+        pub serving_hashes: usize,
+        pub known_ids_copied: usize,
+        pub archive_rebuilds: usize,
+        pub shuffled_ids: usize,
         pub selected: Vec<crate::seats::NodeId>,
     }
 
@@ -485,8 +489,8 @@ fn p3_verify_box_descriptor_never_grants_proof_for_length_hash_id_or_prefix() {
 /// One actual tenant reference, not a wire arrival or a serving observation.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TenantOwner {
-    paid: Shelf,
-    id: NodeId,
+    pub(crate) paid: Shelf,
+    pub(crate) id: NodeId,
 }
 
 impl From<&VerifiedBox> for TenantOwner {
@@ -642,14 +646,34 @@ impl Tenant {
     /// Caller chooses a random subset of this actual merge, with no author or
     /// stream inspection. This optional live cover choice is not secret state.
     pub fn withhold_boxes(&mut self, ids: &[NodeId]) {
+        self.withhold_with_owners(ids, |_| {});
+    }
+
+    pub(crate) fn withhold_with_owners(
+        &mut self,
+        ids: &[NodeId],
+        mut hidden: impl FnMut(TenantOwner),
+    ) {
         for id in ids {
-            if self.boxes.contains_key(id) {
-                self.withheld.insert(*id);
+            if let Some(held) = self.boxes.get(id)
+                && self.withheld.insert(*id)
+            {
+                for boxed in held.iter() {
+                    hidden(boxed.into());
+                }
             }
         }
     }
     pub fn release_withheld(&mut self) {
-        self.withheld.clear();
+        self.release_with_owners(|_| {});
+    }
+
+    pub(crate) fn release_with_owners(&mut self, mut shown: impl FnMut(TenantOwner)) {
+        for id in self.withheld.drain() {
+            for boxed in self.boxes[&id].iter() {
+                shown(boxed.into());
+            }
+        }
     }
     pub(crate) fn restore_owner(
         &mut self,

@@ -371,11 +371,24 @@ impl Directory {
         self.used
     }
     pub fn turn(&mut self, epoch: u64) {
+        self.turn_with_references(epoch, |_, _| {});
+    }
+
+    pub(crate) fn turn_with_references(
+        &mut self,
+        epoch: u64,
+        mut removed: impl FnMut(Shelf, NodeId),
+    ) {
         if epoch != self.epoch {
             self.epoch = epoch;
             self.listings.clear();
             self.registration_count = 0;
             self.deposits.clear();
+            for (&shelf, ids) in &self.references {
+                for &id in ids {
+                    removed(shelf, id);
+                }
+            }
             self.references.clear();
             self.used = 0;
         }

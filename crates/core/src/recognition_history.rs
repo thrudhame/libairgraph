@@ -3,24 +3,23 @@
 use crate::{contract::RingKey, seats::NodeId, tenant::Shelf};
 use airgraph_crypto::digest::hash_canonical;
 use airgraph_wire::{
-    recognition::{
-        Fingerprint, SnapshotHistory, fingerprint_from_digest, set_fingerprint_preimage,
-    },
+    recognition::{Fingerprint, fingerprint_from_digest, set_fingerprint_preimage_from_sorted},
     v0::SNAPSHOT_HISTORY,
 };
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::Arc,
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServingProjection {
     Shared { paid: Shelf },
     Mailbox { ring: RingKey, shelf: Shelf },
 }
 
 /// A verified local holding fact. It does not authorize serving any body.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServingLifetime {
     pub id: NodeId,
     pub projection: ServingProjection,
@@ -28,44 +27,81 @@ pub struct ServingLifetime {
     pub removed: Option<u64>,
 }
 
+pub(crate) type OrderedIds = Arc<[NodeId]>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct ServingCut {
+    pub(crate) fingerprint: Fingerprint,
+    pub(crate) ids: OrderedIds,
+}
+
+impl ServingCut {
+    pub(crate) fn new(ids: OrderedIds) -> Self {
+        let fingerprint = fingerprint_from_digest(
+            hash_canonical(&set_fingerprint_preimage_from_sorted(&ids)).expect("canonical array"),
+        );
+        Self { fingerprint, ids }
+    }
+
+    fn same_ids(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.ids, &other.ids) || self.ids == other.ids
+    }
+}
+
 #[derive(Debug, Default)]
-pub(crate) struct RecentSets(VecDeque<(Fingerprint, BTreeSet<NodeId>)>);
+pub(crate) struct RecentSets(VecDeque<ServingCut>);
 
 impl RecentSets {
     pub(crate) fn remember(&mut self, fp: Fingerprint, ids: impl IntoIterator<Item = NodeId>) {
-        let ids = ids.into_iter().collect();
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        self.remember_cut(ServingCut {
+            fingerprint: fp,
+            ids: ids.into(),
+        });
+    }
+
+    pub(crate) fn remember_cut(&mut self, mut cut: ServingCut) {
+        self.share(&mut cut);
         if self
             .0
             .back()
-            .is_some_and(|(last, set)| *last == fp && *set == ids)
+            .is_some_and(|last| last.fingerprint == cut.fingerprint && last.same_ids(&cut))
         {
             return;
         }
-        self.0.push_back((fp, ids));
+        self.0.push_back(cut);
         if self.0.len() > SNAPSHOT_HISTORY {
             self.0.pop_front();
         }
     }
 
-    /// Supply both candidates on collision, never a preferred winner. Only
-    /// matches for this request go in the selection view, so adding live sets
-    /// cannot evict a durable cut or vice versa.
-    pub(crate) fn matching(&self, other: Option<&Self>, fp: Fingerprint) -> SnapshotHistory {
-        let mut history = SnapshotHistory::default();
-        let mut first = None;
-        for (candidate, ids) in self
+    /// Share exactly equal cuts once at publication, rather than comparing the
+    /// same live and archive inventory on every recognized equal request.
+    pub(crate) fn share(&self, cut: &mut ServingCut) {
+        if let Some(existing) = self
+            .0
+            .iter()
+            .find(|existing| existing.fingerprint == cut.fingerprint && existing.same_ids(cut))
+        {
+            cut.ids = existing.ids.clone();
+        }
+    }
+
+    /// Unequal exact cuts for the same digest are ambiguous; neither wins.
+    pub(crate) fn matching<'a>(
+        &'a self,
+        other: Option<&'a Self>,
+        fp: Fingerprint,
+    ) -> Option<&'a [NodeId]> {
+        let mut candidates = self
             .0
             .iter()
             .chain(other.into_iter().flat_map(|sets| &sets.0))
-        {
-            if *candidate == fp && first.is_none_or(|prior| prior != ids) {
-                history.remember(fp, ids.iter().copied());
-                if first.replace(ids).is_some() {
-                    break;
-                }
-            }
-        }
-        history
+            .filter(|cut| cut.fingerprint == fp);
+        let first = candidates.next()?;
+        (!candidates.any(|other| !first.same_ids(other))).then_some(&first.ids)
     }
 }
 
@@ -80,15 +116,15 @@ pub(crate) struct ArchiveHistory {
 
 impl ArchiveHistory {
     pub(crate) fn replace(&mut self, facts: Option<Vec<ServingLifetime>>) {
-        *self = Self::default();
+        let mut next = Self::default();
         if let Some(facts) = facts {
-            self.usable = true;
+            next.usable = true;
             for fact in facts {
                 match fact.projection {
                     ServingProjection::Shared { paid } => {
-                        self.shared.entry(paid.key()).or_default().push(fact)
+                        next.shared.entry(paid.key()).or_default().push(fact)
                     }
-                    ServingProjection::Mailbox { ring, shelf } => self
+                    ServingProjection::Mailbox { ring, shelf } => next
                         .mailbox
                         .entry(shelf)
                         .or_default()
@@ -97,7 +133,13 @@ impl ArchiveHistory {
                         .push(fact),
                 }
             }
+            if let Some(((ring, shelf), _)) = &self.last
+                && self.facts(*ring, *shelf).eq(next.facts(*ring, *shelf))
+            {
+                next.last = self.last.take();
+            }
         }
+        *self = next;
     }
 
     fn shared_range(
@@ -137,13 +179,29 @@ impl ArchiveHistory {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn for_shelf(&mut self, ring: RingKey, shelf: Shelf) -> Option<&RecentSets> {
+        self.for_observer(ring, shelf, &RecentSets::default())
+    }
+
+    pub(crate) fn for_observer(
+        &mut self,
+        ring: RingKey,
+        shelf: Shelf,
+        live: &RecentSets,
+    ) -> Option<&RecentSets> {
         if !self.usable {
             return None;
         }
         let key = (ring, shelf);
         if self.last.as_ref().is_none_or(|(cached, _)| *cached != key) {
-            self.last = Some((key, rebuild(self.facts(ring, shelf))));
+            #[cfg(test)]
+            crate::tenant::get_serving_work::record(|work| work.archive_rebuilds += 1);
+            let mut sets = rebuild(self.facts(ring, shelf));
+            for cut in &mut sets.0 {
+                live.share(cut);
+            }
+            self.last = Some((key, sets));
         }
         self.last.as_ref().map(|(_, history)| history)
     }
@@ -198,10 +256,18 @@ impl ArchiveHistory {
 
     /// Called only after durable publication of the selected removal proof.
     pub(crate) fn discard(&mut self, removals: &[u64]) {
+        if removals.is_empty() {
+            return;
+        }
         let keep = |fact: &ServingLifetime| {
             fact.removed
                 .is_none_or(|at| removals.binary_search(&at).is_err())
         };
+        if let Some(((ring, shelf), _)) = &self.last
+            && self.facts(*ring, *shelf).any(|fact| !keep(fact))
+        {
+            self.last = None;
+        }
         self.shared.retain(|_, facts| {
             facts.retain(keep);
             !facts.is_empty()
@@ -213,7 +279,6 @@ impl ArchiveHistory {
             });
             !rings.is_empty()
         });
-        self.last = None;
     }
 }
 
@@ -346,14 +411,10 @@ impl MembershipWalk {
 fn rebuild<'a>(facts: impl Iterator<Item = &'a ServingLifetime>) -> RecentSets {
     let mut cuts = Vec::new();
     MembershipWalk::new(facts)
-        .recent(|owners| cuts.push(owners.keys().copied().collect::<BTreeSet<_>>()));
+        .recent(|owners| cuts.push(owners.keys().copied().collect::<OrderedIds>()));
     let mut history = RecentSets::default();
     for ids in cuts.into_iter().rev() {
-        let fp = fingerprint_from_digest(
-            hash_canonical(&set_fingerprint_preimage(ids.iter().copied()))
-                .expect("canonical array"),
-        );
-        history.remember(fp, ids);
+        history.remember_cut(ServingCut::new(ids));
     }
     history
 }
@@ -487,8 +548,8 @@ mod tests {
         }
         let history = rebuild(facts.iter());
         assert_eq!(history.0.len(), 16);
-        assert_eq!(history.0.front().unwrap().1, BTreeSet::from([[1; 32]]));
-        assert_eq!(history.0.back().unwrap().1.len(), 16);
+        assert_eq!(&*history.0.front().unwrap().ids, &[[1; 32]]);
+        assert_eq!(history.0.back().unwrap().ids.len(), 16);
         let other = Shelf::cut(1, [0xff; 32]).unwrap();
         assert!(prefix_end(paid) < other.key());
         assert_eq!(prefix_end(Shelf::cut(256, [9; 32]).unwrap()), [9; 32]);
@@ -499,13 +560,10 @@ mod tests {
         let mut live = RecentSets::default();
         let mut durable = RecentSets::default();
         let fp = [1; 16];
-        live.remember(fp, BTreeSet::from([[2; 32]]));
-        durable.remember(fp, BTreeSet::from([[3; 32]]));
-        assert!(live.matching(Some(&durable), fp).resolve(&fp).is_none());
-        assert_eq!(
-            live.matching(None, fp).resolve(&fp),
-            Some(&BTreeSet::from([[2; 32]]))
-        );
+        live.remember(fp, [[2; 32]]);
+        durable.remember(fp, [[3; 32]]);
+        assert!(live.matching(Some(&durable), fp).is_none());
+        assert_eq!(live.matching(None, fp), Some([[2; 32]].as_slice()));
     }
 
     #[test]
@@ -554,7 +612,7 @@ mod tests {
         archive.discard(&[3, 4]);
         let history = archive.for_shelf(ring, shelf).unwrap();
         assert_eq!(history.0.len(), 2);
-        assert!(history.0.front().unwrap().1.is_empty());
-        assert_eq!(history.0.back().unwrap().1, BTreeSet::from([[2; 32]]));
+        assert!(history.0.front().unwrap().ids.is_empty());
+        assert_eq!(&*history.0.back().unwrap().ids, &[[2; 32]]);
     }
 }

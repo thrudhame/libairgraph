@@ -24,6 +24,11 @@ fn ordered_fingerprint_preimage<'a>(ids: impl Iterator<Item = &'a Digest>) -> Va
     Value::Array(ids.map(|id| b(id)).collect())
 }
 
+/// Canonical preimage for IDs already unique and in digest order.
+pub fn set_fingerprint_preimage_from_sorted(ids: &[Digest]) -> Value {
+    ordered_fingerprint_preimage(ids.iter())
+}
+
 pub fn fingerprint_from_digest(digest: Digest) -> Fingerprint {
     let mut fingerprint = [0; FINGERPRINT_BYTES];
     fingerprint.copy_from_slice(&digest[..FINGERPRINT_BYTES]);
@@ -203,25 +208,28 @@ pub struct RecognitionChallenge {
     salt: Option<[u8; BLOOM_SALT_BYTES]>,
 }
 
-enum SelectionBasis<'a> {
-    Challenge([u8; BLOOM_SALT_BYTES]),
+/// The result of checking a single ask, before visiting any inventory IDs.
+pub enum SelectionBasis<'a> {
+    Challenge(Option<[u8; BLOOM_SALT_BYTES]>),
     Matching,
     Difference(KnownIds<'a>),
 }
 
-enum KnownIds<'a> {
+pub enum KnownIds<'a> {
     Exact(&'a BTreeSet<Digest>),
+    Sorted(&'a [Digest]),
     Bloom(&'a Bloom),
 }
 
 impl KnownIds<'_> {
-    fn contains(
+    pub fn contains(
         &self,
         id: &Digest,
         salted_digest: &mut impl FnMut(&[u8; BLOOM_SALT_BYTES], &Digest) -> Digest,
     ) -> bool {
         match self {
             Self::Exact(ids) => ids.contains(id),
+            Self::Sorted(ids) => ids.binary_search(id).is_ok(),
             Self::Bloom(bloom) => bloom.contains_digest(&salted_digest(&bloom.salt, id)),
         }
     }
@@ -262,21 +270,23 @@ impl RecognitionChallenge {
         Ok(())
     }
 
-    fn basis<'a>(
-        &mut self,
+    /// Validate the same ask and inventory cap before resolving recognition.
+    /// The owner supplies an exact, collision-aware lookup, not serving custody.
+    pub fn basis<'a>(
+        &self,
         token: Digest,
         request: &'a Recognition,
-        shelf: RecognitionShelf<'a>,
-        fresh_salt: [u8; BLOOM_SALT_BYTES],
+        count: usize,
+        current: Fingerprint,
+        resolve: impl FnOnce(&Fingerprint) -> Option<KnownIds<'a>>,
     ) -> Result<SelectionBasis<'a>, WireError> {
-        let count = shelf.randomized_ids.len();
         Ok(match request {
             Recognition::Fingerprint(fp) => {
                 self.check_inventory(token, count)?;
-                match shelf.history.resolve(fp) {
-                    None => SelectionBasis::Challenge(*self.salt.get_or_insert(fresh_salt)),
-                    Some(_) if *fp == shelf.fingerprint => SelectionBasis::Matching,
-                    Some(ids) => SelectionBasis::Difference(KnownIds::Exact(ids)),
+                match resolve(fp) {
+                    None => SelectionBasis::Challenge(self.salt),
+                    Some(_) if *fp == current => SelectionBasis::Matching,
+                    Some(ids) => SelectionBasis::Difference(ids),
                 }
             }
             Recognition::Bloom { bloom, .. } => {
@@ -286,6 +296,26 @@ impl RecognitionChallenge {
                 SelectionBasis::Difference(KnownIds::Bloom(bloom))
             }
         })
+    }
+
+    /// Record the first issued salt, preserving the original challenge on repeat.
+    pub fn issue_salt(&mut self, fresh: [u8; BLOOM_SALT_BYTES]) -> [u8; BLOOM_SALT_BYTES] {
+        *self.salt.get_or_insert(fresh)
+    }
+
+    fn history_basis<'a>(
+        &self,
+        token: Digest,
+        request: &'a Recognition,
+        shelf: RecognitionShelf<'a>,
+    ) -> Result<SelectionBasis<'a>, WireError> {
+        self.basis(
+            token,
+            request,
+            shelf.randomized_ids.len(),
+            shelf.fingerprint,
+            |fp| shelf.history.resolve(fp).map(KnownIds::Exact),
+        )
     }
 
     /// Select a single terminal DATA batch from the supplied randomized shelf.
@@ -298,8 +328,11 @@ impl RecognitionChallenge {
         fresh_salt: [u8; BLOOM_SALT_BYTES],
         mut salted_digest: impl FnMut(&[u8; BLOOM_SALT_BYTES], &Digest) -> Digest,
     ) -> Result<RecognitionSelection, WireError> {
-        Ok(match self.basis(token, request, shelf, fresh_salt)? {
-            SelectionBasis::Challenge(salt) => RecognitionSelection::Challenge { token, salt },
+        Ok(match self.history_basis(token, request, shelf)? {
+            SelectionBasis::Challenge(_) => RecognitionSelection::Challenge {
+                token,
+                salt: self.issue_salt(fresh_salt),
+            },
             SelectionBasis::Matching => RecognitionSelection::Boxes(Vec::new()),
             SelectionBasis::Difference(known) => RecognitionSelection::Boxes(
                 shelf
@@ -345,9 +378,12 @@ impl RecognitionAsk {
         fresh_salt: [u8; BLOOM_SALT_BYTES],
         mut salted_digest: impl FnMut(&[u8; BLOOM_SALT_BYTES], &Digest) -> Digest,
     ) -> Result<RecognitionSelection, WireError> {
-        let known = match self.challenge.basis(token, request, shelf, fresh_salt)? {
-            SelectionBasis::Challenge(salt) => {
-                return Ok(RecognitionSelection::Challenge { token, salt });
+        let known = match self.challenge.history_basis(token, request, shelf)? {
+            SelectionBasis::Challenge(_) => {
+                return Ok(RecognitionSelection::Challenge {
+                    token,
+                    salt: self.challenge.issue_salt(fresh_salt),
+                });
             }
             SelectionBasis::Matching => return Ok(RecognitionSelection::Boxes(Vec::new())),
             SelectionBasis::Difference(known) => known,
