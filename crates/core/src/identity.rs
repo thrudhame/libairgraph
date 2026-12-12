@@ -5,12 +5,12 @@ use crate::contract::WallTime;
 use crate::stream::{Tip, erase_value};
 use airgraph_crypto::digest::hash_canonical;
 use airgraph_crypto::persona::PersonaPublic;
-use airgraph_crypto::sign::{public_key, sign, verify_strict};
+use airgraph_crypto::sign::{CheckedVerifyingKey, public_key, sign, verify_strict};
 use airgraph_crypto::{CryptoError, Secret};
 use airgraph_wire::codec::{Value, WireError, decode_strict, encode_canonical};
 use airgraph_wire::schema::{Card, DeviceCert, b, tuple, u, validate_object};
 use airgraph_wire::v0::{TYPE_BUNDLE, TYPE_BUNDLE_HOP};
-use std::ops::RangeInclusive;
+use std::{collections::BTreeMap, ops::RangeInclusive};
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +57,7 @@ impl WriterRow {
             self.tip.as_ref().map(Tip::value).unwrap_or(Value::Null),
         ])
     }
-    fn parse(value: &Value) -> Result<Self, IdentityError> {
+    fn parse(value: &Value, device_keys: &mut DeviceKeys) -> Result<Self, IdentityError> {
         let fields = tuple(value, 8)?;
         let cert = DeviceCert::from_value(&fields[4])?;
         let card = Card {
@@ -69,7 +69,7 @@ impl WriterRow {
             return Err(IdentityError::Authority);
         }
         PersonaPublic::from_ed25519(&card.persona_pub)?;
-        verify_device_cert(&cert)?;
+        device_keys.admit(&cert)?;
         Ok(Self {
             card,
             generation: fields[3].uint()?,
@@ -96,6 +96,53 @@ pub struct Knowledge {
     pub clock: FamilyClock,
     pub writers: Vec<WriterRow>,
     origin: Origin,
+    device_keys: DeviceKeys,
+}
+
+// Writer rows are publicly mutable. Cache proof for the exact admitted cert,
+// never for a row index, a certificate digest, or just the device key bytes.
+type ExactCert = ([u8; 32], [u8; 32], [u8; 64]);
+
+#[derive(Debug, Default)]
+struct DeviceKeys(BTreeMap<ExactCert, CheckedVerifyingKey>);
+
+impl DeviceKeys {
+    fn exact(cert: &DeviceCert) -> ExactCert {
+        (cert.device_pub, cert.persona_pub, cert.sig)
+    }
+
+    fn get(&self, cert: &DeviceCert) -> Option<CheckedVerifyingKey> {
+        self.0.get(&Self::exact(cert)).copied()
+    }
+
+    fn verify(&self, cert: &DeviceCert) -> Result<CheckedVerifyingKey, IdentityError> {
+        match self.get(cert) {
+            Some(key) => Ok(key),
+            None => check_device_cert(cert),
+        }
+    }
+
+    fn admit(&mut self, cert: &DeviceCert) -> Result<CheckedVerifyingKey, IdentityError> {
+        use std::collections::btree_map::Entry;
+        match self.0.entry(Self::exact(cert)) {
+            Entry::Occupied(entry) => Ok(*entry.get()),
+            Entry::Vacant(entry) => Ok(*entry.insert(check_device_cert(cert)?)),
+        }
+    }
+
+    fn retain_writers(&mut self, writers: &[WriterRow]) {
+        // Every validated row is unique and already in the map. Leave the
+        // common bare-import map alone when no sponsor-only key was added.
+        if self.0.len() > writers.len() {
+            self.0 = writers
+                .iter()
+                .map(|row| {
+                    let cert = Self::exact(&row.cert);
+                    (cert, self.0[&cert])
+                })
+                .collect();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -117,7 +164,8 @@ impl Knowledge {
         clock: FamilyClock,
         writers: [WriterRow; 2],
     ) -> Result<Self, IdentityError> {
-        validate_established_rows(&writers)?;
+        let mut device_keys = DeviceKeys::default();
+        validate_established_rows(&writers, &mut device_keys)?;
         Ok(Self {
             conv_id,
             generation: 0,
@@ -125,6 +173,7 @@ impl Knowledge {
             clock,
             writers: Vec::from(writers),
             origin: Origin::Established,
+            device_keys,
         })
     }
 
@@ -152,6 +201,18 @@ impl Knowledge {
             .iter()
             .find(|row| cert_digest(&row.cert).ok().as_ref() == Some(cert))
     }
+
+    pub(crate) fn admitted_device_key(&self, cert: &DeviceCert) -> Option<CheckedVerifyingKey> {
+        self.device_keys.get(cert)
+    }
+
+    pub(crate) fn verify_device_key(
+        &self,
+        cert: &DeviceCert,
+    ) -> Result<CheckedVerifyingKey, IdentityError> {
+        self.device_keys.verify(cert)
+    }
+
     pub fn advance_clock(&mut self, now: WallTime, work: u64) -> Result<bool, IdentityError> {
         // Ordinary calendar retention is independent of recovery completion.
         self.advance_receive_clock(now, work, false)
@@ -246,17 +307,18 @@ impl Knowledge {
             airgraph_wire::v0::MAX_EPOCH_HOURS,
         )
         .ok_or(IdentityError::EpochLength)?;
+        let mut device_keys = DeviceKeys::default();
         let writers = fields[4]
             .array()?
             .iter()
-            .map(WriterRow::parse)
+            .map(|value| WriterRow::parse(value, &mut device_keys))
             .collect::<Result<Vec<_>, _>>()?;
         validate_rows(&writers)?;
         let origin = if fields[5] == Value::Null {
             if fields[6] != Value::Null || fields[1].uint()? != 0 {
                 return Err(IdentityError::Authority);
             }
-            validate_established_rows(&writers)?;
+            validate_established_rows(&writers, &mut device_keys)?;
             Origin::Established
         } else {
             let provenance = tuple(&fields[5], 2)?;
@@ -274,18 +336,22 @@ impl Knowledge {
                 encoded,
             }
         };
-        let knowledge = Self {
+        let mut knowledge = Self {
             conv_id: fields[0].fixed()?,
             generation: fields[1].uint()?,
             secret: Secret::new(fields[2].fixed()?),
             clock,
             writers,
             origin,
+            device_keys: DeviceKeys::default(),
         };
         if let (Some(bytes), Some(fingerprint)) =
             (knowledge.encoded(), knowledge.bundle_fingerprint())
         {
-            let original = verify_import_bundle(bytes, fingerprint, None)?;
+            // Still check the original bundle signature and compare all its
+            // fields. Only exact certs validated above can reuse their proof.
+            let mut original =
+                verify_import_bundle_with_keys(bytes, fingerprint, None, device_keys)?;
             let mut original_fields = Value::Array(original.runtime_fields());
             let mut saved_fields = Value::Array(knowledge.runtime_fields());
             let equal = original_fields == saved_fields;
@@ -294,7 +360,9 @@ impl Knowledge {
             if !equal {
                 return Err(IdentityError::Authority);
             }
+            device_keys = std::mem::take(&mut original.device_keys);
         }
+        knowledge.device_keys = device_keys;
         Ok(knowledge)
     }
 }
@@ -310,7 +378,10 @@ fn validate_rows(writers: &[WriterRow]) -> Result<(), IdentityError> {
     Ok(())
 }
 
-fn validate_established_rows(writers: &[WriterRow]) -> Result<(), IdentityError> {
+fn validate_established_rows(
+    writers: &[WriterRow],
+    device_keys: &mut DeviceKeys,
+) -> Result<(), IdentityError> {
     let [a, b] = writers else {
         return Err(IdentityError::Authority);
     };
@@ -326,7 +397,7 @@ fn validate_established_rows(writers: &[WriterRow]) -> Result<(), IdentityError>
         {
             return Err(IdentityError::Authority);
         }
-        verify_device_cert(&row.cert)?;
+        device_keys.admit(&row.cert)?;
     }
     Ok(())
 }
@@ -346,10 +417,47 @@ pub fn mint_device_cert(
 }
 
 pub fn verify_device_cert(cert: &DeviceCert) -> Result<(), IdentityError> {
+    check_device_cert(cert).map(|_| ())
+}
+
+pub(crate) fn check_device_cert(cert: &DeviceCert) -> Result<CheckedVerifyingKey, IdentityError> {
     PersonaPublic::from_ed25519(&cert.persona_pub)?;
-    PersonaPublic::from_ed25519(&cert.device_pub)?;
+    let key = check_device_signing_key(&cert.device_pub)?;
     verify_strict(&cert.persona_pub, &cert.signed_preimage(), &cert.sig)?;
-    Ok(())
+    Ok(key)
+}
+
+pub(crate) fn check_device_signing_key(
+    public: &[u8; 32],
+) -> Result<CheckedVerifyingKey, CryptoError> {
+    #[cfg(test)]
+    device_key_checks::record(public);
+    CheckedVerifyingKey::from_bytes(public)
+}
+
+#[cfg(test)]
+pub(crate) mod device_key_checks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WATCH: Cell<Option<([u8; 32], usize)>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn watch(public: [u8; 32]) {
+        WATCH.set(Some((public, 0)));
+    }
+
+    pub(crate) fn count() -> usize {
+        WATCH.get().expect("watched device key").1
+    }
+
+    pub(super) fn record(public: &[u8; 32]) {
+        if let Some((key, count)) = WATCH.get()
+            && key == *public
+        {
+            WATCH.set(Some((key, count + 1)));
+        }
+    }
 }
 
 pub fn cert_digest(cert: &DeviceCert) -> Result<[u8; 32], CryptoError> {
@@ -384,8 +492,17 @@ pub fn verify_import_bundle(
     expected_fingerprint: [u8; 32],
     held: Option<&Knowledge>,
 ) -> Result<Knowledge, IdentityError> {
+    verify_import_bundle_with_keys(bytes, expected_fingerprint, held, DeviceKeys::default())
+}
+
+fn verify_import_bundle_with_keys(
+    bytes: &[u8],
+    expected_fingerprint: [u8; 32],
+    held: Option<&Knowledge>,
+    device_keys: DeviceKeys,
+) -> Result<Knowledge, IdentityError> {
     let mut value = decode_strict(bytes)?;
-    let result = verify_bundle_value(&value, bytes, expected_fingerprint, held);
+    let result = verify_bundle_value(&value, bytes, expected_fingerprint, held, device_keys);
     erase_value(&mut value);
     result
 }
@@ -395,16 +512,17 @@ fn verify_bundle_value(
     bytes: &[u8],
     expected_fingerprint: [u8; 32],
     held: Option<&Knowledge>,
+    mut device_keys: DeviceKeys,
 ) -> Result<Knowledge, IdentityError> {
     let tag = validate_object(value)?;
     if tag == TYPE_BUNDLE_HOP {
         let fields = value.array()?;
         let sponsor = DeviceCert::from_value(&fields[2])?;
-        verify_device_cert(&sponsor)?;
+        let key = device_keys.admit(&sponsor)?;
         let preimage = bundle_preimage(fields);
-        verify_strict(&sponsor.device_pub, &preimage, &fields[3].fixed()?)?;
+        key.verify_strict(&preimage, &fields[3].fixed()?)?;
         let inner = Zeroizing::new(encode_canonical(&fields[1]));
-        return verify_import_bundle(&inner, expected_fingerprint, held);
+        return verify_import_bundle_with_keys(&inner, expected_fingerprint, held, device_keys);
     }
     if tag != TYPE_BUNDLE {
         return Err(IdentityError::Wire);
@@ -436,16 +554,16 @@ fn verify_bundle_value(
     let writers: Vec<_> = fields[5]
         .array()?
         .iter()
-        .map(WriterRow::parse)
+        .map(|value| WriterRow::parse(value, &mut device_keys))
         .collect::<Result<_, _>>()?;
     validate_rows(&writers)?;
     let sharer = fields[6].fixed()?;
     let signer = bare_bundle_sharer(&writers, sharer, expected_fingerprint)?;
-    verify_strict(
-        &signer.cert.device_pub,
-        &bundle_preimage(fields),
-        &fields[8].fixed()?,
-    )?;
+    let key = device_keys
+        .get(&signer.cert)
+        .expect("parsed writer certificate was admitted");
+    key.verify_strict(&bundle_preimage(fields), &fields[8].fixed()?)?;
+    device_keys.retain_writers(&writers);
     Ok(Knowledge {
         conv_id,
         generation,
@@ -457,6 +575,7 @@ fn verify_bundle_value(
             fingerprint: expected_fingerprint,
             encoded: Some(Zeroizing::new(bytes.to_vec())),
         },
+        device_keys,
     })
 }
 
@@ -508,6 +627,8 @@ mod p3_bundle_sharer {
     use super::*;
     use crate::author::{Author, AuthorError, CommitContext, LocalIdentity, WriterIdentity};
     use crate::contract::{Entropy, EntropyError, TransactionId};
+    use crate::receiver::{EntryScanner, ReceiveError, verify_open_entry};
+    use crate::tenant::VerifiedBox;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -608,6 +729,255 @@ mod p3_bundle_sharer {
             Value::Null
         });
         Value::Array(saved)
+    }
+
+    #[test]
+    fn a05_rejects_device_keys_at_cert_admission_and_restore() {
+        let local = identity(1, 2);
+        let mut small_order = [0; 32];
+        small_order[0] = 1;
+        let mut noncanonical = [255; 32];
+        noncanonical[0] = 238;
+        noncanonical[31] = 127;
+        // Compressed basepoint plus (0, -1): canonical, not small-order, but
+        // outside the prime-order subgroup (asserted against Dalek in crypto).
+        let mut off_subgroup = [0x99; 32];
+        off_subgroup[0] = 0x95;
+        for key in [small_order, noncanonical, off_subgroup] {
+            let mut writer = row(&local, 0, 5);
+            writer.cert.device_pub = key;
+            writer.cert.sig = sign(&local.persona_seed, &writer.cert.signed_preimage());
+            let cert = writer.cert;
+            let bundle = bare(1, 2, &[writer], &cert, &local.device_seed);
+            assert_eq!(verify_device_cert(&cert), Err(IdentityError::Signature));
+            assert_eq!(
+                verify_import_bundle(&encode_canonical(&bundle), fingerprint(&local), None)
+                    .unwrap_err(),
+                IdentityError::Signature
+            );
+            assert_eq!(
+                Knowledge::restore_runtime(&saved_bundle(&bundle, fingerprint(&local), false))
+                    .unwrap_err(),
+                IdentityError::Signature
+            );
+        }
+    }
+
+    #[test]
+    fn a05_bundle_hops_check_repeated_sponsor_once_and_keep_only_roster_keys() {
+        let sharer = identity(1, 2);
+        let relay = identity(8, 9);
+        let bare = bare(
+            1,
+            2,
+            &[row(&sharer, 0, 5)],
+            &sharer.cert,
+            &sharer.device_seed,
+        );
+        for sponsor in [&relay, &sharer] {
+            let wrapped = hop(hop(bare.clone(), sponsor), sponsor);
+            device_key_checks::watch(sponsor.cert.device_pub);
+            let imported =
+                verify_import_bundle(&encode_canonical(&wrapped), fingerprint(&sharer), None)
+                    .expect("both authentic hops import");
+            assert_eq!(
+                imported.runtime_value(),
+                saved_bundle(&bare, fingerprint(&sharer), true)
+            );
+            assert_eq!(device_key_checks::count(), 1, "repeated sponsor key checks");
+            assert!(imported.admitted_device_key(&sharer.cert).is_some());
+            assert!(imported.admitted_device_key(&relay.cert).is_none());
+        }
+    }
+
+    #[test]
+    fn a05_bundle_hops_reject_each_bad_signature_and_a_different_cert_for_the_same_key() {
+        let sharer = identity(1, 2);
+        let sponsor = identity(8, 9);
+        let bare = bare(
+            1,
+            2,
+            &[row(&sharer, 0, 5)],
+            &sharer.cert,
+            &sharer.device_seed,
+        );
+        let inner = hop(bare.clone(), &sponsor);
+        let mut different_cert = sponsor.cert;
+        different_cert.sig[0] ^= 1;
+        // Every hop signature is valid in this case, but the inner cert is not
+        // the exact cert checked by the outer hop, despite sharing its key.
+        let invalid_cert_hop = sign_fields(
+            vec![u(TYPE_BUNDLE_HOP), bare, different_cert.value()],
+            &sponsor.device_seed,
+        );
+        for wrapped in [
+            corrupt_signature(hop(inner.clone(), &sponsor)),
+            hop(corrupt_signature(inner), &sponsor),
+            hop(invalid_cert_hop, &sponsor),
+        ] {
+            assert_eq!(
+                verify_import_bundle(&encode_canonical(&wrapped), fingerprint(&sharer), None)
+                    .unwrap_err(),
+                IdentityError::Signature
+            );
+        }
+    }
+
+    struct FixtureEntropy(u8);
+
+    impl Entropy for FixtureEntropy {
+        fn fill(&mut self, destination: &mut [u8]) -> Result<(), EntropyError> {
+            self.0 += 1;
+            destination.fill(self.0);
+            Ok(())
+        }
+    }
+
+    fn a05_boxes(local: Arc<LocalIdentity>, knowledge: &Knowledge) -> Vec<VerifiedBox> {
+        let mut author = Author::new(
+            WriterIdentity {
+                local,
+                stream_index: [5; 16],
+            },
+            knowledge.writers[0]
+                .tip
+                .as_ref()
+                .unwrap()
+                .advance(1, 1)
+                .unwrap(),
+            None,
+            Vec::new(),
+        );
+        let mut entropy = FixtureEntropy(40);
+        (0..3)
+            .map(|index| {
+                let intent = TransactionId(index * 2 + 1);
+                let commit = TransactionId(index * 2 + 2);
+                author.reserve_position(vec![42], 1, intent).unwrap();
+                author
+                    .commit_entry(
+                        intent,
+                        commit,
+                        knowledge,
+                        CommitContext {
+                            read_depth: 1,
+                            timestamp: 100,
+                            now: clock(2).boundary(1).unwrap(),
+                            ttl: Duration::from_secs(60),
+                            maximum_derive: 1,
+                        },
+                        &mut entropy,
+                    )
+                    .unwrap();
+                author.place_committed(commit).unwrap().boxed
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a05_checks_device_key_once_per_admission_and_restore_not_per_signature() {
+        let local = Arc::new(identity(1, 2));
+        let peer = identity(3, 4);
+        let fp = fingerprint(&local);
+        let bundle = encode_canonical(&bare(
+            1,
+            2,
+            &[row(&local, 0, 5)],
+            &local.cert,
+            &local.device_seed,
+        ));
+        let establish = || {
+            Knowledge::established(
+                CONV,
+                Secret::new([7; 32]),
+                clock(2),
+                [row(&local, 0, 5), row(&peer, 0, 6)],
+            )
+        };
+        let fixture = establish().unwrap();
+        let boxes = a05_boxes(Arc::clone(&local), &fixture);
+        let public = local.cert.device_pub;
+        let check = |knowledge: &Knowledge| {
+            assert_eq!(device_key_checks::count(), 1, "admission");
+            for (counter, boxed) in boxes.iter().enumerate() {
+                let opened = verify_open_entry(knowledge, boxed, &[1], 0..3, 1).unwrap();
+                assert_eq!(opened.signer, public);
+                assert_eq!(opened.entries.len(), 1);
+                assert_eq!(opened.entries[0].position.counter, counter as u64);
+                assert_eq!(opened.entries[0].payload.as_slice(), &[42]);
+            }
+            assert_eq!(device_key_checks::count(), 1, "after six signature checks");
+        };
+        let import = || verify_import_bundle(&bundle, fp, None);
+        let builders: [&dyn Fn() -> Result<Knowledge, IdentityError>; 2] = [&establish, &import];
+        for build in builders {
+            device_key_checks::watch(public);
+            let knowledge = build().unwrap();
+            check(&knowledge);
+
+            device_key_checks::watch(public);
+            let encoded = knowledge.runtime_value();
+            let restored = Knowledge::restore_runtime(&encoded).unwrap();
+            assert_eq!(restored.runtime_value(), encoded);
+            check(&restored);
+        }
+    }
+
+    #[test]
+    fn a05_public_row_edits_do_not_reuse_admitted_cert_proof() {
+        let local = Arc::new(identity(1, 2));
+        let peer = identity(3, 4);
+        let mut knowledge = Knowledge::established(
+            CONV,
+            Secret::new([7; 32]),
+            clock(2),
+            [row(&local, 0, 5), row(&peer, 0, 6)],
+        )
+        .unwrap();
+        let boxes = a05_boxes(Arc::clone(&local), &knowledge);
+        let boxed = &boxes[0];
+        let frame = boxed.checked_frame().unwrap();
+        let stream = knowledge.writers[0].stream_index;
+
+        // Same key, different cert. The full path must still reject, while
+        // the scoped probe retains its prior piece-only key authorization.
+        knowledge.writers[0].cert.sig[0] ^= 1;
+        let changed = knowledge.writers[0].cert;
+        assert!(knowledge.admitted_device_key(&changed).is_none());
+        assert!(matches!(
+            verify_open_entry(&knowledge, boxed, &[1], 0..1, 1),
+            Err(ReceiveError::Certificate)
+        ));
+        let digest = cert_digest(&changed).unwrap();
+        device_key_checks::watch(changed.device_pub);
+        assert!(
+            EntryScanner::probe_row(&knowledge, digest, stream, &frame, &[2], 1)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(device_key_checks::count(), 0, "no matching seal");
+        let mut scanner = EntryScanner::probe_row(&knowledge, digest, stream, &frame, &[1], 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            scanner.advance(1).unwrap().unwrap().entries[0]
+                .payload
+                .as_slice(),
+            &[42]
+        );
+        assert_eq!(
+            device_key_checks::count(),
+            1,
+            "matched piece uses uncached check"
+        );
+
+        // Different, valid certificate: keep the existing PieceSignature
+        // verdict rather than verifying the exact same bytes with a stale key.
+        knowledge.writers[0].cert = identity(1, 9).cert;
+        assert!(matches!(
+            verify_open_entry(&knowledge, boxed, &[1], 0..1, 1),
+            Err(ReceiveError::PieceSignature)
+        ));
     }
 
     #[test]

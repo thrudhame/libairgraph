@@ -1,11 +1,13 @@
 //! The full verification chain ends here, before any application content event.
 use crate::contract::WallTime;
-use crate::identity::{Knowledge, WriterRow, cert_digest, verify_device_cert};
+use crate::identity::{
+    Knowledge, WriterRow, cert_digest, check_device_cert, check_device_signing_key,
+};
 use crate::stream::{Position, encode_inner_secret, erase_value, stream_seal};
 use crate::tenant::{CheckedFrame, ReadBoxBody, VerifiedBox};
 use airgraph_crypto::aead::aead_open;
 use airgraph_crypto::digest::hash_raw;
-use airgraph_crypto::sign::verify_strict;
+use airgraph_crypto::sign::CheckedVerifyingKey;
 use airgraph_wire::codec::{Value, decode_padded_one, decode_strict};
 use airgraph_wire::schema::{DeviceCert, InnerEnvelope, Piece, b, tuple};
 use airgraph_wire::v0::TYPE_ENTRIES;
@@ -122,7 +124,8 @@ impl BranchEvidence {
             (true, Value::Array(fields)) if fields.len() == 2 => {
                 let certificate =
                     DeviceCert::from_value(&fields[0]).map_err(|_| ReceiveError::Shape)?;
-                verify_device_cert(&certificate).map_err(|_| ReceiveError::Certificate)?;
+                let device_key =
+                    check_device_cert(&certificate).map_err(|_| ReceiveError::Certificate)?;
                 if cert_digest(&certificate).map_err(|_| ReceiveError::Certificate)? != cert {
                     return Err(ReceiveError::Certificate);
                 }
@@ -133,7 +136,7 @@ impl BranchEvidence {
                 let mut inner = parsed.map_err(|_| ReceiveError::Shape)?;
                 let digest = verify_inner(
                     &inner,
-                    &certificate,
+                    &device_key,
                     conversation.unwrap_or(inner.conv_id),
                     position,
                 );
@@ -1181,6 +1184,7 @@ struct OpenContext {
     cert: [u8; 32],
     stream_index: [u8; 16],
     certificate: DeviceCert,
+    device_key: CheckedVerifyingKey,
     conv: [u8; 32],
     piece: Piece,
     tip: crate::stream::Tip,
@@ -1247,10 +1251,19 @@ impl EntryScanner {
         else {
             return Ok(None);
         };
+        // Unlike open_context, the scoped probe historically checked only the
+        // device signature after a matching seal. Do not admit public row edits.
+        let device_key = knowledge.admitted_device_key(&row.cert);
         for &epoch in epochs {
-            if let Some(context) =
-                open_stream_piece(knowledge, row, cert, epoch, maximum_derive, frame)?
-            {
+            if let Some(context) = open_stream_piece(
+                knowledge,
+                row,
+                device_key,
+                cert,
+                epoch,
+                maximum_derive,
+                frame,
+            )? {
                 return Self::from_context(Some(context));
             }
         }
@@ -1367,12 +1380,20 @@ fn open_context(
     maximum_derive: u64,
 ) -> Result<Option<OpenContext>, ReceiveError> {
     for row in knowledge.writers.iter().filter(|row| row.current_writer()) {
-        verify_device_cert(&row.cert).map_err(|_| ReceiveError::Certificate)?;
+        let device_key = knowledge
+            .verify_device_key(&row.cert)
+            .map_err(|_| ReceiveError::Certificate)?;
         let cert = cert_digest(&row.cert).map_err(|_| ReceiveError::Certificate)?;
         for epoch in epochs {
-            if let Some(context) =
-                open_stream_piece(knowledge, row, cert, *epoch, maximum_derive, frame)?
-            {
+            if let Some(context) = open_stream_piece(
+                knowledge,
+                row,
+                Some(device_key),
+                cert,
+                *epoch,
+                maximum_derive,
+                frame,
+            )? {
                 return Ok(Some(context));
             }
         }
@@ -1383,6 +1404,7 @@ fn open_context(
 fn open_stream_piece(
     knowledge: &Knowledge,
     row: &WriterRow,
+    device_key: Option<CheckedVerifyingKey>,
     cert: [u8; 32],
     epoch: u64,
     maximum_derive: u64,
@@ -1396,12 +1418,15 @@ fn open_stream_piece(
         return Ok(None);
     };
     let piece = Piece::decode(plaintext.as_slice()).map_err(|_| ReceiveError::Shape)?;
-    verify_strict(
-        &row.cert.device_pub,
-        &piece.signed_preimage().map_err(|_| ReceiveError::Shape)?,
-        &piece.piece_sig,
-    )
-    .map_err(|_| ReceiveError::PieceSignature)?;
+    let preimage = piece.signed_preimage().map_err(|_| ReceiveError::Shape)?;
+    let device_key = match device_key {
+        Some(key) => key,
+        None => check_device_signing_key(&row.cert.device_pub)
+            .map_err(|_| ReceiveError::PieceSignature)?,
+    };
+    device_key
+        .verify_strict(&preimage, &piece.piece_sig)
+        .map_err(|_| ReceiveError::PieceSignature)?;
     if piece.frag.kind != 0 || piece.frag.count != 1 || piece.frag.index != 0 {
         return Err(ReceiveError::Shape);
     }
@@ -1434,6 +1459,7 @@ fn open_stream_piece(
         cert,
         stream_index: row.stream_index,
         certificate: row.cert,
+        device_key,
         conv: knowledge.conv_id,
         piece,
         tip,
@@ -1450,9 +1476,19 @@ fn recover_signed_branch(
     entry_id: [u8; 32],
     signed_content: [u8; 32],
 ) -> Result<SignedBranch, ReceiveError> {
-    verify_device_cert(&row.cert).map_err(|_| ReceiveError::Certificate)?;
-    let context = open_stream_piece(knowledge, row, cert, position.epoch, maximum_derive, frame)?
-        .ok_or(ReceiveError::Seal)?;
+    let key = knowledge
+        .verify_device_key(&row.cert)
+        .map_err(|_| ReceiveError::Certificate)?;
+    let context = open_stream_piece(
+        knowledge,
+        row,
+        Some(key),
+        cert,
+        position.epoch,
+        maximum_derive,
+        frame,
+    )?
+    .ok_or(ReceiveError::Seal)?;
     open_receipt_member(&context, position, entry_id, signed_content).map(|entry| entry.signed)
 }
 
@@ -1471,9 +1507,19 @@ pub(crate) fn reopen_receipts(
         .row(&cert)
         .filter(|row| row.current_writer() && row.stream_index == stream)
         .ok_or(ReceiveError::Certificate)?;
-    verify_device_cert(&row.cert).map_err(|_| ReceiveError::Certificate)?;
-    let context = open_stream_piece(knowledge, row, cert, epoch, maximum_derive, frame)?
-        .ok_or(ReceiveError::Seal)?;
+    let key = knowledge
+        .verify_device_key(&row.cert)
+        .map_err(|_| ReceiveError::Certificate)?;
+    let context = open_stream_piece(
+        knowledge,
+        row,
+        Some(key),
+        cert,
+        epoch,
+        maximum_derive,
+        frame,
+    )?
+    .ok_or(ReceiveError::Seal)?;
     Ok(members
         .iter()
         .filter_map(|member| {
@@ -1511,7 +1557,7 @@ fn open_receipt_member(
 
 fn verify_inner(
     inner: &InnerEnvelope,
-    certificate: &DeviceCert,
+    device_key: &CheckedVerifyingKey,
     conversation: [u8; 32],
     position: Position,
 ) -> Result<[u8; 32], ReceiveError> {
@@ -1522,7 +1568,8 @@ fn verify_inner(
         return Err(ReceiveError::ForeignConversation);
     }
     let preimage = encode_inner_secret(inner, false).map_err(|_| ReceiveError::Shape)?;
-    verify_strict(&certificate.device_pub, &preimage, &inner.sender_sig)
+    device_key
+        .verify_strict(&preimage, &inner.sender_sig)
         .map_err(|_| ReceiveError::InnerSignature)?;
     Ok(airgraph_crypto::digest::body_hash(&preimage))
 }
@@ -1546,7 +1593,7 @@ fn open_inner(
     let mut inner = parsed.map_err(|_| ReceiveError::Shape)?;
     let signed_content = verify_inner(
         &inner,
-        &context.certificate,
+        &context.device_key,
         context.conv,
         Position {
             epoch: context.tip.epoch,
