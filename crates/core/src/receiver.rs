@@ -2,12 +2,12 @@
 use crate::contract::WallTime;
 use crate::identity::{Knowledge, WriterRow, cert_digest, verify_device_cert};
 use crate::stream::{Position, encode_inner_secret, erase_value, stream_seal};
-use crate::tenant::{ReadBoxBody, VerifiedBox};
+use crate::tenant::{CheckedFrame, ReadBoxBody, VerifiedBox};
 use airgraph_crypto::aead::aead_open;
 use airgraph_crypto::digest::hash_raw;
 use airgraph_crypto::sign::verify_strict;
 use airgraph_wire::codec::{Value, decode_padded_one, decode_strict};
-use airgraph_wire::schema::{BoxFrame, DeviceCert, InnerEnvelope, Piece, b, tuple};
+use airgraph_wire::schema::{DeviceCert, InnerEnvelope, Piece, b, tuple};
 use airgraph_wire::v0::TYPE_ENTRIES;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -448,15 +448,13 @@ impl Reader {
             let signed = row.and_then(|row| {
                 let hash = branch.body?;
                 let bytes = read(hash)?;
-                if airgraph_crypto::digest::body_hash(&bytes) != hash {
-                    return None;
-                }
+                let frame = CheckedFrame::verify_original(&bytes, hash).ok()?;
                 recover_signed_branch(
                     knowledge,
                     row,
                     position,
                     maximum_derive,
-                    &bytes,
+                    &frame,
                     branch.entry_id,
                     content,
                 )
@@ -1219,7 +1217,8 @@ impl EntryScanner {
         epochs: &[u64],
         maximum_derive: u64,
     ) -> Result<Self, ReceiveError> {
-        Self::probe(knowledge, boxed, epochs, maximum_derive)?.ok_or(ReceiveError::Seal)
+        let frame = boxed.checked_frame().map_err(|_| ReceiveError::Outer)?;
+        Self::probe(knowledge, &frame, epochs, maximum_derive)?.ok_or(ReceiveError::Seal)
     }
 
     /// `None` means every eligible seal was tried and none matched. Errors,
@@ -1227,18 +1226,18 @@ impl EntryScanner {
     /// cannot stand in for this observation.
     pub(crate) fn probe(
         knowledge: &Knowledge,
-        boxed: &VerifiedBox,
+        frame: &CheckedFrame,
         epochs: &[u64],
         maximum_derive: u64,
     ) -> Result<Option<Self>, ReceiveError> {
-        Self::from_context(open_context(knowledge, boxed, epochs, maximum_derive)?)
+        Self::from_context(open_context(knowledge, frame, epochs, maximum_derive)?)
     }
 
     pub(crate) fn probe_row(
         knowledge: &Knowledge,
         cert: [u8; 32],
         stream: [u8; 16],
-        boxed: &VerifiedBox,
+        frame: &CheckedFrame,
         epochs: &[u64],
         maximum_derive: u64,
     ) -> Result<Option<Self>, ReceiveError> {
@@ -1248,10 +1247,9 @@ impl EntryScanner {
         else {
             return Ok(None);
         };
-        let frame = checked_frame(boxed)?;
         for &epoch in epochs {
             if let Some(context) =
-                open_stream_piece(knowledge, row, cert, epoch, maximum_derive, &frame)?
+                open_stream_piece(knowledge, row, cert, epoch, maximum_derive, frame)?
             {
                 return Self::from_context(Some(context));
             }
@@ -1336,8 +1334,9 @@ pub fn verify_open_entry(
     counters: Range<u64>,
     maximum_derive: u64,
 ) -> Result<OpenedPiece, ReceiveError> {
+    let frame = boxed.checked_frame().map_err(|_| ReceiveError::Outer)?;
     let context =
-        open_context(knowledge, boxed, epochs, maximum_derive)?.ok_or(ReceiveError::Seal)?;
+        open_context(knowledge, &frame, epochs, maximum_derive)?.ok_or(ReceiveError::Seal)?;
     let mut entries = Vec::new();
     for encrypted in &context.encrypted {
         let mut found = None;
@@ -1363,17 +1362,16 @@ pub fn verify_open_entry(
 
 fn open_context(
     knowledge: &Knowledge,
-    boxed: &VerifiedBox,
+    frame: &CheckedFrame,
     epochs: &[u64],
     maximum_derive: u64,
 ) -> Result<Option<OpenContext>, ReceiveError> {
-    let frame = checked_frame(boxed)?;
     for row in knowledge.writers.iter().filter(|row| row.current_writer()) {
         verify_device_cert(&row.cert).map_err(|_| ReceiveError::Certificate)?;
         let cert = cert_digest(&row.cert).map_err(|_| ReceiveError::Certificate)?;
         for epoch in epochs {
             if let Some(context) =
-                open_stream_piece(knowledge, row, cert, *epoch, maximum_derive, &frame)?
+                open_stream_piece(knowledge, row, cert, *epoch, maximum_derive, frame)?
             {
                 return Ok(Some(context));
             }
@@ -1382,24 +1380,19 @@ fn open_context(
     Ok(None)
 }
 
-fn checked_frame(boxed: &VerifiedBox) -> Result<BoxFrame, ReceiveError> {
-    let frame = BoxFrame::decode(boxed.bytes()).map_err(|_| ReceiveError::Outer)?;
-    airgraph_crypto::digest::verify_outer_postage(&frame, &boxed.placement().placement())
-        .map_err(|_| ReceiveError::Outer)?;
-    Ok(frame)
-}
-
 fn open_stream_piece(
     knowledge: &Knowledge,
     row: &WriterRow,
     cert: [u8; 32],
     epoch: u64,
     maximum_derive: u64,
-    frame: &BoxFrame,
+    frame: &CheckedFrame,
 ) -> Result<Option<OpenContext>, ReceiveError> {
+    #[cfg(test)]
+    crate::tenant::verify_box_work::record(|work| work.seals += 1);
     let key =
         stream_seal(&knowledge.secret, &row.stream_index, epoch).map_err(|_| ReceiveError::Seal)?;
-    let Ok(plaintext) = aead_open(&key, &[], &frame.wire_piece) else {
+    let Ok(plaintext) = aead_open(&key, &[], frame.wire_piece()) else {
         return Ok(None);
     };
     let piece = Piece::decode(plaintext.as_slice()).map_err(|_| ReceiveError::Shape)?;
@@ -1453,15 +1446,12 @@ fn recover_signed_branch(
     row: &WriterRow,
     (cert, _, position): EntryPosition,
     maximum_derive: u64,
-    bytes: &[u8],
+    frame: &CheckedFrame,
     entry_id: [u8; 32],
     signed_content: [u8; 32],
 ) -> Result<SignedBranch, ReceiveError> {
     verify_device_cert(&row.cert).map_err(|_| ReceiveError::Certificate)?;
-    let frame = BoxFrame::decode(bytes).map_err(|_| ReceiveError::Outer)?;
-    airgraph_crypto::digest::verify_outer_postage(&frame, &frame.placement)
-        .map_err(|_| ReceiveError::Outer)?;
-    let context = open_stream_piece(knowledge, row, cert, position.epoch, maximum_derive, &frame)?
+    let context = open_stream_piece(knowledge, row, cert, position.epoch, maximum_derive, frame)?
         .ok_or(ReceiveError::Seal)?;
     open_receipt_member(&context, position, entry_id, signed_content).map(|entry| entry.signed)
 }
@@ -1470,7 +1460,7 @@ fn recover_signed_branch(
 /// The caller has already checked the exact body reference, dispute, ACK and TTL.
 pub(crate) fn reopen_receipts(
     knowledge: &Knowledge,
-    boxed: &VerifiedBox,
+    frame: &CheckedFrame,
     cert: [u8; 32],
     stream: [u8; 16],
     epoch: u64,
@@ -1482,10 +1472,7 @@ pub(crate) fn reopen_receipts(
         .filter(|row| row.current_writer() && row.stream_index == stream)
         .ok_or(ReceiveError::Certificate)?;
     verify_device_cert(&row.cert).map_err(|_| ReceiveError::Certificate)?;
-    let frame = BoxFrame::decode(boxed.bytes()).map_err(|_| ReceiveError::Outer)?;
-    airgraph_crypto::digest::verify_outer_postage(&frame, &boxed.placement().placement())
-        .map_err(|_| ReceiveError::Outer)?;
-    let context = open_stream_piece(knowledge, row, cert, epoch, maximum_derive, &frame)?
+    let context = open_stream_piece(knowledge, row, cert, epoch, maximum_derive, frame)?
         .ok_or(ReceiveError::Seal)?;
     Ok(members
         .iter()

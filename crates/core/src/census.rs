@@ -592,8 +592,10 @@ fn open_heartbeat_with_key(
 ) -> Result<([u8; 16], u16), CryptoError> {
     #[cfg(test)]
     page_work::record(|work| work.trials += 1);
-    let frame = BoxFrame::decode(boxed.bytes()).map_err(|_| CryptoError::InvalidEncoding)?;
-    let container = decode_strict(&frame.wire_piece).map_err(|_| CryptoError::Authentication)?;
+    let frame = boxed
+        .checked_frame()
+        .map_err(|_| CryptoError::InvalidEncoding)?;
+    let container = decode_strict(frame.wire_piece()).map_err(|_| CryptoError::Authentication)?;
     let fields = tuple(&container, 3).map_err(|_| CryptoError::InvalidEncoding)?;
     let frag = tuple(&fields[0], 3).map_err(|_| CryptoError::InvalidEncoding)?;
     frag[0]

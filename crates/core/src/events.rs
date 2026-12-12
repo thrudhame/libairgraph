@@ -3541,7 +3541,7 @@ impl Node {
             let epoch = work.epoch;
             if snapshot != own_set
                 && finish_copy_check(&check, held_ids)
-                && let Some(boxed) = work.boxed.materialize(read)
+                && let Some(bytes) = work.boxed.read_body(read)
             {
                 effects.push(self.send_request(
                     copy.ring,
@@ -3550,7 +3550,7 @@ impl Node {
                         shelf: check.shelf.placement(),
                         snapshot: own_set,
                         epoch,
-                        boxes: vec![boxed.bytes().to_vec()],
+                        boxes: vec![bytes],
                     },
                     Pending::Carry,
                     None,
@@ -5837,6 +5837,9 @@ impl Node {
             .find(|(_, held, _)| held.id() == blob && held.body_hash() == hash);
         let received = held.map_or(wall, |(_, _, received)| *received);
         let work = BodyWork {
+            // Archive holdings already defer custody to the body lane. Keep
+            // their descriptors in inventory; inline work retains its proof
+            // with the immutable bytes it already had to keep.
             boxed: held.map_or_else(|| boxed.clone(), |(_, held, _)| held.clone()),
             received,
             replay: false,
@@ -5858,14 +5861,17 @@ impl Node {
 
     fn open_box_at(
         &mut self,
-        boxed: &VerifiedBox,
         received: WallTime,
         source: VerifiedBox,
         replay: bool,
+        read: &mut ReadBoxBody<'_>,
     ) -> Result<(bool, Vec<NodeEvent>), StepError> {
+        let frame = source
+            .open_frame(read)
+            .map_err(|_| StepError::InvalidInput)?;
         let wall = self.current_wall();
         let private_live = self.private_receive_is_live();
-        let blob = boxed.id();
+        let blob = source.id();
         let body = source.body_hash();
         let mut examined = ExaminedScopes::new();
         let mut staged = Vec::new();
@@ -5894,7 +5900,7 @@ impl Node {
             let epochs: Vec<_> = eligible.clone().rev().collect();
             let scanner = match EntryScanner::probe(
                 knowledge,
-                boxed,
+                &frame,
                 &epochs,
                 self.config.max_derive_ahead_epochs.max(archive_span),
             ) {
@@ -6230,7 +6236,7 @@ impl Node {
         else {
             return Ok(effects);
         };
-        let mut boxed = None;
+        let mut frame = None;
         for (&conv_id, conv) in &self.state.conversations {
             let Some(proof) = self.state.process_coverage.matching(&hash, &conv.knowledge) else {
                 continue;
@@ -6239,10 +6245,10 @@ impl Node {
             if members.is_empty() {
                 continue;
             }
-            if boxed.is_none() {
-                boxed = source.materialize(read);
+            if frame.is_none() {
+                frame = source.open_frame(read).ok();
             }
-            let Some(boxed) = &boxed else { break };
+            let Some(frame) = &frame else { break };
             let recovery = conv.knowledge.clock.recovery_epochs(now);
             let maximum_derive = self
                 .config
@@ -6250,7 +6256,7 @@ impl Node {
                 .max(recovery.end() - recovery.start());
             let Ok(entries) = reopen_receipts(
                 &conv.knowledge,
-                boxed,
+                frame,
                 proof.cert,
                 proof.stream,
                 proof.epoch,
@@ -6396,7 +6402,7 @@ impl Node {
                 let boxed = entry
                     .boxed
                     .materialize(read)
-                    .ok_or(StepError::InvalidInput)?;
+                    .map_err(|_| StepError::InvalidInput)?;
                 slot.insert(BodyWork {
                     boxed,
                     received: entry.received,
@@ -6654,11 +6660,7 @@ impl Node {
         let (changed, events) = if live && self.requires_process(&work.boxed.body_hash()) {
             // A failed read of staged live work is not PROCESS progress. Missing
             // holdings on restore never enter this queue in the first place.
-            let boxed = work
-                .boxed
-                .materialize(read)
-                .ok_or(StepError::InvalidInput)?;
-            self.open_box_at(&boxed, work.received, work.boxed.clone(), work.replay)?
+            self.open_box_at(work.received, work.boxed.clone(), work.replay, read)?
         } else {
             (false, Vec::new())
         };
@@ -7301,7 +7303,7 @@ impl Node {
             if let Some(writer) = self.restored_writers.get_mut(&entry.conv_id)
                 // A retiring journal can lose its archive reference before the
                 // pull ends. Share its exact bytes until C19 is done with it.
-                && let Some(boxed) = entry.boxed.materialize(read)
+                && let Ok(boxed) = entry.boxed.materialize(read)
             {
                 writer.observe_body(&boxed, entry.received);
             }
@@ -7416,14 +7418,14 @@ impl Node {
                 continue;
             }
             let candidate = &writer.candidates[&hash];
-            let Some(boxed) = candidate.boxed.materialize(read) else {
+            let Ok(frame) = candidate.boxed.open_frame(read) else {
                 continue;
             };
             if let Ok(Some(scanner)) = EntryScanner::probe_row(
                 &conv.knowledge,
                 writer.cert,
                 writer.stream,
-                &boxed,
+                &frame,
                 &eligible,
                 max_derive,
             ) {
@@ -8922,6 +8924,349 @@ mod observation_tests {
     mod p2_book_maintenance {
         use super::*;
         include!("p2_book_maintenance.rs");
+    }
+
+    #[test]
+    fn p3_verify_box_data_opens_all_live_scopes_once_per_exact_body() {
+        use crate::tenant::verify_box_work;
+
+        let (mut node, mut entropy, pull, _) = pull_input();
+        let mut first = private_receive_fixture();
+        let mut second = private_receive_fixture();
+        first.conv_id = [1; 32];
+        second.conv_id = [2; 32];
+        second.secret = airgraph_crypto::Secret::new([2; 32]);
+        let wall = first.clock.boundary(1).unwrap();
+        // The first body was authored in the older eligible epoch. The
+        // second was authored in the current epoch of another conversation.
+        let a = r1_authored_entries(
+            &first,
+            first.clock.boundary(0).unwrap(),
+            10,
+            1,
+            &mut entropy,
+        )
+        .pop()
+        .unwrap();
+        let b = r1_authored_entries(&second, wall, 20, 1, &mut entropy)
+            .pop()
+            .unwrap();
+        let other = Snapshot::with_conversation(second, None);
+        node.state = Snapshot::with_conversation(first, None);
+        node.state.conversations.extend(other.conversations);
+        node.last_clock.wall = wall;
+        node.online = true;
+        node.config.max_counter_trials = 32;
+        node.config.tenant_capacity = 1024 * 1024;
+        node.config.state_limit = ByteLimit(1024 * 1024);
+        let shelf = Shelf::cut(0, [0; 32]).unwrap();
+        let key = node.config.rings[0].key;
+        let context = node.context_for(key).unwrap();
+        let peer = holder_peer(9);
+        node.rings.get_mut(&key).unwrap().ring.observe_contact(
+            context,
+            Contact {
+                peer,
+                namer: None,
+                first_hand: true,
+            },
+        );
+        let mut discovery = Pull::new(pull, context, shelf, 0, node.config.levers, vec![]);
+        discovery.discover_members(&[peer.id], true);
+        node.pulls.insert(
+            pull,
+            Discovery::new(Lookup::new(shelf.key(), vec![]), discovery),
+        );
+        let fingerprint = fingerprint_from_digest(
+            hash_canonical(&set_fingerprint_preimage(BTreeSet::from([
+                a.boxed.id(),
+                b.boxed.id(),
+            ])))
+            .unwrap(),
+        );
+        let mut issued = Vec::new();
+        node.schedule_ask(
+            pull,
+            Ask {
+                context,
+                remote: peer.id,
+                shelf,
+                kind: AskKind::Get {
+                    fingerprint: empty_fingerprint().unwrap(),
+                },
+            },
+            &mut entropy,
+            &mut issued,
+        )
+        .unwrap();
+        let sent = only_send(&issued).metadata;
+        let now = node.last_clock;
+        verify_box_work::take();
+        let data = receive_answer(
+            &mut node,
+            sent,
+            Response::Data(Verb::Data {
+                shelf: shelf.placement(),
+                snapshot: fingerprint,
+                boxes: vec![a.boxed.bytes().to_vec(), b.boxed.bytes().to_vec()],
+            }),
+            &mut entropy,
+        );
+        let ingress = verify_box_work::take();
+        node.step(persistence_receipt(data), now, &mut entropy)
+            .unwrap();
+        let seal = c16_open_entries(&mut node, &mut entropy);
+        node.step(persistence_receipt(seal), now, &mut entropy)
+            .unwrap();
+        let probes = c16_open_entries(&mut node, &mut entropy);
+        let probe = verify_box_work::take();
+        assert_eq!(node.pending_open.len(), 2);
+        node.step(persistence_receipt(probes), now, &mut entropy)
+            .unwrap();
+        let processed = c16_open_entries(&mut node, &mut entropy);
+        assert!(p3_messages(&processed).is_empty());
+        let durable = node
+            .step(persistence_receipt(processed), now, &mut entropy)
+            .unwrap();
+        let mut expected = vec![&a, &b];
+        expected.sort_by_key(|entry| entry.boxed.id());
+        assert_eq!(
+            p3_messages(&durable),
+            expected
+                .into_iter()
+                .map(|entry| (
+                    entry.conv_id,
+                    entry.entry_id,
+                    entry.position,
+                    r1_payload(entry.stream_index[0], 0),
+                ))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!((ingress.outer, probe.outer, probe.seals), (2, 0, 13));
+
+        // The original unacknowledged receipt still reopens at its known
+        // position. It must not restart PROCESS or re-verify checked bytes.
+        let hash = a.boxed.body_hash();
+        let expected = vec![(a.conv_id, a.entry_id, a.position, r1_payload(10, 0))];
+        node.stage_receipt_retries();
+        assert!(node.receipt_retries.contains(&hash));
+        node.receipt_retries.retain(|&entry| entry == hash);
+        let retry = node
+            .resume_receipt_retry(&mut |_| panic!("inline receipt read disk"))
+            .unwrap();
+        let inline = verify_box_work::take();
+        assert_eq!((inline.outer, inline.seals), (0, 1));
+        assert_eq!(p3_messages(&retry), expected);
+
+        // The same receipt after transfer as an archive descriptor has no
+        // process-local proof: read and check its original hash once.
+        let held = node
+            .state
+            .held
+            .iter_mut()
+            .find(|(_, boxed, _)| boxed.body_hash() == hash)
+            .unwrap();
+        held.1 =
+            VerifiedBox::transfer_restore(&held.1.archive_descriptor().transfer_value(), shelf)
+                .unwrap();
+        node.receipt_retries.insert(hash);
+        let mut reads = Vec::new();
+        let retry = node
+            .resume_receipt_retry(&mut |requested| {
+                reads.push(requested);
+                Some(a.boxed.bytes().to_vec())
+            })
+            .unwrap();
+        let retained = verify_box_work::take();
+        assert_eq!((retained.outer, retained.seals, reads), (1, 1, vec![hash]));
+        assert_eq!(p3_messages(&retry), expected);
+
+        node.receipt_retries.insert(hash);
+        let retry = node
+            .resume_receipt_retry(&mut |_| Some(b.boxed.bytes().to_vec()))
+            .unwrap();
+        let corrupt = verify_box_work::take();
+        assert_eq!((corrupt.outer, corrupt.seals), (0, 0));
+        assert!(p3_messages(&retry).is_empty());
+    }
+
+    #[test]
+    fn p3_verify_box_cold_archive_checks_once_for_multiple_stream_scopes() {
+        use crate::tenant::verify_box_work;
+
+        let (mut node, mut entropy, _, _) = pull_input();
+        let first = private_receive_fixture();
+        let mut second = private_receive_fixture();
+        second.conv_id = [2; 32];
+        second.secret = airgraph_crypto::Secret::new([2; 32]);
+        let wall = first.clock.boundary(1).unwrap();
+        let a = r1_authored_entries(
+            &first,
+            first.clock.boundary(0).unwrap(),
+            10,
+            1,
+            &mut entropy,
+        )
+        .pop()
+        .unwrap();
+        node.state = Snapshot::with_conversation(first, None);
+        node.state
+            .conversations
+            .extend(Snapshot::with_conversation(second, None).conversations);
+        node.last_clock.wall = wall;
+        let shelf = Shelf::cut(0, [0; 32]).unwrap();
+        let descriptor =
+            VerifiedBox::transfer_restore(&a.boxed.archive_descriptor().transfer_value(), shelf)
+                .unwrap();
+        let hash = descriptor.body_hash();
+        let id = descriptor.id();
+        node.state.batch.remaining = Some(BTreeSet::from([id]));
+        node.batch_bodies.push_back(BodyWork {
+            boxed: descriptor,
+            received: wall,
+            replay: true,
+        });
+
+        verify_box_work::take();
+        let mut changed_body = a.boxed.bytes().to_vec();
+        changed_body[10] ^= 1;
+        assert!(matches!(
+            node.probe_batch_head(&mut |requested| {
+                assert_eq!(requested, hash);
+                Some(changed_body.clone())
+            }),
+            Err(StepError::InvalidInput)
+        ));
+        assert!(node.pending_open.is_empty());
+        assert!(node.state.batch.remaining.as_ref().unwrap().contains(&id));
+        let failed = verify_box_work::take();
+        assert_eq!((failed.outer, failed.seals), (0, 0));
+
+        let mut reads = Vec::new();
+        node.probe_batch_head(&mut |requested| {
+            reads.push(requested);
+            Some(a.boxed.bytes().to_vec())
+        })
+        .unwrap();
+        let cold = verify_box_work::take();
+        assert_eq!((cold.outer, cold.seals, reads), (1, 6, vec![hash]));
+        assert_eq!(node.pending_open.len(), 1);
+        assert!(node.pending_open.contains_key(&OpenKey {
+            blob: id,
+            conversation: a.conv_id
+        }));
+        assert!(
+            node.pending_open
+                .values()
+                .all(|work| work.source.is_archived())
+        );
+    }
+
+    #[test]
+    fn p3_verify_box_old_fork_revalidates_original_raw_body() {
+        use crate::receiver::verify_open_entry;
+        use crate::tenant::verify_box_work;
+        use airgraph_wire::schema::BoxFrame;
+
+        let (_, mut entropy, _, _) = pull_input();
+        let knowledge = private_receive_fixture();
+        let now = knowledge.clock.boundary(1).unwrap();
+        let make = |time, entropy: &mut Sequence| {
+            r1_authored_entries(&knowledge, time, 10, 1, entropy)
+                .pop()
+                .unwrap()
+        };
+        let first = make(now, &mut entropy);
+        let second = make(WallTime(now.0 + Duration::from_secs(1)), &mut entropy);
+        let open = |entry: &crate::author::CommittedEntry| {
+            verify_open_entry(&knowledge, &entry.boxed, &[1], 0..1, 2)
+                .unwrap()
+                .entries
+                .pop()
+                .unwrap()
+        };
+        let first_entry = open(&first);
+        let second_entry = open(&second);
+        let position = first_entry.stream_position();
+        let mut bad_outer = BoxFrame::decode(first.boxed.bytes()).unwrap();
+        bad_outer.outer_sig[0] ^= 1;
+        let bad_outer = bad_outer.encode();
+        for (previous_hash, raw, outer, seals, readable) in [
+            (first.boxed.body_hash(), second.boxed.bytes(), 0, 0, 1),
+            (
+                airgraph_crypto::digest::body_hash(&bad_outer),
+                bad_outer.as_slice(),
+                1,
+                0,
+                1,
+            ),
+            (first.boxed.body_hash(), first.boxed.bytes(), 1, 1, 2),
+        ] {
+            let mut reader = crate::receiver::Reader::default();
+            assert_eq!(
+                reader.record_verified_body(
+                    &first_entry,
+                    Some(previous_hash),
+                    EntryAdmission::Install
+                ),
+                Installation::New
+            );
+            assert_eq!(
+                reader.record_verified_body(
+                    &second_entry,
+                    Some(second.boxed.body_hash()),
+                    EntryAdmission::Install
+                ),
+                Installation::Fork
+            );
+            let mut reads = Vec::new();
+            verify_box_work::take();
+            reader.recover_fork_branches(position, &knowledge, &(0..=1), 2, &mut |requested| {
+                reads.push(requested);
+                Some(raw.to_vec())
+            });
+            let work = verify_box_work::take();
+            assert_eq!(
+                (work.outer, work.seals, reads),
+                (outer, seals, vec![previous_hash])
+            );
+            let saved = reader.value();
+            let restored = crate::receiver::Reader::restore(&saved).unwrap();
+            assert_eq!(restored.entry_forks(), 1);
+            assert_eq!(restored.value(), saved);
+            let rows = saved.array().unwrap()[0].array().unwrap()[0]
+                .array()
+                .unwrap()[2]
+                .array()
+                .unwrap();
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| row.array().unwrap()[5].array().is_ok())
+                    .count(),
+                readable
+            );
+        }
+    }
+
+    type P3Message = ([u8; 32], [u8; 32], Position, Vec<u8>);
+
+    fn p3_messages(effects: &Effects) -> Vec<P3Message> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Emit(event) => match decode_event(event).unwrap() {
+                    NodeEvent::Message {
+                        conv_id,
+                        entry_id,
+                        position,
+                        payload,
+                        ..
+                    } => Some((conv_id, entry_id, position, payload)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
     }
 
     fn c16_interrupted_inventory(
