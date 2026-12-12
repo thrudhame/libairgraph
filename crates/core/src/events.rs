@@ -22,8 +22,8 @@ use crate::receiver::{
 };
 use crate::recognition_history::{ArchiveHistory, RecentSets, ServingLifetime};
 use crate::recovery::{
-    AuthorIntent, ExaminedScope, ExaminedScopes, PersistAction, ProcessProof, PublicationResult,
-    SavedRing, Snapshot, encode_persist,
+    ArchiveHandoff, AuthorIntent, ExaminedScope, ExaminedScopes, PersistAction, PreparedArchive,
+    ProcessProof, PublicationResult, SavedRing, Snapshot, encode_persist, exact_operation_bytes,
 };
 use crate::registration::{Ladder, Registrations};
 use crate::ring::{Lookup, NamedLookup, OwnIdWalk, Ring, RingPhase};
@@ -1146,6 +1146,11 @@ struct OpenKey {
     conversation: [u8; 32],
 }
 
+struct PendingArchive {
+    transaction: TransactionId,
+    prepared: Result<PreparedArchive, StepError>,
+}
+
 struct PendingOpen {
     scanner: EntryScanner,
     received: WallTime,
@@ -1322,7 +1327,7 @@ pub struct Node {
     placed_outbox: BTreeSet<TransactionId>,
     new_archive_boxes: Option<Vec<crate::recovery::HeldBox>>,
     reference_fact_mode: bool,
-    archive_fact_delta: Option<(TransactionId, crate::recovery::ReferenceFactDelta)>,
+    archive_checkpoint: Option<PendingArchive>,
     store_room: Option<(u64, u64)>,
     validated_sessions: HashMap<(GenerationContext, Peer), [u8; 16]>,
     driver_settles_scopes: bool,
@@ -1400,7 +1405,7 @@ impl Node {
             placed_outbox: BTreeSet::new(),
             new_archive_boxes: None,
             reference_fact_mode: false,
-            archive_fact_delta: None,
+            archive_checkpoint: None,
             store_room: None,
             validated_sessions: HashMap::new(),
             driver_settles_scopes: false,
@@ -1588,10 +1593,11 @@ impl Node {
         );
         self.save_rings();
         let transaction = self.state.transaction;
-        let state = match &mut self.new_archive_boxes {
+        let held = self.new_archive_boxes.as_mut().map(std::mem::take);
+        let state = match &held {
             Some(new) => self.state.encode_transaction(
                 self.config.state_limit,
-                &std::mem::take(new),
+                new,
                 self.reference_fact_mode,
             )?,
             None => self.state.encode(self.config.state_limit)?,
@@ -1615,12 +1621,13 @@ impl Node {
                 PersistAction::CommitExact {
                     scope,
                     intent,
-                    exact: author
-                        .pending_committed()
-                        .ok_or(StepError::InvalidInput)?
-                        .boxed
-                        .bytes()
-                        .to_vec(),
+                    exact: exact_operation_bytes(
+                        author
+                            .pending_committed()
+                            .ok_or(StepError::InvalidInput)?
+                            .boxed
+                            .bytes(),
+                    )?,
                 }
             }
             AfterDurable::Start | AfterDurable::Scrub(_) => PersistAction::Erase {
@@ -1639,7 +1646,9 @@ impl Node {
         if matches!(after, AfterDurable::Start | AfterDurable::Scrub(_)) {
             self.scrub_pending = false;
         }
-        let persist = encode_persist(transaction, state, action, self.config.state_limit)?;
+        let inner_limit = ByteLimit(state.bytes.len());
+        let persist = encode_persist(transaction, state, &action, self.config.state_limit)?;
+        let mut archive_prepared = true;
         if self.reference_fact_mode {
             let receipt = match after {
                 AfterDurable::AppAck(id)
@@ -1653,18 +1662,37 @@ impl Node {
                 }
                 _ => None,
             };
-            self.archive_fact_delta = Some((transaction, self.state.take_reference_delta(receipt)));
+            // The byte envelope succeeded. Any moved preparation failure
+            // now belongs to this token's ordinary driver failure path.
+            let prepared = self
+                .state
+                .reference_image(inner_limit)
+                .and_then(|reference| action.operation(transaction, reference, &self.state))
+                .map(|operation| PreparedArchive {
+                    transaction,
+                    operation,
+                    airplane: self.state.airplane,
+                    facts: self.state.take_reference_delta(receipt),
+                    uploads: self.state.take_archive_uploads(held.expect("archive mode")),
+                });
+            archive_prepared = prepared.is_ok();
+            self.archive_checkpoint = Some(PendingArchive {
+                transaction,
+                prepared,
+            });
         }
-        if self.new_archive_boxes.is_some()
-            && matches!(
-                after,
-                AfterDurable::BatchSealed(_) | AfterDurable::Offline { sealed: true }
-            )
-        {
-            self.archive_processing_bodies();
+        if archive_prepared {
+            if self.new_archive_boxes.is_some()
+                && matches!(
+                    after,
+                    AfterDurable::BatchSealed(_) | AfterDurable::Offline { sealed: true }
+                )
+            {
+                self.archive_processing_bodies();
+            }
+            self.state.deposit_uploads.clear();
+            self.state.fork_uploads.clear();
         }
-        self.state.deposit_uploads.clear();
-        self.state.fork_uploads.clear();
         self.pending = Some((transaction, after));
         Ok(vec![Effect::Persist(persist)])
     }
@@ -1713,24 +1741,29 @@ impl Node {
         Ok(())
     }
 
-    /// The single owner receives the fact dependency only with its exact
-    /// checkpoint request. Other inputs cannot consume that dependency.
-    pub fn take_archive_fact_delta(
+    /// Take the exact pending file checkpoint once while draining Persist.
+    /// Conversation knowledge is lent for the journal-ownership fallback.
+    pub fn take_archive_checkpoint(
         &mut self,
         id: TransactionId,
-    ) -> Result<crate::recovery::ReferenceFactDelta, StepError> {
-        if self
-            .archive_fact_delta
-            .as_ref()
-            .is_none_or(|(transaction, _)| *transaction != id)
+    ) -> Result<ArchiveHandoff<'_>, StepError> {
+        if self.pending.as_ref().map(|(transaction, _)| *transaction) != Some(id)
+            || self
+                .archive_checkpoint
+                .as_ref()
+                .map(|request| request.transaction)
+                != Some(id)
         {
             return Err(StepError::InvalidInput);
         }
-        Ok(self
-            .archive_fact_delta
-            .take()
-            .expect("matched dependency")
-            .1)
+        Ok(ArchiveHandoff {
+            prepared: self
+                .archive_checkpoint
+                .take()
+                .expect("matched dependency")
+                .prepared,
+            conversations: &self.state.conversations,
+        })
     }
 
     /// Refresh metadata from the adapter's verified ordered archive. A gap
@@ -7613,6 +7646,7 @@ impl Node {
             return Ok(Vec::new());
         }
         let (_, after) = self.pending.take().expect("matching transaction");
+        self.archive_checkpoint = None;
         let batch_finished =
             matches!(after, AfterDurable::BatchMarker) || self.marker_wipe.is_some();
         let effects = match after {
@@ -8594,6 +8628,7 @@ impl Node {
                     .is_some_and(|(pending, _)| *pending == transaction)
                 {
                     self.pending = None;
+                    self.archive_checkpoint = None;
                     self.waiting_publications.clear();
                     self.online = false;
                     self.poisoned = true;
@@ -9130,6 +9165,124 @@ mod observation_tests {
             panic!("expected one checkpoint: {effects:?}");
         };
         decode_persist(persist).unwrap()
+    }
+
+    fn c23_archive_node() -> Node {
+        let (mut node, mut entropy, _, _) = pull_input();
+        node.new_archive_boxes = Some(Vec::new());
+        node.reference_fact_mode = true;
+        node.state.transaction = TransactionId(23);
+        let received = node.current_wall();
+        // The transfer decoder groups inline Census records before descriptors.
+        for cohort in 0..=1 {
+            assert!(node.state.census.memory.record_committed(cohort));
+            let boxed = make_heartbeat(cohort, 1, &mut entropy).unwrap();
+            node.state.census.records.push(HeartbeatRecord {
+                cohort,
+                boxed: if cohort == 0 {
+                    boxed.into_archive()
+                } else {
+                    boxed
+                },
+                received,
+                released: false,
+            });
+        }
+        node
+    }
+
+    #[test]
+    fn c23_prepared_checkpoint_matches_strict_transfer_and_full_envelope_limit() {
+        let replace = || AfterDurable::Effects(Vec::new());
+        let mut sizing = c23_archive_node();
+        let effects = sizing.persist(replace()).unwrap();
+        let [Effect::Persist(sized)] = effects.as_slice() else {
+            panic!("sizing persist");
+        };
+        let boundary = sized.state.bytes.len();
+        let mut rejected = c23_archive_node();
+        rejected.config.state_limit = ByteLimit(boundary - 1);
+        assert_eq!(
+            rejected.persist(replace()).unwrap_err(),
+            StepError::InvalidInput
+        );
+        assert!(rejected.take_archive_checkpoint(sized.transaction).is_err());
+
+        let mut node = c23_archive_node();
+        node.config.state_limit = ByteLimit(boundary);
+        let effects = node.persist(replace()).unwrap();
+        let [Effect::Persist(persist)] = effects.as_slice() else {
+            panic!("bounded persist");
+        };
+        let transaction = persist.transaction;
+        let PersistOperation::Replace { state } = decode_persist(persist).unwrap() else {
+            panic!("replace");
+        };
+        assert!(
+            state.bytes.len() < boundary - 1,
+            "failure was the outer envelope, not inner state"
+        );
+        let inner_limit = ByteLimit(state.bytes.len());
+        let checked = Snapshot::decode(state)
+            .unwrap()
+            .encode_reference_state(inner_limit)
+            .unwrap();
+        assert!(
+            node.take_archive_checkpoint(TransactionId(transaction.0 - 1))
+                .is_err()
+        );
+        let handoff = node.take_archive_checkpoint(transaction).unwrap();
+        let prepared = handoff.prepared.unwrap();
+        let PersistOperation::Replace { state: image } = prepared.operation else {
+            panic!("prepared replace");
+        };
+        assert_eq!(image.state().version, checked.version);
+        assert_eq!(image.state().bytes.as_slice(), checked.bytes.as_slice());
+        assert_eq!(prepared.uploads.census.len(), 1);
+        assert_eq!(prepared.uploads.census[0].cohort, 1);
+        assert!(node.take_archive_checkpoint(transaction).is_err());
+
+        let mut invalid = persist.state.bytes.as_slice().to_vec();
+        invalid.push(0);
+        let invalid = Persist {
+            transaction,
+            state: VersionedBytes {
+                version: persist.state.version,
+                bytes: BoundedBytes::new(invalid, ByteLimit(boundary + 1)).unwrap(),
+            },
+        };
+        assert_eq!(
+            decode_persist(&invalid).unwrap_err(),
+            StepError::InvalidInput
+        );
+
+        // A valid envelope for an inconsistent marker must carry the typed
+        // error to the drain, not return early like an over-limit envelope.
+        let mut failed = c23_archive_node();
+        failed.state.compact_reference_facts = true;
+        let effects = failed.persist(AfterDurable::BatchMarker).unwrap();
+        let [Effect::Persist(persist)] = effects.as_slice() else {
+            panic!("failed preparation must emit its exact request");
+        };
+        let tx = persist.transaction;
+        assert_eq!(
+            decode_persist(persist).unwrap_err(),
+            StepError::InvalidInput
+        );
+        assert!(
+            failed.state.compact_reference_facts,
+            "failed preparation must not take facts"
+        );
+        assert!(
+            failed
+                .take_archive_checkpoint(TransactionId(tx.0 + 1))
+                .is_err()
+        );
+        assert!(matches!(
+            failed.take_archive_checkpoint(tx).unwrap().prepared,
+            Err(StepError::InvalidInput)
+        ));
+        assert!(failed.take_archive_checkpoint(tx).is_err());
     }
 
     #[test]

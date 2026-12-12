@@ -15,6 +15,55 @@ use std::time::Duration;
 
 pub type HeldBox = (Shelf, VerifiedBox, WallTime);
 
+/// Archive write dependencies captured before in-core descriptor conversion.
+pub struct ArchiveUploads {
+    pub held: Vec<HeldBox>,
+    pub deposits: Vec<ArchivedDeposit>,
+    pub fork: Vec<VerifiedBox>,
+    pub processing: Vec<(VerifiedBox, WallTime)>,
+    pub census: Vec<crate::census::HeartbeatRecord>,
+    pub held_owners: BTreeMap<[u8; 32], [u8; 32]>,
+}
+
+pub struct PreparedArchive {
+    pub transaction: TransactionId,
+    pub operation: PersistOperation<ReferenceImage>,
+    pub airplane: bool,
+    pub facts: ReferenceFactDelta,
+    pub uploads: ArchiveUploads,
+}
+
+pub struct ArchiveHandoff<'a> {
+    pub prepared: Result<PreparedArchive, StepError>,
+    pub conversations: &'a BTreeMap<[u8; 32], Conversation>,
+}
+
+/// Reference image encoded by core, at its live transaction.
+#[derive(Debug)]
+pub struct ReferenceImage {
+    state: VersionedBytes,
+    transaction: TransactionId,
+}
+
+impl ReferenceImage {
+    pub fn state(&self) -> &VersionedBytes {
+        &self.state
+    }
+
+    pub fn into_state(self) -> VersionedBytes {
+        self.state
+    }
+
+    /// Validate the previously installed inline image as before. Only its
+    /// canonical transaction field may differ, including changes of width.
+    pub fn same_receipt_inline(&self, installed: VersionedBytes) -> Result<bool, StepError> {
+        let old = snapshot_transaction(&installed)?;
+        Ok(old < self.transaction
+            && snapshot_inline_parts(installed.bytes.as_slice())?
+                == snapshot_inline_parts(self.state.bytes.as_slice())?)
+    }
+}
+
 #[derive(Debug)]
 pub struct ArchivedDeposit {
     pub ring: RingKey,
@@ -97,32 +146,68 @@ impl AuthorIntent {
 }
 
 #[derive(Debug)]
-pub enum PersistOperation {
+pub enum PersistOperation<S = VersionedBytes> {
     /// Persist the state (including the protocol high-water) and reserve the
     /// opaque intent before acknowledging the original core token. The file
     /// driver installs both in one image.
     ReserveIntent {
         scope: AuthorIntent,
-        state: VersionedBytes,
+        state: S,
         intent: VersionedBytes,
     },
     CommitExact {
         scope: AuthorIntent,
         intent: TransactionId,
         exact: VersionedBytes,
-        state: VersionedBytes,
+        state: S,
     },
     Replace {
-        state: VersionedBytes,
+        state: S,
     },
     Erase {
-        state: VersionedBytes,
+        state: S,
         retain: Vec<TransactionId>,
     },
     ProcessMarker {
         marker: u64,
-        state: VersionedBytes,
+        state: S,
     },
+}
+
+impl<S> PersistOperation<S> {
+    pub fn map_state<T>(self, map: impl FnOnce(S) -> T) -> PersistOperation<T> {
+        match self {
+            Self::ReserveIntent {
+                scope,
+                state,
+                intent,
+            } => PersistOperation::ReserveIntent {
+                scope,
+                state: map(state),
+                intent,
+            },
+            Self::CommitExact {
+                scope,
+                intent,
+                exact,
+                state,
+            } => PersistOperation::CommitExact {
+                scope,
+                intent,
+                exact,
+                state: map(state),
+            },
+            Self::Replace { state } => PersistOperation::Replace { state: map(state) },
+            Self::Erase { state, retain } => PersistOperation::Erase {
+                state: map(state),
+                retain,
+            },
+            Self::ProcessMarker { marker, state } => PersistOperation::ProcessMarker {
+                marker,
+                state: map(state),
+            },
+        }
+    }
 }
 
 pub(crate) enum PersistAction {
@@ -130,7 +215,7 @@ pub(crate) enum PersistAction {
     CommitExact {
         scope: AuthorIntent,
         intent: TransactionId,
-        exact: Vec<u8>,
+        exact: VersionedBytes,
     },
     Replace,
     Erase {
@@ -141,10 +226,84 @@ pub(crate) enum PersistAction {
     },
 }
 
+impl PersistAction {
+    pub(crate) fn operation<S>(
+        self,
+        transaction: TransactionId,
+        state: S,
+        snapshot: &Snapshot,
+    ) -> Result<PersistOperation<S>, StepError> {
+        if snapshot.transaction != transaction {
+            return Err(StepError::InvalidInput);
+        }
+        Ok(match self {
+            Self::ReserveIntent(scope) => {
+                if snapshot
+                    .conversations
+                    .get(&scope.conv_id)
+                    .and_then(|conv| conv.author.as_ref())
+                    .filter(|author| author.identity.stream_index == scope.stream_index)
+                    .and_then(Author::high_water)
+                    != Some(scope.position)
+                {
+                    return Err(StepError::InvalidInput);
+                }
+                PersistOperation::ReserveIntent {
+                    scope,
+                    state,
+                    intent: opaque_operation_bytes(2, encode_canonical(&scope.value()))?,
+                }
+            }
+            Self::CommitExact {
+                scope,
+                intent,
+                exact,
+            } => {
+                if intent >= transaction
+                    || !snapshot.checkpoint_outbox().any(|entry| {
+                        scope.matches_entry(entry)
+                            && entry.transaction == transaction
+                            && !entry.boxed.is_archived()
+                            && entry.boxed.bytes() == exact.bytes.as_slice()
+                    })
+                {
+                    return Err(StepError::InvalidInput);
+                }
+                PersistOperation::CommitExact {
+                    scope,
+                    intent,
+                    state,
+                    exact,
+                }
+            }
+            Self::Replace => PersistOperation::Replace { state },
+            Self::Erase { retain } => PersistOperation::Erase { state, retain },
+            Self::ProcessMarker { marker } => {
+                if !snapshot.batch.marker_durable || snapshot.batch.number != marker {
+                    return Err(StepError::InvalidInput);
+                }
+                PersistOperation::ProcessMarker { marker, state }
+            }
+        })
+    }
+}
+
+fn opaque_operation_bytes(version: u32, bytes: Vec<u8>) -> Result<VersionedBytes, StepError> {
+    let length = ByteLimit(bytes.len());
+    Ok(VersionedBytes {
+        version: SchemaVersion(version),
+        bytes: BoundedBytes::new(bytes, length).map_err(|_| StepError::InvalidInput)?,
+    })
+}
+
+pub(crate) fn exact_operation_bytes(bytes: &[u8]) -> Result<VersionedBytes, StepError> {
+    opaque_operation_bytes(1, bytes.to_vec())
+}
+
 pub(crate) fn encode_persist(
     transaction: TransactionId,
     state: VersionedBytes,
-    action: PersistAction,
+    action: &PersistAction,
     limit: ByteLimit,
 ) -> Result<Persist, StepError> {
     let (opcode, arguments) = match action {
@@ -155,7 +314,11 @@ pub(crate) fn encode_persist(
             exact,
         } => (
             1,
-            vec![scope.value(), Value::Uint(intent.0), Value::Bytes(exact)],
+            vec![
+                scope.value(),
+                Value::Uint(intent.0),
+                b(exact.bytes.as_slice()),
+            ],
         ),
         PersistAction::Replace => (2, vec![]),
         PersistAction::Erase { retain } => (
@@ -164,7 +327,7 @@ pub(crate) fn encode_persist(
                 retain.iter().map(|id| Value::Uint(id.0)).collect(),
             )],
         ),
-        PersistAction::ProcessMarker { marker } => (4, vec![Value::Uint(marker)]),
+        PersistAction::ProcessMarker { marker } => (4, vec![Value::Uint(*marker)]),
     };
     let mut fields = vec![
         Value::Uint(opcode),
@@ -220,78 +383,28 @@ fn parse_persist_value(
         bytes: BoundedBytes::new(state.bytes.as_slice().to_vec(), ByteLimit(length))
             .map_err(|_| StepError::InvalidInput)?,
     })?;
-    if snapshot.transaction != transaction {
-        return Err(StepError::InvalidInput);
-    }
-    match (fields[0].uint().map_err(bad)?, fields.len()) {
-        (0, 4) => {
-            let scope = AuthorIntent::parse(&fields[3]).map_err(bad)?;
-            if snapshot
-                .conversations
-                .get(&scope.conv_id)
-                .and_then(|conv| conv.author.as_ref())
-                .filter(|author| author.identity.stream_index == scope.stream_index)
-                .and_then(Author::high_water)
-                != Some(scope.position)
-            {
-                return Err(StepError::InvalidInput);
-            }
-            let bytes = encode_canonical(&scope.value());
-            let length = bytes.len();
-            Ok(PersistOperation::ReserveIntent {
-                scope,
-                state,
-                intent: VersionedBytes {
-                    version: SchemaVersion(2),
-                    bytes: BoundedBytes::new(bytes, ByteLimit(length))
-                        .map_err(|_| StepError::InvalidInput)?,
-                },
-            })
-        }
-        (1, 6) => {
-            let scope = AuthorIntent::parse(&fields[3]).map_err(bad)?;
-            let intent = TransactionId(fields[4].uint().map_err(bad)?);
-            let bytes = fields[5].bytes().map_err(bad)?.to_vec();
-            if intent >= transaction
-                || !snapshot.outbox.iter().any(|entry| {
-                    scope.matches_entry(entry)
-                        && entry.transaction == transaction
-                        && entry.boxed.bytes() == bytes
-                })
-            {
-                return Err(StepError::InvalidInput);
-            }
-            let length = bytes.len();
-            Ok(PersistOperation::CommitExact {
-                scope,
-                intent,
-                state,
-                exact: VersionedBytes {
-                    version: SchemaVersion(1),
-                    bytes: BoundedBytes::new(bytes, ByteLimit(length))
-                        .map_err(|_| StepError::InvalidInput)?,
-                },
-            })
-        }
-        (2, 3) => Ok(PersistOperation::Replace { state }),
-        (3, 4) => Ok(PersistOperation::Erase {
-            state,
+    let action = match (fields[0].uint().map_err(bad)?, fields.len()) {
+        (0, 4) => PersistAction::ReserveIntent(AuthorIntent::parse(&fields[3]).map_err(bad)?),
+        (1, 6) => PersistAction::CommitExact {
+            scope: AuthorIntent::parse(&fields[3]).map_err(bad)?,
+            intent: TransactionId(fields[4].uint().map_err(bad)?),
+            exact: exact_operation_bytes(fields[5].bytes().map_err(bad)?)?,
+        },
+        (2, 3) => PersistAction::Replace,
+        (3, 4) => PersistAction::Erase {
             retain: fields[3]
                 .array()
                 .map_err(bad)?
                 .iter()
                 .map(|id| id.uint().map(TransactionId).map_err(bad))
                 .collect::<Result<_, _>>()?,
-        }),
-        (4, 4) => {
-            let marker = fields[3].uint().map_err(bad)?;
-            if !snapshot.batch.marker_durable || snapshot.batch.number != marker {
-                return Err(StepError::InvalidInput);
-            }
-            Ok(PersistOperation::ProcessMarker { marker, state })
-        }
-        _ => Err(StepError::InvalidInput),
-    }
+        },
+        (4, 4) => PersistAction::ProcessMarker {
+            marker: fields[3].uint().map_err(bad)?,
+        },
+        _ => return Err(StepError::InvalidInput),
+    };
+    action.operation(transaction, state, &snapshot)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1224,26 +1337,65 @@ impl Snapshot {
     }
 
     pub fn encode(&self, limit: ByteLimit) -> Result<VersionedBytes, StepError> {
-        self.encode_state(limit, false, false, &self.held, self.transaction)
+        self.encode_state(limit, false, false, &self.held, false)
     }
 
     /// The adapter uses this form for disk: the archive owns exact pending
     /// bytes. The core checkpoint records only descriptors used to resolve them.
     pub fn encode_reference_state(&self, limit: ByteLimit) -> Result<VersionedBytes, StepError> {
-        self.encode_state(limit, true, true, &[], self.transaction)
+        self.encode_state(limit, true, true, &[], false)
     }
 
     /// Compare the entire typed inline checkpoint at the installed inline
     /// transaction. Facts externalized by this encoding are proved separately.
     pub fn same_receipt_inline(&self, installed: VersionedBytes) -> Result<bool, StepError> {
-        let old = snapshot_transaction(&installed)?;
-        let limit = ByteLimit(usize::MAX);
-        Ok(old < self.transaction
-            && self
-                .encode_state(limit, true, true, &[], old)?
-                .bytes
-                .as_slice()
-                == installed.bytes.as_slice())
+        self.reference_image(ByteLimit(usize::MAX))?
+            .same_receipt_inline(installed)
+    }
+
+    /// The exact durable projection of the transfer, without reading it back.
+    #[doc(hidden)]
+    pub fn reference_image(&self, limit: ByteLimit) -> Result<ReferenceImage, StepError> {
+        Ok(ReferenceImage {
+            transaction: self.transaction,
+            state: self.encode_state(limit, true, true, &[], true)?,
+        })
+    }
+
+    fn checkpoint_outbox(&self) -> impl Iterator<Item = &CommittedEntry> {
+        self.outbox.iter().chain(
+            self.conversations
+                .values()
+                .filter_map(|conv| conv.author.as_ref().and_then(Author::pending_committed)),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn take_archive_uploads(&mut self, held: Vec<HeldBox>) -> ArchiveUploads {
+        let mut held_owners = BTreeMap::new();
+        if !held.is_empty() {
+            let bodies: BTreeSet<_> = held.iter().map(|(_, boxed, _)| boxed.body_hash()).collect();
+            for entry in self.checkpoint_outbox() {
+                let body = entry.boxed.body_hash();
+                if bodies.contains(&body) {
+                    held_owners.entry(body).or_insert(entry.conv_id);
+                }
+            }
+        }
+        ArchiveUploads {
+            held,
+            held_owners,
+            deposits: std::mem::take(&mut self.deposit_uploads),
+            fork: std::mem::take(&mut self.fork_uploads),
+            processing: self.batch.processing.values().cloned().collect(),
+            census: self
+                .census
+                .records
+                .iter()
+                .filter(|record| !record.boxed.is_archived())
+                .cloned()
+                .collect(),
+        }
     }
 
     pub(crate) fn encode_transaction(
@@ -1252,7 +1404,7 @@ impl Snapshot {
         new_boxes: &[HeldBox],
         reference_facts: bool,
     ) -> Result<VersionedBytes, StepError> {
-        self.encode_state(limit, false, reference_facts, new_boxes, self.transaction)
+        self.encode_state(limit, false, reference_facts, new_boxes, false)
     }
 
     fn encode_state(
@@ -1261,7 +1413,7 @@ impl Snapshot {
         journal_references: bool,
         reference_facts: bool,
         held: &[HeldBox],
-        transaction: TransactionId,
+        after_transfer: bool,
     ) -> Result<VersionedBytes, StepError> {
         let local = self.writer_identity()?;
         if self
@@ -1271,23 +1423,20 @@ impl Snapshot {
         {
             return Err(StepError::InvalidInput);
         }
-        let mut outbox: Vec<_> = self
-            .outbox
-            .iter()
+        let outbox: Vec<_> = self
+            .checkpoint_outbox()
             .map(|entry| committed_value(entry, journal_references))
             .collect();
-        let mut conversations = Vec::with_capacity(self.conversations.len());
-        for conv in self.conversations.values() {
-            if let Some(committed) = conv.author.as_ref().and_then(Author::pending_committed) {
-                outbox.push(committed_value(committed, journal_references));
-            }
-            conversations.push(conv.value(reference_facts));
-        }
         let mut value = Value::Array(vec![
             Value::Uint(u64::from(STATE_SCHEMA.0)),
-            Value::Uint(transaction.0),
+            Value::Uint(self.transaction.0),
             Value::Bool(self.airplane),
-            Value::Array(conversations),
+            Value::Array(
+                self.conversations
+                    .values()
+                    .map(|conv| conv.value(reference_facts))
+                    .collect(),
+            ),
             Value::Array(self.rings.iter().map(saved_ring_value).collect()),
             Value::Array(
                 held.iter()
@@ -1337,7 +1486,7 @@ impl Snapshot {
                     })
                     .collect(),
             ),
-            self.census.checkpoint(journal_references),
+            self.census_checkpoint(journal_references, after_transfer),
             local.map(local_identity_value).unwrap_or(Value::Null),
             Value::Array(
                 self.deposit_uploads
@@ -1374,6 +1523,31 @@ impl Snapshot {
             version: STATE_SCHEMA,
             bytes: BoundedBytes::new(bytes, limit).map_err(|_| StepError::InvalidInput)?,
         })
+    }
+
+    fn census_checkpoint(&self, journal_references: bool, after_transfer: bool) -> Value {
+        let mut value = self.census.checkpoint(journal_references);
+        // The strict transfer decoder groups exact records before descriptors.
+        // Preserve that ordering in the installed image when both coexist.
+        if after_transfer
+            && let Value::Array(fields) = &mut value
+            && let Value::Array(rows) = &mut fields[2]
+            && self.census.records.iter().any(|r| !r.boxed.is_archived())
+            && self.census.records.iter().any(|r| r.boxed.is_archived())
+        {
+            let mut previous = std::mem::take(rows).into_iter();
+            let mut archived = Vec::new();
+            for (row, record) in previous.by_ref().zip(&self.census.records) {
+                if record.boxed.is_archived() {
+                    archived.push(row);
+                } else {
+                    rows.push(row);
+                }
+            }
+            rows.extend(archived);
+            rows.extend(previous);
+        }
+        value
     }
     fn writer_identity(&self) -> Result<Option<&LocalIdentity>, StepError> {
         let mut writers = self
@@ -1756,6 +1930,16 @@ fn snapshot_transaction(state: &VersionedBytes) -> Result<TransactionId, StepErr
     result.map_err(|_| StepError::InvalidInput)
 }
 
+fn snapshot_inline_parts(bytes: &[u8]) -> Result<(&[u8], &[u8]), StepError> {
+    let mut decoder = minicbor::Decoder::new(bytes);
+    let bad = |_| StepError::InvalidInput;
+    decoder.array().map_err(bad)?;
+    decoder.u32().map_err(bad)?;
+    let start = decoder.position();
+    decoder.u64().map_err(bad)?;
+    Ok((&bytes[..start], &bytes[decoder.position()..]))
+}
+
 fn parse_snapshot(
     value: &Value,
     mut resolve: Option<&mut dyn FnMut([u8; 32]) -> Option<Vec<u8>>>,
@@ -1945,6 +2129,56 @@ fn parse_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c23_commit_exact_rejects_archived_outbox_descriptor() {
+        struct Fixed;
+        impl Entropy for Fixed {
+            fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+                bytes.fill(9);
+                Ok(())
+            }
+        }
+        let boxed = crate::census::make_heartbeat(0, 1, &mut Fixed).unwrap();
+        let tx = TransactionId(2);
+        let scope = AuthorIntent {
+            conv_id: [1; 32],
+            stream_index: [2; 16],
+            position: Position {
+                epoch: 0,
+                counter: 1,
+            },
+            digest: [3; 32],
+        };
+        let commit = || PersistAction::CommitExact {
+            scope,
+            intent: TransactionId(1),
+            exact: exact_operation_bytes(boxed.bytes()).unwrap(),
+        };
+        let mut snapshot = Snapshot {
+            transaction: tx,
+            outbox: vec![CommittedEntry {
+                conv_id: scope.conv_id,
+                stream_index: scope.stream_index,
+                transaction: tx,
+                position: scope.position,
+                entry_id: [4; 32],
+                boxed: boxed.clone().into_archive(),
+                received: WallTime(Duration::ZERO),
+                expires: WallTime(Duration::from_secs(1)),
+            }],
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            commit().operation(tx, (), &snapshot).unwrap_err(),
+            StepError::InvalidInput
+        );
+        snapshot.outbox[0].boxed = boxed.clone();
+        assert!(matches!(
+            commit().operation(tx, (), &snapshot),
+            Ok(PersistOperation::CommitExact { .. })
+        ));
+    }
 
     #[test]
     fn r1_receipt_inline_equality_allows_only_advancing_transaction() {

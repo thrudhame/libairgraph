@@ -75,7 +75,7 @@ fn keyed_result(node: &mut Node, id: u64) -> NodeEvent {
 }
 
 #[test]
-fn group_intent_signing_exact_commit_and_keyed_reopen_need_their_own_receipts() {
+fn c23_group_intent_signing_exact_commit_and_keyed_reopen_need_their_own_receipts() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("node");
     let (mut node, conv_id) = author_node(path.clone());
@@ -83,11 +83,13 @@ fn group_intent_signing_exact_commit_and_keyed_reopen_need_their_own_receipts() 
         .step(publish(conv_id, 1, b"exact authored bytes"))
         .unwrap();
     let (persist, reserved) = intent(&batch);
-    let facts = node
+    let archive = node
         .core
-        .take_archive_fact_delta(persist.transaction)
+        .take_archive_checkpoint(persist.transaction)
         .unwrap();
-    let receipt = node.durable.execute(persist, facts, node.fence).unwrap();
+    assert_checked_operation(persist, &archive.prepared.as_ref().unwrap().operation);
+    take_persist_work();
+    let receipt = node.durable.execute_archive(archive, node.fence).unwrap();
     for wrong in [
         DurableCompletion {
             core: TransactionId(receipt.core.0 + 1),
@@ -124,16 +126,20 @@ fn group_intent_signing_exact_commit_and_keyed_reopen_need_their_own_receipts() 
     let duplicate = DurableCompletion { ..receipt };
     let signed = node.finish_durable(receipt).unwrap().unwrap();
     assert!(node.finish_durable(duplicate).unwrap().is_none());
+    let reserve_work = take_persist_work();
     let [Effect::Persist(commit)] = signed.effects.as_slice() else {
         panic!("signing must emit exact commit, not a result or send");
     };
-    let PersistOperation::CommitExact { scope, exact, .. } = decode_persist(commit).unwrap() else {
+    let PersistOperation::CommitExact { scope, exact, .. } =
+        airgraph_core::recovery::decode_persist(commit).unwrap()
+    else {
         panic!("expected exact commit");
     };
     assert_eq!(scope, reserved);
     assert!(node.events.is_empty());
     assert_eq!(node.durable.store.usage().unwrap().body_count, 0);
     node.drive_effects(signed).unwrap();
+    let work = take_persist_work();
     let original = keyed_result(&mut node, 1);
     drop(node);
 
@@ -156,6 +162,92 @@ fn group_intent_signing_exact_commit_and_keyed_reopen_need_their_own_receipts() 
             .transaction_high_water,
         recovered.transaction_high_water
     );
+    assert_eq!(
+        work,
+        (0, 0),
+        "reserve/commit: live decodes, snapshot copies"
+    );
+    assert_eq!(
+        reserve_work,
+        (0, 0),
+        "reserve: live decodes, snapshot copies"
+    );
+}
+
+#[test]
+fn c23_preparation_failure_fences_its_exact_pending_author_intent() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut node, conv_id) = author_node(root.path().join("node"));
+    let before = node.durable.store.recover_metadata().unwrap();
+    let serial = node.durable.serial;
+    let last_core = node.durable.last_core;
+    let fence = node.fence;
+    let batch = node.step(publish(conv_id, 1, b"must not sign")).unwrap();
+    let (persist, _) = intent(&batch);
+    let exact = persist.transaction;
+    assert!(
+        node.core
+            .take_archive_checkpoint(TransactionId(exact.0 + 1))
+            .is_err()
+    );
+
+    let error = node.drain_effects(batch, |tx, prepared| {
+        assert_eq!(tx, exact);
+        assert!(prepared.is_ok());
+        Err(StepError::InvalidInput)
+    });
+    assert!(matches!(
+        error,
+        Err(DriverError::Core(StepError::InvalidInput))
+    ));
+    assert!(node.fenced);
+    assert_eq!(node.fence, fence + 1);
+    assert_eq!(node.durable.serial, serial);
+    assert_eq!(node.durable.last_core, last_core);
+    assert!(node.durable.pending.is_none());
+    assert!(node.durable.reservations.is_empty());
+    assert!(node.durable.store.recover_metadata().unwrap() == before);
+    assert_eq!(node.durable.store.usage().unwrap().body_count, 0);
+    assert!(node.events.is_empty());
+    // The exact failure token poisoned core: a late receipt cannot sign or release it.
+    let clock = node.clock.sample().unwrap();
+    assert_eq!(
+        node.core
+            .step(Input::Durable(exact), clock, &mut node.entropy)
+            .unwrap_err(),
+        StepError::InvalidInput
+    );
+    assert!(node.core.take_archive_checkpoint(exact).is_err());
+}
+
+fn assert_checked_operation(persist: &Persist, prepared: &PersistOperation<ReferenceImage>) {
+    let legacy = decode_persist(persist).unwrap();
+    let PersistOperation::ReserveIntent {
+        scope,
+        state,
+        intent,
+    } = legacy
+    else {
+        panic!("expected reserve intent");
+    };
+    let PersistOperation::ReserveIntent {
+        scope: live_scope,
+        state: image,
+        intent: live_intent,
+    } = prepared
+    else {
+        panic!("expected prepared reserve intent");
+    };
+    assert_eq!(*live_scope, scope);
+    assert_eq!(live_intent.version, intent.version);
+    assert_eq!(live_intent.bytes.as_slice(), intent.bytes.as_slice());
+    let limit = ByteLimit(state.bytes.len());
+    let checked = Snapshot::decode(state)
+        .unwrap()
+        .encode_reference_state(limit)
+        .unwrap();
+    assert_eq!(image.state().version, checked.version);
+    assert_eq!(image.state().bytes.as_slice(), checked.bytes.as_slice());
 }
 
 #[test]
