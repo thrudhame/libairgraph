@@ -76,13 +76,65 @@ fn shelf_codec_rejects_a_nonzero_padding_bit() {
 
 /// Only crate verification code constructs these. Public input bytes must pass
 /// outer signature/postage and prefix verification before reaching policy.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), derive(Clone))]
 pub struct VerifiedBox {
     pub(crate) id: NodeId,
     pub(crate) placement: Shelf,
     bytes: Arc<Vec<u8>>,
     hash: [u8; 32],
     archive: Option<usize>,
+}
+
+#[cfg(test)]
+impl Clone for VerifiedBox {
+    fn clone(&self) -> Self {
+        get_serving_work::record(|work| work.descriptor_clones += 1);
+        let Self {
+            id,
+            placement,
+            bytes,
+            hash,
+            archive,
+        } = self;
+        Self {
+            id: *id,
+            placement: *placement,
+            bytes: Arc::clone(bytes),
+            hash: *hash,
+            archive: *archive,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod get_serving_work {
+    use std::cell::RefCell;
+
+    #[derive(Debug, Default)]
+    pub(crate) struct Work {
+        pub descriptor_clones: usize,
+        pub projected: usize,
+        pub selected: Vec<crate::seats::NodeId>,
+    }
+
+    thread_local! {
+        static WORK: RefCell<Option<Work>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn record(f: impl FnOnce(&mut Work)) {
+        WORK.with_borrow_mut(|work| {
+            if let Some(work) = work {
+                f(work);
+            }
+        });
+    }
+
+    pub(crate) fn observe<T>(f: impl FnOnce() -> T) -> (T, Work) {
+        WORK.with_borrow_mut(|work| assert!(work.replace(Work::default()).is_none()));
+        let result = f();
+        (result, WORK.with_borrow_mut(|work| work.take().unwrap()))
+    }
 }
 
 pub type ReadBoxBody<'a> = dyn FnMut([u8; 32]) -> Option<Vec<u8>> + 'a;
@@ -117,6 +169,7 @@ impl VerifiedBox {
         assert!(self.archive.is_none(), "archived box requires a body read");
         &self.bytes
     }
+    #[cfg(test)]
     pub(crate) fn into_bytes(self) -> Vec<u8> {
         assert!(!self.is_archived(), "archived box requires a body read");
         Arc::unwrap_or_clone(self.bytes)
@@ -157,10 +210,7 @@ impl VerifiedBox {
         match self.archive {
             None => Some(self.clone()),
             Some(len) => {
-                let bytes = read(self.hash)?;
-                if bytes.len() != len || airgraph_crypto::digest::body_hash(&bytes) != self.hash {
-                    return None;
-                }
+                let bytes = self.read_archived_body(len, read)?;
                 Some(Self {
                     bytes: Arc::new(bytes),
                     archive: None,
@@ -168,6 +218,19 @@ impl VerifiedBox {
                 })
             }
         }
+    }
+
+    pub(crate) fn read_body(&self, read: &mut ReadBoxBody<'_>) -> Option<Vec<u8>> {
+        match self.archive {
+            None => Some(self.bytes.as_ref().clone()),
+            Some(len) => self.read_archived_body(len, read),
+        }
+    }
+
+    fn read_archived_body(&self, len: usize, read: &mut ReadBoxBody<'_>) -> Option<Vec<u8>> {
+        let bytes = read(self.hash)?;
+        (bytes.len() == len && airgraph_crypto::digest::body_hash(&bytes) == self.hash)
+            .then_some(bytes)
     }
 
     /// Transport between core and its persistence adapter. Archived rows
@@ -230,6 +293,10 @@ struct HeldOwners {
 impl HeldOwners {
     fn iter(&self) -> impl Iterator<Item = &VerifiedBox> {
         std::iter::once(&self.first).chain(self.additional.values())
+    }
+
+    fn covering(&self, shelf: Shelf) -> Option<&VerifiedBox> {
+        self.iter().find(|owner| shelf.covers(owner.placement))
     }
 
     fn expire_due(
@@ -318,14 +385,30 @@ impl Tenant {
     pub fn serve_prefix(&self, shelf: Shelf) -> Vec<&VerifiedBox> {
         self.boxes
             .values()
-            .filter_map(|held| held.iter().find(|owner| shelf.covers(owner.placement)))
+            .filter_map(|held| held.covering(shelf))
             .collect()
     }
     pub fn visible_prefix(&self, shelf: Shelf) -> Vec<&VerifiedBox> {
-        self.serve_prefix(shelf)
-            .into_iter()
-            .filter(|boxed| !self.withheld.contains(&boxed.id()))
-            .collect()
+        self.visible_members(shelf).collect()
+    }
+    pub(crate) fn visible_members(&self, shelf: Shelf) -> impl Iterator<Item = &VerifiedBox> {
+        self.boxes
+            .iter()
+            .filter_map(move |(id, held)| self.visible_owner(shelf, id, held))
+    }
+    pub(crate) fn visible_member(&self, shelf: Shelf, id: &NodeId) -> Option<&VerifiedBox> {
+        self.visible_owner(shelf, id, self.boxes.get(id)?)
+    }
+    fn visible_owner<'a>(
+        &self,
+        shelf: Shelf,
+        id: &NodeId,
+        held: &'a HeldOwners,
+    ) -> Option<&'a VerifiedBox> {
+        if self.withheld.contains(id) {
+            return None;
+        }
+        held.covering(shelf)
     }
     /// Caller chooses a random subset of this actual merge, with no author or
     /// stream inspection. This optional live cover choice is not secret state.

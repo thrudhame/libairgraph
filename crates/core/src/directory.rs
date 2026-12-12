@@ -331,12 +331,20 @@ impl Directory {
         }
     }
     pub fn held_deposits(&self, shelf: Shelf) -> Vec<&VerifiedBox> {
+        self.deposited_members(shelf).collect()
+    }
+    pub(crate) fn deposited_members(&self, shelf: Shelf) -> impl Iterator<Item = &VerifiedBox> {
         self.references
             .get(&shelf)
             .into_iter()
             .flatten()
             .filter_map(|id| self.deposits.get(id))
-            .collect()
+    }
+    pub(crate) fn deposited_member(&self, shelf: Shelf, id: &NodeId) -> Option<&VerifiedBox> {
+        if !self.references.get(&shelf)?.contains(id) {
+            return None;
+        }
+        self.deposits.get(id)
     }
     pub fn used(&self) -> usize {
         self.used

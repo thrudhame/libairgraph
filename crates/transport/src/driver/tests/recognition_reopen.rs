@@ -891,6 +891,93 @@ async fn r1_archived_holder_reopens_every_durable_member_cut() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn p3_get_serving_reopened_archive_supplies_finite_pages_newest_first() {
+    use airgraph_wire::recognition::Bloom;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("holder");
+    let ring = context(0).ring;
+    let shelf = Shelf::cut(0, [0; 32]).unwrap();
+    let now = 10;
+    let members: Vec<_> = (0..=v0::BATCH)
+        .map(|_| make_heartbeat(0, 1, &mut OsEntropy).unwrap())
+        .collect();
+    let mut store = FileStore::open(&path, OpenMode::Create(to_store(state(0)))).unwrap();
+    for boxed in &members {
+        put(
+            &mut store,
+            BoxRole::Tenant,
+            shelf,
+            boxed,
+            now + TENANT_TTL.as_secs(),
+            None,
+        );
+    }
+    drop(store);
+    let mut holder = Node::open_with_wall_clock(
+        history_options(&path, &[ring]),
+        STORE_MEASURING_LINE,
+        Arc::new(AtomicU64::new(now)),
+    )
+    .unwrap();
+    start_history_node(&mut holder, &[ring]).await;
+
+    let fp = [200; 16];
+    let token = 245;
+    let Response::RecognitionChallenge { salt } = ask(&mut holder, ring, shelf, fp, token) else {
+        panic!("unrecognized fingerprint must challenge");
+    };
+    let recognition = Recognition::Bloom {
+        fingerprint: fp,
+        bloom: Box::new(Bloom::from_bits(salt, [255; v0::BLOOM_BYTES])),
+    };
+    let cut = fingerprint(&members.iter().collect::<Vec<_>>());
+    let ordered: Vec<_> = members.iter().rev().map(VerifiedBox::bytes).collect();
+    for (round, expected) in [&ordered[..v0::BATCH], &ordered[v0::BATCH..], &[]]
+        .into_iter()
+        .enumerate()
+    {
+        let mut envelope = request(
+            &holder,
+            ring,
+            Verb::Get {
+                shelf: shelf.placement(),
+                recognition: recognition.clone(),
+            },
+            token,
+        );
+        envelope.metadata.reverse_path = Some(ReversePathToken([round as u8; 32]));
+        let metadata = envelope.metadata;
+        let reply = holder
+            .step(Input::Network(envelope))
+            .unwrap()
+            .effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Send(send) if send.metadata.request == metadata.request => Some(send),
+                _ => None,
+            })
+            .expect("finite page");
+        assert_eq!(reply.metadata.reverse_path, metadata.reverse_path);
+        let Response::Data(Verb::Data {
+            shelf: served,
+            snapshot,
+            boxes,
+        }) = Response::decode(reply.body.as_slice()).unwrap()
+        else {
+            panic!("expected finite DATA page {round}");
+        };
+        assert_eq!(served, shelf.placement());
+        assert_eq!(snapshot, cut);
+        assert_eq!(boxes.len(), expected.len());
+        assert!(
+            boxes.iter().map(Vec::as_slice).eq(expected.iter().copied()),
+            "wrong bytes or ordinal order for round {round}"
+        );
+    }
+}
+
 #[test]
 fn r1_compacted_and_damaged_gaps_have_identical_exposed_ordinals() {
     let root = tempfile::tempdir().unwrap();

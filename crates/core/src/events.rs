@@ -38,6 +38,7 @@ use airgraph_wire::codec::{Value, decode_strict, encode_canonical};
 use airgraph_wire::recognition::{
     Bloom, Fingerprint, Recognition, RecognitionAsk, RecognitionSelection, RecognitionShelf,
     bloom_preimage, fingerprint_from_digest, set_fingerprint_preimage,
+    set_fingerprint_preimage_from_keys,
 };
 use airgraph_wire::schema::{NodeInfo, Response, Verb, b, tuple};
 use airgraph_wire::v0;
@@ -1201,7 +1202,6 @@ struct LiveRecognition {
 }
 
 struct ServingSweep {
-    salt: [u8; v0::BLOOM_SALT_BYTES],
     snapshot: Fingerprint,
     cursor: InventoryCursor,
 }
@@ -1209,7 +1209,7 @@ struct ServingSweep {
 impl ServingSweep {
     fn read_batch(
         &mut self,
-        visible: &[VerifiedBox],
+        visible: ServingView<'_>,
         read: &mut ReadBoxBody<'_>,
     ) -> Option<Vec<Vec<u8>>> {
         loop {
@@ -1218,17 +1218,53 @@ impl ServingSweep {
                 return Some(Vec::new());
             }
             let mut boxes = Vec::new();
-            // The current serving view is sorted by unique ID. A skipped
-            // expired/unservable cut member must not look like exhaustion.
+            // A cut is only an order, not authority. Skipped expired or
+            // withheld members must not look like exhaustion.
             for id in ids {
-                if let Ok(at) = visible.binary_search_by_key(id, VerifiedBox::id) {
-                    boxes.push(visible[at].materialize(read)?.into_bytes());
+                if let Some(boxed) = visible.member(id) {
+                    boxes.push(boxed.read_body(read)?);
                 }
             }
             if !boxes.is_empty() {
                 return Some(boxes);
             }
         }
+    }
+}
+
+struct ServingView<'a> {
+    tenants: &'a BTreeMap<Shelf, Tenant>,
+    directory: &'a Directory,
+    shelf: Shelf,
+}
+
+impl<'a> ServingView<'a> {
+    fn visible_boxes(self) -> BTreeMap<NodeId, &'a VerifiedBox> {
+        let mut boxes = BTreeMap::new();
+        // First covering tenant owner wins, in paid-shelf order, then only
+        // this request ring's orphan mailbox may supply the remaining IDs.
+        for boxed in self
+            .tenants
+            .values()
+            .flat_map(|tenant| tenant.visible_members(self.shelf))
+            .chain(self.directory.deposited_members(self.shelf))
+        {
+            boxes.entry(boxed.id()).or_insert_with(|| {
+                #[cfg(test)]
+                crate::tenant::get_serving_work::record(|work| work.projected += 1);
+                boxed
+            });
+        }
+        boxes
+    }
+
+    fn member(&self, id: &NodeId) -> Option<&'a VerifiedBox> {
+        #[cfg(test)]
+        crate::tenant::get_serving_work::record(|work| work.selected.push(*id));
+        self.tenants
+            .values()
+            .find_map(|tenant| tenant.visible_member(self.shelf, id))
+            .or_else(|| self.directory.deposited_member(self.shelf, id))
     }
 }
 
@@ -3545,18 +3581,16 @@ impl Node {
         }
         boxes.into_values().collect()
     }
-    fn visible_boxes(&self, ring: RingKey, shelf: Shelf) -> Vec<VerifiedBox> {
-        let mut boxes = BTreeMap::new();
-        for tenant in self.tenants.values() {
-            for boxed in tenant.visible_prefix(shelf) {
-                boxes.entry(boxed.id()).or_insert_with(|| boxed.clone());
-            }
+    fn serving_view(&self, ring: RingKey, shelf: Shelf) -> ServingView<'_> {
+        ServingView {
+            tenants: &self.tenants,
+            directory: &self.rings[&ring].directory,
+            shelf,
         }
-        // Only the receiving ring's mailbox participates in this answer.
-        for boxed in self.rings[&ring].directory.held_deposits(shelf) {
-            boxes.entry(boxed.id()).or_insert_with(|| boxed.clone());
-        }
-        boxes.into_values().collect()
+    }
+    #[cfg(test)]
+    fn visible_boxes(&self, ring: RingKey, shelf: Shelf) -> BTreeMap<NodeId, &VerifiedBox> {
+        self.serving_view(ring, shelf).visible_boxes()
     }
     fn withhold_merge(
         &mut self,
@@ -4275,40 +4309,57 @@ impl Node {
         let ring = metadata.request.context.ring;
         let key = (metadata.request, metadata.origin, shelf);
         let now = self.last_clock.monotonic;
-        let mut live = self
-            .recognition
-            .remove(&key)
-            .filter(|live| now < live.expires)
-            .unwrap_or_else(|| LiveRecognition {
-                expires: MonotonicTime(
-                    now.0
-                        .saturating_add(Duration::from_secs(v0::REQUEST_LIFETIME_SECS)),
-                ),
-                ask: RecognitionAsk::new(metadata.request.id.0),
-                sweep: None,
-            });
-        let mut boxes = self.visible_boxes(ring, shelf);
-        if let Some(sweep) = &live.sweep {
-            if matches!(&recognition, Recognition::Bloom { bloom, .. } if bloom.salt == sweep.salt)
-            {
-                return self.serve_sweep(key, live, metadata, &boxes, read, entropy);
+        let mismatched = self.recognition.get(&key).filter(|live| {
+            now < live.expires
+                && matches!(&recognition, Recognition::Bloom { bloom, .. } if !live.ask.accepts_bloom(bloom))
+        });
+        if mismatched.is_some_and(|live| live.sweep.is_some()) {
+            return Ok(vec![
+                self.reply(metadata, Response::Refused { closer: Vec::new() })?,
+            ]);
+        }
+        // A wrong-salt repeat does not take custody of the real ask. For
+        // ordinary recognition it still follows the existing selection/refusal path.
+        let live = if mismatched.is_some() {
+            None
+        } else {
+            self.recognition
+                .remove(&key)
+                .filter(|live| now < live.expires)
+        };
+        let mut live = live.unwrap_or_else(|| LiveRecognition {
+            expires: MonotonicTime(
+                now.0
+                    .saturating_add(Duration::from_secs(v0::REQUEST_LIFETIME_SECS)),
+            ),
+            ask: RecognitionAsk::new(metadata.request.id.0),
+            sweep: None,
+        });
+        if live.sweep.is_some() {
+            if matches!(&recognition, Recognition::Bloom { .. }) {
+                return self.serve_sweep(key, live, metadata, read, entropy);
             }
             let response = Response::Refused { closer: Vec::new() };
             return Ok(vec![self.reply(metadata, response)?]);
         }
-        shuffle(&mut boxes, entropy)?;
+        let RingWork {
+            directory,
+            histories,
+            ..
+        } = self.rings.get_mut(&ring).expect("request ring");
+        let boxes = ServingView {
+            tenants: &self.tenants,
+            directory,
+            shelf,
+        }
+        .visible_boxes();
+        let mut ids: Vec<_> = boxes.keys().copied().collect();
+        shuffle(&mut ids, entropy)?;
         let snapshot = fingerprint_from_digest(
-            hash_canonical(&set_fingerprint_preimage(boxes.iter().map(VerifiedBox::id)))
+            hash_canonical(&set_fingerprint_preimage_from_keys(boxes.keys()))
                 .map_err(|_| StepError::InvalidInput)?,
         );
-        let history = self
-            .rings
-            .get_mut(&ring)
-            .expect("request ring")
-            .histories
-            .entry(shelf)
-            .or_default();
-        let mut ids: Vec<_> = boxes.iter().map(VerifiedBox::id).collect();
+        let history = histories.entry(shelf).or_default();
         history.remember(snapshot, ids.iter().copied());
         let history = history.sets.matching(
             self.archive_history.for_shelf(ring, shelf),
@@ -4339,12 +4390,10 @@ impl Node {
             Ok(RecognitionSelection::Boxes(_)) if high_risk_salt(&recognition).is_some() => {
                 self.archive_history.order_for_sweep(ring, shelf, &mut ids);
                 live.sweep = Some(ServingSweep {
-                    salt: high_risk_salt(&recognition).expect("high-risk continuation"),
                     snapshot,
                     cursor: InventoryCursor::from_shuffled_ids(ids),
                 });
-                boxes.sort_unstable_by_key(VerifiedBox::id);
-                return self.serve_sweep(key, live, metadata, &boxes, read, entropy);
+                return self.serve_sweep(key, live, metadata, read, entropy);
             }
             Ok(RecognitionSelection::Boxes(ids)) => Response::Data(Verb::Data {
                 shelf: shelf.placement(),
@@ -4352,11 +4401,9 @@ impl Node {
                 boxes: ids
                     .iter()
                     .filter_map(|id| {
-                        boxes
-                            .iter()
-                            .find(|boxed| boxed.id() == *id)
-                            .and_then(|boxed| boxed.materialize(read))
-                            .map(VerifiedBox::into_bytes)
+                        #[cfg(test)]
+                        crate::tenant::get_serving_work::record(|work| work.selected.push(*id));
+                        boxes.get(id).and_then(|boxed| boxed.read_body(read))
                     })
                     .collect(),
             }),
@@ -4370,12 +4417,12 @@ impl Node {
         key: RecognitionKey,
         mut live: LiveRecognition,
         metadata: NetworkMetadata,
-        visible: &[VerifiedBox],
         read: &mut ReadBoxBody<'_>,
         entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
         let sweep = live.sweep.as_mut().expect("negotiated sweep");
-        let Some(boxes) = sweep.read_batch(visible, read) else {
+        let Some(boxes) = sweep.read_batch(self.serving_view(key.0.context.ring, key.2), read)
+        else {
             // A live descriptor with no verified body interrupts this ask.
             // No successful DATA (including an empty one) or new wire refusal.
             // A remote requester still owns its ordinary mover give-up.
@@ -14645,6 +14692,7 @@ mod observation_tests {
             shelf: Shelf,
             serial: u8,
             bodies: BTreeMap<Digest, Vec<u8>>,
+            reads: Vec<Digest>,
         }
 
         impl Holder {
@@ -14666,6 +14714,7 @@ mod observation_tests {
                     shelf: Shelf::cut(0, [0; 32]).unwrap(),
                     serial: 0,
                     bodies: BTreeMap::new(),
+                    reads: Vec::new(),
                 }
             }
 
@@ -14717,8 +14766,18 @@ mod observation_tests {
                 clock: ClockSample,
                 recognition: Recognition,
             ) -> Option<Response> {
+                self.get_on(self.node.config.rings[0].key, token, clock, recognition)
+            }
+
+            fn get_on(
+                &mut self,
+                ring: RingKey,
+                token: u8,
+                clock: ClockSample,
+                recognition: Recognition,
+            ) -> Option<Response> {
                 self.serial += 1;
-                let ring = self.node.config.rings[0].key;
+                self.reads.clear();
                 let metadata = NetworkMetadata {
                     request: RequestToken {
                         context: self.node.context_for(ring).unwrap(),
@@ -14746,7 +14805,10 @@ mod observation_tests {
                         }),
                         clock,
                         &mut self.entropy,
-                        &mut |hash| self.bodies.get(&hash).cloned(),
+                        &mut |hash| {
+                            self.reads.push(hash);
+                            self.bodies.get(&hash).cloned()
+                        },
                     )
                     .unwrap();
                 if effects.is_empty() {
@@ -14813,13 +14875,14 @@ mod observation_tests {
                 recognition: Recognition,
                 expected: Fingerprint,
             ) -> Vec<Digest> {
+                let reply = self.get(token, clock, recognition);
                 let Some(Response::Data(Verb::Data {
                     shelf,
                     snapshot,
                     boxes,
-                })) = self.get(token, clock, recognition)
+                })) = reply
                 else {
-                    panic!("expected DATA for this round");
+                    panic!("expected DATA for token {token}, got {reply:?}");
                 };
                 assert_eq!(shelf, self.shelf.placement());
                 assert_eq!(snapshot, expected);
@@ -14841,6 +14904,307 @@ mod observation_tests {
             fingerprint_from_digest(
                 hash_canonical(&set_fingerprint_preimage(ids.iter().copied())).unwrap(),
             )
+        }
+
+        #[test]
+        fn p3_get_serving_does_not_clone_the_shelf() {
+            use crate::tenant::get_serving_work::observe;
+
+            let now = clock(Duration::from_secs(10), 1);
+            let mut holder = Holder::new(now);
+            holder.node.config.tenant_capacity = usize::MAX;
+            let ids = holder.hold(4 * v0::BATCH, now.wall);
+            let cut = fingerprint(&ids);
+            let absent = [200; 16];
+            let (challenge, challenge_work) =
+                observe(|| holder.get(1, now, Recognition::Fingerprint(absent)));
+            let Some(Response::RecognitionChallenge { salt }) = challenge else {
+                panic!("expected a recognition challenge");
+            };
+            assert!(holder.reads.is_empty());
+            let (empty, empty_work) =
+                observe(|| holder.ordered_data(2, now, Recognition::Fingerprint(cut), cut));
+            assert!(empty.is_empty());
+            assert!(holder.reads.is_empty());
+            let mut expected: Vec<_> = ids.into_iter().collect();
+            shuffle(&mut expected, &mut FixtureEntropy(holder.entropy.0)).unwrap();
+            // Scope the observer to the GET step, not validation of the reply.
+            let (data, data_work) = observe(|| {
+                holder.ordered_data(
+                    1,
+                    now,
+                    Recognition::Bloom {
+                        fingerprint: absent,
+                        bloom: Box::new(Bloom::empty(salt)),
+                    },
+                    cut,
+                )
+            });
+            assert_eq!(data, expected[..v0::BATCH]);
+            let selected_hashes: Vec<_> = data
+                .iter()
+                .map(|id| {
+                    holder
+                        .node
+                        .state
+                        .held
+                        .iter()
+                        .find(|(_, boxed, _)| boxed.id() == *id)
+                        .unwrap()
+                        .1
+                        .body_hash()
+                })
+                .collect();
+            assert_eq!(holder.reads, selected_hashes);
+            assert_eq!(
+                [
+                    challenge_work.projected,
+                    empty_work.projected,
+                    data_work.projected
+                ],
+                [4 * v0::BATCH; 3]
+            );
+            assert!(challenge_work.selected.is_empty());
+            assert!(empty_work.selected.is_empty());
+            assert_eq!(data_work.selected, data);
+            eprintln!(
+                "GET challenge/empty/batch: projected=128/128/128, clones=0/0/0, lookups=0/0/32, archive reads=0/0/32"
+            );
+            assert_eq!(
+                [
+                    challenge_work.descriptor_clones,
+                    empty_work.descriptor_clones,
+                    data_work.descriptor_clones
+                ],
+                [0; 3],
+                "descriptor clones on challenge, empty DATA and a full DATA batch"
+            );
+        }
+
+        #[test]
+        fn p3_get_serving_reads_only_the_live_selected_members_of_a_finite_cut() {
+            use crate::recognition_history::ServingProjection;
+            use crate::tenant::get_serving_work::observe;
+
+            let ttl = Node::ttl();
+            let before = clock(ttl + Duration::from_secs(1), 4);
+            let mut holder = Holder::new(before);
+            let mut ordered = holder.hold_ordered(1, WallTime(Duration::from_secs(2)));
+            let expired = ordered[0];
+            ordered.extend(holder.hold_ordered(v0::BATCH + 2, before.wall));
+            let projection = ServingProjection::Shared { paid: holder.shelf };
+            holder.node.set_archive_recognition(
+                Some(
+                    ordered
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &id)| ServingLifetime {
+                            id,
+                            projection,
+                            admitted: i as u64 + 1,
+                            removed: None,
+                        })
+                        .collect(),
+                ),
+                None,
+            );
+            let cut = fingerprint(&ordered.iter().copied().collect());
+            ordered.reverse();
+
+            let bloom = holder.high_risk(1, before);
+            assert!(holder.reads.is_empty());
+            let mut wrong = bloom.clone();
+            let Recognition::Bloom { bloom: bad, .. } = &mut wrong else {
+                unreachable!()
+            };
+            bad.salt[0] ^= 1;
+            assert_eq!(
+                holder.get(1, before, wrong.clone()),
+                Some(Response::Refused { closer: vec![] })
+            );
+            assert!(holder.reads.is_empty());
+            let first = holder.ordered_data(1, before, bloom.clone(), cut);
+            assert_eq!(first, ordered[..v0::BATCH]);
+            assert_eq!(holder.reads.len(), first.len());
+
+            holder.calendar_before_expiry(before);
+            let cutoff = clock(ttl + Duration::from_secs(2), 5);
+            let erase = holder
+                .node
+                .step(Input::ClockAdvanced, cutoff, &mut holder.entropy)
+                .unwrap();
+            assert!(
+                holder
+                    .node
+                    .step(persistence_receipt(erase), cutoff, &mut holder.entropy)
+                    .unwrap()
+                    .is_empty()
+            );
+            let [withheld, survivor, last] = ordered[v0::BATCH..] else {
+                panic!("three frozen candidates after the first page")
+            };
+            assert_eq!(last, expired);
+            let late = holder.hold_ordered(1, cutoff.wall)[0];
+            holder
+                .node
+                .tenants
+                .get_mut(&holder.shelf)
+                .unwrap()
+                .withhold_boxes(&[withheld]);
+
+            let (refused, refused_work) = observe(|| holder.get(1, cutoff, wrong));
+            assert_eq!(refused, Some(Response::Refused { closer: vec![] }));
+            assert!(holder.reads.is_empty() && refused_work.selected.is_empty());
+            assert_eq!(refused_work.projected, 0);
+            let (page, page_work) = observe(|| holder.ordered_data(1, cutoff, bloom.clone(), cut));
+            assert_eq!(page, [survivor]);
+            assert!(!page.contains(&late));
+            let hash = holder.node.tenants[&holder.shelf]
+                .visible_member(holder.shelf, &survivor)
+                .unwrap()
+                .body_hash();
+            assert_eq!(holder.reads, [hash]);
+            assert_eq!(page_work.selected, [withheld, survivor, expired]);
+            assert_eq!((page_work.projected, page_work.descriptor_clones), (0, 0));
+            let (last, last_work) = observe(|| holder.ordered_data(1, cutoff, bloom, cut));
+            assert!(last.is_empty());
+            assert!(holder.reads.is_empty() && last_work.selected.is_empty());
+            assert_eq!((last_work.projected, last_work.descriptor_clones), (0, 0));
+            eprintln!(
+                "finite continuation: projected=0, clones=0, selected lookups=3, archive reads=1; terminator all zero"
+            );
+        }
+
+        #[test]
+        fn p3_get_serving_keeps_first_visible_owner_and_the_request_ring_mailbox() {
+            use airgraph_crypto::{
+                Secret,
+                digest::mine_outer_postage,
+                sign::{public_key, sign},
+            };
+            use airgraph_wire::schema::BoxFrame;
+
+            fn same_id_variant(original: &VerifiedBox, marker: u8) -> VerifiedBox {
+                let mut frame = BoxFrame::decode(original.bytes()).unwrap();
+                let seed = Secret::new([marker; 32]);
+                frame.outer_key = public_key(&seed);
+                frame.outer_sig = sign(&seed, &frame.wire_piece);
+                frame.proof = mine_outer_postage(&frame).unwrap();
+                let variant = VerifiedBox::verify(frame.encode(), original.placement()).unwrap();
+                assert_eq!(variant.id(), original.id());
+                assert_ne!(variant.body_hash(), original.body_hash());
+                variant
+            }
+
+            let now = clock(Duration::from_secs(10), 1);
+            let mut holder = Holder::new(now);
+            let first = holder.node.config.rings[0].key;
+            let second = RingKey {
+                connection: ConnectionId(2),
+                ..first
+            };
+            holder.node.config.deposit_capacity = 1024 * 1024;
+            holder.node.config.rings.push(RingConfig {
+                key: second,
+                pointer: "192.0.2.2:1700".parse().unwrap(),
+                seeds: vec![],
+            });
+            holder
+                .node
+                .initialize_rings(now, &mut holder.entropy)
+                .unwrap();
+            for work in holder.node.rings.values_mut() {
+                assert!(work.ring.joined(work.ring.context()));
+                assert!(work.ring.registrations_scheduled(work.ring.context()));
+            }
+            let ordinary = make_heartbeat(0, 1, &mut holder.entropy).unwrap();
+            let additional = same_id_variant(&ordinary, 2);
+            let orphan = same_id_variant(&ordinary, 3);
+            let id = ordinary.id();
+            let shelf = holder.shelf;
+            for owner in [&ordinary, &additional] {
+                holder
+                    .node
+                    .hold_box((shelf, owner.archive_descriptor(), now.wall));
+            }
+            holder.node.restore_tenants();
+            assert_eq!(
+                holder
+                    .node
+                    .rings
+                    .get_mut(&first)
+                    .unwrap()
+                    .directory
+                    .admit_deposit(shelf, 0, orphan.archive_descriptor(), &[]),
+                Admission::Accepted
+            );
+            for owner in [&ordinary, &additional, &orphan] {
+                holder
+                    .bodies
+                    .insert(owner.body_hash(), owner.bytes().to_vec());
+            }
+            let cut = fingerprint(&BTreeSet::from([id]));
+            let empty = empty_fingerprint().unwrap();
+            for (token, ring, expected) in [
+                (1, first, Some(&ordinary)),
+                (2, second, Some(&ordinary)),
+                (3, first, Some(&orphan)),
+                (4, second, None),
+            ] {
+                if token == 3 {
+                    holder
+                        .node
+                        .tenants
+                        .get_mut(&shelf)
+                        .unwrap()
+                        .withhold_boxes(&[id]);
+                }
+                holder
+                    .node
+                    .rings
+                    .get_mut(&ring)
+                    .unwrap()
+                    .histories
+                    .entry(shelf)
+                    .or_default()
+                    .remember(empty, []);
+                let (data, work) = crate::tenant::get_serving_work::observe(|| {
+                    holder.get_on(ring, token, now, Recognition::Fingerprint(empty))
+                });
+                let Some(Response::Data(Verb::Data {
+                    shelf: served,
+                    snapshot,
+                    boxes,
+                })) = data
+                else {
+                    panic!("ring {ring:?}, token {token}: expected DATA");
+                };
+                assert_eq!(served, shelf.placement());
+                assert_eq!(snapshot, if expected.is_some() { cut } else { empty });
+                assert_eq!(boxes.len(), usize::from(expected.is_some()));
+                if let Some(expected) = expected {
+                    assert!(
+                        boxes[0] == expected.bytes(),
+                        "wrong owner on ring {ring:?}, token {token}"
+                    );
+                }
+                assert_eq!(
+                    holder.reads,
+                    expected
+                        .map(VerifiedBox::body_hash)
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(work.projected, usize::from(expected.is_some()));
+                assert_eq!(
+                    work.selected,
+                    expected
+                        .map(VerifiedBox::id)
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(work.descriptor_clones, 0);
+            }
         }
 
         fn clock(wall: Duration, seconds: u64) -> ClockSample {
