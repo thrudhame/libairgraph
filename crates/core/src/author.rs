@@ -6,7 +6,7 @@ use crate::stream::{
 };
 use crate::tenant::VerifiedBox;
 use airgraph_crypto::aead::aead_seal;
-use airgraph_crypto::digest::{hash_raw, mine_outer_postage};
+use airgraph_crypto::digest::{LocalHashPurpose, hash_local, hash_raw, mine_outer_postage};
 use airgraph_crypto::sign::{public_key, sign};
 use airgraph_crypto::{CryptoError, Secret};
 use airgraph_wire::codec::{Value, encode_canonical};
@@ -190,7 +190,7 @@ impl Author {
         self.pending = Some(Intent {
             transaction,
             position,
-            digest: hash_raw(&payload),
+            digest: hash_local(LocalHashPurpose::PublishIntent, &payload),
             payload,
             commit: None,
         });

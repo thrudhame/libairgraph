@@ -9,7 +9,7 @@ use airgraph_core::identity::{
 };
 use airgraph_core::recovery::Snapshot;
 use airgraph_core::stream::Tip;
-use airgraph_crypto::digest::{derive32, hash_canonical};
+use airgraph_crypto::digest::{LocalHashPurpose, body_hash, derive32, hash_canonical, hash_local};
 use airgraph_crypto::{Secret, kem::derive_pq_companion, sign::public_key};
 use airgraph_store::{DurableBytes, FileStore, OpenMode, StoreLimits};
 use airgraph_transport::blocking::{BlockingNode, BlockingOptions, BlockingRing, PublishOutcome};
@@ -287,6 +287,59 @@ fn group_commit_actual_schema_16_store_is_rejected_without_repair() {
     let fixture = include_str!("fixtures/schema-16-stopped-store.hex");
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("node");
+    let expected = copy_stopped_store_fixture(&root, fixture);
+    assert_eq!(
+        &expected[Path::new("current.agstore")][8..12],
+        &6u32.to_be_bytes()
+    );
+    assert!(expected.contains_key(Path::new("current.next")));
+    assert!(expected.keys().any(|p| p.starts_with("boxes/bodies")));
+    assert!(expected.keys().any(|p| p.ends_with("box.next")));
+    let error = Node::open(options(&root, pointer(), false))
+        .err()
+        .expect("old Node must require re-provisioning");
+    assert!(matches!(
+        error,
+        airgraph_transport::DriverError::UnsupportedStoreSchema
+    ));
+    assert_eq!(error.to_string(), "unsupported store schema, re-provision");
+    assert_eq!(store_tree_files(&root), expected);
+}
+
+#[test]
+fn a06_actual_schema_17_store_requires_reprovision_without_repair() {
+    // Captured from signed d0eca8e after stop with one exact commit and its
+    // archive body. This is an actual schema-17 store, not relabelled bytes.
+    let fixture = include_str!("fixtures/schema-17-stopped-store.hex");
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("node");
+    let mut expected = copy_stopped_store_fixture(&root, fixture);
+    // writer_fixture creates a rootless store, whose outer format is 3.
+    assert_eq!(
+        &expected[Path::new("current.agstore")][8..12],
+        &3u32.to_be_bytes(),
+    );
+    assert!(expected.keys().any(|p| p.starts_with("boxes/bodies")));
+    // A valid legacy image with leftover scratch must be refused before
+    // repair, including before the stale scratch is unlinked.
+    let staging = b"legacy scratch".to_vec();
+    std::fs::write(root.join("current.next"), &staging).unwrap();
+    expected.insert("current.next".into(), staging);
+    let error = Node::open(options(&root, pointer(), false))
+        .err()
+        .expect("schema 17 must require re-provisioning");
+    assert!(matches!(
+        error,
+        airgraph_transport::DriverError::UnsupportedStoreSchema
+    ));
+    assert_eq!(error.to_string(), "unsupported store schema, re-provision");
+    assert_eq!(store_tree_files(&root), expected);
+}
+
+fn copy_stopped_store_fixture(
+    root: &Path,
+    fixture: &str,
+) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
     let mut expected = std::collections::BTreeMap::new();
     for entry in fixture.split('>').filter(|entry| !entry.is_empty()) {
         let (name, hex) = entry.split_once('\n').unwrap();
@@ -312,22 +365,7 @@ fn group_commit_actual_schema_16_store_is_rejected_without_repair() {
         dirs.create(parent).unwrap();
         std::io::Write::write_all(&mut file.open(root.join(name)).unwrap(), bytes).unwrap();
     }
-    assert_eq!(
-        &expected[Path::new("current.agstore")][8..12],
-        &6u32.to_be_bytes()
-    );
-    assert!(expected.contains_key(Path::new("current.next")));
-    assert!(expected.keys().any(|p| p.starts_with("boxes/bodies")));
-    assert!(expected.keys().any(|p| p.ends_with("box.next")));
-    let error = Node::open(options(&root, pointer(), false))
-        .err()
-        .expect("old Node must require re-provisioning");
-    assert!(matches!(
-        error,
-        airgraph_transport::DriverError::UnsupportedStoreSchema
-    ));
-    assert_eq!(error.to_string(), "unsupported store schema, re-provision");
-    assert_eq!(store_tree_files(&root), expected);
+    expected
 }
 
 fn store_tree_files(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
@@ -686,6 +724,21 @@ async fn actual_author_reserve_commit_and_restart_preserve_exact_ciphertext() {
     let before = recovered(&path);
     assert_eq!(before.outbox.len(), 1);
     let exact = before.outbox[0].exact.as_slice().to_vec();
+    let image = std::fs::read(path.join("current.agstore")).unwrap();
+    assert_eq!(&image[8..12], &3u32.to_be_bytes());
+    let journal = FileStore::open_for_schema(&path, OpenMode::Existing, 18)
+        .unwrap()
+        .recover_metadata()
+        .unwrap();
+    let [reference] = journal.outbox.as_slice() else {
+        panic!("one installed exact commit");
+    };
+    assert_eq!(
+        reference.digest,
+        hash_local(LocalHashPurpose::ExactCommit, &exact)
+    );
+    assert_eq!(reference.body, body_hash(&exact));
+    assert_ne!(reference.digest, reference.body);
     let store_transaction = before.outbox[0].transaction;
     assert!(
         !before

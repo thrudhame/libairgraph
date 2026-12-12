@@ -53,9 +53,13 @@ The sender id is the original final peer, recipient id is the next upstream
 peer, and the two request-only origin fields are null. The tag uses the current
 directional session MAC over canonical CBOR
 `["airgraph:carried-result:v0", endpoint_session_id, original_sender_id,
-final_id, request_token, round, hash_raw(exact semantic body)]`.
-This is HMAC-SHA256 with the directional frame key; `hash_raw` is
-BLAKE2b-256 personalized with `airgraph:raw:v0\0`.
+final_id, request_token, round, body_digest]`.
+This is HMAC-SHA256 with the directional frame key. The body digest is
+`hash("airgraph:carried-result:v0", exact semantic body)`: BLAKE2b-256
+personalized with `airgraph:hash:v0` over the canonical two-element CBOR
+array `["airgraph:carried-result:v0", body]`, with a text label and a byte
+string body. The working B17 field shape is unchanged, but tags produced by
+the former `hash_raw(exact semantic body)` transcript do not verify.
 This extension does not count against the existing semantic body limit.
 
 The final peer authenticates with the session that verified the small origin

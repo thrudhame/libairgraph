@@ -1068,7 +1068,10 @@ impl Durability {
                 if scope != reserved_scope {
                     return Err(DriverError::PersistenceProtocol);
                 }
-                let digest = airgraph_crypto::digest::hash_raw(exact.bytes.as_slice());
+                let digest = airgraph_crypto::digest::hash_local(
+                    airgraph_crypto::digest::LocalHashPurpose::ExactCommit,
+                    exact.bytes.as_slice(),
+                );
                 let receipt = self.store.commit_exact_checkpoint(
                     reservation,
                     to_store(exact),

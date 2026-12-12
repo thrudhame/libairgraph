@@ -93,6 +93,11 @@ async fn p2_helper_scope_two_hop_result_and_fallback_share_the_exact_route() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a06_carried_result_rejects_legacy_body_domain() {
+    routed_chain(ChainCut::LegacyResult);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn p2_helper_scope_fallback_expires_at_the_first_relay_cut() {
     routed_chain(ChainCut::FallbackExpiry);
 }
@@ -110,9 +115,40 @@ async fn p2_helper_scope_retirement_releases_one_exact_relay_ingress() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainCut {
     Result,
+    LegacyResult,
     FallbackExpiry,
     SuccessorExpiry,
     Retirement,
+}
+
+fn use_legacy_result_domain(
+    endpoint: &mut UdpMover,
+    ingress: NetworkMetadata,
+    bytes: &[u8],
+    now: Duration,
+) {
+    // Emulate a legacy final endpoint on its own validated session, before
+    // its ordinary sender emits any frames. Neither carrier changes bytes.
+    let reply = endpoint
+        .queued
+        .iter_mut()
+        .find(|reply| reply.wire.reply && reply.metadata.request == ingress.request)
+        .unwrap();
+    let session = reply.result_proof.unwrap().session;
+    reply.result_proof = Some(
+        endpoint.sessions[&session]
+            .seal_result(
+                ResultContext {
+                    origin: ingress.origin.id,
+                    final_peer: reply.open.sender_id,
+                    token: reply.wire.token,
+                    round: reply.wire.round,
+                    body_digest: airgraph_crypto::digest::hash_raw(bytes),
+                },
+                now,
+            )
+            .unwrap(),
+    );
 }
 
 fn routed_chain(cut: ChainCut) {
@@ -291,6 +327,9 @@ fn routed_chain(cut: ChainCut) {
     nodes[3]
         .queue(envelope(f_input.metadata, bytes.clone()), now)
         .unwrap();
+    if cut == ChainCut::LegacyResult {
+        use_legacy_result_domain(&mut nodes[3], f_input.metadata, &bytes, now);
+    }
     let out = nodes[3].tick(now).unwrap();
     let (mut arrivals, proof) = service(&mut nodes, 3, out, now);
     let b_reply = arrivals[2].pop().unwrap();
@@ -343,8 +382,22 @@ fn routed_chain(cut: ChainCut) {
     nodes[1]
         .finish_request(a_reply.metadata, true, now)
         .unwrap();
+    let requester_owner = nodes[0]
+        .outgoing
+        .iter()
+        .find(|(_, owner)| owner.metadata.request == ask.request)
+        .map(|(key, owner)| (*key, owner.born));
     let out = nodes[1].tick(now).unwrap();
     let (mut arrivals, first_proof) = service(&mut nodes, 1, out, now);
+    if cut == ChainCut::LegacyResult {
+        assert_eq!(proof.len(), 1);
+        assert_eq!(second_proof.as_slice(), &[(2, 1, proof[0].2)]);
+        assert_eq!(first_proof.as_slice(), &[(1, 0, proof[0].2)]);
+        assert!(arrivals[0].is_empty(), "legacy proof delivered a result");
+        let (key, born) = requester_owner.expect("validated ask owned before reply");
+        assert_eq!(nodes[0].outgoing[&key].born, born);
+        return;
+    }
     let result = arrivals[0].pop().unwrap();
     assert_eq!(result.metadata.request, ask.request);
     assert_eq!(result.metadata.origin, final_peer);
