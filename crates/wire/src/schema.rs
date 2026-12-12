@@ -819,11 +819,21 @@ impl Response {
         Value::Array(a)
     }
     pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        if let Self::Data(Verb::Data {
+            shelf,
+            snapshot,
+            boxes,
+        }) = self
+        {
+            return encode_data_response(shelf, snapshot, boxes);
+        }
         let bytes = encode_canonical(&self.value());
         Self::decode(&bytes)?;
         Ok(bytes)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        #[cfg(test)]
+        response_tests::DECODE_CALLS.with(|calls| calls.set(calls.get() + 1));
         preflight_layout(bytes, Layout::Reply)?;
         let value = decode_strict(bytes)?;
         let a = value.array()?;
@@ -900,6 +910,43 @@ impl Response {
             _ => Err(WireError::Schema("reply kind")),
         }
     }
+}
+
+// Only the typed DATA reply takes this path. Match the inbound layout's
+// count and width errors without encoding or decoding the bodies to check them.
+fn encode_data_response(
+    shelf: &Placement,
+    snapshot: &Fingerprint,
+    boxes: &[Vec<u8>],
+) -> Result<Vec<u8>, WireError> {
+    let box_bytes = derive_box_geometry()?.box_bytes;
+    if boxes.len() > BATCH {
+        return Err(WireError::ResourceLimit);
+    }
+    if boxes.iter().any(|body| body.len() != box_bytes) {
+        return Err(WireError::Schema("bstr width"));
+    }
+
+    let mut encoder = minicbor::Encoder::new(Vec::new());
+    // Vec's minicbor writer is infallible, as in encode_canonical.
+    encoder
+        .array(2)
+        .and_then(|e| e.u8(4))
+        .and_then(|e| e.array(5))
+        .and_then(|e| e.u8(OP_DATA))
+        .and_then(|e| e.u16(shelf.depth()))
+        .and_then(|e| e.bytes(shelf.key()))
+        .and_then(|e| e.bytes(snapshot))
+        .and_then(|e| e.array(boxes.len() as u64))
+        .expect("Vec write");
+    // Reserve before writing any body so Vec growth never moves a body.
+    encoder
+        .writer_mut()
+        .reserve(boxes.len() * (cbor_head_bytes(box_bytes) + box_bytes));
+    for body in boxes {
+        encoder.bytes(body).expect("Vec write");
+    }
+    Ok(encoder.into_writer())
 }
 
 static MAX_DATA_REPLY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -1775,4 +1822,139 @@ fn object_layout(tag: u8) -> Result<&'static [Layout<'static>], WireError> {
         TYPE_CENSUS => &[Uint, Fixed(16), Uint],
         _ => return Err(WireError::Schema("type tag")),
     })
+}
+
+#[cfg(test)]
+mod response_tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    thread_local! {
+        pub(super) static DECODE_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn p3_data_encode_does_not_decode_its_own_reply() {
+        let response = Response::Data(Verb::Data {
+            shelf: Placement::new([0; KEY_BYTES], 0).unwrap(),
+            snapshot: [7; FINGERPRINT_BYTES],
+            boxes: vec![vec![9; derive_box_geometry().unwrap().box_bytes]],
+        });
+        DECODE_CALLS.set(0);
+        let bytes = response.encode().unwrap();
+        assert_eq!(DECODE_CALLS.get(), 0, "Response::encode self-decode count");
+        assert_eq!(Response::decode(&bytes), Ok(response));
+        assert_eq!(DECODE_CALLS.get(), 1, "inbound decode reaches the witness");
+    }
+
+    #[test]
+    fn p3_data_encode_matches_canonical_bytes_and_ordered_bodies() {
+        let width = derive_box_geometry().unwrap().box_bytes;
+        let snapshot = [0x3c; FINGERPRINT_BYTES];
+        for depth in [0, 23, 24, 255, 256] {
+            let mut key = [0; KEY_BYTES];
+            if depth != 0 {
+                key[0] = 0xa5;
+            }
+            if depth == 256 {
+                key[31] = 0x5a;
+            }
+            let shelf = Placement::new(key, depth).unwrap();
+            let bound = Response::reply_bound(&Verb::Get {
+                shelf,
+                recognition: Recognition::Fingerprint(snapshot),
+            });
+            for count in [0, 1, 23, 24, BATCH] {
+                let boxes: Vec<_> = (0..count).map(|i| vec![i as u8; width]).collect();
+                let reference = encode_canonical(&Value::Array(vec![
+                    Value::Uint(4),
+                    Value::Array(vec![
+                        Value::Uint(u64::from(OP_DATA)),
+                        Value::Uint(u64::from(depth)),
+                        Value::Bytes(key.to_vec()),
+                        Value::Bytes(snapshot.to_vec()),
+                        Value::Array(boxes.iter().cloned().map(Value::Bytes).collect()),
+                    ]),
+                ]));
+                let response = Response::Data(Verb::Data {
+                    shelf,
+                    snapshot,
+                    boxes,
+                });
+                let encoded = response.encode().unwrap();
+                assert_eq!(encoded, reference, "depth {depth}, count {count}");
+                assert_eq!(Response::decode(&encoded), Ok(response));
+                assert!(encoded.len() <= bound);
+                if depth == 256 && count == BATCH {
+                    assert_eq!(encoded.len(), bound);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn p3_data_encode_rejects_invalid_typed_replies() {
+        let width = derive_box_geometry().unwrap().box_bytes;
+        let shelf = Placement::new([0; KEY_BYTES], 0).unwrap();
+        let snapshot = [7; FINGERPRINT_BYTES];
+        for (verb, expected) in [
+            (
+                Verb::Data {
+                    shelf,
+                    snapshot,
+                    boxes: vec![vec![0; width - 1]],
+                },
+                WireError::Schema("bstr width"),
+            ),
+            (
+                Verb::Data {
+                    shelf,
+                    snapshot,
+                    boxes: vec![vec![0; width + 1]],
+                },
+                WireError::Schema("bstr width"),
+            ),
+            (
+                Verb::Data {
+                    shelf,
+                    snapshot,
+                    boxes: vec![vec![0; width]; BATCH + 1],
+                },
+                WireError::ResourceLimit,
+            ),
+            (
+                Verb::Data {
+                    shelf,
+                    snapshot,
+                    boxes: vec![Vec::new(); BATCH + 1],
+                },
+                WireError::ResourceLimit,
+            ),
+            (
+                Verb::Deposit {
+                    shelf,
+                    snapshot,
+                    epoch: 42,
+                    boxes: vec![vec![0; width]],
+                },
+                WireError::Schema("reply DATA only"),
+            ),
+            (
+                Verb::Deposit {
+                    shelf,
+                    snapshot,
+                    epoch: 42,
+                    boxes: vec![Vec::new()],
+                },
+                WireError::Schema("bstr width"),
+            ),
+            (Verb::Ping, WireError::Schema("reply DATA only")),
+        ] {
+            let response = Response::Data(verb);
+            let reference = encode_canonical(&response.value());
+            assert_eq!(Response::decode(&reference), Err(expected));
+            assert_eq!(response.encode(), Err(expected));
+        }
+    }
 }
