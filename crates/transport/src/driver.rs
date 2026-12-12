@@ -1220,7 +1220,7 @@ pub struct Node {
     deadlines: Deadlines,
     events: VecDeque<Output>,
     observe: bool,
-    entropy: OsEntropy,
+    entropy: Box<dyn Entropy + Send>,
     clock: SystemClock,
     next_command: u64,
     step_sequence: u64,
@@ -1253,7 +1253,7 @@ impl Node {
     /// Override the production measuring line only in verification harnesses.
     #[doc(hidden)]
     pub fn open_with_measuring_line(options: OpenOptions, line: u64) -> Result<Self, DriverError> {
-        Self::open_with_clock(options, line, SystemClock::default())
+        Self::open_with_clock(options, line, SystemClock::default(), Box::new(OsEntropy))
     }
 
     /// Inject only calendar time for the retention harness. UDP retries and
@@ -1264,6 +1264,18 @@ impl Node {
         line: u64,
         wall: Arc<AtomicU64>,
     ) -> Result<Self, DriverError> {
+        Self::open_with_test_entropy(options, line, wall, Box::new(OsEntropy))
+    }
+
+    /// Inject a wall clock and entropy for deterministic tests only. Production
+    /// callers must use OS entropy; the monotonic clock remains real.
+    #[doc(hidden)]
+    pub fn open_with_test_entropy(
+        options: OpenOptions,
+        line: u64,
+        wall: Arc<AtomicU64>,
+        entropy: Box<dyn Entropy + Send>,
+    ) -> Result<Self, DriverError> {
         Self::open_with_clock(
             options,
             line,
@@ -1271,6 +1283,7 @@ impl Node {
                 wall_override: Some(wall),
                 ..SystemClock::default()
             },
+            entropy,
         )
     }
 
@@ -1278,6 +1291,7 @@ impl Node {
         options: OpenOptions,
         line: u64,
         clock: SystemClock,
+        entropy: Box<dyn Entropy + Send>,
     ) -> Result<Self, DriverError> {
         let sample = clock.sample()?;
         let limit = options.core.state_limit;
@@ -1342,7 +1356,7 @@ impl Node {
             deadlines: Deadlines::default(),
             events: VecDeque::new(),
             observe: false,
-            entropy: OsEntropy,
+            entropy,
             clock,
             next_command: 0,
             step_sequence: 0,
@@ -1435,7 +1449,7 @@ impl Node {
             input,
             forward_round,
             clock,
-            &mut self.entropy,
+            self.entropy.as_mut(),
             &mut |hash| match store.read_box_body(hash) {
                 Ok(bytes) => Some(bytes),
                 Err(error) => {
@@ -1559,7 +1573,7 @@ impl Node {
                                             failure,
                                         },
                                         clock,
-                                        &mut self.entropy,
+                                        self.entropy.as_mut(),
                                     )?;
                                     for effect in failed {
                                         if let Effect::CancelDeadline(token) = effect {
