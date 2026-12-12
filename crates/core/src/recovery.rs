@@ -447,6 +447,8 @@ impl ProcessingBatch {
     fn erase_expired(&mut self, now: WallTime, ttl: Duration) -> bool {
         let before = self.processing.len();
         self.processing.retain(|id, (_, received)| {
+            #[cfg(test)]
+            crate::expiry_work::visit(|w| &mut w.processing);
             if crate::clock::receipt_expired(*received, ttl, now) {
                 if let Some(remaining) = &mut self.remaining {
                     remaining.remove(id);
@@ -773,6 +775,13 @@ pub(crate) struct ExaminedScope {
 }
 
 impl ExaminedScope {
+    pub(crate) fn live_for(&self, conv: Option<&Conversation>, now: WallTime) -> bool {
+        conv.is_some_and(|state| {
+            self.generation == state.knowledge.generation
+                && self.last >= *state.knowledge.clock.recovery_epochs(now).start()
+        })
+    }
+
     fn rows(knowledge: &Knowledge) -> impl Iterator<Item = ReceiveRow> + '_ {
         knowledge
             .writers
@@ -907,23 +916,28 @@ impl ProcessCoverage {
         conversations: &BTreeMap<[u8; 32], Conversation>,
         now: WallTime,
         ttl: Duration,
+        wall_due: bool,
+        epoch_due: bool,
     ) -> bool {
         let mut changed = self.retain(|conv, proof| {
-            !crate::clock::receipt_expired(proof.received, ttl, now)
-                && conversations.get(conv).is_some_and(|state| {
-                    proof.generation == state.knowledge.generation
-                        && proof.epoch >= *state.knowledge.clock.recovery_epochs(now).start()
-                })
+            #[cfg(test)]
+            crate::expiry_work::visit(|w| &mut w.proof);
+            (!wall_due || !crate::clock::receipt_expired(proof.received, ttl, now))
+                && (!epoch_due
+                    || conversations.get(conv).is_some_and(|state| {
+                        proof.generation == state.knowledge.generation
+                            && proof.epoch >= *state.knowledge.clock.recovery_epochs(now).start()
+                    }))
         });
+        if !epoch_due {
+            return changed;
+        }
         for (&body, proofs) in &mut self.0 {
             for (&owner, proof) in proofs {
                 let before = proof.examined.len();
-                proof.examined.retain(|conv, scope| {
-                    conversations.get(conv).is_some_and(|state| {
-                        scope.generation == state.knowledge.generation
-                            && scope.last >= *state.knowledge.clock.recovery_epochs(now).start()
-                    })
-                });
+                proof
+                    .examined
+                    .retain(|conv, scope| scope.live_for(conversations.get(conv), now));
                 if before != proof.examined.len() {
                     self.1.insert((body, owner));
                     changed = true;
@@ -931,6 +945,18 @@ impl ProcessCoverage {
             }
         }
         changed
+    }
+
+    fn next_expiry(&self, ttl: Duration) -> Option<WallTime> {
+        self.0
+            .values()
+            .flat_map(BTreeMap::values)
+            .map(|proof| {
+                #[cfg(test)]
+                crate::expiry_work::visit(|w| &mut w.proof);
+                WallTime(proof.received.0.saturating_add(ttl))
+            })
+            .min()
     }
 
     fn retain(&mut self, mut live: impl FnMut(&[u8; 32], &ProcessProof) -> bool) -> bool {
@@ -1710,30 +1736,119 @@ impl Snapshot {
     /// Erase policy runs before ordinary networking. Restored pending reservations
     /// are already absent but their high-water mark was encoded and survives.
     pub fn erase_expired(&mut self, now: WallTime, ttl: Duration) -> bool {
+        self.erase_due(now, ttl, true, true, true)
+    }
+
+    pub(crate) fn outbox_expiry(&self, entry: &CommittedEntry, now: WallTime) -> WallTime {
+        let Some(conv) = self.conversations.get(&entry.conv_id) else {
+            return now;
+        };
+        let family = conv.knowledge.clock;
+        if family.epoch(now) != entry.position.epoch {
+            return now;
+        }
+        entry
+            .position
+            .epoch
+            .checked_add(1)
+            .and_then(|next| family.boundary(next))
+            .map_or(entry.expires, |turn| entry.expires.min(turn))
+    }
+
+    /// Derive from typed rows, on restore or after wall compaction only.
+    pub(crate) fn next_expiry(&self, now: WallTime, ttl: Duration) -> Option<WallTime> {
         self.held
-            .retain(|(_, _, received)| now.0 < received.0.saturating_add(ttl));
-        self.outbox.retain(|entry| {
-            entry.expires > now
-                && self
-                    .conversations
-                    .get(&entry.conv_id)
-                    .is_some_and(|conv| conv.knowledge.clock.epoch(now) == entry.position.epoch)
-        });
-        self.census
-            .records
-            .retain(|record| now.0 < record.received.0.saturating_add(ttl));
+            .iter()
+            .map(|(_, _, received)| {
+                #[cfg(test)]
+                crate::expiry_work::visit(|w| &mut w.held);
+                *received
+            })
+            .chain(self.census.records.iter().map(|record| {
+                #[cfg(test)]
+                crate::expiry_work::visit(|w| &mut w.census);
+                record.received
+            }))
+            .chain(self.batch.processing.values().map(|(_, received)| {
+                #[cfg(test)]
+                crate::expiry_work::visit(|w| &mut w.processing);
+                *received
+            }))
+            .map(|received| WallTime(received.0.saturating_add(ttl)))
+            .chain(self.outbox.iter().map(|entry| {
+                #[cfg(test)]
+                crate::expiry_work::visit(|w| &mut w.outbox);
+                self.outbox_expiry(entry, now)
+            }))
+            .chain(
+                self.conversations
+                    .values()
+                    .filter_map(|conv| conv.reader.next_receipt_expiry()),
+            )
+            .chain(self.process_coverage.next_expiry(ttl))
+            .min()
+    }
+
+    pub(crate) fn recovery_floor_changed(&self, previous: WallTime, now: WallTime) -> bool {
+        previous != now
+            && self.conversations.values().any(|conv| {
+                let family = conv.knowledge.clock;
+                family.recovery_epochs(previous).start() != family.recovery_epochs(now).start()
+            })
+    }
+
+    pub(crate) fn erase_due(
+        &mut self,
+        now: WallTime,
+        ttl: Duration,
+        wall_due: bool,
+        epoch_due: bool,
+        backwards: bool,
+    ) -> bool {
+        // Outbox entries require exact current-family epoch, not just a
+        // lower recovery floor. A backwards turn can invalidate one before its cut.
+        if wall_due || backwards {
+            self.outbox.retain(|entry| {
+                #[cfg(test)]
+                crate::expiry_work::visit(|w| &mut w.outbox);
+                entry.expires > now
+                    && self
+                        .conversations
+                        .get(&entry.conv_id)
+                        .is_some_and(|conv| conv.knowledge.clock.epoch(now) == entry.position.epoch)
+            });
+        }
+        if !wall_due && !epoch_due {
+            return false;
+        }
+        if wall_due {
+            self.held.retain(|(_, _, received)| {
+                #[cfg(test)]
+                crate::expiry_work::visit(|w| &mut w.held);
+                now.0 < received.0.saturating_add(ttl)
+            });
+            self.census.records.retain(|record| {
+                #[cfg(test)]
+                crate::expiry_work::visit(|w| &mut w.census);
+                now.0 < record.received.0.saturating_add(ttl)
+            });
+        }
         let mut evidence_changed = false;
         let mut expired_receipts = Vec::new();
         for conv in self.conversations.values_mut() {
             let first = *conv.knowledge.clock.recovery_epochs(now).start();
-            let expired = conv.reader.expire_receipts(now, first);
+            let expired = conv
+                .reader
+                .expire_receipts(wall_due.then_some(now), epoch_due.then_some(first));
             evidence_changed |= !expired.is_empty();
             expired_receipts.extend(expired);
-            let (changed, erased) = conv.reader.erase_before(first);
-            evidence_changed |= changed;
-            for id in erased {
-                expired_receipts.push(id);
-                self.batch.completed.remove(&id);
+            if epoch_due {
+                let (changed, erased) = conv.reader.erase_before(first);
+                evidence_changed |= changed;
+                for id in erased {
+                    expired_receipts.push(id);
+                    self.batch.completed.remove(&id);
+                }
             }
         }
         for id in expired_receipts {
@@ -1742,14 +1857,17 @@ impl Snapshot {
             }
         }
         let fact_expiry = evidence_changed
-            | self.process_coverage.expire(&self.conversations, now, ttl)
-            | self.piece_history.expire(|conv, epoch| {
-                self.conversations.get(&conv).is_some_and(|state| {
-                    epoch >= *state.knowledge.clock.recovery_epochs(now).start()
-                })
-            });
+            | self
+                .process_coverage
+                .expire(&self.conversations, now, ttl, wall_due, epoch_due)
+            | (epoch_due
+                && self.piece_history.expire(|conv, epoch| {
+                    self.conversations.get(&conv).is_some_and(|state| {
+                        epoch >= *state.knowledge.clock.recovery_epochs(now).start()
+                    })
+                }));
         self.compact_reference_facts |= fact_expiry;
-        self.batch.erase_expired(now, ttl) | fact_expiry
+        (wall_due && self.batch.erase_expired(now, ttl)) | fact_expiry
     }
 
     pub(crate) fn retire_placed(&mut self, placed: &BTreeSet<TransactionId>) {

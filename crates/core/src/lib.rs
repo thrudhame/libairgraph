@@ -22,3 +22,33 @@ pub mod seats;
 pub mod stream;
 pub mod tenant;
 pub mod wake;
+
+#[cfg(test)]
+mod expiry_work {
+    use std::cell::Cell;
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Visits {
+        pub held: usize,
+        pub outbox: usize,
+        pub census: usize,
+        pub processing: usize,
+        pub receipt: usize,
+        pub proof: usize,
+        pub tenant: usize,
+    }
+
+    thread_local! { static VISITS: Cell<Visits> = Cell::new(Visits::default()); }
+
+    pub(crate) fn visit(counter: impl FnOnce(&mut Visits) -> &mut usize) {
+        VISITS.with(|cell| {
+            let mut visits = cell.take();
+            *counter(&mut visits) += 1;
+            cell.set(visits);
+        });
+    }
+
+    pub(crate) fn take() -> Visits {
+        VISITS.with(Cell::take)
+    }
+}

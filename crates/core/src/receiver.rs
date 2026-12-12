@@ -509,14 +509,32 @@ impl Reader {
         self.dirty.insert(key);
     }
 
-    pub(crate) fn expire_receipts(&mut self, now: WallTime, first_epoch: u64) -> Vec<[u8; 32]> {
+    pub(crate) fn next_receipt_expiry(&self) -> Option<WallTime> {
+        self.entries
+            .values()
+            .flat_map(BTreeMap::values)
+            .filter_map(|branch| {
+                #[cfg(test)]
+                crate::expiry_work::visit(|w| &mut w.receipt);
+                branch.receipt_until
+            })
+            .min()
+    }
+
+    pub(crate) fn expire_receipts(
+        &mut self,
+        now: Option<WallTime>,
+        first_epoch: Option<u64>,
+    ) -> Vec<[u8; 32]> {
         let mut expired = Vec::new();
         for (&key, branches) in &mut self.entries {
             for branch in branches.values_mut() {
-                if branch
-                    .receipt_until
-                    .is_some_and(|expiry| now >= expiry || key.2.epoch < first_epoch)
-                {
+                #[cfg(test)]
+                crate::expiry_work::visit(|w| &mut w.receipt);
+                if branch.receipt_until.is_some_and(|expiry| {
+                    now.is_some_and(|now| now >= expiry)
+                        || first_epoch.is_some_and(|first| key.2.epoch < first)
+                }) {
                     branch.receipt_until = None;
                     expired.push(branch.entry_id);
                     self.dirty.insert(key);
@@ -862,6 +880,19 @@ fn reference_audit_entry() -> VerifiedEntry {
         encrypted: vec![],
         signed: unsigned_fixture_branch(),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn seed_expiry_receipt(
+    reader: &mut Reader,
+    position: Position,
+    expiry: WallTime,
+) -> [u8; 32] {
+    let mut entry = reference_audit_entry();
+    entry.position = position;
+    assert_eq!(reader.record_verified(&entry), Installation::New);
+    reader.open_original_receipt(&entry, expiry);
+    entry.entry_id
 }
 
 #[test]

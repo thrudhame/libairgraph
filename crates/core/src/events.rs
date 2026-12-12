@@ -1324,6 +1324,10 @@ pub struct Node {
     state: Snapshot,
     rings: HashMap<RingKey, RingWork>,
     tenants: BTreeMap<Shelf, Tenant>,
+    tenant_expiry: BTreeSet<(WallTime, Shelf)>,
+    snapshot_expiry: Option<WallTime>,
+    expiry_imported: bool,
+    expiry_examined: bool,
     reader_membership: ReaderMembership,
     attempts: HashMap<RequestToken, Attempt>,
     deadlines: HashMap<DeadlineToken, Task>,
@@ -1400,6 +1404,10 @@ impl Node {
             state: Snapshot::default(),
             rings: HashMap::new(),
             tenants: BTreeMap::new(),
+            tenant_expiry: BTreeSet::new(),
+            snapshot_expiry: None,
+            expiry_imported: false,
+            expiry_examined: false,
             reader_membership: ReaderMembership::default(),
             attempts: HashMap::new(),
             deadlines: HashMap::new(),
@@ -1562,6 +1570,19 @@ impl Node {
     }
     fn ttl() -> Duration {
         crate::clock::TENANT_TTL
+    }
+
+    fn note_snapshot_expiry(&mut self, expiry: WallTime) {
+        self.snapshot_expiry = Some(self.snapshot_expiry.map_or(expiry, |old| old.min(expiry)));
+    }
+
+    fn note_custody_expiry(&mut self, received: WallTime) {
+        self.note_snapshot_expiry(WallTime(received.0.saturating_add(Self::ttl())));
+    }
+
+    fn hold_census_record(&mut self, record: HeartbeatRecord) {
+        self.note_custody_expiry(record.received);
+        self.state.census.records.push(record);
     }
     fn emit(mut event: NodeEvent, command: Option<CommandId>) -> Effect {
         let kind = if matches!(event, NodeEvent::Message { .. }) {
@@ -1858,6 +1879,9 @@ impl Node {
         self.own_pull_consumers.clear();
         self.own_history_turn = None;
         self.state = state;
+        self.snapshot_expiry = self.state.next_expiry(self.current_wall(), Self::ttl());
+        self.expiry_imported = false;
+        self.expiry_examined = false;
         self.restore_tenants();
     }
 
@@ -1880,6 +1904,7 @@ impl Node {
             }
         }
         self.state.held.push((shelf, boxed, received));
+        self.note_custody_expiry(received);
     }
 
     // Promotion from a durable custody pin still needs a serving reference.
@@ -2180,6 +2205,7 @@ impl Node {
     }
     fn restore_tenants(&mut self) {
         self.tenants.clear();
+        self.tenant_expiry.clear();
         self.reader_membership = ReaderMembership::default();
         for (shelf, boxed, received) in &self.state.held {
             self.tenants
@@ -2189,6 +2215,11 @@ impl Node {
                     self.reader_membership.admit(owner)
                 });
         }
+        self.tenant_expiry.extend(
+            self.tenants
+                .iter()
+                .filter_map(|(&shelf, tenant)| tenant.next_expiry().map(|expiry| (expiry, shelf))),
+        );
         self.cascades.retain(|(_, _, shelf), wake| {
             if self.tenants.contains_key(shelf) {
                 true
@@ -2618,15 +2649,44 @@ impl Node {
         boxes: Vec<VerifiedBox>,
         received: WallTime,
     ) -> MergeResult {
-        self.tenants
+        let tenant = self
+            .tenants
             .entry(shelf)
-            .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
-            .merge_with_owners(boxes, received, |owner| self.reader_membership.admit(owner))
+            .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity));
+        let previous = tenant.next_expiry();
+        let result =
+            tenant.merge_with_owners(boxes, received, |owner| self.reader_membership.admit(owner));
+        let next = tenant.next_expiry();
+        if next != previous {
+            if let Some(previous) = previous {
+                self.tenant_expiry.remove(&(previous, shelf));
+            }
+            if let Some(next) = next {
+                self.tenant_expiry.insert((next, shelf));
+            }
+        }
+        result
     }
 
     fn expire_tenants(&mut self, now: WallTime) {
-        for tenant in self.tenants.values_mut() {
+        let mut due = BTreeSet::new();
+        while self
+            .tenant_expiry
+            .first()
+            .is_some_and(|&(expiry, _)| expiry <= now)
+        {
+            let (expiry, shelf) = self.tenant_expiry.pop_first().expect("due tenant");
+            if self.tenants.get(&shelf).and_then(Tenant::next_expiry) == Some(expiry) {
+                due.insert(shelf);
+            }
+        }
+        // Keep B25's per-shelf observer order as well as per-ID owner order.
+        for shelf in due {
+            let tenant = self.tenants.get_mut(&shelf).expect("due tenant");
             tenant.expire_with_owners(now, |owner| self.reader_membership.expire(owner));
+            if let Some(expiry) = tenant.next_expiry() {
+                self.tenant_expiry.insert((expiry, shelf));
+            }
         }
     }
 
@@ -3961,7 +4021,7 @@ impl Node {
         };
         let boxed =
             make_heartbeat(cohort, read_depth + 1, entropy).map_err(|_| StepError::InvalidInput)?;
-        self.state.census.records.push(HeartbeatRecord {
+        self.hold_census_record(HeartbeatRecord {
             cohort,
             boxed,
             received: self.current_wall(),
@@ -5889,6 +5949,7 @@ impl Node {
             .piece_history
             .is_conflicted(opened.signer, &opened.piece);
         let mut pin_source = false;
+        let mut opened_receipt = false;
         let mut complete = !piece_conflict;
         let mut counters = BTreeSet::new();
         let hash = source.body_hash();
@@ -5975,6 +6036,7 @@ impl Node {
                 {
                     if installation != Installation::Duplicate {
                         conv.reader.open_original_receipt(&entry, expires);
+                        opened_receipt = true;
                     }
                     let flag_now = installation != Installation::Duplicate
                         && self.state.certificate_burns.flags_new_content(
@@ -6001,6 +6063,9 @@ impl Node {
             if installation != Installation::Duplicate {
                 self.state.batch.completed.insert(entry.entry_id);
             }
+        }
+        if opened_receipt {
+            self.note_snapshot_expiry(expires);
         }
         if pin_source && self.new_archive_boxes.is_some() && !source.is_archived() {
             self.state.fork_uploads.push(source.clone());
@@ -6444,6 +6509,7 @@ impl Node {
             .iter()
             .map(|entry| entry.boxed.body_hash())
             .collect();
+        let mut first_receipt = None::<WallTime>;
         for work in &self.batch_bodies {
             let id = work.boxed.id();
             let hash = work.boxed.body_hash();
@@ -6462,6 +6528,10 @@ impl Node {
                 .batch
                 .processing
                 .insert(id, (boxed, work.received));
+            first_receipt = Some(first_receipt.map_or(work.received, |old| old.min(work.received)));
+        }
+        if let Some(received) = first_receipt {
+            self.note_custody_expiry(received);
         }
     }
 
@@ -6687,6 +6757,12 @@ impl Node {
                 let (events, complete) =
                     self.accept_opened(opened, &source, replay, expires, read)?;
                 if let Some(counters) = complete {
+                    // Another family's examined window may have turned while
+                    // this scanner was live. Retire it on the next calendar
+                    // step, just as for a qualified import.
+                    self.expiry_examined |= examined.iter().any(|(conv, scope)| {
+                        !scope.live_for(self.state.conversations.get(conv), self.current_wall())
+                    });
                     self.state.process_coverage.record(
                         source.body_hash(),
                         id.conversation,
@@ -6701,6 +6777,7 @@ impl Node {
                             examined: (*examined).clone(),
                         },
                     );
+                    self.note_snapshot_expiry(expires);
                 }
                 self.complete_body_when_idle(id.blob);
                 effects.extend(events.into_iter().map(|event| Self::emit(event, None)));
@@ -6885,7 +6962,24 @@ impl Node {
             self.state.outbox.len(),
             self.state.census.records.len(),
         );
-        self.scrub_pending |= self.state.erase_expired(clock.wall, Self::ttl());
+        let imported = std::mem::take(&mut self.expiry_imported);
+        let examined = std::mem::take(&mut self.expiry_examined);
+        let backwards = clock.wall < previous_wall;
+        let wall_due = self
+            .snapshot_expiry
+            .is_some_and(|expiry| expiry <= clock.wall);
+        let epoch_due = backwards
+            || imported
+            || examined
+            || self.state.recovery_floor_changed(previous_wall, clock.wall);
+        self.scrub_pending |=
+            self.state
+                .erase_due(clock.wall, Self::ttl(), wall_due, epoch_due, backwards);
+        if wall_due {
+            // Early removal can leave a stale lower bound, but a sweep always
+            // replaces it, so that stale bound cannot trigger another sweep.
+            self.snapshot_expiry = self.state.next_expiry(clock.wall, Self::ttl());
+        }
         self.expire_tenants(clock.wall);
         if (before.0 != self.state.held.len()
             || before.2 != self.state.census.records.len()
@@ -7040,6 +7134,7 @@ impl Node {
                                 .conversations
                                 .insert(conv, crate::recovery::Conversation::new(knowledge, None));
                         }
+                        self.expiry_imported = true;
                         self.persist(AfterDurable::Imported(conv))
                     }
                     Err(IdentityError::Stale) => Ok(Vec::new()),
@@ -7828,6 +7923,7 @@ impl Node {
                         .expect("keyed exact commit owns a result");
                     effects.push(publication.committed(key, result));
                 }
+                self.note_snapshot_expiry(self.state.outbox_expiry(&entry, clock.wall));
                 self.state.outbox.push(entry);
                 let rings: Vec<_> = self.rings.keys().copied().collect();
                 for key in rings {
@@ -10184,6 +10280,7 @@ mod observation_tests {
         let id = boxed.id();
         node.state.batch.remaining = Some(BTreeSet::from([id]));
         node.state.batch.processing.insert(id, (boxed, received));
+        node.note_custody_expiry(received);
         node.stage_retained_entries(false, None, &mut |_| panic!("only stage reference"))
             .unwrap();
         assert!(!node.batch_bodies[0].replay);
@@ -10768,6 +10865,413 @@ mod observation_tests {
             panic!("expected one send: {effects:?}")
         };
         send
+    }
+
+    mod p3_ordered_expiry {
+        use super::*;
+        use crate::expiry_work;
+
+        fn sample(wall: Duration) -> ClockSample {
+            ClockSample {
+                wall: WallTime(wall),
+                monotonic: MonotonicTime(Duration::ZERO),
+            }
+        }
+
+        fn offline() -> (Node, Sequence) {
+            let (node, entropy, _, _) = pull_input();
+            let mut config = node.config;
+            config.rings.clear();
+            (Node::new(config).unwrap(), entropy)
+        }
+
+        fn proof(received: WallTime, generation: u64, epoch: u64) -> ProcessProof {
+            ProcessProof {
+                generation,
+                received,
+                epoch,
+                piece: PieceId::restore(&Value::Array(vec![
+                    b(&[3; 32]),
+                    b(&[4; 32]),
+                    Value::Uint(0),
+                ]))
+                .unwrap(),
+                cert: [5; 32],
+                stream: [6; 16],
+                counters: BTreeSet::from([0]),
+                examined: ExaminedScopes::new(),
+            }
+        }
+
+        #[test]
+        fn restored_future_custody_is_not_visited_by_offline_calendar() {
+            let (mut node, mut entropy, _, shelf) = pull_input();
+            let mut clock = node.last_clock;
+            let mut state = Snapshot::default();
+            for byte in 1..=32 {
+                let boxed = VerifiedBox::inline([byte; 32], shelf, vec![byte]).into_archive();
+                state.held.push((shelf, boxed.clone(), clock.wall));
+                state
+                    .batch
+                    .processing
+                    .insert(boxed.body_hash(), (boxed, clock.wall));
+            }
+            node.restore_archive(state, clock).unwrap();
+            assert!(!node.online);
+            assert_eq!(node.state.held.len(), 32);
+            assert_eq!(node.state.batch.processing.len(), 32);
+            assert_eq!(node.tenants[&shelf].ids().len(), 32);
+            clock.wall.0 += Duration::from_secs(1);
+            expiry_work::take();
+            node.step(Input::ClockAdvanced, clock, &mut entropy)
+                .unwrap();
+            let visits = expiry_work::take();
+            eprintln!("before first custody cut: {visits:?}");
+            assert_eq!(visits, expiry_work::Visits::default());
+        }
+
+        #[test]
+        fn populated_online_input_skips_all_snapshot_candidates() {
+            let (mut node, mut entropy) = offline();
+            let start = sample(Duration::from_secs(1));
+            let received = start.wall;
+            let expiry = WallTime(received.0 + Node::ttl());
+            let knowledge = private_receive_fixture();
+            let conv = knowledge.conv_id;
+            let entry = r1_authored_entries(&knowledge, received, 10, 1, &mut entropy)
+                .pop()
+                .unwrap();
+            let boxed = entry.boxed.archive_descriptor();
+            let shelf = boxed.placement();
+            let mut state = Snapshot::with_conversation(knowledge, None);
+            state.held.push((shelf, boxed.clone(), received));
+            state.outbox.push(entry);
+            state.batch.processing.insert(boxed.id(), (boxed, received));
+            state.census.records.push(HeartbeatRecord {
+                cohort: 0,
+                boxed: make_heartbeat(0, 1, &mut entropy).unwrap().into_archive(),
+                received,
+                released: false,
+            });
+            let reader = &mut state.conversations.get_mut(&conv).unwrap().reader;
+            crate::receiver::seed_expiry_receipt(
+                reader,
+                Position {
+                    epoch: 0,
+                    counter: 0,
+                },
+                expiry,
+            );
+            state
+                .process_coverage
+                .record([4; 32], conv, proof(received, 0, 0));
+            node.restore_archive(state, start).unwrap();
+            assert_eq!(
+                node.snapshot_expiry,
+                Some(sample(Duration::from_secs(7200)).wall)
+            );
+            assert_eq!(node.state.held.len(), 1);
+            assert_eq!(node.state.outbox.len(), 1);
+            assert_eq!(node.state.census.records.len(), 1);
+            assert_eq!(node.state.batch.processing.len(), 1);
+            assert_eq!(
+                node.state.conversations[&conv].reader.next_receipt_expiry(),
+                Some(expiry)
+            );
+            assert!(
+                node.state
+                    .process_coverage
+                    .matching(&[4; 32], &node.state.conversations[&conv].knowledge)
+                    .is_some()
+            );
+            node.online = true;
+            expiry_work::take();
+            let effects = node
+                .step(
+                    Input::Durable(TransactionId(u64::MAX)),
+                    sample(Duration::from_secs(2)),
+                    &mut entropy,
+                )
+                .unwrap();
+            assert!(effects.is_empty());
+            let visits = expiry_work::take();
+            eprintln!("populated online before family turn: {visits:?}");
+            assert_eq!(visits, expiry_work::Visits::default());
+        }
+
+        #[test]
+        fn family_floor_retires_ack_and_proof_while_processing_remains_live() {
+            let (mut node, mut entropy) = offline();
+            let cut = Node::ttl() + Duration::from_secs(7200);
+            let before = sample(cut - Duration::from_secs(1));
+            let received = before.wall;
+            let mut state = Snapshot::with_conversation(private_receive_fixture(), None);
+            let conv = *state.conversations.keys().next().unwrap();
+            let reader = &mut state.conversations.get_mut(&conv).unwrap().reader;
+            let acknowledged = crate::receiver::seed_expiry_receipt(
+                reader,
+                Position {
+                    epoch: 0,
+                    counter: 0,
+                },
+                WallTime(received.0 + Node::ttl()),
+            );
+            assert!(state.consume_original_receipt(acknowledged, received));
+            state.batch.completed.insert(acknowledged);
+            state
+                .process_coverage
+                .record([4; 32], conv, proof(received, 0, 0));
+            let boxed = make_heartbeat(0, 1, &mut entropy).unwrap().into_archive();
+            let id = boxed.id();
+            state
+                .held
+                .push((boxed.placement(), boxed.clone(), received));
+            state.batch.processing.insert(id, (boxed, received));
+            state.batch.remaining = Some(BTreeSet::from([id]));
+            let mut oracle =
+                Snapshot::decode(state.encode(node.config.state_limit).unwrap()).unwrap();
+            assert!(oracle.erase_expired(sample(cut).wall, Node::ttl()));
+            node.restore_archive(state, before).unwrap();
+            node.online = true;
+            assert!(!node.private_receive_is_live());
+            expiry_work::take();
+            let effects = node
+                .step_with_archive(Input::ClockAdvanced, sample(cut), &mut entropy, &mut |_| {
+                    panic!("calendar must not read PROCESS bodies")
+                })
+                .unwrap();
+            assert!(matches!(
+                checkpoint(&effects),
+                PersistOperation::Erase { .. }
+            ));
+            let visits = expiry_work::take();
+            eprintln!("family floor during PROCESS: {visits:?}");
+            assert_eq!(
+                (visits.held, visits.outbox, visits.processing, visits.tenant),
+                (0, 0, 0, 0)
+            );
+            assert_eq!((visits.receipt, visits.proof), (1, 1));
+            assert_eq!(node.state.acknowledged, oracle.acknowledged);
+            assert!(node.state.acknowledged.is_empty());
+            let conv = &node.state.conversations[&conv];
+            assert_eq!(conv.reader.audit_entry_ids().count(), 0);
+            assert!(
+                node.state
+                    .process_coverage
+                    .matching(&[4; 32], &conv.knowledge)
+                    .is_none()
+            );
+            assert_eq!(node.state.batch.processing, oracle.batch.processing);
+            assert_eq!(node.state.batch.completed, oracle.batch.completed);
+            assert_eq!(node.state.batch.remaining, Some(BTreeSet::from([id])));
+            assert!(!node.state.batch.marker_durable);
+            assert!(!node.private_receive_is_live());
+        }
+
+        #[test]
+        fn qualified_import_retires_proof_and_examined_scope_before_wall_cut() {
+            use crate::identity::{author_fingerprint, sign_knowledge_bundle};
+            use airgraph_crypto::Secret;
+
+            let (mut node, mut entropy) = offline();
+            let now = sample(Duration::from_secs(1));
+            let established = private_receive_fixture();
+            let id = established.conv_id;
+            let fingerprint = author_fingerprint(&established.writers[0].card.persona_pub).unwrap();
+            let bundle = |conv, generation| {
+                sign_knowledge_bundle(
+                    conv,
+                    generation,
+                    &Secret::new([3; 32]),
+                    established.clock,
+                    &established.writers,
+                    &Secret::new([11; 32]),
+                    now.wall.0.as_secs(),
+                )
+                .unwrap()
+            };
+            let old = verify_import_bundle(&bundle(id, 1), fingerprint, None).unwrap();
+            let other_id = [9; 32];
+            let other = verify_import_bundle(&bundle(other_id, 1), fingerprint, None).unwrap();
+            let mut p = proof(now.wall, 1, 0);
+            p.examined
+                .insert(id, ExaminedScope::examined(&old, &(0..=0)));
+            let mut state = Snapshot::with_conversation(old, None);
+            state
+                .conversations
+                .insert(other_id, crate::recovery::Conversation::new(other, None));
+            state
+                .process_coverage
+                .record([4; 32], id, proof(now.wall, 1, 0));
+            state.process_coverage.record([5; 32], other_id, p);
+            let boxed = make_heartbeat(0, 1, &mut entropy).unwrap().into_archive();
+            state.held.push((boxed.placement(), boxed, now.wall));
+            node.restore_archive(state, now).unwrap();
+            let import = node
+                .step(
+                    Command::ImportBundle {
+                        bytes: bundle(id, 2),
+                        author_fingerprint: fingerprint,
+                    }
+                    .encode(CommandId(1))
+                    .unwrap(),
+                    now,
+                    &mut entropy,
+                )
+                .unwrap();
+            assert_eq!(node.state.conversations[&id].knowledge.generation, 2);
+            expiry_work::take();
+            node.step(persistence_receipt(import), now, &mut entropy)
+                .unwrap();
+            let visits = expiry_work::take();
+            eprintln!("same-wall import: {visits:?}");
+            assert_eq!(
+                visits,
+                expiry_work::Visits {
+                    proof: 2,
+                    ..Default::default()
+                }
+            );
+            let old = verify_import_bundle(&bundle(id, 1), fingerprint, None).unwrap();
+            assert!(
+                node.state
+                    .process_coverage
+                    .matching(&[4; 32], &old)
+                    .is_none()
+            );
+            let live = node
+                .state
+                .process_coverage
+                .matching(&[5; 32], &node.state.conversations[&other_id].knowledge)
+                .unwrap();
+            assert!(live.examined.is_empty());
+            assert_eq!(node.state.held.len(), 1);
+        }
+
+        #[test]
+        fn skipped_window_and_saturated_boundary_match_offline_reopen() {
+            let (mut node, mut entropy) = offline();
+            let start = sample(Duration::from_secs(1));
+            let keep = sample(Duration::MAX - Duration::from_secs(1));
+            let mut state = Snapshot::default();
+            let shelf = Shelf::new(0, [0; 32]).unwrap();
+            for (id, received) in [(1, start.wall), (2, keep.wall)] {
+                let boxed = VerifiedBox::inline([id; 32], shelf, vec![id]).into_archive();
+                state.held.push((shelf, boxed.clone(), received));
+                state.batch.processing.insert(boxed.id(), (boxed, received));
+            }
+            node.restore_archive(state, start).unwrap();
+            let skipped = sample(Node::ttl() + Duration::from_secs(31));
+            let at_cut = sample(Duration::MAX);
+            let mut oracle = Snapshot::default();
+            oracle.held.clone_from(&node.state.held);
+            oracle
+                .batch
+                .processing
+                .clone_from(&node.state.batch.processing);
+            for clock in [skipped, start, keep, at_cut] {
+                oracle.erase_expired(clock.wall, Node::ttl());
+                expiry_work::take();
+                let _ = node
+                    .step(Input::ClockAdvanced, clock, &mut entropy)
+                    .unwrap();
+                assert_eq!(node.state.held, oracle.held);
+                assert_eq!(node.state.batch.processing, oracle.batch.processing);
+                let ids: Vec<_> = oracle.held.iter().map(|(_, boxed, _)| boxed.id()).collect();
+                assert_eq!(node.tenants[&shelf].ids(), ids);
+                let visits = expiry_work::take();
+                eprintln!("skip/backwards/saturation at {:?}: {visits:?}", clock.wall);
+                if clock == start || clock == keep {
+                    assert_eq!(visits, expiry_work::Visits::default());
+                }
+            }
+            assert!(node.state.held.is_empty());
+            let (mut reopened, _) = offline();
+            reopened.restore_archive(oracle, at_cut).unwrap();
+            assert!(reopened.state.batch.processing.is_empty());
+            assert!(reopened.tenants.is_empty());
+        }
+
+        #[test]
+        fn stale_early_processing_cut_is_replaced_by_survivor() {
+            let (mut node, mut entropy) = offline();
+            let first = sample(Duration::from_secs(1));
+            let second = sample(Duration::from_secs(100));
+            let mut state = Snapshot::default();
+            let shelf = Shelf::new(0, [0; 32]).unwrap();
+            for (id, received) in [(1, first.wall), (2, second.wall)] {
+                let boxed = VerifiedBox::inline([id; 32], shelf, vec![id]).into_archive();
+                state.batch.processing.insert(boxed.id(), (boxed, received));
+            }
+            node.restore_archive(state, first).unwrap();
+            assert!(node.complete_body_when_idle([1; 32]));
+            let stale = sample(first.wall.0 + Node::ttl());
+            let live = sample(second.wall.0 + Node::ttl());
+            expiry_work::take();
+            assert!(
+                node.step(Input::ClockAdvanced, stale, &mut entropy)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                expiry_work::take().processing,
+                2,
+                "one surviving row, one rebuilt deadline"
+            );
+            assert_eq!(node.snapshot_expiry, Some(live.wall));
+            assert!(
+                node.step(Input::ClockAdvanced, stale, &mut entropy)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(expiry_work::take(), expiry_work::Visits::default());
+            let effects = node.step(Input::ClockAdvanced, live, &mut entropy).unwrap();
+            assert!(matches!(
+                checkpoint(&effects),
+                PersistOperation::Erase { .. }
+            ));
+            assert_eq!(expiry_work::take().processing, 1);
+            assert!(node.state.batch.processing.is_empty());
+        }
+
+        #[test]
+        fn outbox_family_turn_and_backwards_sample_match_full_erase() {
+            for (start_sec, end_sec) in [(7199, 7200), (7200, 7199)] {
+                let (mut node, mut entropy) = offline();
+                let start = sample(Duration::from_secs(start_sec));
+                let end = sample(Duration::from_secs(end_sec));
+                let knowledge = private_receive_fixture();
+                let entry = r1_authored_entries(&knowledge, start.wall, 10, 1, &mut entropy)
+                    .pop()
+                    .unwrap();
+                assert!(entry.expires > end.wall);
+                let mut state = Snapshot::with_conversation(knowledge, None);
+                state.transaction = entry.transaction;
+                // Compare the typed authority directly. Encoding this fixture
+                // would require the original writer's durable high-water too.
+                let mut oracle = Snapshot::with_conversation(private_receive_fixture(), None);
+                oracle.outbox.push(entry.clone());
+                state.outbox.push(entry);
+                oracle.erase_expired(end.wall, Node::ttl());
+                node.restore_archive(state, start).unwrap();
+                assert_eq!(node.state.outbox.len(), 1);
+                expiry_work::take();
+                let effects = node.step(Input::ClockAdvanced, end, &mut entropy).unwrap();
+                assert!(matches!(
+                    checkpoint(&effects),
+                    PersistOperation::Erase { .. }
+                ));
+                assert_eq!(node.state.outbox.len(), oracle.outbox.len());
+                assert!(node.state.outbox.is_empty());
+                assert_eq!(
+                    expiry_work::take(),
+                    expiry_work::Visits {
+                        outbox: 1,
+                        ..Default::default()
+                    }
+                );
+            }
+        }
     }
 
     mod p3_shelf_fingerprint {
