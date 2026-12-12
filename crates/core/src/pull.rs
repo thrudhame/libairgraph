@@ -6,6 +6,7 @@ use crate::directory::{Listing, ListingEntry};
 use crate::seats::NodeId;
 use crate::tenant::Shelf;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::convert::Infallible;
 use std::time::Duration;
 
 // Reader-local working pace, not a mover timeout or membership limit.
@@ -155,6 +156,17 @@ impl AskPool {
         ask: Ask,
         token: RequestToken,
     ) -> Reservation {
+        self.reserve_remote_ask_with(consumer, ask, || Ok::<_, Infallible>(token))
+            .expect("infallible token")
+    }
+
+    /// Prepare fresh work only on admission, before installing or dequeueing it.
+    pub(crate) fn reserve_remote_ask_with<E>(
+        &mut self,
+        consumer: PullId,
+        ask: Ask,
+        fresh_token: impl FnOnce() -> Result<RequestToken, E>,
+    ) -> Result<Reservation, E> {
         let key = (ask.context.ring, ask.remote);
         let intent = WaitingAsk { consumer, ask };
         if let Some(open) = self.open.get_mut(&key) {
@@ -162,18 +174,19 @@ impl AskPool {
                 open.consumers.insert(consumer);
                 let token = open.token;
                 self.remove_waiting_intent(intent);
-                return Reservation::Shared(token);
+                return Ok(Reservation::Shared(token));
             }
             if !self.waiting.iter().any(|wait| wait.same_intent(intent)) {
                 self.waiting.push_back(intent);
             }
-            return Reservation::Waiting;
+            return Ok(Reservation::Waiting);
         }
         if self.foreground() >= self.budget {
-            return Reservation::Budget;
+            return Ok(Reservation::Budget);
         }
+        let token = fresh_token()?;
         if token.context != ask.context {
-            return Reservation::Budget;
+            return Ok(Reservation::Budget);
         }
         self.open.insert(
             key,
@@ -186,7 +199,7 @@ impl AskPool {
             },
         );
         self.remove_waiting_intent(intent);
-        Reservation::Started(token)
+        Ok(Reservation::Started(token))
     }
     pub(crate) fn remove_waiting_intent(&mut self, intent: WaitingAsk) {
         self.waiting.retain(|wait| !wait.same_intent(intent));
@@ -733,6 +746,30 @@ mod tests {
             context: at.context,
             id: RequestId([id; 32]),
         }
+    }
+
+    #[test]
+    fn p3_ask_token_wrong_context_and_failed_preparation_do_not_admit() {
+        let mut pool = AskPool::new(1);
+        let consumer = PullId(1);
+        let ask = ask(0);
+        let mut wrong = token(ask, 1);
+        wrong.context.generation = Generation(1);
+        assert_eq!(
+            pool.reserve_remote_ask(consumer, ask, wrong),
+            Reservation::Budget
+        );
+        assert_eq!(
+            pool.reserve_remote_ask_with(consumer, ask, || Err("entropy")),
+            Err("entropy")
+        );
+        assert!(!pool.owns(consumer));
+        assert_eq!(pool.foreground(), 0);
+        let fresh = token(ask, 2);
+        assert_eq!(
+            pool.reserve_remote_ask(consumer, ask, fresh),
+            Reservation::Started(fresh)
+        );
     }
 
     #[test]

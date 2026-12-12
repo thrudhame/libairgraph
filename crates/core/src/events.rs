@@ -2006,17 +2006,14 @@ impl Node {
         Ok(Deadline { token, at })
     }
     fn token(
-        &mut self,
+        next_request: &mut u64,
         context: GenerationContext,
         entropy: &mut dyn Entropy,
     ) -> Result<RequestToken, StepError> {
         let mut id = [0; 32];
         entropy.fill(&mut id).map_err(StepError::Entropy)?;
-        let serial = self.next_request.to_be_bytes();
-        self.next_request = self
-            .next_request
-            .checked_add(1)
-            .ok_or(StepError::InvalidInput)?;
+        let serial = next_request.to_be_bytes();
+        *next_request = next_request.checked_add(1).ok_or(StepError::InvalidInput)?;
         // The random prefix preserves unpredictability; the non-wrapping
         // serial makes uniqueness independent of the returned entropy.
         id[24..].copy_from_slice(&serial);
@@ -2040,7 +2037,7 @@ impl Node {
         if !self.online || self.state.airplane || work.ring.phase() == RingPhase::Offline {
             return Err(StepError::InvalidInput);
         }
-        let token = self.token(context, entropy)?;
+        let token = Self::token(&mut self.next_request, context, entropy)?;
         let metadata = NetworkMetadata {
             request: token,
             origin,
@@ -2912,7 +2909,7 @@ impl Node {
         // An exact open ask already owns the route. Joining it needs neither
         // another lookup, fresh request identity, nor a device-budget slot.
         if let Some((token, _)) = self.asks.matching_owner(ask) {
-            let pause = self.next_index_pause(id, ask, entropy)?;
+            let pause = Self::next_index_pause(self.pulls.get(&id), ask, entropy)?;
             if let Some(attempt) = self.attempts.get(&token) {
                 self.observe_ask(
                     id,
@@ -2981,16 +2978,15 @@ impl Node {
             return self.resolve_holder(id, ask, entropy, effects);
         };
         self.observe_ask(id, ask, AskDecision::Resolved(route.peer.pointer));
-        let token = self.token(ask.context, entropy)?;
-        let pause = if matches!(ask.kind, AskKind::Index { .. })
-            && self.asks.remote_owner(ask).is_none()
-            && self.asks.foreground() < self.asks.foreground_budget()
-        {
-            self.next_index_pause(id, ask, entropy)?
-        } else {
-            None
-        };
-        match self.asks.reserve_remote_ask(id, ask, token) {
+        let mut pause = None;
+        let next_request = &mut self.next_request;
+        let pulls = &self.pulls;
+        let reservation = self.asks.reserve_remote_ask_with(id, ask, || {
+            let token = Self::token(next_request, ask.context, entropy)?;
+            pause = Self::next_index_pause(pulls.get(&id), ask, entropy)?;
+            Ok::<_, StepError>(token)
+        })?;
+        match reservation {
             Reservation::Started(token) => {
                 self.observe_ask(id, ask, AskDecision::Reserved(token));
                 let verb = match ask.kind {
@@ -3051,13 +3047,12 @@ impl Node {
     }
 
     fn next_index_pause(
-        &self,
-        id: PullId,
+        work: Option<&Discovery>,
         ask: Ask,
         entropy: &mut dyn Entropy,
     ) -> Result<Option<Duration>, StepError> {
         if let AskKind::Index { .. } = ask.kind
-            && let Some(work) = self.pulls.get(&id)
+            && let Some(work) = work
         {
             return work.pull.next_index_pause(entropy);
         }
@@ -10996,7 +10991,9 @@ mod observation_tests {
         let mut entropy = SamePrefix(0);
         let mut issued = HashSet::new();
         for _ in 0..64 {
-            assert!(issued.insert(node.token(context, &mut entropy).unwrap()));
+            assert!(
+                issued.insert(Node::token(&mut node.next_request, context, &mut entropy).unwrap())
+            );
         }
         assert!(
             node.attempts.is_empty(),
@@ -13048,6 +13045,287 @@ mod observation_tests {
                     Response::Refused { closer: vec![] }
                 );
             }
+        }
+    }
+
+    mod p3_ask_token {
+        use super::*;
+
+        #[derive(Default)]
+        struct Draws {
+            lengths: Vec<usize>,
+            fail: Option<usize>,
+        }
+
+        impl Entropy for Draws {
+            fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+                self.lengths.push(bytes.len());
+                bytes.fill(u8::try_from(self.lengths.len()).unwrap());
+                if self.fail == Some(bytes.len()) {
+                    return Err(EntropyError::Unavailable);
+                }
+                Ok(())
+            }
+        }
+
+        fn fixture(budget: usize) -> (Node, GenerationContext, Shelf, [Peer; 3]) {
+            let (mut node, _, _, shelf) = pull_input();
+            let ring = node.config.rings[0].key;
+            let context = node.context_for(ring).unwrap();
+            let peers = [9, 10, 11].map(holder_peer);
+            for peer in peers {
+                node.rings.get_mut(&ring).unwrap().ring.observe_contact(
+                    context,
+                    Contact {
+                        peer,
+                        namer: None,
+                        first_hand: true,
+                    },
+                );
+            }
+            node.asks = AskPool::new(budget);
+            (node, context, shelf, peers)
+        }
+
+        fn add_pull(node: &mut Node, id: PullId, ask: Ask, peers: &[Peer]) {
+            let remotes: Vec<_> = peers.iter().map(|peer| peer.id).collect();
+            let mut pull = Pull::new(
+                id,
+                ask.context,
+                ask.shelf,
+                0,
+                ReaderLevers {
+                    ask_while_discovering: true,
+                    withhold: false,
+                },
+                remotes.clone(),
+            );
+            pull.discover_members(&remotes, true);
+            node.pulls.insert(
+                id,
+                Discovery::new(Lookup::new(ask.shelf.key(), vec![]), pull),
+            );
+        }
+
+        fn token(context: GenerationContext, fill: u8, serial: u64) -> RequestToken {
+            let mut bytes = [fill; 32];
+            bytes[24..].copy_from_slice(&serial.to_be_bytes());
+            RequestToken {
+                context,
+                id: RequestId(bytes),
+            }
+        }
+
+        fn release(node: &mut Node, token: RequestToken) {
+            assert!(node.attempts.remove(&token).is_some());
+            node.close_failed_reader(token);
+        }
+
+        #[test]
+        fn started_shared_busy_and_full_keep_fifo_and_current_recognition() {
+            let (mut node, context, shelf, [a, b, c]) = fixture(2);
+            let mut entropy = Draws::default();
+            let serial = node.next_request;
+            let current = node.fingerprint(context.ring, shelf).unwrap();
+            let [index_a, index_b, index_c] = [a, b, c].map(|peer| Ask {
+                context,
+                remote: peer.id,
+                shelf,
+                kind: AskKind::Index { epoch: 0 },
+            });
+            let mut owners = Vec::new();
+            for (i, (peer, ask)) in [(a, index_a), (b, index_b)].into_iter().enumerate() {
+                let consumer = PullId(i as u64);
+                add_pull(&mut node, consumer, ask, &[peer]);
+                let mut effects = Vec::new();
+                node.schedule_ask(consumer, ask, &mut entropy, &mut effects)
+                    .unwrap();
+                let send = only_send(&effects);
+                assert_eq!(send.metadata.recipient, peer);
+                assert_eq!(
+                    send.metadata.request,
+                    token(context, i as u8 + 1, serial + i as u64)
+                );
+                owners.push(send.metadata.request);
+            }
+            let mut effects = Vec::new();
+            let shared = PullId(2);
+            add_pull(&mut node, shared, index_a, &[a]);
+            node.schedule_ask(shared, index_a, &mut entropy, &mut effects)
+                .unwrap();
+            assert!(effects.is_empty());
+            assert_eq!(
+                (node.next_request, entropy.lengths.as_slice()),
+                (serial + 2, &[32, 32][..])
+            );
+            assert_eq!(
+                node.asks
+                    .consumers(owners[0])
+                    .into_iter()
+                    .collect::<HashSet<_>>(),
+                HashSet::from([PullId(0), shared])
+            );
+
+            let mut checkpoints = Vec::new();
+            // Queue B first, then A. Freeing A first must not reorder the sends.
+            for (id, peer, index) in [(PullId(3), b, index_b), (PullId(4), a, index_a)] {
+                let get = Ask {
+                    kind: AskKind::Get {
+                        fingerprint: current,
+                    },
+                    ..index
+                };
+                add_pull(&mut node, id, get, &[peer]);
+                node.schedule_ask(id, get, &mut entropy, &mut effects)
+                    .unwrap();
+                assert_eq!(node.asks.waiter_count(id), 1);
+                checkpoints.push((node.next_request - serial, entropy.lengths.len()));
+            }
+            let full = PullId(5);
+            add_pull(&mut node, full, index_c, &[c]);
+            node.schedule_ask(full, index_c, &mut entropy, &mut effects)
+                .unwrap();
+            assert!(effects.is_empty());
+            assert!(!node.asks.owns(full));
+            assert_eq!(node.asks.foreground(), 2);
+            assert_eq!(node.asks.remote_owner(index_a), Some(owners[0]));
+            assert_eq!(node.asks.remote_owner(index_b), Some(owners[1]));
+            checkpoints.push((node.next_request - serial, entropy.lengths.len()));
+            assert_eq!(
+                checkpoints,
+                [(2, 2); 3],
+                "busy B, busy A, then full budget: (serial, entropy draws)"
+            );
+
+            node.merge_tenant(
+                shelf,
+                vec![VerifiedBox::inline([91; 32], shelf, vec![1])],
+                node.current_wall(),
+            );
+            let updated = node.fingerprint(context.ring, shelf).unwrap();
+            assert_ne!(updated, current);
+            for owner in owners {
+                release(&mut node, owner);
+            }
+            let effects = node.resume_waiters(&mut entropy).unwrap();
+            let [Effect::Send(first), Effect::Send(second)] = effects.as_slice() else {
+                panic!("expected only two FIFO GET sends: {effects:?}");
+            };
+            for (i, (send, peer, id)) in [(first, b, PullId(3)), (second, a, PullId(4))]
+                .into_iter()
+                .enumerate()
+            {
+                let expected = token(context, i as u8 + 3, serial + i as u64 + 2);
+                assert_eq!(send.metadata.recipient, peer);
+                assert_eq!(send.metadata.request, expected);
+                assert_eq!(node.asks.consumers(expected), vec![id]);
+                assert_eq!(node.asks.waiter_count(id), 0);
+                assert_eq!(
+                    airgraph_wire::schema::decode_verb(send.body.as_slice()).unwrap(),
+                    Verb::Get {
+                        shelf: shelf.placement(),
+                        recognition: Recognition::Fingerprint(updated),
+                    }
+                );
+            }
+            assert_eq!(node.next_request, serial + 4);
+            assert_eq!(entropy.lengths, [32; 4]);
+        }
+
+        #[test]
+        fn allocation_and_pause_failures_leave_owners_and_waiter_in_place() {
+            let (mut node, context, shelf, peers) = fixture(3);
+            let [a, b, c] = peers;
+            let [first, second, third] = peers.map(|peer| Ask {
+                context,
+                remote: peer.id,
+                shelf,
+                kind: AskKind::Index { epoch: 0 },
+            });
+            let mut setup = Draws::default();
+            let owner = PullId(0);
+            let shared = PullId(1);
+            let blocker = PullId(2);
+            add_pull(&mut node, owner, first, &peers);
+            add_pull(&mut node, shared, first, &peers);
+            add_pull(&mut node, blocker, third, &[c]);
+            let mut effects = Vec::new();
+            for ask in [first, second] {
+                node.schedule_ask(owner, ask, &mut setup, &mut effects)
+                    .unwrap();
+                node.schedule_ask(shared, ask, &mut setup, &mut effects)
+                    .unwrap();
+            }
+            let [Effect::Send(send_a), Effect::Send(send_b)] = effects.as_slice() else {
+                panic!("expected the first two INDEX sends: {effects:?}");
+            };
+            assert_eq!(send_a.metadata.recipient, a);
+            assert_eq!(send_b.metadata.recipient, b);
+            let existing = [send_a.metadata.request, send_b.metadata.request];
+            let conflict = Ask {
+                kind: AskKind::Index { epoch: 1 },
+                ..third
+            };
+            effects.clear();
+            node.schedule_ask(blocker, conflict, &mut setup, &mut effects)
+                .unwrap();
+            let blocking = only_send(&effects).metadata.request;
+            effects.clear();
+            node.schedule_ask(owner, third, &mut setup, &mut effects)
+                .unwrap();
+            assert!(effects.is_empty());
+            assert_eq!(node.asks.waiter_count(owner), 1);
+            release(&mut node, blocking);
+
+            for (failure, draws, spent) in [(32, &[32][..], 0), (8, &[32, 8][..], 1)] {
+                let serial = node.next_request;
+                let mut entropy = Draws {
+                    fail: Some(failure),
+                    ..Draws::default()
+                };
+                assert!(matches!(
+                    node.resume_waiters(&mut entropy),
+                    Err(StepError::Entropy(EntropyError::Unavailable))
+                ));
+                assert_eq!(entropy.lengths, draws);
+                assert_eq!(node.next_request, serial + spent);
+                assert_eq!(node.asks.waiter_count(owner), 1);
+                assert_eq!(node.asks.remote_owner(first), Some(existing[0]));
+                assert_eq!(node.asks.remote_owner(second), Some(existing[1]));
+                assert_eq!(node.asks.remote_owner(third), None);
+                assert_eq!(node.attempts.len(), 2);
+                assert!(node.pulls[&owner].pull.index_pause().is_none());
+            }
+
+            let serial = node.next_request;
+            let mut entropy = Draws::default();
+            let effects = node.resume_waiters(&mut entropy).unwrap();
+            let [Effect::Send(send), Effect::ArmDeadline(pause)] = effects.as_slice() else {
+                panic!("INDEX send must precede its pause: {effects:?}");
+            };
+            assert_eq!(send.metadata.recipient, c);
+            assert_eq!(send.metadata.request, token(context, 1, serial));
+            assert_eq!(node.pulls[&owner].pull.index_pause(), Some(*pause));
+            assert_eq!(node.asks.waiter_count(owner), 0);
+            assert_eq!(entropy.lengths, [32, 8]);
+            assert_eq!(node.next_request, serial + 1);
+
+            let mut shared_effects = Vec::new();
+            node.schedule_ask(shared, third, &mut entropy, &mut shared_effects)
+                .unwrap();
+            let [Effect::ArmDeadline(pause)] = shared_effects.as_slice() else {
+                panic!("share must arm its own pause without sending: {shared_effects:?}");
+            };
+            assert_eq!(node.pulls[&shared].pull.index_pause(), Some(*pause));
+            assert_eq!(
+                node.asks
+                    .consumers(send.metadata.request)
+                    .into_iter()
+                    .collect::<HashSet<_>>(),
+                HashSet::from([owner, shared])
+            );
+            assert_eq!(entropy.lengths, [32, 8, 8]);
+            assert_eq!(node.next_request, serial + 1);
         }
     }
 
