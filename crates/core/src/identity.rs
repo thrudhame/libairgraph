@@ -439,16 +439,6 @@ fn verify_bundle_value(
         .map(WriterRow::parse)
         .collect::<Result<_, _>>()?;
     validate_rows(&writers)?;
-    if let Some(held) = held {
-        for row in &writers {
-            if let Some(previous) = held.row(&cert_digest(&row.cert)?)
-                && let (Some(old), Some(new)) = (&previous.tip, &row.tip)
-                && new.epoch < old.epoch
-            {
-                return Err(IdentityError::Stale);
-            }
-        }
-    }
     let sharer = fields[6].fixed()?;
     let signer = bare_bundle_sharer(&writers, sharer, expected_fingerprint)?;
     verify_strict(
@@ -788,18 +778,19 @@ mod p3_bundle_sharer {
     }
 
     #[test]
-    fn held_clock_generation_and_tip_cannot_regress() {
+    fn held_clock_and_generation_guard_a_newer_signed_earlier_tip() {
         let sharer = identity(1, 2);
         let fp = fingerprint(&sharer);
         let mut writer = row(&sharer, 0, 5);
-        writer.tip.as_mut().unwrap().epoch = 2;
+        writer.tip = Some(writer.tip.as_ref().unwrap().advance(2, 1).unwrap());
         let held_bundle = bare(2, 2, &[writer], &sharer.cert, &sharer.device_seed);
         let held = verify_import_bundle(&encode_canonical(&held_bundle), fp, None).unwrap();
+        assert_eq!(held.generation, 2);
+        assert_eq!(held.writers[0].tip.as_ref().unwrap().epoch, 2);
         for (generation, hours, error) in [
             (3, 4, IdentityError::EpochLength),
             (1, 2, IdentityError::Stale),
             (2, 2, IdentityError::Stale),
-            (3, 2, IdentityError::Stale), // Current generation advances but the tip rolls back.
         ] {
             let candidate = bare(
                 generation,
@@ -813,6 +804,23 @@ mod p3_bundle_sharer {
                 error
             );
         }
+        // SPEC 3.14 and 4906-4908: the earlier state is a signed grant, not
+        // a backwards derivation. A matching-clock newer generation installs it.
+        let writer = row(&sharer, DEPARTED, 5);
+        let offered_tip = writer.tip.as_ref().unwrap().value();
+        let candidate = bare(3, 2, &[writer], &sharer.cert, &sharer.device_seed);
+        let bytes = encode_canonical(&candidate);
+        let offered = verify_import_bundle(&bytes, fp, None).unwrap();
+        assert_eq!(offered.writers[0].tip.as_ref().unwrap().epoch, 1);
+        assert_eq!(offered.writers[0].cert, held.writers[0].cert);
+        let imported = verify_import_bundle(&bytes, fp, Some(&held))
+            .expect("G3's signed tip 1 must replace G2's tip 2 on the same clock");
+        assert_eq!(imported.generation, 3);
+        assert_eq!(
+            imported.writers[0].tip.as_ref().unwrap().value(),
+            offered_tip
+        );
+        assert_eq!(imported.runtime_value(), saved_bundle(&candidate, fp, true));
     }
 
     struct NoEntropy;
