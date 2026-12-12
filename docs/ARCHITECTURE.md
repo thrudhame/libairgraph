@@ -423,6 +423,9 @@ the serving path has no application body cache. The reader maintains paid-key
 membership from actual tenant-owner admissions and expiry. Local pulls hash
 only demanded changes to their canonical ID set. That set includes withheld
 tenant holdings but never an indexer's mailbox or a serving-history cut.
+Calendar steps check the next wall expiry before walking snapshot rows. Tenant
+custody retires in due-time order, and family recovery floors independently
+retire reader evidence. Neither waits for a PROCESS batch marker.
 The 8 MiB soak measuring line
 counts logical on-disk bytes in the image (including the journal), bodies and
 holding references, including orphan deposits, without double-counting the

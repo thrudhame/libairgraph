@@ -1,10 +1,9 @@
 //! Held-shelf state. Receipt TTL and union-in are independent of ring identity.
-use crate::clock::receipt_expired;
 use crate::contract::WallTime;
 use crate::seats::{NodeId, padded_prefix};
 use airgraph_wire::codec::{Value, WireError};
 use airgraph_wire::schema::{b, tuple};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -203,12 +202,6 @@ impl VerifiedBox {
     }
 }
 
-#[derive(Debug, Clone)]
-struct HeldBox {
-    box_bytes: VerifiedBox,
-    received: WallTime,
-}
-
 /// One actual tenant reference, not a wire arrival or a serving observation.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TenantOwner {
@@ -227,38 +220,40 @@ impl From<&VerifiedBox> for TenantOwner {
 
 #[derive(Debug)]
 struct HeldOwners {
-    first: HeldBox,
-    // Additional verified durable references are not duplicate arrivals.
-    // Each can outlive the first or match a different paid-key prefix.
-    additional: Vec<HeldBox>,
+    // Durable references are in admission order, even across backwards wall
+    // samples. The first surviving reference owns the usage charge.
+    first_order: u64,
+    first: VerifiedBox,
+    additional: BTreeMap<u64, VerifiedBox>,
 }
 
 impl HeldOwners {
-    fn iter(&self) -> impl Iterator<Item = &HeldBox> {
-        std::iter::once(&self.first).chain(&self.additional)
+    fn iter(&self) -> impl Iterator<Item = &VerifiedBox> {
+        std::iter::once(&self.first).chain(self.additional.values())
     }
 
-    fn expire(
+    fn expire_due(
         &mut self,
-        now: WallTime,
-        ttl: Duration,
+        due: &BTreeSet<u64>,
         removed: &mut impl FnMut(TenantOwner),
-    ) -> bool {
-        self.additional.retain(|owner| {
-            let expired = receipt_expired(owner.received, ttl, now);
-            if expired {
-                removed((&owner.box_bytes).into());
-            }
-            !expired
-        });
-        if receipt_expired(self.first.received, ttl, now) {
-            removed((&self.first.box_bytes).into());
-            if self.additional.is_empty() {
-                return false;
-            }
-            self.first = self.additional.remove(0);
+    ) -> Option<(usize, Option<usize>)> {
+        // B25 reports due additional references in admission order, then
+        // the due primary if any, with exactly one callback for each.
+        for order in due.iter().filter(|&&order| order != self.first_order) {
+            let boxed = self.additional.remove(order).expect("indexed tenant owner");
+            removed((&boxed).into());
         }
-        true
+        if !due.contains(&self.first_order) {
+            return None;
+        }
+        removed((&self.first).into());
+        let old = self.first.byte_len();
+        let new = self.additional.pop_first().map(|(order, boxed)| {
+            self.first_order = order;
+            self.first = boxed;
+            self.first.byte_len()
+        });
+        Some((old, new))
     }
 }
 
@@ -269,6 +264,8 @@ pub struct Tenant {
     capacity: usize,
     used: usize,
     boxes: BTreeMap<NodeId, HeldOwners>,
+    due: BTreeSet<(WallTime, NodeId, u64)>,
+    next_owner: u64,
     pulling: bool,
     dirty: bool,
     one_more: bool,
@@ -290,6 +287,8 @@ impl Tenant {
             capacity,
             used: 0,
             boxes: BTreeMap::new(),
+            due: BTreeSet::new(),
+            next_owner: 0,
             pulling: false,
             dirty: false,
             one_more: false,
@@ -306,7 +305,7 @@ impl Tenant {
     pub(crate) fn holds_exact(&self, boxed: &VerifiedBox) -> bool {
         self.boxes.get(&boxed.id()).is_some_and(|held| {
             held.iter()
-                .any(|owner| owner.box_bytes.body_hash() == boxed.body_hash())
+                .any(|owner| owner.body_hash() == boxed.body_hash())
         })
     }
     #[cfg(test)]
@@ -314,19 +313,12 @@ impl Tenant {
         self.boxes.is_empty()
     }
     pub fn boxes(&self) -> Vec<&VerifiedBox> {
-        self.boxes
-            .values()
-            .map(|held| &held.first.box_bytes)
-            .collect()
+        self.boxes.values().map(|held| &held.first).collect()
     }
     pub fn serve_prefix(&self, shelf: Shelf) -> Vec<&VerifiedBox> {
         self.boxes
             .values()
-            .filter_map(|held| {
-                held.iter()
-                    .find(|owner| shelf.covers(owner.box_bytes.placement))
-            })
-            .map(|owner| &owner.box_bytes)
+            .filter_map(|held| held.iter().find(|owner| shelf.covers(owner.placement)))
             .collect()
     }
     pub fn visible_prefix(&self, shelf: Shelf) -> Vec<&VerifiedBox> {
@@ -353,14 +345,9 @@ impl Tenant {
         received: WallTime,
         mut added: impl FnMut(TenantOwner),
     ) {
-        if let Some(held) = self.boxes.get_mut(&box_bytes.id()) {
+        if self.boxes.contains_key(&box_bytes.id()) {
             if self.shelf.covers(box_bytes.placement) {
-                let owner = (&box_bytes).into();
-                held.additional.push(HeldBox {
-                    box_bytes,
-                    received,
-                });
-                added(owner);
+                self.admit_owner(box_bytes, received, &mut added);
             }
         } else {
             self.merge_with_owners(vec![box_bytes], received, added);
@@ -394,22 +381,43 @@ impl Tenant {
                 continue;
             }
             self.used += box_bytes.byte_len();
-            let owner = (&box_bytes).into();
-            self.boxes.insert(
-                box_bytes.id,
-                HeldOwners {
-                    first: HeldBox {
-                        box_bytes,
-                        received: now,
-                    },
-                    additional: Vec::new(),
-                },
-            );
+            self.admit_owner(box_bytes, now, &mut added);
             result.new_boxes += 1;
-            added(owner);
         }
         result
     }
+
+    fn admit_owner(
+        &mut self,
+        boxed: VerifiedBox,
+        received: WallTime,
+        added: &mut impl FnMut(TenantOwner),
+    ) {
+        let owner = (&boxed).into();
+        let id = boxed.id();
+        let order = self.next_owner;
+        self.next_owner = order.checked_add(1).expect("tenant owner ordinal");
+        match self.boxes.entry(id) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(HeldOwners {
+                    first_order: order,
+                    first: boxed,
+                    additional: BTreeMap::new(),
+                });
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                slot.get_mut().additional.insert(order, boxed);
+            }
+        }
+        self.due
+            .insert((WallTime(received.0.saturating_add(self.ttl)), id, order));
+        added(owner);
+    }
+
+    pub(crate) fn next_expiry(&self) -> Option<WallTime> {
+        self.due.first().map(|&(expiry, _, _)| expiry)
+    }
+
     pub fn expire(&mut self, now: WallTime) {
         self.expire_with_owners(now, |_| {});
     }
@@ -419,14 +427,25 @@ impl Tenant {
         now: WallTime,
         mut removed: impl FnMut(TenantOwner),
     ) {
-        self.boxes
-            .retain(|_, held| held.expire(now, self.ttl, &mut removed));
-        self.withheld.retain(|id| self.boxes.contains_key(id));
-        self.used = self
-            .boxes
-            .values()
-            .map(|held| held.first.box_bytes.byte_len())
-            .sum();
+        let mut by_id = BTreeMap::<_, BTreeSet<_>>::new();
+        while self.next_expiry().is_some_and(|expiry| expiry <= now) {
+            let (_, id, order) = self.due.pop_first().expect("due tenant owner");
+            #[cfg(test)]
+            crate::expiry_work::visit(|w| &mut w.tenant);
+            by_id.entry(id).or_default().insert(order);
+        }
+        for (id, due) in by_id {
+            let held = self.boxes.get_mut(&id).expect("indexed tenant box");
+            if let Some((old, new)) = held.expire_due(&due, &mut removed) {
+                self.used -= old;
+                if let Some(new) = new {
+                    self.used += new;
+                } else {
+                    self.boxes.remove(&id);
+                    self.withheld.remove(&id);
+                }
+            }
+        }
     }
     pub fn offer_wake(&mut self, shelf: Shelf, fingerprint: [u8; 16]) -> bool {
         if shelf != self.shelf || !self.wake_fingerprints.insert(fingerprint) {
@@ -463,6 +482,46 @@ impl Tenant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p3_ordered_expiry_preserves_b25_owner_order_and_primary_bytes() {
+        let shelf = Shelf::new(0, [0; 32]).unwrap();
+        let paid = |byte| Shelf::cut(8, [byte; 32]).unwrap();
+        let time = |second| WallTime(Duration::from_secs(second));
+        let mut tenant = Tenant::new(shelf, Duration::from_secs(10), 10);
+        let mut admitted = Vec::new();
+        for (byte, len, received) in [(1, 2, 4), (2, 7, 2), (3, 8, 6), (4, 9, 5)] {
+            tenant.restore_owner(
+                VerifiedBox::inline([1; 32], paid(byte), vec![byte; len]),
+                time(received),
+                |owner| {
+                    admitted.push(owner.paid);
+                },
+            );
+        }
+        tenant.withhold_boxes(&[[1; 32]]);
+        assert_eq!(admitted, [paid(1), paid(2), paid(3), paid(4)]);
+        assert_eq!(tenant.used, 2);
+        let mut removed = Vec::new();
+        crate::expiry_work::take();
+        for (second, due, used, first, visits) in [
+            (11, vec![], 2, Some(paid(1)), 0),
+            (12, vec![paid(2)], 2, Some(paid(1)), 1),
+            (15, vec![paid(4), paid(1)], 8, Some(paid(3)), 2),
+            (16, vec![paid(3)], 0, None, 1),
+        ] {
+            tenant.expire_with_owners(time(second), |owner| removed.push(owner.paid));
+            assert_eq!(std::mem::take(&mut removed), due);
+            assert_eq!(tenant.used, used);
+            assert_eq!(tenant.boxes().first().map(|boxed| boxed.placement()), first);
+            assert!(tenant.visible_prefix(shelf).is_empty());
+            let work = crate::expiry_work::take();
+            eprintln!("at tenant cut {second}: {work:?}, bytes={used}");
+            assert_eq!(work.tenant, visits);
+        }
+        assert!(tenant.withheld.is_empty());
+    }
+
     #[test]
     fn union_in_preserves_receipt_ttl_and_wake_coalesces_only_held_shelf() {
         let shelf = Shelf::new(4, [0; 32]).unwrap();

@@ -49,13 +49,13 @@ fn answer(
     .unwrap()
 }
 
-fn held_heartbeat(node: &mut Node, entropy: &mut Sequence, depth: u16) -> Shelf {
+fn held_heartbeat(node: &mut Node, entropy: &mut Sequence, depth: u16, received: WallTime) -> Shelf {
     let boxed = make_heartbeat(0, depth, entropy).unwrap();
     let shelf = boxed.placement();
-    node.state.census.records.push(HeartbeatRecord {
+    node.hold_census_record(HeartbeatRecord {
         cohort: 0,
         boxed,
-        received: node.current_wall(),
+        received,
         released: false,
     });
     shelf
@@ -226,7 +226,8 @@ fn b13_first_ready_waits_for_local_schedule_not_register_acceptance() {
     node.pulls.clear();
     node.online = true;
     node.config.minimum_depth = 5;
-    let shelf = held_heartbeat(&mut node, &mut entropy, 5);
+    let received = node.current_wall();
+    let shelf = held_heartbeat(&mut node, &mut entropy, 5, received);
     wake_contact(&mut node, key, member);
     let first = node.begin_join(key, &mut entropy).unwrap();
     assert!(
@@ -268,12 +269,13 @@ fn b13_no_retained_shelves_needs_no_remote_registration() {
 }
 
 fn registration_fixture(depth: u16) -> (Node, Sequence, RingKey, Shelf, Peer, Effects) {
-    registration_fixture_at(depth, Duration::ZERO)
+    registration_fixture_at(depth, Duration::ZERO, WallTime(Duration::ZERO))
 }
 
 fn registration_fixture_at(
     depth: u16,
     at: Duration,
+    received: WallTime,
 ) -> (Node, Sequence, RingKey, Shelf, Peer, Effects) {
     let (mut node, mut entropy, key) = wake_node(1);
     node.config.minimum_depth = 4;
@@ -285,7 +287,7 @@ fn registration_fixture_at(
         assert!(ring.joined(ring.context()));
         assert!(ring.registrations_scheduled(ring.context()));
     }
-    let shelf = held_heartbeat(&mut node, &mut entropy, depth);
+    let shelf = held_heartbeat(&mut node, &mut entropy, depth, received);
     let member = remote(0x43, 3);
     wake_contact(&mut node, key, member);
     let starts = node.begin_pulls(key, &mut entropy).unwrap();
@@ -471,9 +473,9 @@ fn b19_each_jitter_deadline_owns_its_shelf_only() {
 #[test]
 fn b19_calendar_release_retires_current_shelf_before_jitter() {
     let at = Node::ttl() + Duration::from_secs(10);
-    let (mut node, mut entropy, key, shelf, _, effects) = registration_fixture_at(4, at);
+    let received = WallTime(Duration::from_secs(11));
+    let (mut node, mut entropy, key, shelf, _, effects) = registration_fixture_at(4, at, received);
     let deadline = jitter_deadlines(&node, &effects)[0];
-    node.state.census.records[0].received = WallTime(Duration::from_secs(11));
     let clock = ClockSample {
         wall: WallTime(at + Duration::from_secs(1)),
         ..node.last_clock
