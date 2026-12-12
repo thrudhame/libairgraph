@@ -262,13 +262,7 @@ impl Knowledge {
             let provenance = tuple(&fields[5], 2)?;
             let sharer = provenance[0].fixed()?;
             let fingerprint = provenance[1].fixed()?;
-            let signer = writers
-                .iter()
-                .find(|row| cert_digest(&row.cert).ok() == Some(sharer) && row.current_writer())
-                .ok_or(IdentityError::Authority)?;
-            if author_fingerprint(&signer.card.persona_pub)? != fingerprint {
-                return Err(IdentityError::Fingerprint);
-            }
+            bare_bundle_sharer(&writers, sharer, fingerprint)?;
             let encoded = if fields[6] == Value::Null {
                 None
             } else {
@@ -365,6 +359,26 @@ pub fn author_fingerprint(persona_pub: &[u8; 32]) -> Result<[u8; 32], CryptoErro
     hash_canonical(&Value::Array(vec![b(persona_pub)]))
 }
 
+// Reject undefined wire statuses even if typed restore no longer has the
+// original bytes. No defined status confers or denies bare-bundle provenance.
+const MAX_BUNDLE_ROW_STATUS: u8 = 5;
+
+fn bare_bundle_sharer(
+    writers: &[WriterRow],
+    sharer: [u8; 32],
+    fingerprint: [u8; 32],
+) -> Result<&WriterRow, IdentityError> {
+    let signer = writers
+        .iter()
+        .find(|row| cert_digest(&row.cert).ok() == Some(sharer))
+        .filter(|row| row.status <= MAX_BUNDLE_ROW_STATUS)
+        .ok_or(IdentityError::Authority)?;
+    if author_fingerprint(&signer.card.persona_pub)? != fingerprint {
+        return Err(IdentityError::Fingerprint);
+    }
+    Ok(signer)
+}
+
 pub fn verify_import_bundle(
     bytes: &[u8],
     expected_fingerprint: [u8; 32],
@@ -436,13 +450,7 @@ fn verify_bundle_value(
         }
     }
     let sharer = fields[6].fixed()?;
-    let signer = writers
-        .iter()
-        .find(|row| cert_digest(&row.cert).ok() == Some(sharer) && row.current_writer())
-        .ok_or(IdentityError::Authority)?;
-    if author_fingerprint(&signer.card.persona_pub)? != expected_fingerprint {
-        return Err(IdentityError::Fingerprint);
-    }
+    let signer = bare_bundle_sharer(&writers, sharer, expected_fingerprint)?;
     verify_strict(
         &signer.cert.device_pub,
         &bundle_preimage(fields),
@@ -469,8 +477,8 @@ fn bundle_preimage(fields: &[Value]) -> Zeroizing<Vec<u8>> {
     bytes
 }
 
-/// Authoring helper, not a listener grant of authority. The signing seed must
-/// match a current writer row before a genuine bundle can be produced.
+/// Bare-bundle signing only, not a grant of stream-writing authority. The
+/// signing seed must match the device key of a listed writer row.
 pub fn sign_knowledge_bundle(
     conv_id: [u8; 32],
     generation: u64,
@@ -480,9 +488,10 @@ pub fn sign_knowledge_bundle(
     device: &Secret<32>,
     timestamp: u64,
 ) -> Result<Vec<u8>, IdentityError> {
+    let device_pub = public_key(device);
     let signer = writers
         .iter()
-        .find(|row| row.cert.device_pub == public_key(device) && row.current_writer())
+        .find(|row| row.cert.device_pub == device_pub && row.status <= MAX_BUNDLE_ROW_STATUS)
         .ok_or(IdentityError::Authority)?;
     let fields = vec![
         u(TYPE_BUNDLE),
@@ -502,4 +511,358 @@ pub fn sign_knowledge_bundle(
     let result = encode_canonical(&value);
     erase_value(&mut value);
     Ok(result)
+}
+
+#[cfg(test)]
+mod p3_bundle_sharer {
+    use super::*;
+    use crate::author::{Author, AuthorError, CommitContext, LocalIdentity, WriterIdentity};
+    use crate::contract::{Entropy, EntropyError, TransactionId};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const CONV: [u8; 32] = [6; 32];
+    const DEPARTED: u8 = 2;
+
+    fn identity(persona: u8, device: u8) -> LocalIdentity {
+        let persona_seed = Secret::new([persona; 32]);
+        let device_seed = Secret::new([device; 32]);
+        let cert = mint_device_cert(&persona_seed, public_key(&device_seed)).unwrap();
+        LocalIdentity {
+            persona_seed,
+            device_seed,
+            cert,
+        }
+    }
+
+    fn row(local: &LocalIdentity, status: u8, stream: u8) -> WriterRow {
+        WriterRow {
+            card: Card {
+                persona_pub: local.cert.persona_pub,
+                h_next: [3; 32],
+                pq_fp: [4; 32],
+            },
+            generation: 1,
+            cert: local.cert,
+            stream_index: [stream; 16],
+            status,
+            tip: Some(Tip {
+                epoch: 1,
+                chain: Secret::new([5; 32]),
+            }),
+        }
+    }
+
+    fn clock(hours: u64) -> FamilyClock {
+        FamilyClock::new(hours, 2, 8192).unwrap()
+    }
+
+    fn fingerprint(local: &LocalIdentity) -> [u8; 32] {
+        author_fingerprint(&local.cert.persona_pub).unwrap()
+    }
+
+    fn sign_fields(mut fields: Vec<Value>, device: &Secret<32>) -> Value {
+        let signed = sign(device, &encode_canonical(&Value::Array(fields.clone())));
+        fields.push(b(&signed));
+        Value::Array(fields)
+    }
+
+    // Construct real signed bytes independently of the helper under test.
+    fn bare(
+        generation: u64,
+        hours: u64,
+        writers: &[WriterRow],
+        sharer: &DeviceCert,
+        device: &Secret<32>,
+    ) -> Value {
+        sign_fields(
+            vec![
+                u(TYPE_BUNDLE),
+                b(&CONV),
+                Value::Uint(generation),
+                b(&[7; 32]),
+                Value::Uint(hours),
+                Value::Array(writers.iter().map(WriterRow::value).collect()),
+                b(&cert_digest(sharer).unwrap()),
+                Value::Uint(100),
+            ],
+            device,
+        )
+    }
+
+    fn hop(inner: Value, sponsor: &LocalIdentity) -> Value {
+        sign_fields(
+            vec![u(TYPE_BUNDLE_HOP), inner, sponsor.cert.value()],
+            &sponsor.device_seed,
+        )
+    }
+
+    fn corrupt_signature(mut value: Value) -> Value {
+        let Value::Array(fields) = &mut value else {
+            panic!("expected signed tuple");
+        };
+        let sig = fields.last_mut().unwrap();
+        let mut bytes = sig.fixed::<64>().unwrap();
+        bytes[0] ^= 1;
+        *sig = b(&bytes);
+        value
+    }
+
+    fn saved_bundle(value: &Value, fingerprint: [u8; 32], encoded: bool) -> Value {
+        let fields = value.array().unwrap();
+        let mut saved = fields[1..6].to_vec();
+        saved.push(Value::Array(vec![fields[6].clone(), b(&fingerprint)]));
+        saved.push(if encoded {
+            b(&encode_canonical(value))
+        } else {
+            Value::Null
+        });
+        Value::Array(saved)
+    }
+
+    #[test]
+    fn signs_with_listed_non_current_device() {
+        let sharer = identity(1, 2);
+        let writers = [row(&sharer, DEPARTED, 5)];
+        let bytes = sign_knowledge_bundle(
+            CONV,
+            1,
+            &Secret::new([7; 32]),
+            clock(2),
+            &writers,
+            &sharer.device_seed,
+            100,
+        )
+        .expect("listed departed device can sign a bare bundle");
+        let expected = bare(1, 2, &writers, &sharer.cert, &sharer.device_seed);
+        assert_eq!(bytes, encode_canonical(&expected));
+    }
+
+    #[test]
+    fn imports_bare_and_nested_non_current_sharer() {
+        let sharer = identity(1, 2);
+        let writers = [row(&sharer, DEPARTED, 5)];
+        let bare = bare(1, 2, &writers, &sharer.cert, &sharer.device_seed);
+        let wrapped = hop(hop(bare.clone(), &identity(8, 9)), &identity(10, 11));
+        for value in [&bare, &wrapped] {
+            let imported =
+                verify_import_bundle(&encode_canonical(value), fingerprint(&sharer), None)
+                    .expect("authentic departed sharer imports");
+            assert_eq!(
+                imported.runtime_value(),
+                saved_bundle(&bare, fingerprint(&sharer), true)
+            );
+        }
+    }
+
+    #[test]
+    fn restores_non_current_sharer_before_and_after_retiring_original_bytes() {
+        let sharer = identity(1, 2);
+        let writers = [row(&sharer, DEPARTED, 5)];
+        let value = bare(1, 2, &writers, &sharer.cert, &sharer.device_seed);
+        let saved = saved_bundle(&value, fingerprint(&sharer), true);
+        let mut restored =
+            Knowledge::restore_runtime(&saved).expect("signed departed sharer restores");
+        assert_eq!(restored.runtime_value(), saved);
+        let later = restored.clock.boundary(1000).unwrap();
+        assert!(restored.advance_clock(later, 1).unwrap());
+        assert!(restored.encoded().is_none());
+        let retired = restored.runtime_value();
+        let restored = Knowledge::restore_runtime(&retired)
+            .expect("departed provenance restores without retired bytes");
+        assert_eq!(restored.runtime_value(), retired);
+        assert_eq!(restored.writers[0].tip.as_ref().unwrap().epoch, 2);
+    }
+
+    #[test]
+    fn rejects_unlisted_digest_wrong_key_fingerprint_and_invalid_rows() {
+        let sharer = identity(1, 2);
+        let other_device = identity(1, 8);
+        let foreign_cert = identity(9, 2); // Same key; different (unlisted) cert.
+        let writers = [row(&sharer, 0, 5), row(&other_device, 0, 6)];
+        let fp = fingerprint(&sharer);
+        let good = bare(1, 2, &writers, &sharer.cert, &sharer.device_seed);
+        let mut invalid = row(&sharer, 0, 5);
+        invalid.cert.sig[0] ^= 1;
+        let absent = bare(1, 2, &[], &sharer.cert, &sharer.device_seed);
+        let wrong_cert = bare(1, 2, &writers, &foreign_cert.cert, &sharer.device_seed);
+        let invalid_status = bare(
+            1,
+            2,
+            &[row(&sharer, 6, 5)],
+            &sharer.cert,
+            &sharer.device_seed,
+        );
+        for (value, expected_fp, error) in [
+            (absent.clone(), fp, IdentityError::Authority),
+            (wrong_cert.clone(), fp, IdentityError::Authority),
+            (
+                bare(1, 2, &writers, &other_device.cert, &sharer.device_seed),
+                fp,
+                IdentityError::Signature,
+            ),
+            (
+                good.clone(),
+                fingerprint(&foreign_cert),
+                IdentityError::Fingerprint,
+            ),
+            (
+                bare(1, 2, &[invalid], &sharer.cert, &sharer.device_seed),
+                fp,
+                IdentityError::Signature,
+            ),
+            (
+                bare(
+                    1,
+                    2,
+                    &[row(&sharer, 0, 5), row(&other_device, 0, 5)],
+                    &sharer.cert,
+                    &sharer.device_seed,
+                ),
+                fp,
+                IdentityError::ConflictingRow,
+            ),
+            (invalid_status.clone(), fp, IdentityError::Wire),
+        ] {
+            assert_eq!(
+                verify_import_bundle(&encode_canonical(&value), expected_fp, None).unwrap_err(),
+                error
+            );
+        }
+        for value in [&absent, &wrong_cert, &invalid_status] {
+            assert_eq!(
+                Knowledge::restore_runtime(&saved_bundle(value, fp, false)).unwrap_err(),
+                IdentityError::Authority
+            );
+        }
+        assert_eq!(
+            Knowledge::restore_runtime(&saved_bundle(&good, fingerprint(&foreign_cert), false))
+                .unwrap_err(),
+            IdentityError::Fingerprint
+        );
+        assert_eq!(
+            sign_knowledge_bundle(
+                CONV,
+                1,
+                &Secret::new([7; 32]),
+                clock(2),
+                &writers,
+                &Secret::new([12; 32]),
+                100
+            )
+            .unwrap_err(),
+            IdentityError::Authority
+        );
+    }
+
+    #[test]
+    fn rejects_corrupted_bare_and_each_corrupted_hop() {
+        let sharer = identity(1, 2);
+        let sponsor = identity(8, 9);
+        let bare = bare(
+            1,
+            2,
+            &[row(&sharer, 0, 5)],
+            &sharer.cert,
+            &sharer.device_seed,
+        );
+        let bad_bare = corrupt_signature(bare.clone());
+        let one_hop = hop(bare, &sponsor);
+        for value in [
+            bad_bare.clone(),
+            hop(bad_bare.clone(), &sponsor),
+            hop(corrupt_signature(one_hop.clone()), &identity(10, 11)),
+            corrupt_signature(hop(one_hop, &identity(10, 11))),
+        ] {
+            assert_eq!(
+                verify_import_bundle(&encode_canonical(&value), fingerprint(&sharer), None)
+                    .unwrap_err(),
+                IdentityError::Signature
+            );
+        }
+        assert_eq!(
+            Knowledge::restore_runtime(&saved_bundle(&bad_bare, fingerprint(&sharer), true))
+                .unwrap_err(),
+            IdentityError::Signature
+        );
+    }
+
+    #[test]
+    fn held_clock_generation_and_tip_cannot_regress() {
+        let sharer = identity(1, 2);
+        let fp = fingerprint(&sharer);
+        let mut writer = row(&sharer, 0, 5);
+        writer.tip.as_mut().unwrap().epoch = 2;
+        let held_bundle = bare(2, 2, &[writer], &sharer.cert, &sharer.device_seed);
+        let held = verify_import_bundle(&encode_canonical(&held_bundle), fp, None).unwrap();
+        for (generation, hours, error) in [
+            (3, 4, IdentityError::EpochLength),
+            (1, 2, IdentityError::Stale),
+            (2, 2, IdentityError::Stale),
+            (3, 2, IdentityError::Stale), // Current generation advances but the tip rolls back.
+        ] {
+            let candidate = bare(
+                generation,
+                hours,
+                &[row(&sharer, DEPARTED, 5)],
+                &sharer.cert,
+                &sharer.device_seed,
+            );
+            assert_eq!(
+                verify_import_bundle(&encode_canonical(&candidate), fp, Some(&held)).unwrap_err(),
+                error
+            );
+        }
+    }
+
+    struct NoEntropy;
+
+    impl Entropy for NoEntropy {
+        fn fill(&mut self, _: &mut [u8]) -> Result<(), EntropyError> {
+            panic!("departed stream must not reach authoring entropy");
+        }
+    }
+
+    #[test]
+    fn rejects_ordinary_entry_authoring_for_departed_row() {
+        let sharer = identity(1, 2);
+        // A current co-signer authenticates this roster even before C20.
+        let current = identity(8, 9);
+        let writers = [row(&sharer, DEPARTED, 5), row(&current, 0, 6)];
+        let signed = bare(1, 2, &writers, &current.cert, &current.device_seed);
+        let knowledge =
+            verify_import_bundle(&encode_canonical(&signed), fingerprint(&current), None).unwrap();
+        let mut author = Author::new(
+            WriterIdentity {
+                local: Arc::new(sharer),
+                stream_index: [5; 16],
+            },
+            writers[0].tip.as_ref().unwrap().advance(1, 1).unwrap(),
+            None,
+            Vec::new(),
+        );
+        assert_eq!(
+            author.identity.validate(&knowledge),
+            Err(AuthorError::Authority)
+        );
+        author
+            .reserve_position(vec![7], 1, TransactionId(1))
+            .unwrap();
+        assert_eq!(
+            author.commit_entry(
+                TransactionId(1),
+                TransactionId(2),
+                &knowledge,
+                CommitContext {
+                    read_depth: 1,
+                    timestamp: 100,
+                    now: clock(2).boundary(1).unwrap(),
+                    ttl: Duration::from_secs(60),
+                    maximum_derive: 1,
+                },
+                &mut NoEntropy
+            ),
+            Err(AuthorError::Authority),
+        );
+    }
 }
