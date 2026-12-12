@@ -7,7 +7,9 @@ use airgraph_crypto::digest::hash_canonical;
 use airgraph_crypto::persona::PersonaPublic;
 use airgraph_crypto::sign::{CheckedVerifyingKey, public_key, sign, verify_strict};
 use airgraph_crypto::{CryptoError, Secret};
-use airgraph_wire::codec::{Value, WireError, decode_strict, encode_canonical};
+use airgraph_wire::codec::{
+    ArraySpan, Value, WireError, decode_strict_with_array_spans, encode_canonical,
+};
 use airgraph_wire::schema::{Card, DeviceCert, b, tuple, u, validate_object};
 use airgraph_wire::v0::{TYPE_BUNDLE, TYPE_BUNDLE_HOP};
 use std::{collections::BTreeMap, ops::RangeInclusive};
@@ -196,6 +198,12 @@ impl Knowledge {
             Origin::Established => None,
         }
     }
+
+    /// Apply held-state policy to a bundle that has already been authenticated.
+    pub(crate) fn check_bundle_replacement(&self, held: &Self) -> Result<(), IdentityError> {
+        check_bundle_replacement(self.conv_id, self.clock, self.generation, held)
+    }
+
     pub fn row(&self, cert: &[u8; 32]) -> Option<&WriterRow> {
         self.writers
             .iter()
@@ -423,6 +431,8 @@ pub fn verify_device_cert(cert: &DeviceCert) -> Result<(), IdentityError> {
 pub(crate) fn check_device_cert(cert: &DeviceCert) -> Result<CheckedVerifyingKey, IdentityError> {
     PersonaPublic::from_ed25519(&cert.persona_pub)?;
     let key = check_device_signing_key(&cert.device_pub)?;
+    #[cfg(test)]
+    bundle_import_checks::signature();
     verify_strict(&cert.persona_pub, &cert.signed_preimage(), &cert.sig)?;
     Ok(key)
 }
@@ -457,6 +467,47 @@ pub(crate) mod device_key_checks {
         {
             WATCH.set(Some((key, count + 1)));
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod bundle_import_checks {
+    use std::cell::Cell;
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Counts {
+        pub decodes: usize,
+        pub validations: usize,
+        pub signatures: usize,
+    }
+
+    thread_local! {
+        static WATCH: Cell<Option<Counts>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn measure<T>(f: impl FnOnce() -> T) -> (T, Counts) {
+        assert!(WATCH.replace(Some(Counts::default())).is_none());
+        let result = f();
+        (result, WATCH.take().unwrap())
+    }
+
+    fn record(f: impl FnOnce(&mut Counts)) {
+        if let Some(mut counts) = WATCH.take() {
+            f(&mut counts);
+            WATCH.set(Some(counts));
+        }
+    }
+
+    pub(super) fn decode() {
+        record(|counts| counts.decodes += 1);
+    }
+
+    pub(super) fn validate() {
+        record(|counts| counts.validations += 1);
+    }
+
+    pub(super) fn signature() {
+        record(|counts| counts.signatures += 1);
     }
 }
 
@@ -495,38 +546,68 @@ pub fn verify_import_bundle(
     verify_import_bundle_with_keys(bytes, expected_fingerprint, held, DeviceKeys::default())
 }
 
+fn check_bundle_replacement(
+    conv_id: [u8; 32],
+    clock: FamilyClock,
+    generation: u64,
+    held: &Knowledge,
+) -> Result<(), IdentityError> {
+    if held.conv_id != conv_id {
+        return Err(IdentityError::Authority);
+    }
+    if clock != held.clock {
+        return Err(IdentityError::EpochLength);
+    }
+    if held.is_established() {
+        return Err(IdentityError::Authority);
+    }
+    if generation <= held.generation {
+        return Err(IdentityError::Stale);
+    }
+    Ok(())
+}
+
 fn verify_import_bundle_with_keys(
     bytes: &[u8],
     expected_fingerprint: [u8; 32],
     held: Option<&Knowledge>,
     device_keys: DeviceKeys,
 ) -> Result<Knowledge, IdentityError> {
-    let mut value = decode_strict(bytes)?;
-    let result = verify_bundle_value(&value, bytes, expected_fingerprint, held, device_keys);
+    #[cfg(test)]
+    bundle_import_checks::decode();
+    // Field 1 of a BundleHop is the embedded signed object. The bare Bundle's
+    // field 1 is a byte string, so the span walk ends at that array.
+    let (mut value, spans) = decode_strict_with_array_spans(bytes, 1)?;
+    let result = verify_bundle_value(&value, &spans, expected_fingerprint, held, device_keys);
     erase_value(&mut value);
     result
 }
 
 fn verify_bundle_value(
-    value: &Value,
-    bytes: &[u8],
+    mut value: &Value,
+    spans: &[ArraySpan<'_>],
     expected_fingerprint: [u8; 32],
     held: Option<&Knowledge>,
     mut device_keys: DeviceKeys,
 ) -> Result<Knowledge, IdentityError> {
-    let tag = validate_object(value)?;
-    if tag == TYPE_BUNDLE_HOP {
+    #[cfg(test)]
+    bundle_import_checks::validate();
+    let mut tag = u64::from(validate_object(value)?);
+    let mut spans = spans.iter();
+    while tag == u64::from(TYPE_BUNDLE_HOP) {
         let fields = value.array()?;
         let sponsor = DeviceCert::from_value(&fields[2])?;
         let key = device_keys.admit(&sponsor)?;
-        let preimage = bundle_preimage(fields);
-        key.verify_strict(&preimage, &fields[3].fixed()?)?;
-        let inner = Zeroizing::new(encode_canonical(&fields[1]));
-        return verify_import_bundle_with_keys(&inner, expected_fingerprint, held, device_keys);
+        let span = spans.next().ok_or(IdentityError::Wire)?;
+        verify_bundle_signature(key, span, &fields[3])?;
+        value = &fields[1];
+        // validate_object already checked the full inner shape and its tag.
+        tag = value.array()?[0].uint()?;
     }
-    if tag != TYPE_BUNDLE {
+    if tag != u64::from(TYPE_BUNDLE) {
         return Err(IdentityError::Wire);
     }
+    let span = spans.next().ok_or(IdentityError::Wire)?;
     let fields = value.array()?;
     let conv_id = fields[1].fixed()?;
     let generation = fields[2].uint()?;
@@ -538,18 +619,9 @@ fn verify_bundle_value(
     )
     .ok_or(IdentityError::EpochLength)?;
     if let Some(held) = held {
-        if held.conv_id != conv_id {
-            return Err(IdentityError::Authority);
-        }
-        if clock != held.clock {
-            return Err(IdentityError::EpochLength);
-        }
-        if held.is_established() {
-            return Err(IdentityError::Authority);
-        }
-        if generation <= held.generation {
-            return Err(IdentityError::Stale);
-        }
+        // Public direct import historically checks held state after the hops
+        // but before any bare-bundle authority or signature checks.
+        check_bundle_replacement(conv_id, clock, generation, held)?;
     }
     let writers: Vec<_> = fields[5]
         .array()?
@@ -562,7 +634,7 @@ fn verify_bundle_value(
     let key = device_keys
         .get(&signer.cert)
         .expect("parsed writer certificate was admitted");
-    key.verify_strict(&bundle_preimage(fields), &fields[8].fixed()?)?;
+    verify_bundle_signature(key, span, &fields[8])?;
     device_keys.retain_writers(&writers);
     Ok(Knowledge {
         conv_id,
@@ -573,17 +645,22 @@ fn verify_bundle_value(
         origin: Origin::Bundle {
             sharer,
             fingerprint: expected_fingerprint,
-            encoded: Some(Zeroizing::new(bytes.to_vec())),
+            encoded: Some(Zeroizing::new(span.encoded().to_vec())),
         },
         device_keys,
     })
 }
 
-fn bundle_preimage(fields: &[Value]) -> Zeroizing<Vec<u8>> {
-    let mut value = Value::Array(fields[..fields.len() - 1].to_vec());
-    let bytes = Zeroizing::new(encode_canonical(&value));
-    erase_value(&mut value);
-    bytes
+fn verify_bundle_signature(
+    key: CheckedVerifyingKey,
+    span: &ArraySpan<'_>,
+    signature: &Value,
+) -> Result<(), IdentityError> {
+    let preimage = Zeroizing::new(span.encode_without_last().ok_or(IdentityError::Wire)?);
+    let signature = signature.fixed()?;
+    #[cfg(test)]
+    bundle_import_checks::signature();
+    Ok(key.verify_strict(&preimage, &signature)?)
 }
 
 /// Bare-bundle signing only, not a grant of stream-writing authority. The
@@ -623,12 +700,13 @@ pub fn sign_knowledge_bundle(
 }
 
 #[cfg(test)]
-mod p3_bundle_sharer {
+pub(crate) mod p3_bundle_sharer {
     use super::*;
     use crate::author::{Author, AuthorError, CommitContext, LocalIdentity, WriterIdentity};
     use crate::contract::{Entropy, EntropyError, TransactionId};
     use crate::receiver::{EntryScanner, ReceiveError, verify_open_entry};
     use crate::tenant::VerifiedBox;
+    use airgraph_wire::codec::decode_strict;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -708,6 +786,56 @@ mod p3_bundle_sharer {
         )
     }
 
+    pub(crate) fn a12_wrapped_bundle(bare: &[u8], hops: usize) -> Vec<u8> {
+        a12_wrap(decode_strict(bare).unwrap(), hops, None)
+    }
+
+    fn a12_wrap(mut value: Value, hops: usize, bad_hop: Option<usize>) -> Vec<u8> {
+        // The C21 fixture uses these seeds. Using its exact cert as sponsor
+        // makes every hop add just one signature, not another cert check.
+        let sponsor = identity(10, 11);
+        for index in 0..hops {
+            value = hop(value, &sponsor);
+            if bad_hop == Some(index) {
+                value = corrupt_signature(value);
+            }
+        }
+        encode_canonical(&value)
+    }
+
+    #[test]
+    fn a12_direct_import_counts_and_keeps_exact_bare_bytes() {
+        use bundle_import_checks::{Counts, measure};
+
+        let signer = identity(10, 11);
+        let fp = fingerprint(&signer);
+        let bare = encode_canonical(&bare(
+            3,
+            2,
+            &[row(&signer, 0, 5)],
+            &signer.cert,
+            &signer.device_seed,
+        ));
+        let mut observed = Vec::new();
+        for hops in [0, 1, 2, 4] {
+            let bytes = a12_wrapped_bundle(&bare, hops);
+            let (result, counts) = measure(|| verify_import_bundle(&bytes, fp, None));
+            println!("direct hops={hops} {counts:?}");
+            assert_eq!(result.unwrap().encoded(), Some(bare.as_slice()));
+            observed.push((hops, counts));
+        }
+        for (hops, counts) in observed {
+            assert_eq!(
+                counts,
+                Counts {
+                    decodes: 1,
+                    validations: 1,
+                    signatures: hops + 2
+                }
+            );
+        }
+    }
+
     fn corrupt_signature(mut value: Value) -> Value {
         let Value::Array(fields) = &mut value else {
             panic!("expected signed tuple");
@@ -717,6 +845,89 @@ mod p3_bundle_sharer {
         bytes[0] ^= 1;
         *sig = b(&bytes);
         value
+    }
+
+    #[test]
+    fn a12_direct_import_keeps_signed_outcomes_and_error_order() {
+        use IdentityError::{Authority, EpochLength, Fingerprint, Signature, Stale, Wire};
+
+        let signer = identity(10, 11);
+        let fp = fingerprint(&signer);
+        let signed = |generation, hours, epoch| {
+            let mut writer = row(&signer, 0, 5);
+            writer.tip = Some(writer.tip.as_ref().unwrap().advance(epoch, 1).unwrap());
+            bare(
+                generation,
+                hours,
+                &[writer],
+                &signer.cert,
+                &signer.device_seed,
+            )
+        };
+        let held = verify_import_bundle(&encode_canonical(&signed(2, 2, 2)), fp, None).unwrap();
+        let candidate = signed(3, 2, 1);
+        let original = encode_canonical(&candidate);
+        let mut other_conversation =
+            verify_import_bundle(&encode_canonical(&signed(2, 2, 2)), fp, None).unwrap();
+        other_conversation.conv_id = [9; 32];
+        let established = Knowledge::established(
+            CONV,
+            Secret::new([8; 32]),
+            clock(2),
+            [row(&signer, 0, 5), row(&identity(20, 21), 0, 6)],
+        )
+        .unwrap();
+
+        for hops in 0..=4 {
+            let valid = a12_wrap(candidate.clone(), hops, None);
+            let bad_bare = a12_wrap(corrupt_signature(candidate.clone()), hops, None);
+            let stale = a12_wrap(signed(2, 2, 1), hops, None);
+            let wrong_clock = a12_wrap(signed(3, 4, 1), hops, None);
+            let stale_bad_bare = a12_wrap(corrupt_signature(signed(2, 2, 1)), hops, None);
+            let wrong_clock_bad_bare = a12_wrap(corrupt_signature(signed(3, 4, 1)), hops, None);
+            let mut noncanonical = valid.clone();
+            let inner = valid
+                .windows(original.len())
+                .position(|bytes| bytes == original)
+                .unwrap();
+            // Same bare tuple, but with a non-shortest array head.
+            noncanonical.splice(inner..inner + 1, [0x98, 9]);
+            let mut trailing = valid.clone();
+            trailing.push(0);
+            let mut wrong_shape = candidate.clone();
+            let Value::Array(fields) = &mut wrong_shape else {
+                unreachable!()
+            };
+            fields.pop();
+            let wrong_shape = a12_wrap(wrong_shape, hops, None);
+
+            let check = |bytes: &[u8], fingerprint, prior, expected| {
+                let result = verify_import_bundle(bytes, fingerprint, prior);
+                assert_eq!(result.as_ref().err().copied(), expected, "hops={hops}");
+                if let Ok(imported) = result {
+                    assert_eq!(imported.runtime_value(), saved_bundle(&candidate, fp, true));
+                    assert_eq!(imported.encoded(), Some(original.as_slice()));
+                }
+            };
+            check(&valid, fp, None, None);
+            check(&valid, fp, Some(&held), None);
+            check(&valid, [0; 32], None, Some(Fingerprint));
+            check(&bad_bare, fp, None, Some(Signature));
+            check(&bad_bare, fp, Some(&other_conversation), Some(Authority));
+            check(&bad_bare, fp, Some(&established), Some(Authority));
+            check(&wrong_clock, fp, Some(&held), Some(EpochLength));
+            check(&wrong_clock_bad_bare, fp, Some(&held), Some(EpochLength));
+            check(&stale, fp, Some(&held), Some(Stale));
+            check(&stale_bad_bare, fp, Some(&held), Some(Stale));
+            check(&noncanonical, fp, Some(&held), Some(Wire));
+            check(&wrong_shape, fp, Some(&held), Some(Wire));
+            check(&trailing, fp, Some(&held), Some(Wire));
+            for index in 0..hops {
+                let bad = a12_wrap(signed(2, 2, 1), hops, Some(index));
+                check(&bad, fp, None, Some(Signature));
+                check(&bad, fp, Some(&held), Some(Signature));
+            }
+        }
     }
 
     fn saved_bundle(value: &Value, fingerprint: [u8; 32], encoded: bool) -> Value {

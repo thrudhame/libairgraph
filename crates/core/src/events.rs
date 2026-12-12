@@ -7429,10 +7429,9 @@ impl Node {
                 let verified =
                     verify_import_bundle(&bytes, author_fingerprint, None).and_then(|knowledge| {
                         if let Some(held) = self.state.conversations.get(&knowledge.conv_id) {
-                            verify_import_bundle(&bytes, author_fingerprint, Some(&held.knowledge))
-                        } else {
-                            Ok(knowledge)
+                            knowledge.check_bundle_replacement(&held.knowledge)?;
                         }
+                        Ok(knowledge)
                     });
                 match verified {
                     Ok(knowledge) => {
