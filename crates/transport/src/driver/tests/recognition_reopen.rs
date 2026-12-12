@@ -608,7 +608,7 @@ async fn r1_census_retries_normal_admission_and_exact_duplicate_does_not_write()
                 WallTime(Duration::from_secs(seconds)),
             )
             .unwrap();
-            assert!(persisted.census.memory.posted(epoch));
+            assert!(persisted.census.memory.blocks_post(epoch));
             assert_eq!(persisted.census.records.len(), 1);
             assert_eq!(
                 persisted.census.records[0].boxed.body_hash(),
@@ -706,8 +706,8 @@ async fn r1_archived_holder_reopens_every_durable_member_cut() {
     let unreleased = next(epoch - 1, false);
     let released = next(epoch, false);
     let mut snapshot = Snapshot::default();
-    assert!(snapshot.census.memory.record_committed(epoch));
     assert!(snapshot.census.memory.record_committed(epoch - 1));
+    assert!(snapshot.census.memory.record_committed(epoch));
     snapshot.indexers.push((
         first,
         Directory::new(

@@ -423,6 +423,12 @@ archive writes retain their immediate authority. Expiry removes references
 durably before removing an unreferenced body. Recovery rebuilds the catalog
 from the file names and verified contents;
 the image is not a catalog. Census checkpoints name their bodies by hash.
+Census posting keeps the greatest committed Network Epoch, suppressing posts
+at or below that epoch even after a clock rollback. This does not govern body
+custody, admission or expiry. Counting keeps exact shelf keys and content IDs
+only in the open single-depth sample. At its calendar close the sample becomes
+a numeric summary; only the latest two summaries survive, with each estimate
+represented exactly as its weighted sum over its distinct shelf-key count.
 Core selects holdings by metadata and the driver lends one body read at a time;
 GET selection borrows visible tenant and request-ring mailbox descriptors and
 shuffles IDs, not bodies. A finite continuation looks up its selected IDs in
