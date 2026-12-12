@@ -6290,8 +6290,8 @@ impl Node {
         let body = source.body_hash();
         let mut examined = ExaminedScopes::new();
         let mut staged = Vec::new();
-        // A transport shelf is a prefix shared by any number of local
-        // streams. Its discovery has one owner but yields all open contexts.
+        // Select at the original paid placement, not the transport/holding
+        // shelf. Shared paid prefixes can still yield several open contexts.
         for (&conv_id, conv) in &self.state.conversations {
             let key = OpenKey {
                 blob,
@@ -6313,9 +6313,10 @@ impl Node {
             // need not include that base.
             let archive_span = recovery.end() - recovery.start();
             let epochs: Vec<_> = eligible.clone().rev().collect();
-            let scanner = match EntryScanner::probe(
+            let scanner = match EntryScanner::probe_placement(
                 knowledge,
                 &frame,
+                source.placement(),
                 &epochs,
                 self.config.max_derive_ahead_epochs.max(archive_span),
             ) {
@@ -9485,6 +9486,7 @@ mod observation_tests {
 
     mod p3_bundle_generation;
     mod p3_directory_discovery_reuse;
+    mod p3_seal_candidates;
 
     mod p2_registration_join {
         use super::*;
@@ -9612,7 +9614,7 @@ mod observation_tests {
                 ))
                 .collect::<Vec<_>>()
         );
-        assert_eq!((ingress.outer, probe.outer, probe.seals), (2, 0, 13));
+        assert_eq!((ingress.outer, probe.outer, probe.seals), (2, 0, 2));
 
         // The original unacknowledged receipt still reopens at its known
         // position. It must not restart PROCESS or re-verify checked bytes.
@@ -9719,7 +9721,7 @@ mod observation_tests {
         })
         .unwrap();
         let cold = verify_box_work::take();
-        assert_eq!((cold.outer, cold.seals, reads), (1, 6, vec![hash]));
+        assert_eq!((cold.outer, cold.seals, reads), (1, 1, vec![hash]));
         assert_eq!(node.pending_open.len(), 1);
         assert!(node.pending_open.contains_key(&OpenKey {
             blob: id,

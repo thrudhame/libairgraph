@@ -764,8 +764,8 @@ type CoverageKey = ([u8; 32], [u8; 32]);
 type ReceiveRow = ([u8; 32], [u8; 16]);
 pub(crate) type ExaminedScopes = BTreeMap<[u8; 32], ExaminedScope>;
 
-/// A conclusive seal miss within one verified bundle, for the actual
-/// eligible writer rows and epochs examined. Contains no key material.
+/// A conclusive seal miss within one verified bundle, for the eligible rows
+/// and epochs ruled out by placement or a seal trial. Contains no key material.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExaminedScope {
     generation: u64,

@@ -3,8 +3,8 @@ use crate::contract::WallTime;
 use crate::identity::{
     Knowledge, WriterRow, cert_digest, check_device_cert, check_device_signing_key,
 };
-use crate::stream::{Position, encode_inner_secret, erase_value, stream_seal};
-use crate::tenant::{CheckedFrame, ReadBoxBody, VerifiedBox};
+use crate::stream::{Position, encode_inner_secret, erase_value, stream_seal, stream_shelf};
+use crate::tenant::{CheckedFrame, ReadBoxBody, Shelf, VerifiedBox};
 use airgraph_crypto::aead::aead_open;
 use airgraph_crypto::digest::hash_raw;
 use airgraph_crypto::sign::CheckedVerifyingKey;
@@ -1222,19 +1222,27 @@ impl EntryScanner {
         maximum_derive: u64,
     ) -> Result<Self, ReceiveError> {
         let frame = boxed.checked_frame().map_err(|_| ReceiveError::Outer)?;
-        Self::probe(knowledge, &frame, epochs, maximum_derive)?.ok_or(ReceiveError::Seal)
+        Self::from_context(open_context(knowledge, &frame, |_| epochs, maximum_derive)?)?
+            .ok_or(ReceiveError::Seal)
     }
 
-    /// `None` means every eligible seal was tried and none matched. Errors,
-    /// including a matched seal with unavailable keys or invalid contents,
-    /// cannot stand in for this observation.
-    pub(crate) fn probe(
+    /// PROCESS only. `None` is conclusive for the held scope: every eligible
+    /// family was excluded by its paid prefix or tried without opening.
+    /// A matched seal with unavailable keys or invalid contents is an error.
+    pub(crate) fn probe_placement(
         knowledge: &Knowledge,
         frame: &CheckedFrame,
+        placement: Shelf,
         epochs: &[u64],
         maximum_derive: u64,
     ) -> Result<Option<Self>, ReceiveError> {
-        Self::from_context(open_context(knowledge, frame, epochs, maximum_derive)?)
+        let candidates = seal_candidates(placement, knowledge, epochs)?;
+        Self::from_context(open_context(
+            knowledge,
+            frame,
+            |row| candidates.get(&row).map_or(&[], Vec::as_slice),
+            maximum_derive,
+        )?)
     }
 
     pub(crate) fn probe_row(
@@ -1349,7 +1357,7 @@ pub fn verify_open_entry(
 ) -> Result<OpenedPiece, ReceiveError> {
     let frame = boxed.checked_frame().map_err(|_| ReceiveError::Outer)?;
     let context =
-        open_context(knowledge, &frame, epochs, maximum_derive)?.ok_or(ReceiveError::Seal)?;
+        open_context(knowledge, &frame, |_| epochs, maximum_derive)?.ok_or(ReceiveError::Seal)?;
     let mut entries = Vec::new();
     for encrypted in &context.encrypted {
         let mut found = None;
@@ -1373,24 +1381,107 @@ pub fn verify_open_entry(
     })
 }
 
-fn open_context(
+/// Candidate epochs keyed by the held writer's row index. Keep all matches at
+/// the box's write depth, in the caller's eligible epoch order for each row.
+fn seal_candidates(
+    placement: Shelf,
+    knowledge: &Knowledge,
+    epochs: &[u64],
+) -> Result<BTreeMap<usize, Vec<u64>>, ReceiveError> {
+    let mut candidates = BTreeMap::<_, Vec<_>>::new();
+    for (index, row) in knowledge.writers.iter().enumerate() {
+        if !row.current_writer() {
+            continue;
+        }
+        for &epoch in epochs {
+            let stamp = stream_shelf(
+                &knowledge.secret,
+                &row.stream_index,
+                epoch,
+                placement.depth(),
+            )
+            .map_err(|_| ReceiveError::Seal)?;
+            if stamp == placement {
+                candidates.entry(index).or_default().push(epoch);
+            }
+        }
+    }
+    Ok(candidates)
+}
+
+#[test]
+fn p3_seal_candidates_keeps_each_matching_writer_and_epoch_in_order() {
+    use crate::clock::FamilyClock;
+    use crate::identity::mint_device_cert;
+    use crate::stream::Tip;
+    use airgraph_crypto::{Secret, sign::public_key};
+    use airgraph_wire::schema::Card;
+
+    let rows = [10, 20].map(|n| {
+        let cert =
+            mint_device_cert(&Secret::new([n; 32]), public_key(&Secret::new([n + 1; 32]))).unwrap();
+        WriterRow {
+            card: Card {
+                persona_pub: cert.persona_pub,
+                h_next: [n; 32],
+                pq_fp: [n; 32],
+            },
+            generation: 1,
+            cert,
+            stream_index: [n; 16],
+            status: 0,
+            tip: Some(Tip {
+                epoch: 0,
+                chain: Secret::new([n; 32]),
+            }),
+        }
+    });
+    let mut knowledge = Knowledge::established(
+        [3; 32],
+        Secret::new([3; 32]),
+        FamilyClock::new(2, 2, 8192).unwrap(),
+        rows,
+    )
+    .unwrap();
+    let paid = stream_shelf(&knowledge.secret, &[10; 16], 0, 5).unwrap();
+    assert_eq!(
+        seal_candidates(paid, &knowledge, &[1, 0]).unwrap(),
+        BTreeMap::from([(0, vec![0])])
+    );
+    assert!(seal_candidates(paid, &knowledge, &[1]).unwrap().is_empty());
+    let colliding = Shelf::cut(0, paid.key()).unwrap();
+    assert_eq!(
+        seal_candidates(colliding, &knowledge, &[1, 0]).unwrap(),
+        BTreeMap::from([(0, vec![1, 0]), (1, vec![1, 0])])
+    );
+    knowledge.writers[0].status = 2;
+    assert_eq!(
+        seal_candidates(colliding, &knowledge, &[1, 0]).unwrap(),
+        BTreeMap::from([(1, vec![1, 0])])
+    );
+}
+
+fn open_context<'a>(
     knowledge: &Knowledge,
     frame: &CheckedFrame,
-    epochs: &[u64],
+    epochs_for: impl Fn(usize) -> &'a [u64],
     maximum_derive: u64,
 ) -> Result<Option<OpenContext>, ReceiveError> {
-    for row in knowledge.writers.iter().filter(|row| row.current_writer()) {
+    for (index, row) in knowledge.writers.iter().enumerate() {
+        if !row.current_writer() {
+            continue;
+        }
         let device_key = knowledge
             .verify_device_key(&row.cert)
             .map_err(|_| ReceiveError::Certificate)?;
         let cert = cert_digest(&row.cert).map_err(|_| ReceiveError::Certificate)?;
-        for epoch in epochs {
+        for &epoch in epochs_for(index) {
             if let Some(context) = open_stream_piece(
                 knowledge,
                 row,
                 Some(device_key),
                 cert,
-                *epoch,
+                epoch,
                 maximum_derive,
                 frame,
             )? {
