@@ -419,7 +419,10 @@ durably before removing an unreferenced body. Recovery rebuilds the catalog
 from the file names and verified contents;
 the image is not a catalog. Census checkpoints name their bodies by hash.
 Core selects holdings by metadata and the driver lends one body read at a time;
-the serving path has no application body cache. The reader maintains paid-key
+GET selection borrows visible tenant and request-ring mailbox descriptors and
+shuffles IDs, not bodies. A finite continuation looks up its selected IDs in
+current custody before it reads their bytes. The serving path has no application
+body cache. The reader maintains paid-key
 membership from actual tenant-owner admissions and expiry. Local pulls hash
 only demanded changes to their canonical ID set. That set includes withheld
 tenant holdings but never an indexer's mailbox or a serving-history cut.

@@ -1,7 +1,7 @@
 //! Representation and bounded progress for the working recognition format.
 //! All hashes are computed in crypto/core over the explicit preimages below.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque, btree_map};
 
 use crate::codec::{Value, WireError};
 use crate::schema::{Digest, b, tuple};
@@ -11,7 +11,17 @@ pub type Fingerprint = [u8; FINGERPRINT_BYTES];
 
 pub fn set_fingerprint_preimage(ids: impl IntoIterator<Item = Digest>) -> Value {
     let set: BTreeSet<Digest> = ids.into_iter().collect();
-    Value::Array(set.iter().map(|id| b(id)).collect())
+    ordered_fingerprint_preimage(set.iter())
+}
+
+/// The same canonical preimage for an inventory whose keys are already
+/// unique and in digest order. No further sorting or deduplication.
+pub fn set_fingerprint_preimage_from_keys<V>(ids: btree_map::Keys<'_, Digest, V>) -> Value {
+    ordered_fingerprint_preimage(ids)
+}
+
+fn ordered_fingerprint_preimage<'a>(ids: impl Iterator<Item = &'a Digest>) -> Value {
+    Value::Array(ids.map(|id| b(id)).collect())
 }
 
 pub fn fingerprint_from_digest(digest: Digest) -> Fingerprint {
@@ -205,6 +215,11 @@ impl RecognitionAsk {
             sent: BTreeSet::new(),
         }
     }
+
+    /// Only this ask's issued challenge can authorize a Bloom continuation.
+    pub fn accepts_bloom(&self, bloom: &Bloom) -> bool {
+        self.challenge == Some(bloom.salt)
+    }
     pub fn select(
         &mut self,
         token: Digest,
@@ -231,7 +246,7 @@ impl RecognitionAsk {
             }
             Recognition::Fingerprint(_) => None,
             Recognition::Bloom { bloom, .. } => {
-                if self.challenge != Some(bloom.salt) {
+                if !self.accepts_bloom(bloom) {
                     return Err(WireError::Schema("unsolicited/wrong-salt fallback"));
                 }
                 Some(bloom.as_ref())
@@ -274,6 +289,22 @@ impl RecognitionAsk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_inventory_has_the_same_canonical_preimage_as_a_plain_set() {
+        use std::collections::BTreeMap;
+
+        let mut inventory = BTreeMap::new();
+        assert_eq!(
+            set_fingerprint_preimage_from_keys(inventory.keys()),
+            set_fingerprint_preimage([])
+        );
+        inventory.extend([([255; 32], 1), ([0; 32], 2), ([128; 32], 3)]);
+        assert_eq!(
+            set_fingerprint_preimage_from_keys(inventory.keys()),
+            set_fingerprint_preimage([[128; 32], [255; 32], [0; 32], [128; 32]])
+        );
+    }
 
     #[test]
     fn r1_local_selection_bloom_occupancy_boundary() {
