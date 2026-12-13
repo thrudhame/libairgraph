@@ -1,6 +1,18 @@
 //! Single-owner Rust facade. Core owns policy/semantic adapters; this module
 //! executes actual store and mover operations and correlates their completions.
 
+mod live_store;
+#[cfg(test)]
+#[path = "driver/tests/store_fixture.rs"]
+mod store_fixture;
+mod store_worker;
+
+use live_store::{
+    CleanupResult, CommitResult, ForegroundResult, RecognitionUpdate, RemovalProof, StoreCut,
+    StoreReply, StoreUpdate, cleanup_slice, collect_recognition, execute_commit,
+};
+use store_worker::StoreWorker;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::future::{pending, poll_fn};
@@ -38,8 +50,8 @@ use airgraph_core::tenant::{Shelf, VerifiedBox};
 use airgraph_crypto::fill_random;
 use airgraph_store::{
     ArchiveCheckpoint, BoxBody, BoxFile, BoxHeader, BoxKey, BoxRole, BoxSequence, BoxWrite,
-    DurableBytes, DurableReceipt, ErrorKind, FactChange, FactUpdate, FileStore, OpenMode,
-    RecoveryMetadata, Reservation, StoreError, StoreLimits, Transaction,
+    CommittedRef, DurableBytes, DurableReceipt, ErrorKind, FactChange, FactUpdate, FileStore,
+    OpenMode, RecoveryMetadata, Reservation, StoreError, StoreLimits, Transaction,
 };
 
 pub use airgraph_core::events::{ConversationInfo, NodeConfig, NodeEvent, RingConfig};
@@ -47,6 +59,9 @@ pub use airgraph_core::pull::ReaderLevers;
 
 type ReadyDatagram = (RingKey, Result<DatagramRead, MoverError>);
 type ProcessingReferences = BTreeSet<([u8; 32], u64)>;
+type BoxHash = [u8; 32];
+type HoldingKey = ([u8; 34], [u8; 32], BoxHash, u64);
+type LegacyOwners = BTreeMap<HoldingKey, Option<[u8; 32]>>;
 type CensusTrials = BTreeMap<([u8; 32], u64), BTreeSet<u64>>;
 
 const STORE_MEASURING_LINE: u64 = 8 * 1024 * 1024;
@@ -103,6 +118,11 @@ impl From<StepError> for DriverError {
 impl From<MoverError> for DriverError {
     fn from(error: MoverError) -> Self {
         Self::Mover(error)
+    }
+}
+impl From<std::io::Error> for DriverError {
+    fn from(error: std::io::Error) -> Self {
+        StoreError::worker_io(error).into()
     }
 }
 impl From<StoreError> for DriverError {
@@ -168,6 +188,13 @@ impl Deadlines {
         self.entries.retain(|token,_|!matches!(token.scope,DeadlineScope::Ring(context) if context.ring==ring&&Some(context)!=current));
     }
     pub fn due(&mut self, clock: ClockSample) -> Vec<DeadlineToken> {
+        let ready = self.due_tokens(clock);
+        for token in &ready {
+            self.entries.remove(token);
+        }
+        ready
+    }
+    fn due_tokens(&self, clock: ClockSample) -> Vec<DeadlineToken> {
         let mut ready = self
             .entries
             .iter()
@@ -175,9 +202,6 @@ impl Deadlines {
             .collect::<Vec<_>>();
         // Stable local order is independent of wall/monotonic domains.
         ready.sort_by_key(|token| token.id.0);
-        for token in &ready {
-            self.entries.remove(token);
-        }
         ready
     }
     pub fn next_wait(&self, clock: ClockSample) -> Option<Duration> {
@@ -211,12 +235,6 @@ struct DurableCompletion {
     data_admitted: Option<usize>,
 }
 
-enum EffectCompletion {
-    PublishRefused(TransactionId),
-    Durable(DurableCompletion),
-    Network(Box<NetworkCompletion>),
-}
-
 enum ArchiveExecution {
     Durable(DurableCompletion, Vec<BoxFile>),
     PublishRefused,
@@ -238,17 +256,157 @@ struct Durability {
     removed_boxes: bool,
 }
 
+struct ArchiveWork {
+    prepared: PreparedArchive,
+    exact_author: Option<([u8; 32], [u8; 16])>,
+    legacy_owners: LegacyOwners,
+    holdings: BTreeSet<HoldingKey>,
+    processing_custody: Option<BTreeSet<BoxHash>>,
+}
+
+fn holding_key((shelf, boxed, received): &HeldBox) -> HoldingKey {
+    (
+        airgraph_wire::schema::encode_placement(&shelf.placement()),
+        boxed.id(),
+        boxed.body_hash(),
+        received
+            .0
+            .as_secs()
+            .saturating_add(airgraph_core::clock::TENANT_TTL.as_secs()),
+    )
+}
+
+fn legacy_journal_owner(
+    holding: &HeldBox,
+    conversations: &BTreeMap<[u8; 32], Conversation>,
+    read: &mut impl FnMut(BoxHash) -> Option<Vec<u8>>,
+) -> Option<[u8; 32]> {
+    let (shelf, boxed, received) = holding;
+    let original = if boxed.is_archived() {
+        VerifiedBox::verify(read(boxed.body_hash())?, *shelf).ok()?
+    } else {
+        boxed.clone()
+    };
+    let received = WallTime(Duration::from_secs(received.0.as_secs()));
+    conversations.values().find_map(|conv| {
+        let author = conv.author.as_ref()?;
+        let epoch = conv.knowledge.clock.epoch(received);
+        let scan =
+            airgraph_core::receiver::EntryScanner::new(&conv.knowledge, &original, &[epoch], 0)
+                .ok()?;
+        (airgraph_core::identity::cert_digest(&author.identity.local.cert).ok()?
+            == scan.authenticated_piece().0)
+            .then_some(conv.knowledge.conv_id)
+    })
+}
+
+impl ArchiveWork {
+    /// Capture the owning core's exact planning facts before sending a job.
+    /// Modern journal ownership stays on the authoritative store record. Only
+    /// legacy journal entries need a receive trial; no reader/secret is sent.
+    fn capture(
+        archive: ArchiveHandoff<'_>,
+        journal: &[CommittedRef],
+        mut read: impl FnMut(BoxHash) -> Option<Vec<u8>>,
+    ) -> Result<Self, DriverError> {
+        let prepared = archive.prepared?;
+        let exact_author = match &prepared.operation {
+            PersistOperation::CommitExact { scope, .. }
+                if prepared.uploads.own_commit_blob_ref.is_some() =>
+            {
+                archive
+                    .conversations
+                    .get(&scope.conv_id)
+                    .and_then(|conv| conv.author.as_ref())
+                    .and_then(|author| {
+                        Some((
+                            airgraph_core::identity::cert_digest(&author.identity.local.cert)
+                                .ok()?,
+                            author.identity.stream_index,
+                        ))
+                    })
+            }
+            _ => None,
+        };
+        let legacy_owners = prepared
+            .uploads
+            .held
+            .iter()
+            .chain(&prepared.data_offers)
+            .filter(|(_, boxed, _)| {
+                !prepared
+                    .uploads
+                    .held_owners
+                    .contains_key(&boxed.body_hash())
+                    && journal
+                        .iter()
+                        .find(|row| row.body == boxed.body_hash())
+                        .is_some_and(|row| row.own_commit.is_none())
+            })
+            .map(|holding| {
+                (
+                    holding_key(holding),
+                    legacy_journal_owner(holding, archive.conversations, &mut read),
+                )
+            })
+            .collect();
+        let retention = archive.processing_custody.is_some()
+            && match &prepared.operation {
+                PersistOperation::CommitExact { .. } => true,
+                PersistOperation::Replace { .. } => {
+                    !prepared.data_offers.is_empty() || !prepared.uploads.processing.is_empty()
+                }
+                _ => false,
+            };
+        let holdings = if retention {
+            archive.holdings.iter().map(holding_key).collect()
+        } else {
+            BTreeSet::new()
+        };
+        Ok(Self {
+            prepared,
+            exact_author,
+            legacy_owners,
+            holdings,
+            processing_custody: archive.processing_custody,
+        })
+    }
+
+    // Until the Node owns the last receipt's catalog, obtain the same cut at
+    // its synchronous handoff. Worker dispatch uses `capture` with that cut.
+    #[cfg(test)]
+    fn capture_from_store(
+        archive: ArchiveHandoff<'_>,
+        store: &FileStore,
+    ) -> Result<Self, DriverError> {
+        let prepared = archive.prepared?;
+        let journal = if prepared.uploads.held.is_empty() && prepared.data_offers.is_empty() {
+            &[]
+        } else {
+            store.committed_journal()?
+        };
+        Self::capture(
+            ArchiveHandoff {
+                prepared: Ok(prepared),
+                ..archive
+            },
+            journal,
+            |hash| store.read_box_body(hash).ok(),
+        )
+    }
+}
+
 fn plan_retained_boxes<'a>(
     store: &FileStore,
     uploads: &'a ArchiveUploads,
-    conversations: &BTreeMap<[u8; 32], Conversation>,
+    legacy_owners: &LegacyOwners,
     writes: &mut Vec<BoxWrite<'a>>,
 ) -> Result<(), DriverError> {
     plan_held_boxes(
         store,
         &uploads.held,
         &uploads.held_owners,
-        conversations,
+        legacy_owners,
         writes,
     )?;
     use airgraph_wire::schema::encode_placement;
@@ -302,57 +460,30 @@ fn plan_held_boxes<'a>(
     store: &FileStore,
     held: &'a [HeldBox],
     owners: &BTreeMap<[u8; 32], [u8; 32]>,
-    conversations: &BTreeMap<[u8; 32], Conversation>,
+    legacy_owners: &LegacyOwners,
     writes: &mut Vec<BoxWrite<'a>>,
 ) -> Result<(), DriverError> {
     use airgraph_wire::schema::encode_placement;
     if held.is_empty() {
         return Ok(());
     }
-    let recovery = store.recover_metadata()?;
-    for (shelf, boxed, received) in held {
+    let journal = store.committed_journal()?;
+    for holding @ (shelf, boxed, received) in held {
         let body = boxed.body_hash();
         let own = owners.get(&body).copied();
         // An earlier placement pass may already have dropped the in-core WAL
         // reference while the previous durable owner is still the journal.
-        let journal_own = recovery.outbox.iter().any(|record| record.body == body);
-        let own_commit = recovery
-            .outbox
-            .iter()
-            .find(|row| row.body == body)
-            .and_then(|row| row.own_commit);
-        let conversation = own_commit
-            .map(|proof| proof.conversation)
-            .or(own)
-            .or_else(|| {
-                if !journal_own {
-                    return None;
-                }
-                let original = if boxed.is_archived() {
-                    airgraph_core::tenant::VerifiedBox::verify(
-                        store.read_box_body(body).ok()?,
-                        *shelf,
-                    )
-                    .ok()?
-                } else {
-                    boxed.clone()
-                };
-                conversations.values().find_map(|conv| {
-                    let author = conv.author.as_ref()?;
-                    let received = WallTime(Duration::from_secs(received.0.as_secs()));
-                    let epoch = conv.knowledge.clock.epoch(received);
-                    let scan = airgraph_core::receiver::EntryScanner::new(
-                        &conv.knowledge,
-                        &original,
-                        &[epoch],
-                        0,
-                    )
-                    .ok()?;
-                    (airgraph_core::identity::cert_digest(&author.identity.local.cert).ok()?
-                        == scan.authenticated_piece().0)
-                        .then_some(conv.knowledge.conv_id)
-                })
-            });
+        let journal_record = journal.iter().find(|row| row.body == body);
+        let journal_own = journal_record.is_some();
+        let own_commit = journal_record.and_then(|row| row.own_commit);
+        let conversation = match (own_commit, own, journal_own) {
+            (Some(proof), _, _) => Some(proof.conversation),
+            (_, Some(owner), _) => Some(owner),
+            (_, _, true) => *legacy_owners
+                .get(&holding_key(holding))
+                .ok_or(DriverError::PersistenceProtocol)?,
+            _ => None,
+        };
         let header = BoxHeader {
             own_commit,
             role: if own.is_some() || journal_own {
@@ -648,6 +779,22 @@ fn verify_open_body(
         .collect()
 }
 
+fn archived_deposit_scope(header: &BoxHeader) -> Option<(RingKey, u64)> {
+    let span = airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600;
+    let epoch = (header.expires / span).checked_sub(1)?;
+    let ring = RingKey {
+        connection: ConnectionId(u64::from_be_bytes(
+            header.ring[..8].try_into().expect("ring width"),
+        )),
+        family: match header.ring[8] {
+            4 => AddressFamily::Ipv4,
+            6 => AddressFamily::Ipv6,
+            _ => return None,
+        },
+    };
+    Some((ring, epoch))
+}
+
 fn apply_open_box_verdicts(
     store: &FileStore,
     snapshot: &mut Snapshot,
@@ -684,20 +831,8 @@ fn apply_open_box_verdicts(
             _ => continue,
         };
         if file.header.role == BoxRole::Indexer {
-            let span = airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600;
-            let epoch = (file.header.expires / span)
-                .checked_sub(1)
-                .ok_or(DriverError::PersistenceProtocol)?;
-            let ring = RingKey {
-                connection: ConnectionId(u64::from_be_bytes(
-                    file.header.ring[..8].try_into().expect("ring width"),
-                )),
-                family: match file.header.ring[8] {
-                    4 => AddressFamily::Ipv4,
-                    6 => AddressFamily::Ipv6,
-                    _ => return Err(DriverError::PersistenceProtocol),
-                },
-            };
+            let (ring, epoch) =
+                archived_deposit_scope(&file.header).ok_or(DriverError::PersistenceProtocol)?;
             deposits.push(airgraph_core::recovery::ArchivedDeposit {
                 ring,
                 shelf,
@@ -817,36 +952,6 @@ fn ordered_recognition(
         serving,
         nonserving_removals,
     }))
-}
-
-fn refresh_archive_recognition(
-    core: &mut CoreNode,
-    store: &mut FileStore,
-    high_water: BoxSequence,
-    maintenance: bool,
-    removals_since: Option<u64>,
-) -> Result<(), DriverError> {
-    let proof = store.requires_ordinal_proof()?;
-    let maintenance = maintenance && proof && !store.has_expiry_cleanup();
-    let Some(history) = ordered_recognition(store, high_water, proof, maintenance)? else {
-        core.set_archive_recognition(None, removals_since);
-        return Ok(());
-    };
-    core.set_archive_recognition(Some(history.serving), removals_since);
-    if maintenance {
-        let removals = core.reclaimable_archive_removals();
-        let ordinals: Vec<_> = removals
-            .iter()
-            .chain(&history.nonserving_removals)
-            .copied()
-            .map(BoxSequence)
-            .collect();
-        if !ordinals.is_empty() {
-            store.retire_proved_box_references(&ordinals)?;
-            core.discard_archive_removals(&removals);
-        }
-    }
-    Ok(())
 }
 
 fn to_store(state: VersionedBytes) -> DurableBytes {
@@ -1041,14 +1146,14 @@ impl Durability {
 
     /// Bracket only a removal-only operation, so a high-water advance here
     /// cannot be mistaken for maintenance after an ordinary admission.
-    fn remove_archive_boxes(
+    fn remove_archive_boxes<T>(
         &mut self,
-        remove: impl FnOnce(&mut FileStore) -> Result<(), DriverError>,
-    ) -> Result<(), DriverError> {
+        remove: impl FnOnce(&mut FileStore) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError> {
         let before = self.store.box_reference_high_water()?;
-        remove(&mut self.store)?;
+        let result = remove(&mut self.store)?;
         self.removed_boxes |= self.store.box_reference_high_water()? != before;
-        Ok(())
+        Ok(result)
     }
 
     fn try_app_ack(
@@ -1154,17 +1259,28 @@ impl Durability {
         }
     }
 
+    #[cfg(test)]
     fn execute_archive_retained(
         &mut self,
         archive: ArchiveHandoff<'_>,
         fence: u64,
     ) -> Result<ArchiveExecution, DriverError> {
-        let ArchiveHandoff {
+        let work = ArchiveWork::capture_from_store(archive, &self.store)?;
+        self.execute_archive_work(work, fence)
+    }
+
+    fn execute_archive_work(
+        &mut self,
+        work: ArchiveWork,
+        fence: u64,
+    ) -> Result<ArchiveExecution, DriverError> {
+        let ArchiveWork {
             prepared,
-            conversations,
+            exact_author,
+            legacy_owners,
             holdings,
             processing_custody,
-        } = archive;
+        } = work;
         let protected = processing_custody.as_ref();
         let PreparedArchive {
             transaction: core,
@@ -1173,7 +1289,7 @@ impl Durability {
             mut facts,
             uploads,
             data_offers,
-        } = prepared?;
+        } = prepared;
         if self.pending.is_some() || core <= self.last_core {
             return Err(DriverError::PersistenceProtocol);
         }
@@ -1218,7 +1334,7 @@ impl Durability {
         let limit = ByteLimit(checkpoint.as_slice().len());
         let mut writes = Vec::new();
         let processing = if self.archive {
-            plan_retained_boxes(&self.store, &uploads, conversations, &mut writes)?;
+            plan_retained_boxes(&self.store, &uploads, &legacy_owners, &mut writes)?;
             self.plan_processing(&uploads.processing, &mut writes)
         } else {
             BTreeSet::new()
@@ -1267,7 +1383,7 @@ impl Durability {
                 &self.store,
                 &data_offers,
                 &uploads.held_owners,
-                conversations,
+                &legacy_owners,
                 &mut writes,
             )?;
         }
@@ -1315,18 +1431,14 @@ impl Durability {
                 );
                 let exact = to_store(exact);
                 let proof = if let Some(blob_ref) = uploads.own_commit_blob_ref {
-                    let author = conversations
-                        .get(&scope.conv_id)
-                        .and_then(|conv| conv.author.as_ref())
-                        .ok_or(DriverError::PersistenceProtocol)?;
-                    if author.identity.stream_index != scope.stream_index {
+                    let (cert, stream) = exact_author.ok_or(DriverError::PersistenceProtocol)?;
+                    if stream != scope.stream_index {
                         return Err(DriverError::PersistenceProtocol);
                     }
                     Some(airgraph_store::OwnCommit {
                         blob_ref,
                         conversation: scope.conv_id,
-                        cert: airgraph_core::identity::cert_digest(&author.identity.local.cert)
-                            .map_err(|_| DriverError::PersistenceProtocol)?,
+                        cert,
                         stream: scope.stream_index,
                         epoch: scope.position.epoch,
                         counter: scope.position.counter,
@@ -1342,7 +1454,7 @@ impl Durability {
                 let removals;
                 if let Some(protected) = protected {
                     let files = self.retention_candidates(
-                        holdings,
+                        &holdings,
                         protected,
                         &writes,
                         Some(exact.as_slice()),
@@ -1394,7 +1506,7 @@ impl Durability {
                     let has_data = !data_offers.is_empty();
                     if has_data || new_processing {
                         let selected =
-                            self.fit_replacement(&mut checkpoint, required, holdings, protected)?;
+                            self.fit_replacement(&mut checkpoint, required, &holdings, protected)?;
                         evicted = selected;
                         if has_data {
                             data_admitted = Some(checkpoint.writes.len() - required);
@@ -1446,7 +1558,7 @@ impl Durability {
         &self,
         checkpoint: &mut ArchiveCheckpoint<'a>,
         required: usize,
-        holdings: &[HeldBox],
+        holdings: &BTreeSet<HoldingKey>,
         protected: &BTreeSet<[u8; 32]>,
     ) -> Result<Vec<BoxFile>, DriverError> {
         let line = self.measuring_line.0;
@@ -1477,7 +1589,7 @@ impl Durability {
 
     fn retention_candidates(
         &self,
-        holdings: &[HeldBox],
+        holdings: &BTreeSet<HoldingKey>,
         protected: &BTreeSet<[u8; 32]>,
         writes: &[BoxWrite<'_>],
         exact: Option<&[u8]>,
@@ -1485,9 +1597,8 @@ impl Durability {
         let mut protected = protected.clone();
         protected.extend(
             self.store
-                .recover_metadata()?
-                .outbox
-                .into_iter()
+                .committed_journal()?
+                .iter()
                 .map(|entry| entry.body),
         );
         protected.extend(
@@ -1501,27 +1612,13 @@ impl Durability {
             BoxBody::New(bytes) => airgraph_store::box_body_hash(bytes),
             BoxBody::Existing(hash) => hash,
         }));
-        let live: BTreeSet<_> = holdings
-            .iter()
-            .map(|(shelf, boxed, received)| {
-                (
-                    airgraph_wire::schema::encode_placement(&shelf.placement()),
-                    boxed.id(),
-                    boxed.body_hash(),
-                    received
-                        .0
-                        .as_secs()
-                        .saturating_add(airgraph_core::clock::TENANT_TTL.as_secs()),
-                )
-            })
-            .collect();
         let mut candidates: Vec<_> = self
             .store
             .box_files()?
             .filter(|file| {
                 matches!(file.header.role, BoxRole::Own | BoxRole::Tenant)
                     && !protected.contains(&file.body)
-                    && live.contains(&(
+                    && holdings.contains(&(
                         file.header.shelf,
                         file.header.protocol_id,
                         file.body,
@@ -1638,12 +1735,49 @@ pub struct StoreStatus {
     pub held_for_others: usize,
 }
 
+enum DeferredInput {
+    Input(Box<Input>, CoreInput),
+    ServedGet(Box<NetworkMetadata>),
+}
+
+#[derive(Clone, Copy)]
+enum ForegroundJob {
+    Commit {
+        transaction: TransactionId,
+        fence: u64,
+    },
+    Expiry {
+        through: u64,
+    },
+}
+
+struct ReadyCommit {
+    transaction: TransactionId,
+    result: ArchiveExecution,
+}
+
 pub struct Node {
     core: CoreNode,
-    durable: Durability,
-    recognition_source: Option<BoxSequence>,
+    worker: StoreWorker<Durability>,
+    cut: Arc<StoreCut>,
+    last_receipt: (Transaction, u64),
+    foreground: Option<(ForegroundJob, StoreReply<ForegroundResult>)>,
+    ready_commit: Option<ReadyCommit>,
+    expiry_owed: Option<u64>,
+    cleanup_reply: Option<StoreReply<Result<CleanupResult, DriverError>>>,
+    cleanup_error: Option<DriverError>,
+    cleanup_needed: bool,
+    recognition_verified: bool,
+    removal_proof: Option<RemovalProof>,
+    deferred: VecDeque<DeferredInput>,
+    parked: Option<(RingKey, NetworkMetadata)>,
+    finished_ingress: VecDeque<(RingKey, Option<GenerationContext>, MoverOutput)>,
+    measuring_line: (u64, u64),
+    command_reclaim: Option<bool>,
     movers: HashMap<RingKey, UdpMover>,
     deadlines: Deadlines,
+    calendar_wave: Option<VecDeque<DeadlineToken>>,
+    calendar_sample_pending: bool,
     events: VecDeque<Output>,
     observe: bool,
     entropy: Box<dyn Entropy + Send>,
@@ -1660,6 +1794,10 @@ pub struct Node {
     service_turn_owed: bool,
     #[cfg(test)]
     injected_datagram: Option<(RingKey, std::io::Error)>,
+    #[cfg(test)]
+    receive_fixture: Option<Box<dyn FnMut() -> Option<ReadyDatagram> + Send>>,
+    #[cfg(test)]
+    ingress_admitted: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Node {
@@ -1729,52 +1867,87 @@ impl Node {
         } else {
             OpenMode::Existing
         };
-        let mut prepared = None;
-        let (mut store, mut boxes) = FileStore::open_for_schema_with_box_verifier(
-            &options.path,
-            mode,
-            STATE_SCHEMA.0,
-            |store| {
-                let snapshot = store
-                    .recover_metadata()
-                    .map_err(DriverError::from)
-                    .and_then(|recovery| recover_snapshot(store, &recovery, limit));
-                let trials = snapshot
-                    .as_ref()
-                    .map(|value| census_trials(value, sample.wall))
-                    .unwrap_or_default();
-                prepared = Some(snapshot);
-                move |body, refs: &[BoxFile]| verify_open_body(body, refs, sample.wall, &trials)
-            },
-        )
-        .map_err(|error| {
-            if error.kind() == ErrorKind::UnsupportedVersion {
-                DriverError::UnsupportedStoreSchema
-            } else {
-                error.into()
+        let path = options.path;
+        let initialize = move || -> Result<_, DriverError> {
+            let mut prepared = None;
+            let (mut store, mut boxes) = FileStore::open_for_schema_with_box_verifier(
+                &path,
+                mode,
+                STATE_SCHEMA.0,
+                |store| {
+                    let snapshot = store
+                        .recover_metadata()
+                        .map_err(DriverError::from)
+                        .and_then(|recovery| recover_snapshot(store, &recovery, limit));
+                    let trials = snapshot
+                        .as_ref()
+                        .map(|value| census_trials(value, sample.wall))
+                        .unwrap_or_default();
+                    prepared = Some(snapshot);
+                    move |body, refs: &[BoxFile]| verify_open_body(body, refs, sample.wall, &trials)
+                },
+            )
+            .map_err(|error| {
+                if error.kind() == ErrorKind::UnsupportedVersion {
+                    DriverError::UnsupportedStoreSchema
+                } else {
+                    error.into()
+                }
+            })?;
+            let recovery = store.recover_metadata()?;
+            let mut snapshot = prepared.expect("prepared snapshot on successful open")?;
+            store.prune_reference_facts()?;
+            let geometry = airgraph_wire::derive_box_geometry()
+                .map_err(|_| DriverError::PersistenceProtocol)?;
+            for warning in store.recover_boxes_sliced(sample.wall.0.as_secs())? {
+                eprintln!("airgraph store box recovery: {warning:?}");
             }
-        })?;
-        let recovery = store.recover_metadata()?;
-        let mut snapshot = prepared.expect("prepared snapshot on successful open")?;
-        store.prune_reference_facts()?;
-        let geometry =
-            airgraph_wire::derive_box_geometry().map_err(|_| DriverError::PersistenceProtocol)?;
-        for warning in store.recover_boxes_sliced(sample.wall.0.as_secs())? {
-            eprintln!("airgraph store box recovery: {warning:?}");
-        }
-        let processing =
-            recover_processing_references(&mut store, &snapshot, sample.wall, &mut boxes)?;
-        reconcile_piece_body_availability(&store, &mut snapshot)?;
-        prune_evidence_references(&mut store, &snapshot)?;
-        let verified = apply_open_box_verdicts(&store, &mut snapshot, sample.wall, boxes)?;
+            let processing =
+                recover_processing_references(&mut store, &snapshot, sample.wall, &mut boxes)?;
+            reconcile_piece_body_availability(&store, &mut snapshot)?;
+            prune_evidence_references(&mut store, &snapshot)?;
+            let verified = apply_open_box_verdicts(&store, &mut snapshot, sample.wall, boxes)?;
+            let mut durable = Durability::open(store, &snapshot, &recovery)?;
+            durable.archive = true;
+            durable.processing = processing;
+            durable.measuring_line = (
+                line,
+                (geometry.box_bytes + airgraph_store::BOX_FILE_HEADER_BYTES) as u64,
+            );
+            let recognition = verified
+                .then(|| collect_recognition(&durable.store, true, None))
+                .transpose()?;
+            let cut = Arc::new(StoreCut::capture(&mut durable.store, None)?);
+            let last_store = durable.last_store;
+            let measuring_line = durable.measuring_line;
+            Ok((
+                durable,
+                (
+                    snapshot,
+                    cut,
+                    last_store,
+                    verified,
+                    recognition,
+                    measuring_line,
+                ),
+            ))
+        };
+        #[cfg(not(test))]
+        let (worker, boot) = StoreWorker::open(initialize)?;
+        #[cfg(test)]
+        let (worker, boot) = if airgraph_store::test_box_reads::recording() {
+            let (worker, (boot, reads)) = StoreWorker::open(move || {
+                let (result, reads) = airgraph_store::test_box_reads::observe(initialize);
+                result.map(|(durable, boot)| (durable, (boot, reads)))
+            })?;
+            airgraph_store::test_box_reads::extend(reads);
+            (worker, boot)
+        } else {
+            StoreWorker::open(initialize)?
+        };
+        let (snapshot, cut, last_store, recognition_verified, recognition, measuring_line) = boot;
         let durable_airplane = snapshot.airplane;
-        let mut durable = Durability::open(store, &snapshot, &recovery)?;
-        durable.archive = true;
-        durable.processing = processing;
-        durable.measuring_line = (
-            line,
-            (geometry.box_bytes + airgraph_store::BOX_FILE_HEADER_BYTES) as u64,
-        );
+        let cleanup_needed = cut.cleanup;
         let movers = options
             .core
             .rings
@@ -1785,21 +1958,29 @@ impl Node {
         core.defer_scope_settlement();
         core.restore_archive(snapshot, sample)?;
         core.enable_exact_data_admission();
-        let recognition_source = if verified {
-            let high_water = durable.store.box_reference_high_water()?;
-            // Existing after-expiry archive maintenance also finishes eligible
-            // tombstones left by an interrupted prior removal.
-            refresh_archive_recognition(&mut core, &mut durable.store, high_water, true, None)?;
-            Some(high_water)
-        } else {
-            None
-        };
-        let node = Self {
+        core.enable_committed_serving();
+        let mut node = Self {
             core,
-            durable,
-            recognition_source,
+            worker,
+            cut,
+            last_receipt: (last_store, 0),
+            foreground: None,
+            ready_commit: None,
+            expiry_owed: None,
+            cleanup_reply: None,
+            cleanup_error: None,
+            cleanup_needed,
+            recognition_verified,
+            removal_proof: None,
+            deferred: VecDeque::new(),
+            parked: None,
+            finished_ingress: VecDeque::new(),
+            measuring_line,
+            command_reclaim: None,
             movers,
             deadlines: Deadlines::default(),
+            calendar_wave: None,
+            calendar_sample_pending: false,
             events: VecDeque::new(),
             observe: false,
             entropy,
@@ -1816,7 +1997,14 @@ impl Node {
             service_turn_owed: false,
             #[cfg(test)]
             injected_datagram: None,
+            #[cfg(test)]
+            receive_fixture: None,
+            #[cfg(test)]
+            ingress_admitted: None,
         };
+        if let Some(recognition) = recognition {
+            node.install_recognition(recognition);
+        }
         Ok(node)
     }
     fn command(&mut self, command: Command) -> Result<CommandId, DriverError> {
@@ -1830,15 +2018,56 @@ impl Node {
         Ok(id)
     }
     fn input(&mut self, input: Input) -> Result<(), DriverError> {
-        let effects = self.step(input)?;
-        self.drive_effects(effects)
-    }
-    fn step(&mut self, input: Input) -> Result<ProducedEffects, DriverError> {
         let origin = CoreInput::from(&input);
-        self.step_at(input, origin, self.clock.sample()?)
+        self.input_adapter(input, origin)
+    }
+    #[cfg(test)]
+    fn step(&mut self, input: Input) -> Result<ProducedEffects, DriverError> {
+        let clock = self.clock.sample()?;
+        if let Input::Network(envelope) = input {
+            return self.step_ingress(envelope, clock);
+        }
+        let origin = CoreInput::from(&input);
+        self.step_at(input, origin, clock)
+    }
+
+    fn step_ingress(
+        &mut self,
+        envelope: NetworkEnvelope,
+        clock: ClockSample,
+    ) -> Result<ProducedEffects, DriverError> {
+        let origin = CoreInput::Network(envelope.metadata.request);
+        if self.store_busy() {
+            if self.expiry_owed.is_some() || self.expiry_due(clock) || self.ready_commit.is_some() {
+                return Err(DriverError::PersistenceProtocol);
+            }
+            let reader = &self.cut.reader;
+            let effects = self
+                .core
+                .serve_committed_get(&envelope, clock, self.entropy.as_mut(), &mut |hash| {
+                    reader.read(hash).ok()
+                })?
+                .ok_or(DriverError::PersistenceProtocol)?;
+            self.deferred
+                .push_back(DeferredInput::ServedGet(Box::new(envelope.metadata)));
+            self.step_sequence = self.step_sequence.saturating_add(1);
+            return Ok(ProducedEffects {
+                input: origin,
+                step: self.step_sequence,
+                effects,
+            });
+        }
+        self.step_at(Input::Network(envelope), origin, clock)
     }
     fn input_adapter(&mut self, input: Input, origin: CoreInput) -> Result<(), DriverError> {
-        let effects = self.step_at(input, origin, self.clock.sample()?)?;
+        let clock = self.clock.sample()?;
+        self.schedule_expiry(clock);
+        if self.store_busy() {
+            self.deferred
+                .push_back(DeferredInput::Input(Box::new(input), origin));
+            return Ok(());
+        }
+        let effects = self.step_at(input, origin, clock)?;
         self.drive_effects(effects)
     }
     fn step_at(
@@ -1847,41 +2076,13 @@ impl Node {
         origin: CoreInput,
         clock: ClockSample,
     ) -> Result<ProducedEffects, DriverError> {
-        if self.durable.archive {
-            self.durable.remove_archive_boxes(|store| {
-                Ok(store.decide_box_expiry(clock.wall.0.as_secs())?)
-            })?;
-            let removed = std::mem::take(&mut self.durable.removed_boxes);
-            if let Some(previous) = self.recognition_source {
-                let high_water = self.durable.store.box_reference_high_water()?;
-                if previous != high_water {
-                    refresh_archive_recognition(
-                        &mut self.core,
-                        &mut self.durable.store,
-                        high_water,
-                        removed,
-                        removed.then_some(previous.0),
-                    )?;
-                    self.recognition_source = Some(high_water);
-                }
-            } else if removed {
-                self.core.set_archive_recognition(None, Some(0));
-            }
-            let (line, cost) = self.durable.measuring_line;
-            self.core.set_store_room(
-                line.saturating_sub(self.durable.store.post_sweep_usage()?.total_bytes),
-                cost,
-            );
-            if matches!(&input, Input::Command(_))
-                && self.durable.store.post_sweep_usage()?.total_bytes >= line
-            {
-                let protected = self.core.processing_custody();
-                let can_reclaim = !self
-                    .durable
-                    .retention_candidates(self.core.archive_holdings(), &protected, &[], None)?
-                    .is_empty();
-                self.core.allow_exact_prepare_under_pressure(can_reclaim);
-            }
+        let (line, cost) = self.measuring_line;
+        self.core
+            .set_store_room(line.saturating_sub(self.cut.status.usage.total_bytes), cost);
+        if matches!(&input, Input::Command(_))
+            && let Some(can_reclaim) = self.command_reclaim.take()
+        {
+            self.core.allow_exact_prepare_under_pressure(can_reclaim);
         }
         // Local diagnostic ordering only; this never allocates a protocol ID.
         self.step_sequence = self.step_sequence.saturating_add(1);
@@ -1895,7 +2096,7 @@ impl Node {
                     completion.metadata,
                 )));
         }
-        let store = &self.durable.store;
+        let reader = &self.cut.reader;
         let forward_round = match &input {
             Input::Network(envelope) => self
                 .movers
@@ -1908,7 +2109,7 @@ impl Node {
             forward_round,
             clock,
             self.entropy.as_mut(),
-            &mut |hash| match store.read_box_body(hash) {
+            &mut |hash| match reader.read(hash) {
                 Ok(bytes) => Some(bytes),
                 Err(error) => {
                     eprintln!("airgraph: skipping unreadable archived body {hash:02x?}: {error}");
@@ -1942,22 +2143,29 @@ impl Node {
             }
         }
     }
-    fn collect_state(&mut self) {
+    async fn collect_state(&mut self) -> Result<(), DriverError> {
         if !self.observe {
-            return;
+            return Ok(());
         }
-        let Ok(recovery) = self.durable.store.recover_metadata() else {
-            return;
-        };
-        let Ok(snapshot) = recover_snapshot(
-            &self.durable.store,
-            &recovery,
-            ByteLimit(recovery.state.as_slice().len()),
-        ) else {
-            return;
-        };
-        self.events
-            .extend(state_trace(&snapshot).map(Output::Observation));
+        let facts = self
+            .worker
+            .submit(false, |durable| {
+                let recovery = durable.store.recover_metadata().ok()?;
+                let snapshot = recover_snapshot(
+                    &durable.store,
+                    &recovery,
+                    ByteLimit(recovery.state.as_slice().len()),
+                )
+                .ok()?;
+                Some(state_trace(&snapshot).collect::<Vec<_>>())
+            })
+            .await
+            .map_err(std::io::Error::other)?;
+        if let Some(facts) = facts {
+            self.events
+                .extend(facts.into_iter().map(Output::Observation));
+        }
+        Ok(())
     }
     /// Drain each effect list before feeding store or local network completions
     /// back to core, in the order they occurred.
@@ -1973,99 +2181,111 @@ impl Node {
             Result<PreparedArchive, StepError>,
         ) -> Result<PreparedArchive, StepError>,
     ) -> Result<(), DriverError> {
-        let mut batch = Some(effects);
+        let ProducedEffects {
+            input,
+            step,
+            effects,
+        } = effects;
         let mut completions = VecDeque::new();
-        loop {
-            if let Some(ProducedEffects {
-                input,
-                step,
-                effects,
-            }) = batch
-            {
-                for (effect, work) in effects.into_iter().enumerate() {
-                    match work {
-                        Effect::Send(envelope) => {
-                            if let Some(completion) = self.queue_send(
-                                *envelope,
-                                Producer::Core {
-                                    input,
-                                    step,
-                                    effect,
-                                },
-                            )? {
-                                completions.push_back(EffectCompletion::Network(completion));
-                            }
-                        }
-                        Effect::ArmDeadline(deadline) => {
-                            if let DeadlineScope::Ring(context) = deadline.token.scope
-                                && self.core.context_for(context.ring) != Some(context)
-                            {
-                                continue;
-                            }
-                            self.deadlines.arm(deadline);
-                        }
-                        Effect::CancelDeadline(token) => self.deadlines.cancel(token),
-                        Effect::Emit(event) => {
-                            let decoded = decode_event(&event)?;
-                            self.events.push_back(Output::Event(OwnedEvent {
-                                command: event.command,
-                                event: decoded,
-                            }));
-                        }
-                        Effect::Persist(persist) => {
-                            let mut archive =
-                                self.core.take_archive_checkpoint(persist.transaction)?;
-                            archive.prepared = preparation(persist.transaction, archive.prepared);
-                            match self.durable.execute_archive_retained(archive, self.fence) {
-                                Ok(ArchiveExecution::Durable(completion, evicted)) => {
-                                    self.apply_retention_evictions(evicted)?;
-                                    completions.push_back(EffectCompletion::Durable(completion));
-                                }
-                                Ok(ArchiveExecution::PublishRefused) => completions.push_back(
-                                    EffectCompletion::PublishRefused(persist.transaction),
-                                ),
-                                Err(error) => {
-                                    self.suspend_network()?;
-                                    let failure = persistence_failure(&error);
-                                    // Real error, same core token, and never a Durable input.
-                                    let clock = self.clock.sample()?;
-                                    let failed = self.core.step(
-                                        Input::PersistenceFailed {
-                                            transaction: persist.transaction,
-                                            failure,
-                                        },
-                                        clock,
-                                        self.entropy.as_mut(),
-                                    )?;
-                                    for effect in failed {
-                                        if let Effect::CancelDeadline(token) = effect {
-                                            self.deadlines.cancel(token);
-                                        }
-                                    }
-                                    return Err(error);
-                                }
-                            }
-                        }
+        for (effect, work) in effects.into_iter().enumerate() {
+            match work {
+                Effect::Send(envelope) => {
+                    let metadata = envelope.metadata;
+                    match self.queue_send(
+                        *envelope,
+                        Producer::Core {
+                            input,
+                            step,
+                            effect,
+                        },
+                    ) {
+                        Ok(Some(completion)) => completions.push_back(*completion),
+                        Ok(None) => {}
+                        Err(DriverError::Mover(
+                            MoverError::UnknownRequest | MoverError::Expired,
+                        )) if self.parked.is_some_and(|(_, ingress)| {
+                            ingress.reverse_path == metadata.reverse_path
+                        }) => {}
+                        Err(error) => return Err(error),
                     }
                 }
-            }
-            let Some(completion) = completions.pop_front() else {
-                break;
-            };
-            batch = match completion {
-                EffectCompletion::PublishRefused(transaction) => Some(ProducedEffects {
-                    input: CoreInput::from(&Input::Durable(transaction)),
-                    step: self.step_sequence,
-                    effects: self.core.refuse_exact_publication(transaction)?,
-                }),
-                EffectCompletion::Durable(completion) => self.finish_durable(completion)?,
-                EffectCompletion::Network(completion) => {
-                    Some(self.step(Input::NetworkCompletion(*completion))?)
+                Effect::ArmDeadline(deadline) => {
+                    if let DeadlineScope::Ring(context) = deadline.token.scope
+                        && self.core.context_for(context.ring) != Some(context)
+                    {
+                        continue;
+                    }
+                    self.deadlines.arm(deadline);
                 }
-            };
+                Effect::CancelDeadline(token) => self.deadlines.cancel(token),
+                Effect::Emit(event) => {
+                    self.events.push_back(Output::Event(OwnedEvent {
+                        command: event.command,
+                        event: decode_event(&event)?,
+                    }));
+                }
+                Effect::Persist(persist) => {
+                    if self.store_busy() {
+                        return Err(DriverError::PersistenceProtocol);
+                    }
+                    let transaction = persist.transaction;
+                    let mut archive = self.core.take_archive_checkpoint(transaction)?;
+                    archive.prepared = preparation(transaction, archive.prepared);
+                    let before = Arc::clone(&self.cut);
+                    let work = ArchiveWork::capture(archive, &before.journal, |hash| {
+                        before.reader.read(hash).ok()
+                    });
+                    let work = match work {
+                        Ok(work) => work,
+                        Err(error) => return self.fail_commit(transaction, error),
+                    };
+                    let fence = self.fence;
+                    let recognition = self.recognition_verified;
+                    let receipt = self.worker.submit(false, move |durable| {
+                        ForegroundResult::Commit(execute_commit(
+                            durable,
+                            work,
+                            fence,
+                            before,
+                            recognition,
+                        ))
+                    });
+                    self.foreground = Some((
+                        ForegroundJob::Commit { transaction, fence },
+                        StoreReply::new(receipt),
+                    ));
+                }
+            }
+        }
+        for completion in completions {
+            self.input(Input::NetworkCompletion(completion))?;
         }
         self.sync_network()?;
         Ok(())
+    }
+
+    fn fail_commit<T>(
+        &mut self,
+        transaction: TransactionId,
+        error: DriverError,
+    ) -> Result<T, DriverError> {
+        self.suspend_network()?;
+        let failure = persistence_failure(&error);
+        let clock = self.clock.sample()?;
+        let failed = self.core.step(
+            Input::PersistenceFailed {
+                transaction,
+                failure,
+            },
+            clock,
+            self.entropy.as_mut(),
+        )?;
+        for effect in failed {
+            if let Effect::CancelDeadline(token) = effect {
+                self.deadlines.cancel(token);
+            }
+        }
+        Err(error)
     }
 
     fn apply_retention_evictions(&mut self, evicted: Vec<BoxFile>) -> Result<(), DriverError> {
@@ -2164,10 +2384,7 @@ impl Node {
     fn finish_durable(
         &mut self,
         completion: DurableCompletion,
-    ) -> Result<Option<ProducedEffects>, DriverError> {
-        if !self.durable.finish_durable(&completion) {
-            return Ok(None);
-        }
+    ) -> Result<ProducedEffects, DriverError> {
         if let Some(count) = completion.data_admitted {
             self.core.confirm_data_admission(completion.core, count)?;
         }
@@ -2175,7 +2392,371 @@ impl Node {
         if completion.fence == self.fence {
             self.fenced = false;
         }
-        self.step(Input::Durable(completion.core)).map(Some)
+        self.step_at(
+            Input::Durable(completion.core),
+            CoreInput::Durable(completion.core),
+            self.clock.sample()?,
+        )
+    }
+
+    fn store_busy(&self) -> bool {
+        self.foreground.is_some() || self.ready_commit.is_some()
+    }
+
+    fn expiry_due(&self, clock: ClockSample) -> bool {
+        self.cut
+            .expiry
+            .is_some_and(|at| at <= clock.wall.0.as_secs())
+    }
+
+    fn schedule_expiry(&mut self, clock: ClockSample) {
+        if self.expiry_due(clock) {
+            let through = clock.wall.0.as_secs();
+            self.expiry_owed = Some(self.expiry_owed.map_or(through, |owed| owed.max(through)));
+        }
+        if self.foreground.is_some() {
+            return;
+        }
+        // A busy worker delays the decision, not the observed due boundary.
+        // Keep it owed even while its exact watermark job runs.
+        let Some(through) = self.expiry_owed else {
+            return;
+        };
+        let before = Arc::clone(&self.cut);
+        let verified = self.recognition_verified;
+        let receipt = self.worker.submit(false, move |durable| {
+            ForegroundResult::Expiry(live_store::execute_expiry(
+                durable, &before, through, verified,
+            ))
+        });
+        self.foreground = Some((ForegroundJob::Expiry { through }, StoreReply::new(receipt)));
+    }
+
+    fn apply_expiry(
+        &mut self,
+        through: u64,
+        expiry: live_store::ExpiryResult,
+    ) -> Result<StoreUpdate, DriverError> {
+        if let Some(decision) = expiry.decision {
+            if decision.through != through
+                || decision.fence != self.cut.sequence
+                || decision.fence.0.checked_add(decision.retired.len() as u64)
+                    != Some(expiry.update.cut.sequence.0)
+            {
+                return Err(DriverError::PersistenceProtocol);
+            }
+            let mut tenants = Vec::new();
+            for file in decision.retired {
+                // These references are already retired on disk. An undecodable
+                // scope cannot name a live core owner; it cannot invalidate the
+                // retirement of the other, authenticated references.
+                let Ok(placement) = airgraph_wire::schema::decode_placement(&file.header.shelf)
+                else {
+                    continue;
+                };
+                let shelf = Shelf::from_placement(placement);
+                match file.header.role {
+                    BoxRole::Tenant | BoxRole::Own => {
+                        tenants.push(airgraph_core::events::ExpiredTenantHolding {
+                            shelf,
+                            id: file.header.protocol_id,
+                            body: file.body,
+                            expiry: file.header.expires,
+                        });
+                    }
+                    BoxRole::Indexer => {
+                        let Some((ring, epoch)) = archived_deposit_scope(&file.header) else {
+                            continue;
+                        };
+                        self.core.apply_archive_deposit_expiry(
+                            ring,
+                            shelf,
+                            epoch,
+                            file.header.protocol_id,
+                            file.body,
+                        );
+                    }
+                    _ => (),
+                }
+            }
+            self.core.apply_archive_tenant_expiry(&tenants);
+        } else if expiry.update.cut.sequence != self.cut.sequence {
+            return Err(DriverError::PersistenceProtocol);
+        }
+        Ok(expiry.update)
+    }
+
+    fn install_recognition(&mut self, recognition: RecognitionUpdate) {
+        let RecognitionUpdate {
+            history,
+            removals_since,
+            compact,
+        } = recognition;
+        if let Some(history) = history {
+            self.core
+                .set_archive_recognition(Some(history.serving), removals_since);
+            if compact {
+                let serving = self.core.reclaimable_archive_removals();
+                if !serving.is_empty() || !history.nonserving_removals.is_empty() {
+                    self.removal_proof = Some(RemovalProof {
+                        sequence: self.cut.sequence,
+                        serving,
+                        nonserving: history.nonserving_removals,
+                    });
+                }
+            }
+        } else {
+            self.core.set_archive_recognition(None, removals_since);
+        }
+    }
+
+    fn install_cut(&mut self, update: StoreUpdate) {
+        self.cleanup_needed = update.cut.cleanup;
+        self.cut = update.cut;
+        if let Some(recognition) = update.recognition {
+            self.install_recognition(recognition);
+        }
+    }
+
+    fn reap_cleanup(&mut self) {
+        if let Some(reply) = self.cleanup_reply.as_mut().and_then(StoreReply::try_take) {
+            self.cleanup_reply = None;
+            let result = match reply.and_then(|result| result) {
+                Ok(result) => result,
+                Err(error) => {
+                    // A lower-priority failure cannot take the foreground
+                    // transaction's place, or skip its ordered release.
+                    self.cleanup_error = Some(error);
+                    return;
+                }
+            };
+            self.core.discard_archive_removals(&result.retired);
+            if result.sequence == self.cut.sequence {
+                self.cleanup_needed = result.more;
+                if let Some(recognition) = result.update {
+                    self.install_recognition(recognition);
+                }
+            }
+        }
+    }
+
+    fn fail_ready_cleanup(&mut self) -> Result<(), DriverError> {
+        if !self.store_busy()
+            && self.finished_ingress.is_empty()
+            && let Some(error) = self.cleanup_error.take()
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn reap_store(&mut self) -> Result<bool, DriverError> {
+        self.reap_cleanup();
+        let mut foreground_reaped = false;
+        if let Some(reply) = self
+            .foreground
+            .as_mut()
+            .and_then(|(_, reply)| reply.try_take())
+        {
+            foreground_reaped = true;
+            let (job, _) = self.foreground.take().expect("ready foreground");
+            match (job, reply) {
+                (
+                    ForegroundJob::Commit { transaction, fence },
+                    Ok(ForegroundResult::Commit(result)),
+                ) => {
+                    let CommitResult { execution, update } = match result {
+                        Ok(value) => value,
+                        Err(error) => return self.fail_commit(transaction, error),
+                    };
+                    match (&execution, update) {
+                        (ArchiveExecution::Durable(receipt, _), Some(update))
+                            if receipt.core == transaction
+                                && receipt.fence == fence
+                                && receipt.store > self.last_receipt.0
+                                && Some(receipt.serial) == self.last_receipt.1.checked_add(1) =>
+                        {
+                            self.last_receipt = (receipt.store, receipt.serial);
+                            self.install_cut(update);
+                        }
+                        (ArchiveExecution::PublishRefused, None) => {}
+                        _ => {
+                            return self.fail_commit(transaction, DriverError::PersistenceProtocol);
+                        }
+                    }
+                    self.ready_commit = Some(ReadyCommit {
+                        transaction,
+                        result: execution,
+                    });
+                }
+                (ForegroundJob::Commit { transaction, .. }, Err(error)) => {
+                    return self.fail_commit(transaction, error);
+                }
+                (ForegroundJob::Expiry { through }, Ok(ForegroundResult::Expiry(result))) => {
+                    let update = match result.and_then(|expiry| self.apply_expiry(through, expiry))
+                    {
+                        Ok(update) => update,
+                        Err(error) => {
+                            if let Some(ready) = self.ready_commit.take() {
+                                return self.fail_commit(ready.transaction, error);
+                            }
+                            return Err(error);
+                        }
+                    };
+                    self.install_cut(update);
+                    self.expiry_owed = self.expiry_owed.filter(|&owed| owed > through);
+                }
+                (_, Err(error)) => return Err(error),
+                _ => return Err(DriverError::PersistenceProtocol),
+            }
+        }
+        self.schedule_expiry(self.clock.sample()?);
+        if self.foreground.is_some() {
+            return Ok(foreground_reaped);
+        }
+        if let Some(ReadyCommit {
+            transaction,
+            result,
+        }) = self.ready_commit.take()
+        {
+            let effects = match result {
+                ArchiveExecution::Durable(receipt, evicted) => {
+                    self.apply_retention_evictions(evicted)?;
+                    self.finish_durable(receipt)?
+                }
+                ArchiveExecution::PublishRefused => ProducedEffects {
+                    input: CoreInput::Durable(transaction),
+                    step: self.step_sequence,
+                    effects: self.core.refuse_exact_publication(transaction)?,
+                },
+            };
+            self.drive_effects(effects)?;
+        }
+        if !self.store_busy() {
+            self.finish_parked_ingress()?;
+        }
+        self.fail_ready_cleanup()?;
+        Ok(foreground_reaped)
+    }
+
+    fn finish_parked_ingress(&mut self) -> Result<(), DriverError> {
+        let Some((ring, metadata)) = self.parked.take() else {
+            return Ok(());
+        };
+        if let Some(mover) = self.movers.get_mut(&ring) {
+            let before = mover.active_context();
+            match mover.finish_durable_ingress(metadata, self.clock.monotonic().0) {
+                Ok(output) => self.finished_ingress.push_back((ring, before, output)),
+                Err(MoverError::UnknownRequest | MoverError::Expired) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn replay_deferred(&mut self) -> Result<(), DriverError> {
+        while !self.store_busy() {
+            self.schedule_expiry(self.clock.sample()?);
+            if self.store_busy() {
+                break;
+            }
+            let Some(input) = self.deferred.pop_front() else {
+                break;
+            };
+            match input {
+                DeferredInput::Input(input, origin) => self.input_adapter(*input, origin)?,
+                DeferredInput::ServedGet(metadata) => {
+                    self.step_sequence = self.step_sequence.saturating_add(1);
+                    let effects = self
+                        .core
+                        .observe_served_get(*metadata, self.entropy.as_mut())?;
+                    self.drive_effects(ProducedEffects {
+                        input: CoreInput::Network(metadata.request),
+                        step: self.step_sequence,
+                        effects,
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn schedule_cleanup(&mut self) {
+        if self.cleanup_reply.is_some()
+            || self.cleanup_error.is_some()
+            || !(self.cleanup_needed || self.removal_proof.is_some())
+        {
+            return;
+        }
+        let proof = self.removal_proof.take();
+        let verified = self.recognition_verified;
+        self.cleanup_reply =
+            Some(StoreReply::new(self.worker.submit(true, move |durable| {
+                cleanup_slice(durable, proof, verified)
+            })));
+    }
+
+    async fn wait_foreground(&mut self) -> Result<(), DriverError> {
+        loop {
+            self.settle_store().await?;
+            if !self.store_busy() {
+                return Ok(());
+            }
+            poll_fn(|cx| poll_store_ready(&mut self.foreground, &mut self.cleanup_reply, cx)).await;
+        }
+    }
+
+    async fn settle_store(&mut self) -> Result<bool, DriverError> {
+        let foreground_reaped = self.reap_store()?;
+        while let Some((ring, before, output)) = self.finished_ingress.pop_front() {
+            self.handle_output(ring, before, output).await?;
+        }
+        self.fail_ready_cleanup()?;
+        self.replay_deferred()?;
+        Ok(foreground_reaped)
+    }
+
+    fn store_receipt_ready(&mut self) -> bool {
+        self.foreground
+            .as_mut()
+            .is_some_and(|(_, reply)| reply.is_ready())
+            || self
+                .cleanup_reply
+                .as_mut()
+                .is_some_and(StoreReply::is_ready)
+    }
+
+    async fn command_boundary(
+        &mut self,
+        command: Command,
+        wait: bool,
+    ) -> Result<CommandId, DriverError> {
+        self.wait_foreground().await?;
+        let line = self.measuring_line.0;
+        if self.cut.status.usage.total_bytes >= line {
+            let protected = self.core.processing_custody();
+            let holdings = self
+                .core
+                .archive_holdings()
+                .iter()
+                .map(holding_key)
+                .collect();
+            let can_reclaim = self
+                .worker
+                .submit(false, move |durable| {
+                    durable
+                        .retention_candidates(&holdings, &protected, &[], None)
+                        .map(|rows| !rows.is_empty())
+                })
+                .await
+                .map_err(std::io::Error::other)??;
+            self.command_reclaim = Some(can_reclaim);
+        }
+        let id = self.command(command)?;
+        if wait {
+            self.wait_foreground().await?;
+        }
+        Ok(id)
     }
 
     fn input_validated_session(
@@ -2285,36 +2866,41 @@ impl Node {
             self.running = true;
             self.fenced = true;
         }
-        self.command(Command::Start)
+        self.command_boundary(Command::Start, true).await
     }
     pub async fn stop(&mut self) -> Result<CommandId, DriverError> {
         self.running = false;
         self.suspend_network()?;
-        self.command(Command::Stop)
+        self.command_boundary(Command::Stop, true).await
     }
     pub async fn set_airplane(&mut self, on: bool) -> Result<CommandId, DriverError> {
         self.suspend_network()?;
         if !on {
             self.running = true;
         }
-        self.command(Command::Airplane(on))
+        self.command_boundary(Command::Airplane(on), true).await
     }
     pub async fn import_bundle(
         &mut self,
         bytes: Vec<u8>,
         author_fingerprint: [u8; 32],
     ) -> Result<CommandId, DriverError> {
-        self.command(Command::ImportBundle {
-            bytes,
-            author_fingerprint,
-        })
+        self.command_boundary(
+            Command::ImportBundle {
+                bytes,
+                author_fingerprint,
+            },
+            true,
+        )
+        .await
     }
     pub async fn publish(
         &mut self,
         conv_id: [u8; 32],
         payload: Vec<u8>,
     ) -> Result<CommandId, DriverError> {
-        self.command(Command::PublishTo { conv_id, payload })
+        self.command_boundary(Command::PublishTo { conv_id, payload }, true)
+            .await
     }
 
     /// Submit without waiting for the restore pull or the exact commit. Poll
@@ -2325,11 +2911,15 @@ impl Node {
         key: u64,
         payload: Vec<u8>,
     ) -> Result<CommandId, DriverError> {
-        self.command(Command::PublishKeyed {
-            conv_id,
-            key,
-            payload,
-        })
+        self.command_boundary(
+            Command::PublishKeyed {
+                conv_id,
+                key,
+                payload,
+            },
+            false,
+        )
+        .await
     }
 
     pub(crate) async fn wait_for_publish(
@@ -2406,7 +2996,9 @@ impl Node {
     }
 
     pub async fn list_conversations(&mut self) -> Result<Vec<ConversationInfo>, DriverError> {
-        let id = self.command(Command::ListConversations)?;
+        let id = self
+            .command_boundary(Command::ListConversations, true)
+            .await?;
         let index = self.events.iter().position(|event| matches!(event, Output::Event(OwnedEvent { command: Some(command), event: NodeEvent::Conversations(_) }) if *command == id)).ok_or(DriverError::PersistenceProtocol)?;
         match self.events.remove(index) {
             Some(Output::Event(OwnedEvent {
@@ -2417,10 +3009,11 @@ impl Node {
         }
     }
     pub async fn acknowledge(&mut self, entry_id: [u8; 32]) -> Result<CommandId, DriverError> {
-        self.command(Command::Acknowledge { entry_id })
+        self.command_boundary(Command::Acknowledge { entry_id }, true)
+            .await
     }
     pub async fn status(&mut self) -> Result<NodeStatus, DriverError> {
-        let id = self.command(Command::Status)?;
+        let id = self.command_boundary(Command::Status, true).await?;
         let index = self
             .events
             .iter()
@@ -2455,7 +3048,7 @@ impl Node {
             .iter()
             .filter_map(|(ring, mover)| mover.local_addr().map(|pointer| (*ring, pointer)))
             .collect();
-        self.collect_state();
+        self.collect_state().await?;
         Ok(NodeStatus {
             online,
             airplane,
@@ -2474,23 +3067,7 @@ impl Node {
     }
 
     pub fn store_status(&self) -> Result<StoreStatus, DriverError> {
-        let mut own = BTreeSet::new();
-        let mut others = BTreeSet::new();
-        for file in self.durable.store.box_files()? {
-            match file.header.role {
-                BoxRole::Own | BoxRole::Census => {
-                    own.insert(file.body);
-                }
-                BoxRole::Tenant | BoxRole::Indexer => {
-                    others.insert(file.body);
-                }
-                BoxRole::Fork | BoxRole::Processing => (),
-            }
-        }
-        Ok(StoreStatus {
-            usage: self.durable.store.post_sweep_usage()?,
-            held_for_others: others.difference(&own).count(),
-        })
+        Ok(self.cut.status)
     }
 
     /// Snapshot the current tables without issuing a core command, touching
@@ -2510,19 +3087,78 @@ impl Node {
         });
         snapshots
     }
+    #[cfg(test)]
     fn advance_calendar(&mut self) -> Result<(), DriverError> {
-        self.input(Input::ClockAdvanced)?;
-        let clock = self.clock.sample()?;
-        for deadline in self.deadlines.due(clock) {
-            self.input(Input::Deadline(deadline))?;
+        self.service_calendar(true)
+    }
+
+    fn service_calendar(&mut self, begin: bool) -> Result<(), DriverError> {
+        self.schedule_expiry(self.clock.sample()?);
+        if self.store_busy() {
+            return Ok(());
+        }
+        if begin && self.calendar_wave.is_none() && !self.calendar_sample_pending {
+            self.calendar_sample_pending = true;
+            self.input(Input::ClockAdvanced)?;
+            if self.store_busy() {
+                return Ok(());
+            }
+        }
+        if std::mem::take(&mut self.calendar_sample_pending) {
+            self.calendar_wave = Some(self.deadlines.due_tokens(self.clock.sample()?).into());
+        }
+        // Keep the original wave across a receipt. Newly armed scanner or
+        // marker deadlines belong to another normal service turn, not the
+        // post-timeout settlement of this wave.
+        while let Some(deadline) = self.calendar_wave.as_mut().and_then(VecDeque::pop_front) {
+            let clock = self.clock.sample()?;
+            self.schedule_expiry(clock);
+            if self.store_busy() {
+                self.calendar_wave
+                    .as_mut()
+                    .expect("current wave")
+                    .push_front(deadline);
+                break;
+            }
+            if self
+                .deadlines
+                .entries
+                .get(&deadline)
+                .is_some_and(|&at| deadline_due(at, clock))
+            {
+                self.deadlines.cancel(deadline);
+                self.step_at(
+                    Input::Deadline(deadline),
+                    CoreInput::Deadline(deadline),
+                    clock,
+                )
+                .and_then(|effects| self.drive_effects(effects))?;
+            }
+            if self.store_busy() {
+                break;
+            }
+        }
+        if self.calendar_wave.as_ref().is_some_and(VecDeque::is_empty) {
+            self.calendar_wave = None;
         }
         Ok(())
     }
+
     async fn handle_output(
         &mut self,
         ring: RingKey,
         before: Option<GenerationContext>,
         output: MoverOutput,
+    ) -> Result<(), DriverError> {
+        self.handle_output_at(ring, before, output, None).await
+    }
+
+    async fn handle_output_at(
+        &mut self,
+        ring: RingKey,
+        before: Option<GenerationContext>,
+        output: MoverOutput,
+        ingress_clock: Option<ClockSample>,
     ) -> Result<(), DriverError> {
         let mut outputs = VecDeque::from([(ring, before, output)]);
         while let Some((
@@ -2595,11 +3231,27 @@ impl Node {
                                     from: metadata.origin.pointer,
                                 }));
                         }
-                        let accepted = match self.input(Input::Network(envelope)) {
+                        let committed = self.store_busy();
+                        // Network events come only from the charged FIFO
+                        // dispatch, which has already gated expiry and epoch.
+                        let clock = ingress_clock.ok_or(DriverError::PersistenceProtocol)?;
+                        let result = self
+                            .step_ingress(envelope, clock)
+                            .and_then(|effects| self.drive_effects(effects));
+                        let accepted = match result {
                             Ok(()) => true,
                             Err(DriverError::Core(StepError::InvalidInput)) => false,
                             Err(error) => return Err(error),
                         };
+                        if accepted && !committed && self.store_busy() {
+                            let mover = self
+                                .movers
+                                .get_mut(&ring)
+                                .ok_or(DriverError::PersistenceProtocol)?;
+                            mover.hold_ingress_for_durable(metadata)?;
+                            self.parked = Some((ring, metadata));
+                            continue;
+                        }
                         if let Some(mover) = self.movers.get_mut(&ring) {
                             let context = mover.active_context();
                             let now = self.clock.sample()?.monotonic.0;
@@ -2663,17 +3315,35 @@ impl Node {
 
     async fn dispatch_ingress(&mut self, ring: RingKey) -> Result<(), DriverError> {
         loop {
+            let clock = self.clock.sample()?;
+            self.schedule_expiry(clock);
+            let busy = self.store_busy();
+            let expiry_blocked = self.expiry_owed.is_some() || self.ready_commit.is_some();
             let Some(mover) = self.movers.get_mut(&ring) else {
                 return Ok(());
             };
+            if expiry_blocked
+                || (busy
+                    && !mover.completed_get().is_some_and(|(metadata, _)| {
+                        self.core.can_serve_committed_get(metadata, clock)
+                    }))
+            {
+                return Ok(());
+            }
             let before = mover.active_context();
-            let now = self.clock.monotonic().0;
+            let now = clock.monotonic.0;
             let bound = mover.completed_request().map_or(0, |(metadata, bytes)| {
                 self.core.request_reply_bytes(metadata, bytes)
             });
             match mover.dispatch_ingress(bound, now) {
                 Ok(Some(output)) => {
-                    let result = self.handle_output(ring, before, output).await;
+                    #[cfg(test)]
+                    if let Some(admitted) = self.ingress_admitted.take() {
+                        admitted();
+                    }
+                    let result = self
+                        .handle_output_at(ring, before, output, Some(clock))
+                        .await;
                     if let Some(mover) = self.movers.get_mut(&ring) {
                         mover.finish_ingress_dispatch();
                     }
@@ -2686,6 +3356,10 @@ impl Node {
         }
     }
     fn ready_datagram(&mut self) -> Option<ReadyDatagram> {
+        #[cfg(test)]
+        if let Some(receive) = &mut self.receive_fixture {
+            return receive();
+        }
         #[cfg(test)]
         if let Some((ring, error)) = self.injected_datagram.take() {
             match DatagramRead::from_error(error) {
@@ -2823,10 +3497,31 @@ impl Node {
         }
     }
 
+    #[cfg(test)]
     async fn service_turn(&mut self, awakened: Option<ReadyDatagram>) -> Result<(), DriverError> {
+        self.service_turn_inner(awakened, true, None, |_| None)
+            .await?;
+        Ok(())
+    }
+
+    async fn service_turn_inner(
+        &mut self,
+        awakened: Option<ReadyDatagram>,
+        begin: bool,
+        receive_until: Option<Instant>,
+        mut take: impl FnMut(&mut VecDeque<Output>) -> Option<Output>,
+    ) -> Result<Option<Output>, DriverError> {
+        let receive_open = || begin && receive_until.is_none_or(|until| Instant::now() < until);
         let mut receive_warnings = Vec::new();
-        let result = async {
-            let mut next = awakened.or_else(|| self.ready_datagram());
+        let result: Result<_, DriverError> = async {
+            let mut foreground_reaped = self.settle_store().await?;
+            if self.cleanup_error.is_some() {
+                return Ok(None);
+            }
+            // An awakened datagram was already dequeued before the cut. A
+            // settlement turn can apply it but cannot read another socket.
+            let mut next =
+                awakened.or_else(|| receive_open().then(|| self.ready_datagram()).flatten());
             while let Some((ring, received)) = next {
                 match received {
                     Ok(DatagramRead::Warning(warning)) => {
@@ -2834,35 +3529,43 @@ impl Node {
                     }
                     received => self.ingest_received(ring, received).await?,
                 }
-                next = self.ready_datagram();
+                if self.store_receipt_ready() {
+                    foreground_reaped |= self.settle_store().await?;
+                }
+                if self.cleanup_error.is_some() {
+                    return Ok(None);
+                }
+                // Yield a selectable output instead of waiting for sockets
+                // to go idle. Do not run their deferred timers or pay the
+                // normal turn debt while the receive phase is unfinished.
+                if std::mem::take(&mut foreground_reaped)
+                    && let Some(output) = take(&mut self.events)
+                {
+                    self.service_turn_owed = true;
+                    return Ok(Some(output));
+                }
+                next = receive_open().then(|| self.ready_datagram()).flatten();
             }
             // Flush even when ingress queued app output: this turn owns the
             // timer work deferred by ingest_ready.
-            self.advance_calendar()?;
-            self.flush_movers().await
+            self.service_calendar(begin)?;
+            self.flush_movers().await?;
+            Ok(None)
         }
         .await;
         // Keep fresh socket advisories behind outputs from scheduled work,
         // and keep them available even if the turn hit a later fatal error.
         self.events.extend(receive_warnings);
-        result?;
-        let finishing_expiry = self.durable.store.has_expiry_cleanup();
-        self.durable.store.service_cleanup()?;
-        if finishing_expiry
-            && !self.durable.store.has_expiry_cleanup()
-            && let Some(high_water) = self.recognition_source
-        {
-            refresh_archive_recognition(
-                &mut self.core,
-                &mut self.durable.store,
-                high_water,
-                true,
-                None,
-            )?;
+        let output = result?;
+        if output.is_some() || self.cleanup_error.is_some() {
+            return Ok(output);
+        }
+        if begin {
+            self.schedule_cleanup();
         }
         // Shared with the keyed wait: only a completed turn pays the debt.
         self.service_turn_owed = false;
-        Ok(())
+        Ok(None)
     }
 
     async fn drive_poll(&mut self, wait: Duration) -> Result<Option<Output>, DriverError> {
@@ -2884,25 +3587,56 @@ impl Node {
         mut take: impl FnMut(&mut VecDeque<Output>) -> Option<Output>,
     ) -> Result<Option<Output>, DriverError> {
         let mut awakened = None;
+        let mut first = true;
         loop {
-            // Every service turn drains before assembly expiry, even on a
-            // zero-wait poll or a timer wake. Service precedes any wait.
-            self.service_turn(awakened.take()).await?;
+            let within_window = until.is_none_or(|deadline| Instant::now() < deadline);
+            // A zero-wait poll still gets its first receive/calendar/mover
+            // turn. Later turns can only settle the work already admitted.
+            let begin = first || within_window;
+            let receive_until = if first && !within_window { None } else { until };
+            first = false;
+            if let Some(output) = self
+                .service_turn_inner(awakened.take(), begin, receive_until, &mut take)
+                .await?
+            {
+                return Ok(Some(output));
+            }
             if let Some(event) = take(&mut self.events) {
                 return Ok(Some(event));
             }
             let remaining = until.map(|until| until.saturating_duration_since(Instant::now()));
-            if remaining == Some(Duration::ZERO) {
-                return Ok(None);
-            }
-            if self.durable.store.has_cleanup() {
-                tokio::task::yield_now().await;
+            if remaining == Some(Duration::ZERO) || self.cleanup_error.is_some() {
+                if self.foreground.is_some() || self.cleanup_reply.is_some() {
+                    poll_fn(|cx| {
+                        poll_store_ready(&mut self.foreground, &mut self.cleanup_reply, cx)
+                    })
+                    .await;
+                } else if !self.store_busy()
+                    && self.cleanup_error.is_none()
+                    && self.deferred.is_empty()
+                    && self.finished_ingress.is_empty()
+                    && self.calendar_wave.is_none()
+                    && !self.calendar_sample_pending
+                {
+                    return Ok(None);
+                }
                 continue;
             }
             let clock = self.clock.sample()?;
+            self.schedule_expiry(clock);
+            let deadline = (!self.store_busy())
+                .then(|| self.deadlines.next_wait(clock))
+                .flatten();
+            let expiry = self
+                .cut
+                .expiry
+                .filter(|_| !self.expiry_due(clock))
+                .map(|at| Duration::from_secs(at).saturating_sub(clock.wall.0));
             let sleep = remaining
+                .filter(|duration| !duration.is_zero())
                 .into_iter()
-                .chain(self.deadlines.next_wait(clock))
+                .chain(deadline)
+                .chain(expiry)
                 .chain(self.movers.values().filter_map(|mover| {
                     mover
                         .next_deadline(clock.monotonic.0)
@@ -2910,8 +3644,9 @@ impl Node {
                 }))
                 .min();
             let received = tokio::select! {
-                received=receive_any(&self.movers,self.socket_cursor)=>Some(received),
+                received=receive_any(&self.movers,self.socket_cursor,until)=>Some(received),
                 _=wait_for_deadline(sleep)=>None,
+                _=poll_fn(|cx| poll_store_ready(&mut self.foreground, &mut self.cleanup_reply, cx))=>None,
             };
             if let Some((cursor, datagram)) = received {
                 self.socket_cursor = cursor;
@@ -2921,6 +3656,24 @@ impl Node {
     }
 }
 
+fn poll_store_ready(
+    foreground: &mut Option<(ForegroundJob, StoreReply<ForegroundResult>)>,
+    cleanup: &mut Option<StoreReply<Result<CleanupResult, DriverError>>>,
+    cx: &mut std::task::Context<'_>,
+) -> Poll<()> {
+    if let Some((_, reply)) = foreground.as_mut()
+        && reply.poll_ready(cx).is_ready()
+    {
+        return Poll::Ready(());
+    }
+    if let Some(reply) = cleanup.as_mut()
+        && reply.poll_ready(cx).is_ready()
+    {
+        return Poll::Ready(());
+    }
+    Poll::Pending
+}
+
 async fn wait_for_deadline(wait: Option<Duration>) {
     match wait {
         Some(wait) => tokio::time::sleep(wait).await,
@@ -2928,8 +3681,15 @@ async fn wait_for_deadline(wait: Option<Duration>) {
     }
 }
 
-async fn receive_any(movers: &HashMap<RingKey, UdpMover>, start: usize) -> (usize, ReadyDatagram) {
+async fn receive_any(
+    movers: &HashMap<RingKey, UdpMover>,
+    start: usize,
+    until: Option<Instant>,
+) -> (usize, ReadyDatagram) {
     poll_fn(|cx| {
+        if until.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Poll::Pending;
+        }
         let count = movers.len();
         if count == 0 {
             return Poll::Pending;
@@ -3027,7 +3787,9 @@ mod tests {
     mod receive_order;
     mod recognition_reopen;
     mod relay_succession;
+    mod review_corrections;
     mod session_retirement;
+    mod store_worker;
 
     // Inspect the image of the already-open store after the Census retry test
     // stops. This is not the startup route and does not reopen the locked store.
@@ -4044,8 +4806,7 @@ mod tests {
         // A real store completion from before an offline fence. The receipt is
         // not synthesized and the core has no matching pending publication.
         let receipt = node
-            .durable
-            .execute_operation(
+            .execute_fixture_operation(
                 TransactionId(41),
                 PersistOperation::Replace { state: state(41) },
                 node.fence,
@@ -4055,7 +4816,7 @@ mod tests {
         node.suspend_network().unwrap();
         let fence = node.fence;
         assert!(
-            node.finish_durable(receipt)
+            node.finish_fixture_receipt(receipt)
                 .unwrap()
                 .is_none_or(|batch| batch.effects.is_empty())
         );

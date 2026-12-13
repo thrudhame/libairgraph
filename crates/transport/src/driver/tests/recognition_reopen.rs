@@ -49,6 +49,10 @@ fn ask(node: &mut Node, ring: RingKey, shelf: Shelf, fp: Fingerprint, serial: u8
         },
         serial,
     );
+    answer(node, envelope)
+}
+
+fn answer(node: &mut Node, envelope: NetworkEnvelope) -> Response {
     let request = envelope.metadata.request;
     let reply = node
         .step(Input::Network(envelope))
@@ -64,7 +68,83 @@ fn ask(node: &mut Node, ring: RingKey, shelf: Shelf, fp: Fingerprint, serial: u8
     reply.expect("reopened holder must answer GET")
 }
 
-fn history_options(path: &Path, rings: &[RingKey]) -> OpenOptions {
+#[tokio::test(flavor = "current_thread")]
+async fn r3_store_worker_serves_committed_get_before_later_image_sync() {
+    use airgraph_wire::recognition::Bloom;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("holder");
+    let ring = context(0).ring;
+    let epoch = 2000;
+    let now = epoch * v0::NETWORK_EPOCH_HOURS * 3600 + 30;
+    let shelf = Shelf::cut(0, [0; 32]).unwrap();
+    let committed = make_heartbeat(epoch, 1, &mut OsEntropy).unwrap();
+    let pending = make_heartbeat(epoch, 1, &mut OsEntropy).unwrap();
+    let mut store =
+        FileStore::open(&path, OpenMode::CreateWithOrdinalProof(to_store(state(0)))).unwrap();
+    put(
+        &mut store,
+        BoxRole::Tenant,
+        shelf,
+        &committed,
+        now + TENANT_TTL.as_secs(),
+        None,
+    );
+    drop(store);
+    let mut node = Node::open_with_wall_clock(
+        history_options(&path, &[ring]),
+        STORE_MEASURING_LINE,
+        Arc::new(AtomicU64::new(now)),
+    )
+    .unwrap();
+    start_history_node(&mut node, &[ring]).await;
+    let unknown = [0x74; v0::FINGERPRINT_BYTES];
+    let Response::RecognitionChallenge { salt } = ask(&mut node, ring, shelf, unknown, 71) else {
+        panic!("fixture expected a challenge for an unknown fingerprint");
+    };
+    let repeat = request(
+        &node,
+        ring,
+        Verb::Get {
+            shelf: shelf.placement(),
+            recognition: Recognition::Bloom {
+                fingerprint: unknown,
+                bloom: Box::new(Bloom::empty(salt)),
+            },
+        },
+        71,
+    );
+    let deposit = request(
+        &node,
+        ring,
+        Verb::Deposit {
+            shelf: shelf.placement(),
+            snapshot: fingerprint(&[&pending]),
+            epoch,
+            boxes: vec![pending.bytes().to_vec()],
+        },
+        72,
+    );
+    let mut held = super::store_worker::HeldImage::on(&node);
+    // Like ask(), the deposit is injected at validated semantic ingress. On
+    // the synchronous baseline its Accepted reply also tries to traverse the
+    // mover here, where the synthetic reverse handle has no real owner. That
+    // exact post-commit refusal says nothing about the held disk cut.
+    assert!(matches!(
+        node.input(Input::Network(deposit)),
+        Ok(()) | Err(DriverError::Mover(MoverError::UnknownRequest))
+    ));
+    (&mut held.entered).await.unwrap();
+    let response = answer(&mut node, repeat);
+    held.observed.send(()).unwrap_or(());
+    assert!(
+        held.join(),
+        "eligible GET did not reply until the later image sync was released"
+    );
+    assert_delta(response, &[&committed], &[&committed]);
+}
+
+pub(super) fn history_options(path: &Path, rings: &[RingKey]) -> OpenOptions {
     OpenOptions {
         path: path.to_path_buf(),
         create: false,
@@ -97,7 +177,7 @@ fn history_options(path: &Path, rings: &[RingKey]) -> OpenOptions {
     }
 }
 
-async fn start_history_node(node: &mut Node, rings: &[RingKey]) {
+pub(super) async fn start_history_node(node: &mut Node, rings: &[RingKey]) {
     node.start().await.unwrap();
     let mut pending: std::collections::HashSet<_> = rings.iter().copied().collect();
     assert_eq!(pending.len(), rings.len(), "duplicate ring in fixture");
@@ -176,8 +256,11 @@ async fn r1_real_empty_between_gets_retires_observed_membership() {
         let old = fingerprint(&[&a]);
         assert_delta(ask(&mut node, ring, shelf, old, 1), &[&a], &[]);
         wall.store(now + 1, Ordering::Relaxed);
-        node.input(Input::ClockAdvanced).unwrap();
-        assert!(node.durable.store.read_box_body(a.body_hash()).is_err());
+        node.input_fixture(Input::ClockAdvanced).unwrap();
+        assert!({
+            let hash = a.body_hash();
+            node.store_fixture(move |d| d.store.read_box_body(hash).is_err())
+        });
         let proof_path = path.join("boxes/retired/ordinals");
         let before_admission = proof.then(|| std::fs::read(&proof_path).unwrap());
         let deposit = request(
@@ -201,12 +284,17 @@ async fn r1_real_empty_between_gets_retires_observed_membership() {
                 _ => None,
             })
             .expect("new deposit must enter the ordinary durability path");
-        let archive = node
-            .core
-            .take_archive_checkpoint(persist.transaction)
-            .unwrap();
-        let completion = node.durable.execute_archive(archive, node.fence).unwrap();
-        let effects = node.finish_durable(completion).unwrap().unwrap().effects;
+        let ArchiveExecution::Durable(completion, _) = node
+            .execute_fixture_archive(persist.transaction, |_| {})
+            .unwrap()
+        else {
+            panic!("deposit must be durable");
+        };
+        let effects = node
+            .finish_fixture_receipt(completion)
+            .unwrap()
+            .unwrap()
+            .effects;
         assert!(
             effects
                 .into_iter()
@@ -214,7 +302,7 @@ async fn r1_real_empty_between_gets_retires_observed_membership() {
             if Response::decode(envelope.body.as_slice()) == Ok(Response::Accepted)))
         );
         assert_eq!(
-            node.durable.store.box_reference_high_water().unwrap(),
+            node.store_fixture(|d| d.store.box_reference_high_water().unwrap()),
             BoxSequence(3)
         );
         assert_eq!(
@@ -243,8 +331,8 @@ async fn r1_real_empty_between_gets_retires_observed_membership() {
             ),
             "pre-empty membership must not survive reopen"
         );
-        let store = &node.durable.store;
-        let retained = store.box_reference_history().unwrap();
+        node.cleanup_fixture();
+        let retained = node.store_fixture(|d| d.store.box_reference_history().unwrap());
         assert_eq!(retained.len(), if proof { 1 } else { 2 });
         assert_eq!(retained.last().unwrap().admission, BoxSequence(3));
     }
@@ -286,10 +374,14 @@ async fn r1_get_distinguishes_compaction_from_an_additional_missing_ordinal() {
         &[&b],
     );
     assert_eq!(
-        node.durable.store.box_reference_high_water().unwrap(),
+        node.store_fixture(|d| d.store.box_reference_high_water().unwrap()),
         BoxSequence(6)
     );
-    assert_eq!(node.durable.store.box_reference_history().unwrap().len(), 3);
+    assert_eq!(
+        node.store_fixture(|d| d.store.box_reference_history().unwrap())
+            .len(),
+        3
+    );
     drop(node);
     // Lose a live interior ordinal after a real compaction. Y's tombstone
     // remains, so maximum/count alone cannot turn this into an exact A cut.
@@ -311,10 +403,7 @@ async fn r1_get_distinguishes_compaction_from_an_additional_missing_ordinal() {
         &[],
     );
     assert!(
-        node.durable
-            .store
-            .complete_box_reference_history()
-            .unwrap()
+        node.store_fixture(|d| d.store.complete_box_reference_history().unwrap())
             .is_none()
     );
 }
@@ -427,18 +516,13 @@ async fn r1_reopen_reclaims_only_ordinals_outside_all_affected_get_cuts() {
         if pass == 0 {
             // Startup decides expiry immediately, but ordinal compaction must
             // not overtake the watermark's canonical reference publication.
-            assert!(node.durable.store.has_expiry_cleanup());
-            assert!(
-                node.durable
-                    .store
-                    .read_box_body(processing.body_hash())
-                    .is_err()
-            );
+            assert!(node.store_fixture(|d| d.store.has_expiry_cleanup()));
+            assert!({
+                let hash = processing.body_hash();
+                node.store_fixture(move |d| d.store.read_box_body(hash).is_err())
+            });
             let (high, facts) = node
-                .durable
-                .store
-                .complete_box_reference_history()
-                .unwrap()
+                .store_fixture(|d| d.store.complete_box_reference_history().unwrap())
                 .unwrap();
             assert_eq!(high, BoxSequence(26));
             assert_eq!(
@@ -451,11 +535,12 @@ async fn r1_reopen_reclaims_only_ordinals_outside_all_affected_get_cuts() {
                     .collect()
             );
         }
-        while node.durable.store.has_expiry_cleanup() {
+        while node.store_fixture(|d| d.store.has_expiry_cleanup()) {
             node.service_turn(None).await.unwrap();
         }
-        let store = &node.durable.store;
-        let (high, facts) = store.complete_box_reference_history().unwrap().unwrap();
+        node.cleanup_fixture();
+        let (high, facts) =
+            node.store_fixture(|d| d.store.complete_box_reference_history().unwrap().unwrap());
         assert_eq!(high, BoxSequence(26 + pass));
         let retained = if pass == 0 {
             vec![BoxSequence(6)]
@@ -477,8 +562,12 @@ async fn r1_reopen_reclaims_only_ordinals_outside_all_affected_get_cuts() {
                 .count(),
             2
         );
-        assert!(store.read_box_body(inactive.body_hash()).is_err());
-        assert!(store.read_box_body(processing.body_hash()).is_err());
+        let inactive_hash = inactive.body_hash();
+        let processing_hash = processing.body_hash();
+        node.store_fixture(move |d| {
+            assert!(d.store.read_box_body(inactive_hash).is_err());
+            assert!(d.store.read_box_body(processing_hash).is_err());
+        });
         start_history_node(&mut node, &[first, second]).await;
         let current: Vec<_> = std::iter::once(&a).chain(&added).collect();
         assert_delta(
@@ -521,7 +610,7 @@ async fn r1_reopen_reclaims_only_ordinals_outside_all_affected_get_cuts() {
         ));
         if pass == 0 {
             wall.store(now + 1, Ordering::Relaxed);
-            node.input(Input::ClockAdvanced).unwrap();
+            node.input_fixture(Input::ClockAdvanced).unwrap();
             assert_delta(
                 ask(&mut node, first, prefix(0x80), fingerprint(&[]), 8),
                 &[&a],
@@ -620,7 +709,9 @@ async fn r1_census_retries_normal_admission_and_exact_duplicate_does_not_write()
             .unwrap();
             if round == 2 {
                 assert_eq!(
-                    holder.durable.store.box_reference_high_water().unwrap().0,
+                    holder
+                        .store_fixture(|d| d.store.box_reference_high_water().unwrap())
+                        .0,
                     3,
                     "open retires only the expired filler"
                 );
@@ -632,14 +723,16 @@ async fn r1_census_retries_normal_admission_and_exact_duplicate_does_not_write()
                 matches!(ask(&mut holder, ring, shelf, current, 70), Response::Data(Verb::Data { boxes, snapshot, .. }) if boxes.is_empty() && snapshot == current)
             );
             holder.stop().await.unwrap();
-            let store = &holder.durable.store;
-            let mut persisted = recover_reference_snapshot(store, limit).unwrap();
-            load_retained_boxes(
-                store,
-                &mut persisted,
-                WallTime(Duration::from_secs(seconds)),
-            )
-            .unwrap();
+            let persisted = holder.store_fixture(move |d| {
+                let mut persisted = recover_reference_snapshot(&d.store, limit).unwrap();
+                load_retained_boxes(
+                    &d.store,
+                    &mut persisted,
+                    WallTime(Duration::from_secs(seconds)),
+                )
+                .unwrap();
+                persisted
+            });
             assert!(persisted.census.memory.blocks_post(epoch));
             assert_eq!(persisted.census.records.len(), 1);
             assert_eq!(
@@ -650,7 +743,7 @@ async fn r1_census_retries_normal_admission_and_exact_duplicate_does_not_write()
                 persisted.census.records[0].released, released,
                 "capacity rejection is not a release"
             );
-            let history = store.box_reference_history().unwrap();
+            let history = holder.store_fixture(|d| d.store.box_reference_history().unwrap());
             assert_eq!(
                 history
                     .iter()
@@ -668,7 +761,7 @@ async fn r1_census_retries_normal_admission_and_exact_duplicate_does_not_write()
                 usize::from(released)
             );
             assert_eq!(
-                store.box_reference_high_water().unwrap().0,
+                holder.store_fixture(|d| d.store.box_reference_high_water().unwrap().0),
                 if round == 2 { 4 } else { 2 }
             );
         }

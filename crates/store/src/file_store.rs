@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use zeroize::Zeroizing;
 
@@ -70,10 +71,17 @@ pub struct FileStore {
     image_synced: bool,
     box_warnings: Vec<BoxWarning>,
     faults: Box<dyn FaultInjector>,
-    _lock: platform::StoreLock,
+    lock: Arc<platform::StoreLock>,
 }
 
 impl FileStore {
+    /// Install a cutpoint after startup so tests can isolate a live write group.
+    #[cfg(feature = "test-store-faults")]
+    #[doc(hidden)]
+    pub fn set_test_faults(&mut self, faults: Box<dyn FaultInjector>) {
+        self.faults = faults;
+    }
+
     pub fn open(path: impl AsRef<Path>, mode: OpenMode) -> Result<Self, StoreError> {
         Self::open_with_faults(path, mode, Box::new(no_fault))
     }
@@ -242,7 +250,7 @@ impl FileStore {
         let mut store = Self {
             root,
             directory,
-            _lock: lock,
+            lock: Arc::new(lock),
             image: Some(image),
             lengths,
             boxes: None,
@@ -320,6 +328,12 @@ impl FileStore {
 
     pub fn box_files(&self) -> Result<impl Iterator<Item = BoxFile> + '_, StoreError> {
         Ok(self.boxes()?.files())
+    }
+
+    /// Earliest live reference deadline, without inspecting bodies or disk.
+    #[doc(hidden)]
+    pub fn next_box_expiry(&self) -> Result<Option<u64>, StoreError> {
+        Ok(self.box_files()?.next().map(|file| file.key.expires))
     }
 
     /// Verified local reference facts in admission order. A removed reference
@@ -590,6 +604,18 @@ impl FileStore {
         self.boxes()?.get_body(hash)
     }
 
+    /// Publish only alongside the exact receipt which owns this catalog.
+    /// The returned capability needs no store mutex or work-queue round trip.
+    #[doc(hidden)]
+    pub fn committed_box_reader(&mut self) -> Result<crate::CommittedBoxReader, StoreError> {
+        self.active()?;
+        Ok(self
+            .boxes
+            .as_mut()
+            .expect("open boxes")
+            .committed_reader(Arc::clone(&self.lock)))
+    }
+
     pub fn expire_boxes(&mut self, now: u64) -> Result<(), StoreError> {
         self.active()?;
         let boxes = self.boxes.as_mut().expect("open boxes");
@@ -600,6 +626,15 @@ impl FileStore {
     /// Commit expiry before exposing its logical effects; no reference file
     /// is rewritten or deleted here.
     pub fn decide_box_expiry(&mut self, now: u64) -> Result<(), StoreError> {
+        self.decide_box_expiry_with_receipt(now).map(|_| ())
+    }
+
+    /// Lend the exact retired references to the adapter after the barrier.
+    #[doc(hidden)]
+    pub fn decide_box_expiry_with_receipt(
+        &mut self,
+        now: u64,
+    ) -> Result<Option<crate::ExpiryDecision>, StoreError> {
         self.active()?;
         let boxes = self.boxes.as_mut().expect("open boxes");
         let result = boxes.decide_expiry(now, self.faults.as_mut());
@@ -993,6 +1028,13 @@ impl FileStore {
 
     pub fn recover_metadata(&self) -> Result<RecoveryMetadata, StoreError> {
         Ok(self.active()?.current.clone())
+    }
+
+    /// Borrow the authoritative journal's addresses and proofs without copying
+    /// the image. The caller does not receive writer state or body bytes.
+    #[doc(hidden)]
+    pub fn committed_journal(&self) -> Result<&[crate::CommittedRef], StoreError> {
+        Ok(&self.active()?.current.outbox)
     }
 
     /// Abandon without reclaiming transaction or position. On reopen, any pending

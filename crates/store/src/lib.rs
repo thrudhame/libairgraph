@@ -18,6 +18,10 @@ mod receipt_files;
 use std::{fmt, io};
 use zeroize::Zeroizing;
 
+#[doc(hidden)]
+pub use box_files::CommittedBoxReader;
+#[doc(hidden)]
+pub use box_files::ExpiryDecision;
 pub use box_files::group::{BoxBody, BoxWrite};
 #[cfg(feature = "test-box-reads")]
 #[doc(hidden)]
@@ -208,6 +212,12 @@ pub struct StoreError {
 }
 
 impl StoreError {
+    /// A local adapter could not start or communicate with its store owner.
+    #[doc(hidden)]
+    pub fn worker_io(source: io::Error) -> Self {
+        Self::io("store worker", source)
+    }
+
     pub fn kind(&self) -> ErrorKind {
         self.kind
     }

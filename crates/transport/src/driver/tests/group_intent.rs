@@ -75,6 +75,94 @@ fn keyed_result(node: &mut Node, id: u64) -> NodeEvent {
 }
 
 #[test]
+fn r3_store_worker_owned_author_intent_and_exact_commit_roundtrip() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("node");
+    let (node, conv_id) = author_node(path.clone());
+    let Node {
+        mut core,
+        mut entropy,
+        worker,
+        cut,
+        clock,
+        ..
+    } = node;
+    let sample = clock.sample().unwrap();
+    let fence = 17;
+
+    let first = core
+        .step(
+            publish(conv_id, 1, b"worker-owned exact bytes"),
+            sample,
+            entropy.as_mut(),
+        )
+        .unwrap();
+    let mut effects = first;
+    let mut previous = None;
+    for _ in 0..2 {
+        let [Effect::Persist(persist)] = effects.as_slice() else {
+            panic!("each write needs its own receipt");
+        };
+        let token = persist.transaction;
+        let archive = core.take_archive_checkpoint(token).unwrap();
+        let work = ArchiveWork::capture(archive, &[], |_| None).unwrap();
+        let receipt = worker
+            .submit(false, move |durable| {
+                let ArchiveExecution::Durable(receipt, evicted) =
+                    durable.execute_archive_work(work, fence).unwrap()
+                else {
+                    panic!("space is available");
+                };
+                assert!(evicted.is_empty());
+                assert!(!durable.finish_durable(&DurableCompletion {
+                    serial: receipt.serial + 1,
+                    ..receipt
+                }));
+                assert!(durable.finish_durable(&receipt));
+                assert!(!durable.finish_durable(&receipt));
+                receipt
+            })
+            .blocking_recv()
+            .unwrap();
+        assert_eq!(receipt.core, token);
+        assert_eq!(receipt.fence, fence);
+        if let Some((core, store, serial)) = previous {
+            assert!(core < receipt.core && store < receipt.store && serial < receipt.serial);
+        }
+        previous = Some((receipt.core, receipt.store, receipt.serial));
+        effects = core
+            .step(Input::Durable(token), sample, entropy.as_mut())
+            .unwrap();
+    }
+    let [Effect::Emit(event)] = effects.as_slice() else {
+        panic!("exact receipt releases the keyed result");
+    };
+    assert_eq!(event.command, Some(CommandId(1)));
+    assert!(matches!(
+        decode_event(event).unwrap(),
+        NodeEvent::PublishCommitted { key: 7, .. }
+    ));
+    let installed = worker
+        .submit(false, |durable| {
+            let [record] = durable.store.committed_journal().unwrap() else {
+                panic!("one current exact record");
+            };
+            (record.body, record.own_commit.unwrap())
+        })
+        .blocking_recv()
+        .unwrap();
+    drop(worker);
+    drop(cut);
+    let reopened = open(path);
+    let journal = reopened.store_fixture(|d| d.store.committed_journal().unwrap().to_vec());
+    let [record] = journal.as_slice() else {
+        panic!("one reopened exact record");
+    };
+    assert_eq!((record.body, record.own_commit.unwrap()), installed);
+    assert_eq!(installed.1.conversation, conv_id);
+}
+
+#[test]
 fn c23_group_intent_signing_exact_commit_and_keyed_reopen_need_their_own_receipts() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("node");
@@ -83,13 +171,15 @@ fn c23_group_intent_signing_exact_commit_and_keyed_reopen_need_their_own_receipt
         .step(publish(conv_id, 1, b"exact authored bytes"))
         .unwrap();
     let (persist, reserved) = intent(&batch);
-    let archive = node
-        .core
-        .take_archive_checkpoint(persist.transaction)
-        .unwrap();
-    assert_checked_operation(persist, &archive.prepared.as_ref().unwrap().operation);
+    let ArchiveExecution::Durable(receipt, _) = node
+        .execute_fixture_archive(persist.transaction, |prepared| {
+            assert_checked_operation(persist, &prepared.operation);
+        })
+        .unwrap()
+    else {
+        panic!("intent must be durable");
+    };
     take_persist_work();
-    let receipt = node.durable.execute_archive(archive, node.fence).unwrap();
     for wrong in [
         DurableCompletion {
             core: TransactionId(receipt.core.0 + 1),
@@ -104,11 +194,14 @@ fn c23_group_intent_signing_exact_commit_and_keyed_reopen_need_their_own_receipt
             ..receipt
         },
     ] {
-        assert!(node.finish_durable(wrong).unwrap().is_none());
+        assert!(node.finish_fixture_receipt(wrong).unwrap().is_none());
     }
     assert!(node.events.is_empty());
-    assert_eq!(node.durable.store.usage().unwrap().body_count, 0);
-    let snapshot = recover_reference_snapshot(&node.durable.store, LIMIT).unwrap();
+    assert_eq!(
+        node.store_fixture(|d| d.store.usage().unwrap()).body_count,
+        0
+    );
+    let snapshot = node.store_fixture(|d| recover_reference_snapshot(&d.store, LIMIT).unwrap());
     assert_eq!(
         snapshot.conversations[&conv_id]
             .author
@@ -124,8 +217,8 @@ fn c23_group_intent_signing_exact_commit_and_keyed_reopen_need_their_own_receipt
     );
 
     let duplicate = DurableCompletion { ..receipt };
-    let signed = node.finish_durable(receipt).unwrap().unwrap();
-    assert!(node.finish_durable(duplicate).unwrap().is_none());
+    let signed = node.finish_fixture_receipt(receipt).unwrap().unwrap();
+    assert!(node.finish_fixture_receipt(duplicate).unwrap().is_none());
     let reserve_work = take_persist_work();
     let [Effect::Persist(commit)] = signed.effects.as_slice() else {
         panic!("signing must emit exact commit, not a result or send");
@@ -137,28 +230,28 @@ fn c23_group_intent_signing_exact_commit_and_keyed_reopen_need_their_own_receipt
     };
     assert_eq!(scope, reserved);
     assert!(node.events.is_empty());
-    assert_eq!(node.durable.store.usage().unwrap().body_count, 0);
-    node.drive_effects(signed).unwrap();
+    assert_eq!(
+        node.store_fixture(|d| d.store.usage().unwrap()).body_count,
+        0
+    );
+    node.drive_fixture(signed).unwrap();
     let work = take_persist_work();
     let original = keyed_result(&mut node, 1);
     drop(node);
 
     let mut reopened = open(path);
-    let recovered = reopened.durable.store.recover_current().unwrap();
+    let recovered = reopened.store_fixture(|d| d.store.recover_current().unwrap());
     let [record] = recovered.outbox.as_slice() else {
         panic!("expected original committed body");
     };
     assert_eq!(record.exact.as_slice(), exact.bytes.as_slice());
     reopened
-        .input(publish(conv_id, 2, b"different retry bytes"))
+        .input_fixture(publish(conv_id, 2, b"different retry bytes"))
         .unwrap();
     assert_eq!(keyed_result(&mut reopened, 2), original);
     assert_eq!(
         reopened
-            .durable
-            .store
-            .recover_current()
-            .unwrap()
+            .store_fixture(|d| d.store.recover_current().unwrap())
             .transaction_high_water,
         recovered.transaction_high_water
     );
@@ -178,9 +271,9 @@ fn c23_group_intent_signing_exact_commit_and_keyed_reopen_need_their_own_receipt
 fn c23_preparation_failure_fences_its_exact_pending_author_intent() {
     let root = tempfile::tempdir().unwrap();
     let (mut node, conv_id) = author_node(root.path().join("node"));
-    let before = node.durable.store.recover_metadata().unwrap();
-    let serial = node.durable.serial;
-    let last_core = node.durable.last_core;
+    let before = node.store_fixture(|d| d.store.recover_metadata().unwrap());
+    let serial = node.store_fixture(|d| d.serial);
+    let last_core = node.store_fixture(|d| d.last_core);
     let fence = node.fence;
     let batch = node.step(publish(conv_id, 1, b"must not sign")).unwrap();
     let (persist, _) = intent(&batch);
@@ -202,12 +295,15 @@ fn c23_preparation_failure_fences_its_exact_pending_author_intent() {
     ));
     assert!(node.fenced);
     assert_eq!(node.fence, fence + 1);
-    assert_eq!(node.durable.serial, serial);
-    assert_eq!(node.durable.last_core, last_core);
-    assert!(node.durable.pending.is_none());
-    assert!(node.durable.reservations.is_empty());
-    assert!(node.durable.store.recover_metadata().unwrap() == before);
-    assert_eq!(node.durable.store.usage().unwrap().body_count, 0);
+    assert_eq!(node.store_fixture(|d| d.serial), serial);
+    assert_eq!(node.store_fixture(|d| d.last_core), last_core);
+    assert!(node.store_fixture(|d| d.pending.is_none()));
+    assert!(node.store_fixture(|d| d.reservations.is_empty()));
+    assert!(node.store_fixture(|d| d.store.recover_metadata().unwrap()) == before);
+    assert_eq!(
+        node.store_fixture(|d| d.store.usage().unwrap()).body_count,
+        0
+    );
     assert!(node.events.is_empty());
     // The exact failure token poisoned core: a late receipt cannot sign or release it.
     let clock = node.clock.sample().unwrap();
@@ -260,23 +356,21 @@ fn group_intent_real_author_retry_uses_only_authoritative_positions() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("node");
         let (mut node, conv_id) = author_node(path.clone());
-        let prior = node.durable.store.recover_current().unwrap();
+        let prior = node.store_fixture(|d| d.store.recover_current().unwrap());
         if operation == Operation::BoxRemove {
             // A live reference not present in the upcoming checkpoint must
             // survive until the new image is durable, then be pruned.
             let boxed = airgraph_core::census::make_heartbeat(0, 1, &mut OsEntropy).unwrap();
             let header = processing_header(&boxed, WallTime(Duration::from_secs(NOW)));
-            let file = node.durable.store.write_box(header, boxed.bytes()).unwrap();
-            node.durable.processing.insert((file.body, header.expires));
+            node.edit_store_fixture(move |d| {
+                let file = d.store.write_box(header, boxed.bytes()).unwrap();
+                d.processing.insert((file.body, header.expires));
+            });
         }
-        drop(node.durable.store);
         let installs = Arc::new(AtomicUsize::new(0));
         let seen = installs.clone();
-        node.durable.store = FileStore::open_exclusive_with_faults(
-            &path,
-            OpenMode::Existing,
-            limits(),
-            Box::new(move |point: CutPoint| {
+        node.store_fixture(move |d| {
+            d.store.set_test_faults(Box::new(move |point: CutPoint| {
                 if point.operation == Operation::ParentSync && point.boundary == Boundary::After {
                     seen.fetch_add(1, Ordering::SeqCst);
                 }
@@ -295,9 +389,9 @@ fn group_intent_real_author_retry_uses_only_authoritative_positions() {
                     return Err(std::io::Error::other("cut before author receipt"));
                 }
                 Ok(())
-            }),
-        )
-        .unwrap();
+            }))
+        });
+
         let batch = node
             .step(publish(conv_id, 1, b"abandoned attempt"))
             .unwrap();
@@ -305,19 +399,20 @@ fn group_intent_real_author_retry_uses_only_authoritative_positions() {
         let original_core = persist.transaction;
         let original_store = prior.transaction_high_water;
         assert!(matches!(
-            node.drive_effects(batch),
+            node.drive_fixture(batch),
             Err(DriverError::Store(_))
         ));
         assert!(node.events.is_empty());
-        assert!(node.durable.pending.is_none());
-        assert!(node.durable.reservations.is_empty());
-        assert!(node.durable.last_core < original_core);
-        assert_eq!(node.durable.last_store, original_store);
+        assert!(node.store_fixture(|d| d.pending.is_none()));
+        assert!(node.store_fixture(|d| d.reservations.is_empty()));
+        assert!(node.store_fixture(|d| d.last_core) < original_core);
+        assert_eq!(node.store_fixture(|d| d.last_store), original_store);
         drop(node);
 
         let mut reopened = open(path);
-        let recovered = reopened.durable.store.recover_current().unwrap();
-        let snapshot = recover_reference_snapshot(&reopened.durable.store, LIMIT).unwrap();
+        let recovered = reopened.store_fixture(|d| d.store.recover_current().unwrap());
+        let snapshot =
+            reopened.store_fixture(|d| recover_reference_snapshot(&d.store, LIMIT).unwrap());
         let conv = &snapshot.conversations[&conv_id];
         let author = conv.author.as_ref().unwrap();
         assert!(conv.publication_result(7).is_none());
@@ -340,11 +435,11 @@ fn group_intent_real_author_retry_uses_only_authoritative_positions() {
             assert_eq!(persist.transaction, original_core);
             assert_eq!(next.position, reserved.position);
         }
-        reopened.drive_effects(retry).unwrap();
+        reopened.drive_fixture(retry).unwrap();
         assert!(
             matches!(keyed_result(&mut reopened, 2), NodeEvent::PublishCommitted { position, .. } if position == next.position)
         );
-        let exact = reopened.durable.store.recover_current().unwrap();
+        let exact = reopened.store_fixture(|d| d.store.recover_current().unwrap());
         assert_eq!(
             exact.outbox[0].reservation.position.0,
             1 + u64::from(installed)

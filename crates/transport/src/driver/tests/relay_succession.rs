@@ -68,6 +68,8 @@ async fn exchange_until(
 ) -> Option<NetworkEnvelope> {
     let ring = context(0).ring;
     for _ in 0..128 {
+        relay.reap_store().unwrap();
+        relay.replay_deferred().unwrap();
         relay.flush_movers().await.unwrap();
         for (at, mover) in peers.iter_mut().enumerate() {
             let now = relay.clock.sample().unwrap();
@@ -119,6 +121,11 @@ async fn exchange_until(
         }
         while let Some(packet) = relay.movers[&ring].try_datagram().unwrap() {
             relay.ingest_received(ring, Ok(packet)).await.unwrap();
+        }
+        if let Some((ForegroundJob::Expiry { .. }, reply)) = relay.foreground.as_mut() {
+            // The real ingress submitted the ordered watermark. Its I/O is
+            // independent of further packets; wait on its actual wake.
+            poll_fn(|cx| reply.poll_ready(cx)).await;
         }
         tokio::task::yield_now().await;
     }
@@ -225,10 +232,8 @@ async fn r2_cleanup_expiry_serves_real_get_and_publishes_before_body_sweep_finis
         PublishOutcome::Committed(_)
     ));
     let due = |hub: &Node| {
-        hub.durable
-            .store
-            .box_files()
-            .unwrap()
+        hub.store_fixture(|d| d.store.box_files().unwrap().collect::<Vec<_>>())
+            .into_iter()
             .filter(|file| file.header.expires == now + 1)
             .count()
     };
@@ -244,10 +249,8 @@ async fn r2_cleanup_expiry_serves_real_get_and_publishes_before_body_sweep_finis
     reader.activate(ctx, peer.id).unwrap();
     let mut peers = [reader];
     let survivors = hub
-        .durable
-        .store
-        .box_files()
-        .unwrap()
+        .store_fixture(|d| d.store.box_files().unwrap().collect::<Vec<_>>())
+        .into_iter()
         .filter(|file| {
             matches!(file.header.role, BoxRole::Tenant | BoxRole::Own)
                 && file.header.expires > now + 1
@@ -306,6 +309,7 @@ async fn r2_cleanup_expiry_serves_real_get_and_publishes_before_body_sweep_finis
 
     eprintln!("R2 CLEANUP SLICE BEGIN");
     hub.service_turn(None).await.unwrap();
+    hub.wait_cleanup_fixture().await;
     eprintln!("R2 CLEANUP SLICE END");
     let publish = hub
         .publish_keyed(conversation, 2, b"during expiry".to_vec())
@@ -333,6 +337,7 @@ async fn r2_cleanup_expiry_serves_real_get_and_publishes_before_body_sweep_finis
     for _ in 0..expiring.len() {
         eprintln!("R2 CLEANUP SLICE BEGIN");
         hub.service_turn(None).await.unwrap();
+        hub.wait_cleanup_fixture().await;
         eprintln!("R2 CLEANUP SLICE END");
         if pending() == 0 && references_pending() == 0 {
             break;
@@ -1048,4 +1053,374 @@ fn queue_named_fallback(
             now,
         )
         .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r3_store_worker_real_mover_get_passes_parked_deposit_and_drain_waits() {
+    held_mover_get(false, false, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r3_review_admitted_get_keeps_its_epoch() {
+    held_mover_get(true, false, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r3_rollback_visibility_probe() {
+    held_mover_get(false, true, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r3_amendment2_deferred_gets_keep_one_existing_slot_until_answer() {
+    held_mover_get(false, true, true).await;
+}
+
+async fn held_mover_get(cross_epoch: bool, roll_back: bool, fill_slots: bool) {
+    use airgraph_wire::schema::encode_placement;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("holder");
+    let ring = context(0).ring;
+    let epoch = 2000;
+    let now = epoch * v0::NETWORK_EPOCH_HOURS * 3600 + 30;
+    let shelf = Shelf::cut(0, [0; 32]).unwrap().placement();
+    let committed = make_heartbeat(epoch, 1, &mut OsEntropy).unwrap();
+    let pending = make_heartbeat(epoch, 1, &mut OsEntropy).unwrap();
+    let mut store =
+        FileStore::open(&path, OpenMode::CreateWithOrdinalProof(to_store(state(0)))).unwrap();
+    store
+        .write_box(
+            BoxHeader {
+                own_commit: None,
+                role: BoxRole::Tenant,
+                protocol_id: committed.id(),
+                shelf: encode_placement(&shelf),
+                placement: encode_placement(&committed.placement().placement()),
+                expires: now
+                    + if roll_back {
+                        1
+                    } else {
+                        airgraph_core::clock::TENANT_TTL.as_secs()
+                    },
+                conversation: None,
+                ring: [0; 9],
+            },
+            committed.bytes(),
+        )
+        .unwrap();
+    drop(store);
+    let wall = Arc::new(AtomicU64::new(now));
+    let open = || {
+        Node::open_with_wall_clock(
+            super::recognition_reopen::history_options(&path, &[ring]),
+            STORE_MEASURING_LINE,
+            Arc::clone(&wall),
+        )
+        .unwrap()
+    };
+    let mut hub = open();
+    super::recognition_reopen::start_history_node(&mut hub, &[ring]).await;
+    while hub.poll_output(Duration::ZERO).await.unwrap().is_some() {}
+    let mut held = super::store_worker::HeldImage::on(&hub);
+    let ctx = hub.core.context_for(ring).unwrap();
+    let holder = hub.core.peer_for(ring).unwrap();
+    let mut client = UdpMover::offline("127.0.0.1:0".parse().unwrap()).unwrap();
+    let peer = Peer {
+        id: [0xa4; 32],
+        pointer: client.start().unwrap(),
+    };
+    client.activate(ctx, peer.id).unwrap();
+    let fingerprint =
+        |ids| fingerprint_from_digest(hash_canonical(&set_fingerprint_preimage(ids)).unwrap());
+    let deposit = metadata(ctx, peer, holder, 81);
+    client
+        .queue(
+            send(
+                deposit,
+                Verb::Deposit {
+                    shelf,
+                    snapshot: fingerprint(vec![pending.id()]),
+                    epoch,
+                    boxes: vec![pending.bytes().to_vec()],
+                }
+                .encode()
+                .unwrap(),
+            ),
+            hub.clock.monotonic().0,
+        )
+        .unwrap();
+    let mut outcomes = Vec::new();
+    let mut replies = Vec::new();
+    for _ in 0..128 {
+        pump_r3_mover(&mut hub, ring, &mut client, &mut outcomes, &mut replies).await;
+        if hub.parked.is_some() {
+            break;
+        }
+    }
+    assert_eq!(hub.parked.unwrap().1.request, deposit.request);
+    (&mut held.entered).await.unwrap();
+    if cross_epoch {
+        let wall = Arc::clone(&wall);
+        hub.ingress_admitted = Some(Box::new(move || {
+            wall.store(
+                (epoch + 1) * v0::NETWORK_EPOCH_HOURS * 3600,
+                Ordering::Relaxed,
+            );
+        }));
+    }
+    let ask = metadata(ctx, peer, holder, 82);
+    client
+        .queue(
+            send(
+                ask,
+                Verb::Get {
+                    shelf,
+                    recognition: Recognition::Fingerprint(fingerprint(Vec::new())),
+                }
+                .encode()
+                .unwrap(),
+            ),
+            hub.clock.monotonic().0,
+        )
+        .unwrap();
+    for _ in 0..128 {
+        pump_r3_mover(&mut hub, ring, &mut client, &mut outcomes, &mut replies).await;
+        if cross_epoch && hub.ingress_admitted.is_none() {
+            wall.store(now, Ordering::Relaxed);
+        }
+        if replies.iter().any(|(token, _)| *token == ask.request.id) {
+            break;
+        }
+    }
+    assert!(hub.store_busy());
+    assert!(
+        hub.ingress_admitted.is_none(),
+        "the admission cut hook was not reached"
+    );
+    assert_eq!(hub.parked.unwrap().1.request, deposit.request);
+    assert!(
+        !outcomes
+            .iter()
+            .any(|completion| completion.metadata.request == deposit.request
+                && completion.outcome == NetworkOutcome::FinalDelivered)
+    );
+    assert_eq!(
+        replies,
+        [(
+            ask.request.id,
+            Response::Data(Verb::Data {
+                shelf,
+                snapshot: fingerprint(vec![committed.id()]),
+                boxes: vec![committed.bytes().to_vec()]
+            })
+        )]
+    );
+    if roll_back {
+        wall.store(now + 1, Ordering::Relaxed);
+        hub.advance_calendar().unwrap();
+        wall.store(now, Ordering::Relaxed);
+    }
+
+    let mut deferred_ids = Vec::new();
+    if fill_slots {
+        assert!(roll_back && hub.expiry_owed.is_some());
+        let mover = &hub.movers[&ring];
+        assert_eq!(
+            mover.ingress_slots_for_test(),
+            (1, 0),
+            "only the held deposit"
+        );
+        assert_eq!(mover.reassembly_bytes(), 0);
+        let get = Verb::Get {
+            shelf,
+            recognition: Recognition::Fingerprint(fingerprint(vec![pending.id()])),
+        }
+        .encode()
+        .unwrap();
+        for serial in 100..(100 + v0::MAX_SESSION_MESSAGES as u8 - 1) {
+            let request = metadata(ctx, peer, holder, serial);
+            deferred_ids.push(request.request.id);
+            client
+                .queue(send(request, get.clone()), hub.clock.monotonic().0)
+                .unwrap();
+        }
+        for _ in 0..128 {
+            pump_r3_mover(&mut hub, ring, &mut client, &mut outcomes, &mut replies).await;
+            if hub.movers[&ring].ingress_slots_for_test().1 == deferred_ids.len() {
+                break;
+            }
+        }
+        let at = hub.clock.monotonic().0;
+        let mover = hub.movers.get_mut(&ring).unwrap();
+        assert_eq!(
+            mover.ingress_slots_for_test(),
+            (v0::MAX_SESSION_MESSAGES, deferred_ids.len())
+        );
+        assert_eq!(mover.reassembly_bytes(), deferred_ids.len() * get.len());
+        assert!(mover.completed_get().is_some());
+        let extra = client.request_open_for_test(metadata(ctx, peer, holder, 200), get.len(), at);
+        assert!(matches!(
+            mover.ingest_ready(&extra, peer.pointer, now, at),
+            Err(MoverError::Limit)
+        ));
+        assert_eq!(
+            mover.ingress_slots_for_test(),
+            (v0::MAX_SESSION_MESSAGES, deferred_ids.len())
+        );
+        assert_eq!(mover.reassembly_bytes(), deferred_ids.len() * get.len());
+        assert!(!replies.iter().any(|(id, _)| deferred_ids.contains(id)));
+        assert!(
+            !outcomes
+                .iter()
+                .any(|c| deferred_ids.contains(&c.metadata.request.id))
+        );
+    }
+
+    // Cancel an actual empty poll while it waits on the held foreground job.
+    // The next poll must still receive the receipt and return a reopenable cut.
+    {
+        use std::future::Future;
+        let mut poll = std::pin::pin!(hub.poll_output(Duration::ZERO));
+        poll_fn(|cx| {
+            assert!(
+                poll.as_mut().poll(cx).is_pending(),
+                "false empty drain during a held write"
+            );
+            Poll::Ready(())
+        })
+        .await;
+    }
+    held.observed.send(()).unwrap_or(());
+    assert!(
+        held.join(),
+        "authenticated mover DATA did not arrive before worker release"
+    );
+    while hub.poll_output(Duration::ZERO).await.unwrap().is_some() {}
+    let drained = hub.store_status().unwrap();
+    assert_eq!(drained.held_for_others, if roll_back { 1 } else { 2 });
+    for _ in 0..128 {
+        pump_r3_mover(&mut hub, ring, &mut client, &mut outcomes, &mut replies).await;
+        if replies
+            .iter()
+            .any(|(token, _)| *token == deposit.request.id)
+        {
+            break;
+        }
+    }
+    assert!(replies.contains(&(deposit.request.id, Response::Accepted)));
+    if fill_slots {
+        for _ in 0..128 {
+            pump_r3_mover(&mut hub, ring, &mut client, &mut outcomes, &mut replies).await;
+            if deferred_ids
+                .iter()
+                .all(|id| replies.iter().any(|(reply, _)| reply == id))
+            {
+                break;
+            }
+        }
+        assert_eq!(hub.movers[&ring].ingress_slots_for_test(), (0, 0));
+        assert_eq!(hub.movers[&ring].reassembly_bytes(), 0);
+        let answers: BTreeMap<_, _> = replies
+            .iter()
+            .filter(|(id, _)| deferred_ids.contains(id))
+            .map(|(id, answer)| (id.0, answer))
+            .collect();
+        assert_eq!(answers.len(), deferred_ids.len());
+        assert_eq!(
+            replies
+                .iter()
+                .filter(|(id, _)| deferred_ids.contains(id))
+                .count(),
+            deferred_ids.len()
+        );
+        for id in deferred_ids {
+            assert_eq!(
+                answers[&id.0],
+                &Response::Data(Verb::Data {
+                    shelf,
+                    snapshot: fingerprint(vec![pending.id()]),
+                    boxes: Vec::new(),
+                })
+            );
+        }
+    }
+    if roll_back {
+        let fresh = metadata(ctx, peer, holder, 83);
+        let exact = fingerprint(vec![pending.id()]);
+        client
+            .queue(
+                send(
+                    fresh,
+                    Verb::Get {
+                        shelf,
+                        recognition: Recognition::Fingerprint(exact),
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+                hub.clock.monotonic().0,
+            )
+            .unwrap();
+        for _ in 0..128 {
+            pump_r3_mover(&mut hub, ring, &mut client, &mut outcomes, &mut replies).await;
+            if replies.iter().any(|(token, _)| *token == fresh.request.id) {
+                break;
+            }
+        }
+        assert_eq!(
+            replies.last(),
+            Some(&(
+                fresh.request.id,
+                Response::Data(Verb::Data {
+                    shelf,
+                    snapshot: exact,
+                    boxes: Vec::new(),
+                })
+            )),
+            "durably expired tenant remained in the GET membership cut after wall rollback"
+        );
+    }
+    drop(hub);
+    let reopened = open().store_status().unwrap();
+    assert_eq!(reopened.held_for_others, drained.held_for_others);
+    assert_eq!(reopened.usage, drained.usage);
+}
+
+async fn pump_r3_mover(
+    hub: &mut Node,
+    ring: RingKey,
+    client: &mut UdpMover,
+    outcomes: &mut Vec<NetworkCompletion>,
+    replies: &mut Vec<(RequestId, Response)>,
+) {
+    hub.flush_movers().await.unwrap();
+    let now = hub.clock.sample().unwrap();
+    let tick = client.tick(now.monotonic.0).unwrap();
+    client.dispatch(&tick.datagrams).await.unwrap();
+    while let Some(DatagramRead::Received(bytes, observed)) = client.try_datagram().unwrap() {
+        let output = client
+            .ingest(&bytes, observed, now.wall.0.as_secs(), now.monotonic.0)
+            .unwrap();
+        client.dispatch(&output.datagrams).await.unwrap();
+        for event in output.events {
+            match event {
+                MoverEvent::Completion(completion) => outcomes.push(completion),
+                MoverEvent::Network(envelope) => {
+                    let done = client
+                        .finish_request(envelope.metadata, true, now.monotonic.0)
+                        .unwrap();
+                    client.dispatch(&done.datagrams).await.unwrap();
+                    replies.push((
+                        envelope.metadata.request.id,
+                        Response::decode(envelope.body.as_slice()).unwrap(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    while let Some(packet) = hub.movers[&ring].try_datagram().unwrap() {
+        hub.ingest_received(ring, Ok(packet)).await.unwrap();
+    }
+    tokio::task::yield_now().await;
 }

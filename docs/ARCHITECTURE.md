@@ -349,6 +349,15 @@ installed inline image apart from the advancing transaction field, and a
 fallback installs the already prepared image. Restore and erase cleanup are
 separate reads of installed state, not part of preparing the live checkpoint.
 
+One joined store worker per live node owns the exclusive store from open
+through cleanup and close. The node has one pending core transition; its
+matching ordered receipt releases dependent effects. While it waits, the
+node can return already durable events and answer eligible GETs against the
+committed membership and body reader. GETs that cannot use that cut stay in
+the mover's charged ingress FIFO until they can be answered. No second
+queue or capacity is reserved for those GETs. Cleanup runs as lower-priority
+worker jobs.
+
 The later core's required ordering is:
 
 | # | Boundary | What may happen next |
@@ -440,7 +449,11 @@ Calendar expiry durably selects one checksummed watermark for the due
 references, fenced by their existing archive ordinals. The watermark
 reserves their removal ordinals in reference-key order and takes them out of
 serving and custody immediately. A later admission cannot fall under that
-watermark, even after wall-clock rollback. The exclusive owner materializes
+watermark, even after wall-clock rollback. The worker returns the exact
+retired references with the watermark receipt. Core applies those
+retirements to its live and committed cuts before answering from the new
+store view; an unrelated pending image does not leak into this cut. The
+exclusive owner materializes
 canonical removal records in bounded service passes, sharing a directory
 barrier among the records in each touched bucket. Reopen validates and
 replays the same decision before lending bodies; proof compaction can only

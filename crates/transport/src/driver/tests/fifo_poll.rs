@@ -136,9 +136,11 @@ fn due_scanner(node: &Node) -> (DeadlineToken, DeadlineAt) {
 }
 
 fn recovered(node: &Node) -> (RecoveryMetadata, Snapshot) {
-    let metadata = node.durable.store.recover_metadata().unwrap();
-    let snapshot = recover_snapshot(&node.durable.store, &metadata, LIMIT).unwrap();
-    (metadata, snapshot)
+    node.store_fixture(|d| {
+        let metadata = d.store.recover_metadata().unwrap();
+        let snapshot = recover_snapshot(&d.store, &metadata, LIMIT).unwrap();
+        (metadata, snapshot)
+    })
 }
 
 fn event(output: Option<Output>) -> OwnedEvent {
@@ -268,8 +270,7 @@ async fn r1_fifo_selective_turn_pays_debt_but_queued_keyed_result_does_not() {
     assert!(node.poll_output(Duration::ZERO).await.unwrap().is_none());
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn r1_fifo_returns_durable_head_before_unrelated_scanner() {
+async fn two_scanner_messages() -> (tempfile::TempDir, Node, BTreeMap<[u8; 32], NodeEvent>) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("node");
     let clock = Arc::new(AtomicU64::new(NOW));
@@ -296,8 +297,7 @@ async fn r1_fifo_returns_durable_head_before_unrelated_scanner() {
     let mut node =
         Node::open_with_wall_clock(options(path.clone(), true), 0, clock.clone()).unwrap();
     let completion = node
-        .durable
-        .execute_operation(
+        .execute_fixture_operation(
             snapshot.transaction,
             PersistOperation::Replace {
                 state: snapshot.encode(LIMIT).unwrap(),
@@ -305,11 +305,17 @@ async fn r1_fifo_returns_durable_head_before_unrelated_scanner() {
             0,
         )
         .unwrap();
-    assert!(node.durable.finish_durable(&completion));
+    assert!(node.accept_fixture_receipt(&completion));
     drop(node);
 
     let mut node = Node::open_with_wall_clock(options(path, false), 0, clock).unwrap();
     node.start().await.unwrap();
+    (root, node, expected)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r1_fifo_returns_durable_head_before_unrelated_scanner() {
+    let (_root, mut node, mut expected) = two_scanner_messages().await;
     // Prepare through normal deadline/effects ownership, without public polling
     // away the first Message. Drain the earlier probe signals and stop at the
     // first matched terminal receipt.
@@ -322,12 +328,12 @@ async fn r1_fifo_returns_durable_head_before_unrelated_scanner() {
             if let [Effect::Persist(persist)] = effects.effects.as_slice() {
                 let before = recovered(&node).0;
                 let queued = node.events.len();
-                node.input(Input::Durable(TransactionId(persist.transaction.0 + 1)))
+                node.input_fixture(Input::Durable(TransactionId(persist.transaction.0 + 1)))
                     .unwrap();
                 assert!(recovered(&node).0 == before);
                 assert_eq!(node.events.len(), queued, "wrong receipt emitted output");
             }
-            node.drive_effects(effects).unwrap();
+            node.drive_fixture(effects).unwrap();
             while let Some(output) = node.events.front() {
                 if let Output::Event(OwnedEvent {
                     event: message @ NodeEvent::Message { .. },
@@ -380,6 +386,10 @@ async fn r1_fifo_returns_durable_head_before_unrelated_scanner() {
 
     let second_poll = node.poll_event(Duration::ZERO).await.unwrap().unwrap();
     assert_eq!(second_poll.command, Some(status_a));
+    assert!(!node.deadlines.entries.contains_key(&scanner));
+    // Service debt handed its exact due owner to the worker. The older
+    // FIFO event, not that submission's receipt, owns the poll return.
+    node.wait_fixture().unwrap();
     let (after, checkpoint) = recovered(&node);
     assert!(after.transaction_high_water > before.transaction_high_water);
     assert_eq!(checkpoint.batch.remaining, Some(Default::default()));
@@ -398,10 +408,71 @@ async fn r1_fifo_returns_durable_head_before_unrelated_scanner() {
     assert!(recovered(&node).0 == after);
     assert_eq!(due_scanner(&node), marker);
     let output = event(node.poll_output(Duration::ZERO).await.unwrap());
+    node.wait_fixture().unwrap();
     assert!(recovered(&node).1.batch.marker_durable);
     assert_eq!(
         (output.command, output.event),
         (None, expected.remove(&pending).unwrap())
     );
     assert!(node.poll_output(Duration::ZERO).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r3_store_worker_dequeues_durable_message_before_later_image_sync() {
+    let (_root, mut node, expected) = two_scanner_messages().await;
+    let mut first = None;
+    for _ in 0..3 {
+        let (token, _) = due_scanner(&node);
+        node.deadlines.cancel(token);
+        node.input_fixture(Input::Deadline(token)).unwrap();
+        if let Some(Output::Event(OwnedEvent { event, .. })) = node.events.iter().find(|output| {
+            matches!(
+                output,
+                Output::Event(OwnedEvent {
+                    event: NodeEvent::Message { .. },
+                    ..
+                })
+            )
+        }) {
+            first = Some(event.clone());
+            break;
+        }
+    }
+    let first = first.expect("the first exact PROCESS Message is durable");
+    let pending = *recovered(&node)
+        .1
+        .batch
+        .remaining
+        .unwrap()
+        .iter()
+        .next()
+        .unwrap();
+    assert_ne!(first, expected[&pending]);
+    // The preceding signals are generated by real PROCESS receipts. Dequeue
+    // them, but retain the already-durable Message and exercise service debt.
+    while !matches!(node.events.front(), Some(Output::Event(OwnedEvent { event, .. })) if *event == first)
+    {
+        node.events.pop_front().expect("first Message is queued");
+    }
+    node.service_turn_owed = true;
+
+    let mut held = super::store_worker::HeldImage::on(&node);
+    let (later, _) = due_scanner(&node);
+    node.deadlines.cancel(later);
+    node.input(Input::Deadline(later)).unwrap();
+    (&mut held.entered).await.unwrap();
+    let dequeued = node.poll_event(Duration::ZERO).await.unwrap().unwrap();
+    assert_eq!(dequeued.event, first);
+    let second_escaped = node.events.iter().any(|output| {
+        matches!(output, Output::Event(OwnedEvent { event, .. }) if *event == expected[&pending])
+    });
+    held.observed.send(()).unwrap_or(());
+    assert!(
+        held.join(),
+        "earlier durable Message was not dequeued until the later image sync was released"
+    );
+    assert!(
+        !second_escaped,
+        "later Message escaped before its own receipt"
+    );
 }

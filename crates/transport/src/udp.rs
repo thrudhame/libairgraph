@@ -1007,6 +1007,8 @@ pub struct UdpMover {
     queued: VecDeque<Queued>,
     queued_bytes: usize,
     reply_grant: Option<ReplyGrant>,
+    durable_ingress: Option<MessageKey>,
+    durable_reply_grant: Option<ReplyGrant>,
     // The exact forwarded ingress retains room for its ordinary terminal
     // refusal even after its downstream body or session is released.
     relay_refusals: HashSet<MessageKey>,
@@ -1051,6 +1053,8 @@ impl UdpMover {
             queued: VecDeque::new(),
             queued_bytes: 0,
             reply_grant: None,
+            durable_ingress: None,
+            durable_reply_grant: None,
             relay_refusals: HashSet::new(),
             outgoing_bytes: 0,
             outgoing_active: 0,
@@ -1214,6 +1218,47 @@ impl UdpMover {
         self.assembly.reserved_bytes()
     }
     #[cfg(test)]
+    pub(crate) fn ingress_slots_for_test(&self) -> (usize, usize) {
+        (
+            self.assembly.active_messages(),
+            self.assembly.completed_messages_for_test(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_open_for_test(
+        &mut self,
+        metadata: NetworkMetadata,
+        body_bytes: usize,
+        now: Duration,
+    ) -> Vec<u8> {
+        let peer = metadata.recipient.pointer;
+        let session = self
+            .current_session_id(peer, now)
+            .expect("live peer session");
+        let open = MessageOpen {
+            sender_id: metadata.origin.id,
+            recipient_id: metadata.recipient.id,
+            forwarded_for: None,
+            carrier_id: None,
+            body_bytes,
+            round: 0,
+        };
+        self.sessions
+            .get_mut(&session)
+            .unwrap()
+            .control(
+                FrameKind::RequestOpen,
+                metadata.request.id.0,
+                open.encode_reply(None).unwrap(),
+                now,
+            )
+            .unwrap()
+            .encode()
+            .unwrap()
+    }
+
+    #[cfg(test)]
     pub(crate) fn assembly_deadline_for_test(&self, key: &MessageKey) -> Option<Duration> {
         self.assembly.deadline_for_test(key)
     }
@@ -1271,6 +1316,8 @@ impl UdpMover {
         self.queued.clear();
         self.queued_bytes = 0;
         self.reply_grant = None;
+        self.durable_ingress = None;
+        self.durable_reply_grant = None;
         self.relay_refusals.clear();
         self.outgoing_bytes = 0;
         self.outgoing_active = 0;
@@ -1442,13 +1489,28 @@ impl UdpMover {
             + self.outgoing_bytes
             + self.relay_refusals.len() * Response::EMPTY_REFUSAL_BYTES
             + self.reply_grant.as_ref().map_or(0, |grant| grant.remaining)
+            + self
+                .durable_reply_grant
+                .as_ref()
+                .map_or(0, |grant| grant.remaining)
+    }
+
+    fn reply_grant(&self, ingress: MessageKey) -> Option<&ReplyGrant> {
+        self.reply_grant
+            .iter()
+            .chain(self.durable_reply_grant.iter())
+            .find(|grant| grant.ingress == ingress)
+    }
+
+    fn reply_grant_mut(&mut self, ingress: MessageKey) -> Option<&mut ReplyGrant> {
+        self.reply_grant
+            .iter_mut()
+            .chain(self.durable_reply_grant.iter_mut())
+            .find(|grant| grant.ingress == ingress)
     }
 
     fn reply_credit(&self, ingress: MessageKey) -> usize {
-        self.reply_grant
-            .as_ref()
-            .filter(|grant| grant.ingress == ingress)
-            .map_or(0, |grant| grant.remaining)
+        self.reply_grant(ingress).map_or(0, |grant| grant.remaining)
             + usize::from(self.relay_refusals.contains(&ingress)) * Response::EMPTY_REFUSAL_BYTES
     }
 
@@ -1460,6 +1522,12 @@ impl UdpMover {
                 bytes,
             )
         })
+    }
+
+    /// Only the charged FIFO head is considered, never a later GET.
+    pub(crate) fn completed_get(&self) -> Option<(NetworkMetadata, &[u8])> {
+        self.completed_request()
+            .filter(|(_, bytes)| matches!(decode_verb(bytes), Ok(Verb::Get { .. })))
     }
 
     pub(crate) fn dispatch_ingress(
@@ -1510,6 +1578,67 @@ impl UdpMover {
 
     pub(crate) fn finish_ingress_dispatch(&mut self) {
         self.reply_grant = None;
+    }
+
+    /// An already dispatched input can lend its work to the one pending
+    /// store transition. Park its charge, without renewing its receive
+    /// deadline or emitting an acceptance, while a FIFO-head GET is served.
+    pub(crate) fn hold_ingress_for_durable(
+        &mut self,
+        metadata: NetworkMetadata,
+    ) -> Result<(), MoverError> {
+        let reverse = metadata.reverse_path.ok_or(MoverError::Unvalidated)?;
+        let (key, incoming) = self
+            .incoming
+            .resolve(reverse)
+            .filter(|(_, incoming)| incoming.metadata == metadata && incoming.body_delivered)
+            .ok_or(MoverError::UnknownRequest)?;
+        if self.durable_ingress.is_some() {
+            return Err(MoverError::Conflict);
+        }
+        let key = *key;
+        if !key.reply {
+            self.assembly.retain_request(
+                key,
+                incoming
+                    .opened_at
+                    .saturating_add(Duration::from_secs(REQUEST_LIFETIME_SECS)),
+            );
+        }
+        self.durable_ingress = Some(key);
+        self.durable_reply_grant = self.reply_grant.take();
+        Ok(())
+    }
+
+    /// Run only after draining the receipt's ordered effects. Those effects
+    /// may have already transferred the charge to an encoded queued reply.
+    pub(crate) fn finish_durable_ingress(
+        &mut self,
+        metadata: NetworkMetadata,
+        now: Duration,
+    ) -> Result<MoverOutput, MoverError> {
+        let key = self
+            .durable_ingress
+            .filter(|key| {
+                self.incoming
+                    .get(key)
+                    .is_some_and(|incoming| incoming.metadata == metadata)
+            })
+            .ok_or(MoverError::UnknownRequest)?;
+        self.durable_ingress = None;
+        self.durable_reply_grant = None;
+        if self
+            .incoming
+            .get(&key)
+            .is_some_and(|incoming| !incoming.forward)
+            && !self
+                .queued
+                .iter()
+                .any(|send| send.reply_ingress == Some(key))
+        {
+            self.assembly.release_request(key);
+        }
+        self.finish_request(metadata, true, now)
     }
     fn session_active_sends(&self, id: [u8; 16]) -> usize {
         self.session_sent.get(&id).copied().unwrap_or(0)
@@ -1936,20 +2065,13 @@ impl UdpMover {
             }
         }
         let owns_ingress_slot = candidate.reply_ingress.is_some_and(|key| {
-            self.reply_grant
-                .as_ref()
-                .is_some_and(|grant| grant.ingress == key)
-                || self.relay_refusals.contains(&key)
+            self.reply_grant(key).is_some() || self.relay_refusals.contains(&key)
         });
         if let Some(key) = close_ingress {
             self.close_relay_ingress(key);
         }
         if let Some(key) = candidate.reply_ingress {
-            if let Some(grant) = self
-                .reply_grant
-                .as_mut()
-                .filter(|grant| grant.ingress == key)
-            {
+            if let Some(grant) = self.reply_grant_mut(key) {
                 grant.remaining = grant.remaining.saturating_sub(body_len);
             }
             if owns_ingress_slot {
@@ -1957,11 +2079,7 @@ impl UdpMover {
             }
         }
         if let (Some(key), Some(relay)) = (relay_ingress, relay) {
-            if let Some(grant) = self
-                .reply_grant
-                .as_mut()
-                .filter(|grant| grant.ingress == key)
-            {
+            if let Some(grant) = self.reply_grant_mut(key) {
                 let refusal = Response::EMPTY_REFUSAL_BYTES;
                 debug_assert!(grant.remaining >= refusal);
                 grant.remaining -= refusal;
@@ -2169,6 +2287,7 @@ impl UdpMover {
     }
 
     fn close_relay_ingress(&mut self, key: MessageKey) {
+        self.retire_durable_grant(key);
         self.relay_refusals.remove(&key);
         self.assembly.release_request(key);
         if let Some(successor) = self.relay_successor(key) {
@@ -3863,6 +3982,7 @@ impl UdpMover {
     }
 
     fn remove_ingress(&mut self, key: MessageKey) -> Option<NetworkCompletion> {
+        self.retire_durable_grant(key);
         self.assembly.cancel_completed(key);
         self.relay_refusals.remove(&key);
         self.queued.retain(|work| {
@@ -3883,6 +4003,19 @@ impl UdpMover {
         });
         self.incoming.remove(&key);
         abandoned
+    }
+
+    fn retire_durable_grant(&mut self, key: MessageKey) {
+        if self.durable_ingress == Some(key) {
+            self.durable_ingress = None;
+            self.durable_reply_grant = None;
+        } else if self
+            .durable_reply_grant
+            .as_ref()
+            .is_some_and(|grant| grant.ingress == key)
+        {
+            self.durable_reply_grant = None;
+        }
     }
 
     // Called by tick, or by standalone ingest to respond promptly. The
@@ -4500,6 +4633,7 @@ impl UdpMover {
     }
     fn retire_partial_replies(&mut self, request: MessageKey) {
         for reply in self.assembly.retire_replies_to(request) {
+            self.retire_durable_grant(reply);
             self.incoming.remove(&reply);
         }
     }
@@ -4810,6 +4944,146 @@ pub(crate) mod tests {
         );
         assert_eq!(mover.queued_bytes, 0);
         assert_eq!(mover.assembly.active_messages(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn r3_store_worker_authenticated_fifo_get_uses_only_unreserved_credit() {
+        let (mut mover, metadata, session) = transfer_pair();
+        let mut peer = Session::slot_fixture(session, metadata.origin.pointer, NOW);
+        mover.sessions.insert(
+            session,
+            Session::slot_fixture(session, metadata.origin.pointer, NOW),
+        );
+        let mut ingress = |mover: &mut UdpMover, serial: u8, verb: Verb| {
+            let metadata = NetworkMetadata {
+                request: RequestToken {
+                    id: RequestId([serial; 32]),
+                    ..metadata.request
+                },
+                ..metadata
+            };
+            let bytes = verb.encode().unwrap();
+            let key = MessageKey {
+                session,
+                token: metadata.request.id.0,
+                reply: false,
+                round: 0,
+            };
+            let path = ReversePath::direct(
+                metadata.request,
+                metadata.origin,
+                &mover.sessions[&session],
+                NOW,
+            )
+            .unwrap();
+            mover
+                .admit_incoming(
+                    key,
+                    IncomingOpen {
+                        metadata,
+                        open: MessageOpen {
+                            sender_id: metadata.origin.id,
+                            recipient_id: metadata.recipient.id,
+                            forwarded_for: None,
+                            carrier_id: None,
+                            body_bytes: bytes.len(),
+                            round: 0,
+                        },
+                        reply_to: None,
+                        opened_at: NOW,
+                        result_proof: None,
+                    },
+                    path,
+                    NOW,
+                )
+                .unwrap();
+            let mut payload = key.round.to_be_bytes().to_vec();
+            payload.extend_from_slice(&bytes);
+            let part = peer
+                .sign_frame(
+                    Frame {
+                        kind: FrameKind::RequestPart,
+                        session,
+                        sequence: 0,
+                        token: key.token,
+                        part_index: 0,
+                        part_count: 1,
+                        payload,
+                        mac: None,
+                    },
+                    NOW,
+                )
+                .unwrap()
+                .encode()
+                .unwrap();
+            let received = mover
+                .ingest_ready(&part, metadata.origin.pointer, 300, NOW)
+                .unwrap();
+            assert!(received.events.is_empty());
+            assert_eq!(
+                decode_frame(&received.datagrams[0].bytes).unwrap().kind,
+                FrameKind::SelectiveAck
+            );
+            key
+        };
+        let earlier = ingress(&mut mover, 91, Verb::Ping);
+        let output = mover.dispatch_ingress(2, NOW).unwrap().unwrap();
+        let [MoverEvent::Network(earlier_input)] = output.events.as_slice() else {
+            panic!("missing earlier ingress")
+        };
+        let earlier_metadata = earlier_input.metadata;
+        let deadline = NOW.saturating_add(Duration::from_secs(REQUEST_LIFETIME_SECS));
+        mover.hold_ingress_for_durable(earlier_metadata).unwrap();
+        mover.finish_ingress_dispatch();
+        assert_eq!(mover.assembly.active_messages(), 1);
+        assert_eq!(mover.assembly.next_deadline(), Some(deadline));
+        assert_eq!(mover.send_bytes_used(), 2);
+        assert_eq!(mover.incoming.get(&earlier).unwrap().accepted, None);
+
+        let request = ingress(
+            &mut mover,
+            92,
+            Verb::Get {
+                shelf: airgraph_wire::schema::Placement::new([0; 32], 0).unwrap(),
+                recognition: airgraph_wire::recognition::Recognition::Fingerprint([0; 16]),
+            },
+        );
+        assert_eq!(mover.completed_get().unwrap().0.request.id.0, request.token);
+        let bound = Response::EMPTY_REFUSAL_BYTES;
+        let filler = REASSEMBLY_BYTES - bound - 1;
+        mover.queued_bytes += filler;
+        assert!(mover.dispatch_ingress(bound, NOW).unwrap().is_none());
+        assert_eq!(mover.assembly.active_messages(), 2);
+        mover.queued_bytes -= filler;
+        let output = mover.dispatch_ingress(bound, NOW).unwrap().unwrap();
+        let [MoverEvent::Network(get)] = output.events.as_slice() else {
+            panic!("missing GET ingress")
+        };
+        mover
+            .queue(
+                response(get.metadata, Response::Refused { closer: Vec::new() }),
+                NOW,
+            )
+            .unwrap();
+        let sent = mover.finish_request(get.metadata, true, NOW).unwrap();
+        mover.finish_ingress_dispatch();
+        assert_eq!(
+            decode_frame(&sent.datagrams[0].bytes).unwrap().kind,
+            FrameKind::FinalDelivered
+        );
+        assert_eq!(mover.incoming.get(&earlier).unwrap().accepted, None);
+        assert_eq!(mover.reply_credit(earlier), 2);
+
+        mover
+            .queue(response(earlier_metadata, Response::Pong), NOW)
+            .unwrap();
+        let sent = mover.finish_durable_ingress(earlier_metadata, NOW).unwrap();
+        assert_eq!(
+            decode_frame(&sent.datagrams[0].bytes).unwrap().kind,
+            FrameKind::FinalDelivered
+        );
+        assert_eq!(mover.reply_credit(earlier), 0);
+        assert_eq!(mover.incoming.get(&earlier).unwrap().accepted, Some(true));
     }
 
     #[tokio::test(flavor = "current_thread")]

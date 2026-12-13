@@ -39,26 +39,30 @@ fn reads_each_exact_body_once_when_opening_shared_references() {
     let a = make_heartbeat(0, 1, &mut OsEntropy).unwrap();
     let b = make_heartbeat(0, 1, &mut OsEntropy).unwrap();
     assert_ne!(a.body_hash(), b.body_hash());
-    let store = &mut node.durable.store;
-    let a_tenant = write(store, &a, BoxRole::Tenant, EXPIRY);
-    let a_own = write(store, &a, BoxRole::Own, EXPIRY + 2);
-    let b_tenant = write(store, &b, BoxRole::Tenant, EXPIRY + 1);
-    write(store, &a, BoxRole::Tenant, NOW); // Expires on the reopen boundary.
+    let (a_hash, b_hash) = (a.body_hash(), b.body_hash());
+    let (a_tenant, a_own, b_tenant) = node.edit_store_fixture(move |d| {
+        let store = &mut d.store;
+        let a_tenant = write(store, &a, BoxRole::Tenant, EXPIRY);
+        let a_own = write(store, &a, BoxRole::Own, EXPIRY + 2);
+        let b_tenant = write(store, &b, BoxRole::Tenant, EXPIRY + 1);
+        write(store, &a, BoxRole::Tenant, NOW); // Expires on the reopen boundary.
+        (a_tenant, a_own, b_tenant)
+    });
     drop(node);
 
     let (node, reads) = test_box_reads::observe(|| reopen(&path, false));
     let node = node.unwrap();
     assert_eq!(
-        node.durable.store.box_files().unwrap().collect::<Vec<_>>(),
+        node.store_fixture(|d| d.store.box_files().unwrap().collect::<Vec<_>>()),
         [a_tenant, b_tenant, a_own],
     );
-    assert!(node.recognition_source.is_some());
+    assert!(node.recognition_verified);
     let mut counts = BTreeMap::new();
     for (hash, ok) in reads {
         assert!(ok);
         *counts.entry(hash).or_insert(0) += 1;
     }
-    let (a_reads, b_reads) = (counts[&a.body_hash()], counts[&b.body_hash()]);
+    let (a_reads, b_reads) = (counts[&a_hash], counts[&b_hash]);
     eprintln!("startup body reads: shared={a_reads} unshared={b_reads}");
     assert_eq!(counts.len(), 2);
     assert_eq!((a_reads, b_reads), (1, 1), "one read per exact body");
@@ -81,7 +85,9 @@ async fn corruption_after_startup_is_omitted_from_get() {
     let path = root.path().join("node");
     let mut node = reopen(&path, true).unwrap();
     let boxed = make_heartbeat(0, 1, &mut OsEntropy).unwrap();
-    let file = write(&mut node.durable.store, &boxed, BoxRole::Tenant, EXPIRY);
+    let held = boxed.clone();
+    let file =
+        node.edit_store_fixture(move |d| write(&mut d.store, &held, BoxRole::Tenant, EXPIRY));
     drop(node);
 
     let mut node = reopen(&path, false).unwrap();
@@ -107,31 +113,34 @@ fn static_corruption_still_repairs_only_hash_failures() {
     let mut node = reopen(&path, true).unwrap();
     let good = make_heartbeat(0, 1, &mut OsEntropy).unwrap();
     let tampered = make_heartbeat(0, 1, &mut OsEntropy).unwrap();
-    let store = &mut node.durable.store;
-    let valid = write(store, &good, BoxRole::Tenant, EXPIRY);
-    let corrupt = write(store, &tampered, BoxRole::Tenant, EXPIRY + 1);
-    let invalid = store
-        .write_box(
-            header(&good, BoxRole::Tenant, EXPIRY + 2),
-            b"not an envelope",
-        )
-        .unwrap();
-    let mut wrong = header(&good, BoxRole::Own, EXPIRY + 3);
-    wrong.placement = encode_placement(&Shelf::cut(0, [0; 32]).unwrap().placement());
-    let misplaced = store.write_box(wrong, good.bytes()).unwrap();
-    let mut wrong = header(&good, BoxRole::Tenant, EXPIRY + 4);
-    wrong.protocol_id[0] ^= 1;
-    let wrong_id = store.write_box(wrong, good.bytes()).unwrap();
+    let (valid, corrupt, invalid, misplaced, wrong_id) = node.edit_store_fixture(move |d| {
+        let store = &mut d.store;
+        let valid = write(store, &good, BoxRole::Tenant, EXPIRY);
+        let corrupt = write(store, &tampered, BoxRole::Tenant, EXPIRY + 1);
+        let invalid = store
+            .write_box(
+                header(&good, BoxRole::Tenant, EXPIRY + 2),
+                b"not an envelope",
+            )
+            .unwrap();
+        let mut wrong = header(&good, BoxRole::Own, EXPIRY + 3);
+        wrong.placement = encode_placement(&Shelf::cut(0, [0; 32]).unwrap().placement());
+        let misplaced = store.write_box(wrong, good.bytes()).unwrap();
+        let mut wrong = header(&good, BoxRole::Tenant, EXPIRY + 4);
+        wrong.protocol_id[0] ^= 1;
+        let wrong_id = store.write_box(wrong, good.bytes()).unwrap();
+        (valid, corrupt, invalid, misplaced, wrong_id)
+    });
     drop(node);
     corrupt_in_place(body_path(&path, corrupt.body));
 
     let (node, reads) = test_box_reads::observe(|| reopen(&path, false));
     let node = node.unwrap();
     assert_eq!(
-        node.durable.store.box_files().unwrap().collect::<Vec<_>>(),
+        node.store_fixture(|d| d.store.box_files().unwrap().collect::<Vec<_>>()),
         [valid, invalid, misplaced, wrong_id]
     );
-    assert!(node.recognition_source.is_none());
+    assert!(!node.recognition_verified);
     assert_eq!(reads.len(), 3);
     assert!(reads.contains(&(corrupt.body, false)));
 }
@@ -142,18 +151,21 @@ fn missing_live_journal_body_still_fails_open_hard() {
     let path = root.path().join("node");
     let mut node = reopen(&path, true).unwrap();
     let boxed = make_heartbeat(0, 1, &mut OsEntropy).unwrap();
-    let store = &mut node.durable.store;
-    let state = store.recover_metadata().unwrap().state;
-    let reservation = store.reserve_intent(DurableBytes::new(1, vec![1])).unwrap();
-    store
-        .commit_exact(
-            reservation,
-            DurableBytes::new(1, boxed.bytes().to_vec()),
-            state,
-        )
-        .unwrap();
+    let hash = boxed.body_hash();
+    node.edit_store_fixture(move |d| {
+        let store = &mut d.store;
+        let state = store.recover_metadata().unwrap().state;
+        let reservation = store.reserve_intent(DurableBytes::new(1, vec![1])).unwrap();
+        store
+            .commit_exact(
+                reservation,
+                DurableBytes::new(1, boxed.bytes().to_vec()),
+                state,
+            )
+            .unwrap();
+    });
     drop(node);
-    std::fs::remove_file(body_path(&path, boxed.body_hash())).unwrap();
+    std::fs::remove_file(body_path(&path, hash)).unwrap();
     assert!(
         matches!(reopen(&path, false), Err(DriverError::Store(error))
         if error.kind() == ErrorKind::Corrupt && error.to_string().contains("live journal body missing or corrupt"))

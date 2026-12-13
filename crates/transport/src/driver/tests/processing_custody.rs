@@ -59,8 +59,7 @@ fn sealed_snapshot(boxed: VerifiedBox) -> Snapshot {
 fn seal(node: &mut Node, boxed: VerifiedBox) {
     let snapshot = sealed_snapshot(boxed);
     let completion = node
-        .durable
-        .execute_operation(
+        .execute_fixture_operation(
             snapshot.transaction,
             PersistOperation::Replace {
                 state: snapshot.encode(STATE_LIMIT).unwrap(),
@@ -68,11 +67,11 @@ fn seal(node: &mut Node, boxed: VerifiedBox) {
             0,
         )
         .unwrap();
-    assert!(node.durable.finish_durable(&completion));
+    assert!(node.accept_fixture_receipt(&completion));
 }
 
 fn recovered(node: &Node) -> Snapshot {
-    recover_reference_snapshot(&node.durable.store, STATE_LIMIT).unwrap()
+    node.store_fixture(|d| recover_reference_snapshot(&d.store, STATE_LIMIT).unwrap())
 }
 
 fn heartbeat() -> VerifiedBox {
@@ -179,7 +178,7 @@ fn initial_get(
                 true
             }
         });
-        node.drive_effects(batch).unwrap();
+        node.drive_fixture(batch).unwrap();
         incoming.extend(
             node.deadlines
                 .due(node.clock.sample().unwrap())
@@ -193,11 +192,13 @@ fn data_checkpoint(node: &mut Node, batch: &ProducedEffects) -> DurableCompletio
     let [Effect::Persist(persist)] = batch.effects.as_slice() else {
         panic!("expected one unreleased typed checkpoint")
     };
-    let archive = node
-        .core
-        .take_archive_checkpoint(persist.transaction)
-        .unwrap();
-    node.durable.execute_archive(archive, node.fence).unwrap()
+    let ArchiveExecution::Durable(receipt, _) = node
+        .execute_fixture_archive(persist.transaction, |_| {})
+        .unwrap()
+    else {
+        panic!("DATA must be durable");
+    };
+    receipt
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -256,7 +257,10 @@ async fn c23_group_commit_data_and_each_process_receipt_hold_back_messages() {
     node.start().await.unwrap();
     let ask = initial_get(&mut node, peer, shelf);
     assert!(message_rows(&mut node).is_empty());
-    assert_eq!(node.durable.store.box_files().unwrap().count(), 0);
+    assert_eq!(
+        node.store_fixture(|d| d.store.box_files().unwrap().count()),
+        0
+    );
     take_persist_work();
     let data = Response::Data(Verb::Data {
         shelf: shelf.placement(),
@@ -267,25 +271,22 @@ async fn c23_group_commit_data_and_each_process_receipt_hold_back_messages() {
     });
     let batch = pull_reply(&mut node, ask, peer, data);
     let old = node
-        .durable
-        .store
-        .recover_metadata()
-        .unwrap()
+        .store_fixture(|d| d.store.recover_metadata().unwrap())
         .transaction_high_water;
     let completion = data_checkpoint(&mut node, &batch);
     assert_eq!(completion.store, Transaction(old.0 + 1));
     let data_store = completion.store;
     for entry in expected {
         assert_eq!(
-            node.durable
-                .store
-                .read_box_body(entry.boxed.body_hash())
-                .unwrap(),
+            {
+                let hash = entry.boxed.body_hash();
+                node.store_fixture(move |d| d.store.read_box_body(hash).unwrap())
+            },
             entry.boxed.bytes()
         );
     }
     assert!(
-        node.finish_durable(DurableCompletion {
+        node.finish_fixture_receipt(DurableCompletion {
             serial: completion.serial + 1,
             ..completion
         })
@@ -293,8 +294,8 @@ async fn c23_group_commit_data_and_each_process_receipt_hold_back_messages() {
         .is_none()
     );
     assert!(message_rows(&mut node).is_empty());
-    let released = node.finish_durable(completion).unwrap().unwrap();
-    node.drive_effects(released).unwrap();
+    let released = node.finish_fixture_receipt(completion).unwrap().unwrap();
+    node.drive_fixture(released).unwrap();
     assert!(message_rows(&mut node).is_empty());
 
     let mut delivered = Vec::new();
@@ -307,7 +308,7 @@ async fn c23_group_commit_data_and_each_process_receipt_hold_back_messages() {
             let done = data_checkpoint(&mut node, &batch);
             let persisted = recovered(&node);
             assert!(
-                node.finish_durable(DurableCompletion {
+                node.finish_fixture_receipt(DurableCompletion {
                     core: TransactionId(done.core.0 + 1),
                     ..done
                 })
@@ -316,10 +317,10 @@ async fn c23_group_commit_data_and_each_process_receipt_hold_back_messages() {
             );
             assert!(message_rows(&mut node).is_empty());
             let released = node
-                .finish_durable(DurableCompletion { ..done })
+                .finish_fixture_receipt(DurableCompletion { ..done })
                 .unwrap()
                 .unwrap();
-            node.drive_effects(released).unwrap();
+            node.drive_fixture(released).unwrap();
             let messages = message_rows(&mut node);
             if !messages.is_empty() {
                 // One terminal PROCESS turn can persist several exact outcomes.
@@ -332,7 +333,7 @@ async fn c23_group_commit_data_and_each_process_receipt_hold_back_messages() {
                 delivered.extend(messages);
             }
         } else {
-            node.drive_effects(batch).unwrap();
+            node.drive_fixture(batch).unwrap();
             assert!(message_rows(&mut node).is_empty());
         }
     }
@@ -501,7 +502,7 @@ impl RetentionPage {
         node.start().await.unwrap();
         let ask = initial_get(&mut node, self.peer, self.shelf);
         let batch = self.data(&mut node, ask, 0..3);
-        node.drive_effects(batch).unwrap();
+        node.drive_fixture(batch).unwrap();
         let mut delivered = Vec::new();
         for _ in 0..32 {
             if recovered(&node).batch.marker_durable && delivered.len() == 3 {
@@ -509,7 +510,7 @@ impl RetentionPage {
             }
             let input = next_processing_input(&mut node);
             let batch = node.step(input).unwrap();
-            node.drive_effects(batch).unwrap();
+            node.drive_fixture(batch).unwrap();
             delivered.extend(message_rows(&mut node));
         }
         assert!(recovered(&node).batch.marker_durable);
@@ -522,7 +523,8 @@ impl RetentionPage {
         node.start().await.unwrap();
         let ask = initial_get(&mut node, self.peer, self.shelf);
         assert_eq!(retention_holdings(&node), self.ids()[..3]);
-        node.durable.measuring_line.0 = node.durable.store.usage().unwrap().total_bytes;
+        let line = node.store_fixture(|d| d.store.usage().unwrap().total_bytes);
+        node.measuring_line_fixture(line);
         (node, ask)
     }
 
@@ -568,8 +570,7 @@ impl RetentionPage {
         }
         snapshot.transaction.0 += 1;
         let receipt = node
-            .durable
-            .execute_operation(
+            .execute_fixture_operation(
                 snapshot.transaction,
                 PersistOperation::Replace {
                     state: snapshot.encode(STATE_LIMIT).unwrap(),
@@ -577,12 +578,10 @@ impl RetentionPage {
                 0,
             )
             .unwrap();
-        assert!(node.durable.finish_durable(&receipt));
+        assert!(node.accept_fixture_receipt(&receipt));
         assert_eq!(
-            node.durable
-                .store
-                .box_files()
-                .unwrap()
+            node.store_fixture(|d| d.store.box_files().unwrap().collect::<Vec<_>>())
+                .into_iter()
                 .filter(|file| file.header.role == BoxRole::Fork)
                 .count(),
             indexes.len()
@@ -615,10 +614,8 @@ fn retention_fingerprint(
 
 fn retention_holdings(node: &Node) -> Vec<[u8; 32]> {
     let mut files = node
-        .durable
-        .store
-        .box_files()
-        .unwrap()
+        .store_fixture(|d| d.store.box_files().unwrap().collect::<Vec<_>>())
+        .into_iter()
         .filter(|file| file.header.role == BoxRole::Tenant)
         .collect::<Vec<_>>();
     files.sort_by_key(|file| file.admission);
@@ -686,7 +683,7 @@ async fn f1_retention_admits_then_reopens_without_the_oldest_droppable_holding()
         Response::Data(Verb::Data { boxes, .. }) if boxes.is_empty()));
     let batch = page.data(&mut node, ask, 3..4);
     assert_eq!(retention_holdings(&node), [oldest, second, newest]);
-    node.drive_effects(batch).unwrap();
+    node.drive_fixture(batch).unwrap();
     let live = retention_holdings(&node);
     // A body is fixed-width, but its removal record and the new reference
     // consume metadata bytes. The surviving old references must be a suffix.
@@ -699,16 +696,13 @@ async fn f1_retention_admits_then_reopens_without_the_oldest_droppable_holding()
         node.status().await.unwrap().evicted_holdings,
         (4 - live.len()) as u64
     );
-    assert!(node.store_status().unwrap().usage.total_bytes <= node.durable.measuring_line.0);
+    assert!(node.store_status().unwrap().usage.total_bytes <= node.measuring_line.0);
     assert_retention_serves_new_or_challenges(
         retention_serve_cut(&mut node, &page, 92),
         &page.boxes[3].boxed,
     );
     let history = node
-        .durable
-        .store
-        .complete_box_reference_history()
-        .unwrap()
+        .store_fixture(|d| d.store.complete_box_reference_history().unwrap())
         .unwrap()
         .1;
     let removed = history
@@ -728,13 +722,10 @@ async fn f1_retention_admits_then_reopens_without_the_oldest_droppable_holding()
     let mut reopened = page.open();
     assert_eq!(retention_holdings(&reopened), live);
     assert_eq!(reopened.status().await.unwrap().held_boxes, live.len());
-    assert!(
-        reopened
-            .durable
-            .store
-            .read_box_body(page.boxes[0].boxed.body_hash())
-            .is_err()
-    );
+    assert!({
+        let hash = page.boxes[0].boxed.body_hash();
+        reopened.store_fixture(move |d| d.store.read_box_body(hash).is_err())
+    });
     reopened.start().await.unwrap();
     initial_get(&mut reopened, page.peer, page.shelf);
     assert_retention_serves_new_or_challenges(
@@ -751,16 +742,16 @@ async fn f1_retention_processing_only_reclaims_eligible_holdings_at_seal() {
     let (mut node, ask) = page.at_line().await;
     // A serving admission cannot fit at zero. Raise the line only after
     // DATA: the sealed PROCESS checkpoint has its own admission decision.
-    let line = node.durable.measuring_line.0;
-    node.durable.measuring_line.0 = 0;
+    let line = node.measuring_line.0;
+    node.measuring_line_fixture(0);
     let batch = page.data(&mut node, ask, 3..4);
-    node.drive_effects(batch).unwrap();
+    node.drive_fixture(batch).unwrap();
     assert_eq!(retention_holdings(&node), page.ids()[..3]);
-    node.durable.measuring_line.0 = line;
+    node.measuring_line_fixture(line);
     let input = next_processing_input(&mut node);
-    node.input(input).unwrap();
+    node.input_fixture(input).unwrap();
     let [oldest, _, _, incoming] = page.ids();
-    let files = node.durable.store.box_files().unwrap().collect::<Vec<_>>();
+    let files = node.store_fixture(|d| d.store.box_files().unwrap().collect::<Vec<_>>());
     assert!(!retention_holdings(&node).contains(&oldest));
     assert!(!retention_holdings(&node).contains(&incoming));
     assert!(
@@ -780,7 +771,7 @@ async fn f1_retention_open_reconnect_protects_unfinished_serving_custody() {
     node.start().await.unwrap();
     let ask = initial_get(&mut node, page.peer, page.shelf);
     let batch = page.data(&mut node, ask, 0..3);
-    node.drive_effects(batch).unwrap();
+    node.drive_fixture(batch).unwrap();
     // Reopen before PROCESS seals any of the three ordinary references.
     drop(node);
     let (mut node, ask) = page.at_line().await;
@@ -791,14 +782,12 @@ async fn f1_retention_open_reconnect_protects_unfinished_serving_custody() {
             .all(|entry| hashes.contains(&entry.boxed.body_hash()))
     );
     assert!(
-        node.durable
-            .store
-            .box_files()
-            .unwrap()
+        node.store_fixture(|d| d.store.box_files().unwrap().collect::<Vec<_>>())
+            .into_iter()
             .all(|file| file.header.role == BoxRole::Tenant)
     );
     let batch = page.data(&mut node, ask, 3..4);
-    node.drive_effects(batch).unwrap();
+    node.drive_fixture(batch).unwrap();
     assert_eq!(retention_holdings(&node), page.ids()[..3]);
     assert_eq!(node.status().await.unwrap().evicted_holdings, 0);
 }
@@ -811,7 +800,7 @@ async fn f1_retention_data_updates_live_admission_only_on_matching_ack() {
     for permit_eviction in [false, true] {
         let (mut node, ask) = page.at_line().await;
         if !permit_eviction {
-            node.durable.measuring_line.0 = 0;
+            node.measuring_line_fixture(0);
         }
         let challenge = pull_reply(
             &mut node,
@@ -826,13 +815,8 @@ async fn f1_retention_data_updates_live_admission_only_on_matching_ack() {
         let [Effect::Persist(persist)] = batch.effects.as_slice() else {
             panic!("no continuation before the DATA image");
         };
-        let archive = node
-            .core
-            .take_archive_checkpoint(persist.transaction)
-            .unwrap();
         let ArchiveExecution::Durable(completion, evicted) = node
-            .durable
-            .execute_archive_retained(archive, node.fence)
+            .execute_fixture_archive(persist.transaction, |_| {})
             .unwrap()
         else {
             panic!("DATA always commits its non-discretionary state");
@@ -847,7 +831,7 @@ async fn f1_retention_data_updates_live_admission_only_on_matching_ack() {
                 .any(|(_, boxed, _)| boxed.id() == incoming)
         );
         assert!(
-            node.finish_durable(DurableCompletion {
+            node.finish_fixture_receipt(DurableCompletion {
                 serial: completion.serial + 1,
                 ..completion
             })
@@ -855,7 +839,7 @@ async fn f1_retention_data_updates_live_admission_only_on_matching_ack() {
             .is_none()
         );
         node.apply_retention_evictions(evicted).unwrap();
-        let released = node.finish_durable(completion).unwrap().unwrap();
+        let released = node.finish_fixture_receipt(completion).unwrap().unwrap();
         assert_eq!(
             node.core
                 .archive_holdings()
@@ -893,7 +877,7 @@ async fn f1_retention_skips_oldest_holding_needed_as_fork_evidence() {
     let [protected, _, newest, incoming] = page.ids();
     let (mut node, ask) = page.at_line().await;
     let batch = page.data(&mut node, ask, 3..4);
-    node.drive_effects(batch).unwrap();
+    node.drive_fixture(batch).unwrap();
     let live = retention_holdings(&node);
     assert!(
         live == [protected, newest, incoming] || live == [protected, incoming],
@@ -903,11 +887,10 @@ async fn f1_retention_skips_oldest_holding_needed_as_fork_evidence() {
     let reopened = page.open();
     assert_eq!(retention_holdings(&reopened), live);
     assert_eq!(
-        reopened
-            .durable
-            .store
-            .read_box_body(page.boxes[0].boxed.body_hash())
-            .unwrap(),
+        {
+            let hash = page.boxes[0].boxed.body_hash();
+            reopened.store_fixture(move |d| d.store.read_box_body(hash).unwrap())
+        },
         page.boxes[0].boxed.bytes()
     );
 }
@@ -921,7 +904,7 @@ async fn f1_retention_refuses_merge_silently_but_reads_when_only_protected_holdi
     let (mut node, ask) = page.at_line().await;
     node.events.clear();
     let batch = page.data(&mut node, ask, 3..4);
-    node.drive_effects(batch).unwrap();
+    node.drive_fixture(batch).unwrap();
     assert_eq!(retention_holdings(&node), page.ids()[..3]);
     assert!(
         !node
@@ -930,12 +913,10 @@ async fn f1_retention_refuses_merge_silently_but_reads_when_only_protected_holdi
             .any(|output| matches!(output, Output::Event(_) | Output::PollWarning(_)))
     );
     let seal = next_processing_input(&mut node);
-    node.input(seal).unwrap();
+    node.input_fixture(seal).unwrap();
     assert!(
-        node.durable
-            .store
-            .box_files()
-            .unwrap()
+        node.store_fixture(|d| d.store.box_files().unwrap().collect::<Vec<_>>())
+            .into_iter()
             .any(|file| file.header.role == BoxRole::Processing
                 && file.body == page.boxes[3].boxed.body_hash()
                 && file.header.expires
@@ -949,7 +930,7 @@ async fn f1_retention_refuses_merge_silently_but_reads_when_only_protected_holdi
         }
         let input = next_processing_input(&mut node);
         let batch = node.step(input).unwrap();
-        node.drive_effects(batch).unwrap();
+        node.drive_fixture(batch).unwrap();
         delivered.extend(message_rows(&mut node));
     }
     assert!(recovered(&node).batch.marker_durable);
@@ -978,7 +959,7 @@ async fn retention_interrupted_image(boundary: airgraph_store::Boundary) {
     );
     let batch = page.data(&mut node, ask, 3..4);
     assert!(matches!(
-        node.drive_effects(batch),
+        node.drive_fixture(batch),
         Err(DriverError::Store(_))
     ));
     assert!(reached.load(Ordering::SeqCst));
@@ -994,35 +975,24 @@ fn retention_install_cut(
 ) -> Arc<std::sync::atomic::AtomicBool> {
     use std::sync::atomic::AtomicBool;
 
-    // Keep the real core and driver, replacing only the store handle with the
-    // normal fault-enabled reopen. A throwaway handle releases the store lock.
-    let stand_in = FileStore::open(
-        path.with_file_name("unused"),
-        OpenMode::Create(airgraph_store::DurableBytes::new(1, vec![])),
-    )
-    .unwrap();
-    drop(std::mem::replace(&mut node.durable.store, stand_in));
+    // Install the same fault at the live owner's store cut without releasing
+    // its exclusive lock or reopening a second owner.
+    let _ = path;
     let reached = Arc::new(AtomicBool::new(false));
-    node.durable.store = FileStore::open_exclusive_with_faults(
-        path,
-        OpenMode::Existing,
-        limits(),
-        Box::new({
-            let reached = Arc::clone(&reached);
-            move |point| {
-                if point == cut {
-                    reached.store(true, Ordering::SeqCst);
-                    if terminate {
-                        eprintln!("F1 DATA cut: {cut:?}");
-                        std::process::exit(86);
-                    }
-                    return Err(std::io::Error::other("interrupt F1 DATA image"));
+    let flag = Arc::clone(&reached);
+    node.store_fixture(move |durable| {
+        durable.store.set_test_faults(Box::new(move |point| {
+            if point == cut {
+                flag.store(true, Ordering::SeqCst);
+                if terminate {
+                    eprintln!("F1 DATA cut: {cut:?}");
+                    std::process::exit(86);
                 }
-                Ok(())
+                return Err(std::io::Error::other("interrupt F1 DATA image"));
             }
-        }),
-    )
-    .unwrap();
+            Ok(())
+        }))
+    });
     reached
 }
 
@@ -1048,21 +1018,17 @@ fn assert_retention_reopened(page: &RetentionPage, boundary: airgraph_store::Bou
     for index in [2, present] {
         let boxed = &page.boxes[index].boxed;
         assert_eq!(
-            reopened
-                .durable
-                .store
-                .read_box_body(boxed.body_hash())
-                .unwrap(),
+            {
+                let hash = boxed.body_hash();
+                reopened.store_fixture(move |d| d.store.read_box_body(hash).unwrap())
+            },
             boxed.bytes()
         );
     }
-    assert!(
-        reopened
-            .durable
-            .store
-            .read_box_body(page.boxes[absent].boxed.body_hash())
-            .is_err()
-    );
+    assert!({
+        let hash = page.boxes[absent].boxed.body_hash();
+        reopened.store_fixture(move |d| d.store.read_box_body(hash).is_err())
+    });
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1083,7 +1049,8 @@ async fn f1_retention_image_cut_child() {
     let mut node = open_retention_node(path.clone(), peer);
     node.start().await.unwrap();
     let ask = initial_get(&mut node, peer, shelf);
-    node.durable.measuring_line.0 = node.durable.store.usage().unwrap().total_bytes;
+    let line = node.store_fixture(|d| d.store.usage().unwrap().total_bytes);
+    node.measuring_line_fixture(line);
     retention_install_cut(&mut node, &path, cut, true);
     let batch = pull_reply(
         &mut node,
@@ -1095,8 +1062,8 @@ async fn f1_retention_image_cut_child() {
             boxes: vec![boxed.bytes().to_vec()],
         }),
     );
-    node.drive_effects(batch).unwrap();
-    node.durable.store.service_cleanup().unwrap();
+    node.drive_fixture(batch).unwrap();
+    node.cleanup_fixture();
     panic!("image cut not reached");
 }
 
@@ -1202,10 +1169,11 @@ async fn f1_retention_full_of_unplaced_own_bytes_refuses_publish_nonfatally() {
         node.wait_for_publish(first, conv_id, 1).await.unwrap(),
         PublishOutcome::Committed(_)
     ));
-    let old = node.durable.store.recover_current().unwrap();
+    let old = node.store_fixture(|d| d.store.recover_current().unwrap());
     assert_eq!(old.outbox.len(), 1);
     assert!(retention_holdings(&node).is_empty());
-    node.durable.measuring_line.0 = node.durable.store.usage().unwrap().total_bytes;
+    let line = node.store_fixture(|d| d.store.usage().unwrap().total_bytes);
+    node.measuring_line_fixture(line);
     let refused = node
         .publish_keyed(conv_id, 2, b"cannot drop exact bytes".to_vec())
         .await
@@ -1216,12 +1184,14 @@ async fn f1_retention_full_of_unplaced_own_bytes_refuses_publish_nonfatally() {
     );
     assert_eq!(node.list_conversations().await.unwrap()[0].conv_id, conv_id);
     assert_eq!(
-        node.durable.store.recover_current().unwrap().outbox[0].exact,
+        node.store_fixture(|d| d.store.recover_current().unwrap())
+            .outbox[0]
+            .exact,
         old.outbox[0].exact
     );
     drop(node);
     let reopened = open(path, false, RECEIVED + 10).unwrap();
-    let new = reopened.durable.store.recover_current().unwrap();
+    let new = reopened.store_fixture(|d| d.store.recover_current().unwrap());
     assert_eq!(new.position_high_water, old.position_high_water);
     assert_eq!(new.outbox.len(), 1);
     assert_eq!(new.outbox[0].exact, old.outbox[0].exact);
@@ -1235,8 +1205,8 @@ async fn f1_retention_own_publish_displaces_oldest_only_with_exact_commit() {
     let conv_id = make_retention_writer(&page);
     let mut node = page.open();
     node.start().await.unwrap();
-    let line = node.durable.store.usage().unwrap().total_bytes;
-    node.durable.measuring_line.0 = line;
+    let line = node.store_fixture(|d| d.store.usage().unwrap()).total_bytes;
+    node.measuring_line_fixture(line);
     let published = node
         .publish_keyed(conv_id, 1, b"retention funds an exact commit".to_vec())
         .await
@@ -1246,7 +1216,7 @@ async fn f1_retention_own_publish_displaces_oldest_only_with_exact_commit() {
         matches!(outcome, PublishOutcome::Committed(_)),
         "expected exact commit at line with droppable custody, got {outcome:?}"
     );
-    let recovery = node.durable.store.recover_current().unwrap();
+    let recovery = node.store_fixture(|d| d.store.recover_current().unwrap());
     assert_eq!(recovery.outbox.len(), 1);
     assert!(!recovery.outbox[0].exact.as_slice().is_empty());
     let live = retention_holdings(&node);
@@ -1255,12 +1225,15 @@ async fn f1_retention_own_publish_displaces_oldest_only_with_exact_commit() {
         node.status().await.unwrap().evicted_holdings as usize,
         3 - live.len()
     );
-    assert!(node.durable.store.usage().unwrap().total_bytes <= line);
+    assert!(node.store_fixture(|d| d.store.usage().unwrap()).total_bytes <= line);
     drop(node);
     let reopened = page.open();
     assert_eq!(retention_holdings(&reopened), live);
     assert_eq!(
-        reopened.durable.store.recover_current().unwrap().outbox[0].exact,
+        reopened
+            .store_fixture(|d| d.store.recover_current().unwrap())
+            .outbox[0]
+            .exact,
         recovery.outbox[0].exact
     );
 }
@@ -1299,8 +1272,7 @@ fn make_retention_writer(page: &RetentionPage) -> [u8; 32] {
     snapshot.airplane = true;
     snapshot.transaction.0 += 1;
     let receipt = node
-        .durable
-        .execute_operation(
+        .execute_fixture_operation(
             snapshot.transaction,
             PersistOperation::Replace {
                 state: snapshot.encode(STATE_LIMIT).unwrap(),
@@ -1308,7 +1280,7 @@ fn make_retention_writer(page: &RetentionPage) -> [u8; 32] {
             0,
         )
         .unwrap();
-    assert!(node.durable.finish_durable(&receipt));
+    assert!(node.accept_fixture_receipt(&receipt));
     conv_id
 }
 
@@ -1320,50 +1292,54 @@ async fn f1_retention_metadata_no_fit_abandons_position_without_exposing_or_evic
     let conv_id = make_retention_writer(&page);
     let mut node = page.open();
     node.start().await.unwrap();
-    let initial = node.durable.store.recover_metadata().unwrap();
+    let initial = node.store_fixture(|d| d.store.recover_metadata().unwrap());
     // These existing bodies have independent mailbox owners. Replacing the
     // Tenant reference cannot reclaim their shared body bytes.
     for entry in &page.boxes[1..3] {
         let placement = encode_placement(&entry.boxed.placement().placement());
-        node.durable
-            .store
-            .write_box_reference(
-                BoxHeader {
-                    own_commit: None,
-                    role: BoxRole::Indexer,
-                    protocol_id: entry.boxed.id(),
-                    shelf: encode_placement(&page.shelf.placement()),
-                    placement,
-                    expires: EXPIRY,
-                    conversation: None,
-                    ring: [0; 9],
-                },
-                entry.boxed.body_hash(),
-            )
-            .unwrap();
+        let shelf = encode_placement(&page.shelf.placement());
+        let id = entry.boxed.id();
+        let hash = entry.boxed.body_hash();
+        node.edit_store_fixture(move |d| {
+            d.store
+                .write_box_reference(
+                    BoxHeader {
+                        own_commit: None,
+                        role: BoxRole::Indexer,
+                        protocol_id: id,
+                        shelf,
+                        placement,
+                        expires: EXPIRY,
+                        conversation: None,
+                        ring: [0; 9],
+                    },
+                    hash,
+                )
+                .unwrap()
+        });
     }
     // Opaque temporary occupancy only: the ordinary body costs are identical,
     // but the metadata charge means reclaiming this one eligible body cannot fit.
     let fixed_width = page.boxes[0].boxed.bytes().len();
-    let filler = node
-        .durable
-        .store
-        .write_box(
-            BoxHeader {
-                own_commit: None,
-                role: BoxRole::Indexer,
-                protocol_id: [0; 32],
-                shelf: [0; 34],
-                placement: [0; 34],
-                expires: RECEIVED + 11,
-                conversation: None,
-                ring: [0; 9],
-            },
-            &vec![0; fixed_width],
-        )
-        .unwrap();
-    let line = node.durable.store.usage().unwrap().total_bytes;
-    node.durable.measuring_line.0 = line;
+    let filler = node.edit_store_fixture(move |d| {
+        d.store
+            .write_box(
+                BoxHeader {
+                    own_commit: None,
+                    role: BoxRole::Indexer,
+                    protocol_id: [0; 32],
+                    shelf: [0; 34],
+                    placement: [0; 34],
+                    expires: RECEIVED + 11,
+                    conversation: None,
+                    ring: [0; 9],
+                },
+                &vec![0; fixed_width],
+            )
+            .unwrap()
+    });
+    let line = node.store_fixture(|d| d.store.usage().unwrap()).total_bytes;
+    node.measuring_line_fixture(line);
     let refused = node
         .publish_keyed(conv_id, 1, b"body fits; metadata does not".to_vec())
         .await
@@ -1372,7 +1348,7 @@ async fn f1_retention_metadata_no_fit_abandons_position_without_exposing_or_evic
         node.wait_for_publish(refused, conv_id, 1).await.unwrap(),
         PublishOutcome::Full
     );
-    let abandoned = node.durable.store.recover_metadata().unwrap();
+    let abandoned = node.store_fixture(|d| d.store.recover_metadata().unwrap());
     assert_eq!(
         abandoned.position_high_water.0,
         initial.position_high_water.0 + 1
@@ -1380,11 +1356,8 @@ async fn f1_retention_metadata_no_fit_abandons_position_without_exposing_or_evic
     assert!(abandoned.outbox.is_empty());
     assert_eq!(retention_holdings(&node), page.ids()[..3]);
     assert_eq!(node.status().await.unwrap().evicted_holdings, 0);
-    node.durable
-        .store
-        .expire_boxes(filler.header.expires)
-        .unwrap();
-    assert!(node.durable.store.read_box(filler.key).is_err());
+    node.edit_store_fixture(move |d| d.store.expire_boxes(filler.header.expires).unwrap());
+    assert!(node.store_fixture(move |d| d.store.read_box(filler.key).is_err()));
     let pub_id = node
         .publish_keyed(conv_id, 1, b"fresh position after space frees".to_vec())
         .await
@@ -1393,7 +1366,7 @@ async fn f1_retention_metadata_no_fit_abandons_position_without_exposing_or_evic
         node.wait_for_publish(pub_id, conv_id, 1).await.unwrap(),
         PublishOutcome::Committed(_)
     ));
-    let committed = node.durable.store.recover_metadata().unwrap();
+    let committed = node.store_fixture(|d| d.store.recover_metadata().unwrap());
     assert_eq!(committed.outbox.len(), 1);
     assert_eq!(
         committed.outbox[0].reservation.position.0,
@@ -1540,22 +1513,23 @@ async fn check_c15_ack_reopen(reopen_online: fn(PathBuf, bool, u64) -> Result<No
     let mut node = open(path.clone(), true, RECEIVED + 10).unwrap();
     for boxed in [first.boxed, second.boxed] {
         let placement = encode_placement(&boxed.placement().placement());
-        node.durable
-            .store
-            .write_box(
-                BoxHeader {
-                    own_commit: None,
-                    role: BoxRole::Tenant,
-                    protocol_id: boxed.id(),
-                    shelf: placement,
-                    placement,
-                    expires: EXPIRY,
-                    conversation: None,
-                    ring: [0; 9],
-                },
-                boxed.bytes(),
-            )
-            .unwrap();
+        node.edit_store_fixture(move |d| {
+            d.store
+                .write_box(
+                    BoxHeader {
+                        own_commit: None,
+                        role: BoxRole::Tenant,
+                        protocol_id: boxed.id(),
+                        shelf: placement,
+                        placement,
+                        expires: EXPIRY,
+                        conversation: None,
+                        ring: [0; 9],
+                    },
+                    boxed.bytes(),
+                )
+                .unwrap()
+        });
     }
     install_test_batch(&mut node, snapshot);
     drop(node);
@@ -1564,6 +1538,7 @@ async fn check_c15_ack_reopen(reopen_online: fn(PathBuf, bool, u64) -> Result<No
     let mut offered = Vec::new();
     while !recovered(&node).batch.marker_durable {
         node.advance_calendar().unwrap();
+        node.wait_fixture().unwrap();
         offered.extend(message_rows(&mut node));
     }
     assert_eq!(offered.len(), 2);
@@ -1573,43 +1548,44 @@ async fn check_c15_ack_reopen(reopen_online: fn(PathBuf, bool, u64) -> Result<No
             .iter()
             .any(|row| row.1 == consumed && row.3 == b"consumed original")
     );
-    let root_before = node.durable.store.reference_fact_root().unwrap();
+    let root_before = node.store_fixture(|d| d.store.reference_fact_root().unwrap());
     take_persist_work();
     node.acknowledge(consumed).await.unwrap();
     let compact_work = take_persist_work();
-    let root_after = node.durable.store.reference_fact_root().unwrap();
+    let root_after = node.store_fixture(|d| d.store.reference_fact_root().unwrap());
     assert_eq!(root_before, root_after);
-    let counters_before = node.durable.store.recover_metadata().unwrap();
+    let counters_before = node.store_fixture(|d| d.store.recover_metadata().unwrap());
     let receipts_before = receipt_files(&path);
     node.acknowledge(consumed).await.unwrap();
     node.acknowledge([255; 32]).await.unwrap();
     assert_eq!(
-        node.durable.store.reference_fact_root().unwrap(),
+        node.store_fixture(|d| d.store.reference_fact_root().unwrap()),
         root_after
     );
-    assert!(node.durable.store.recover_metadata().unwrap() == counters_before);
+    assert!(node.store_fixture(|d| d.store.recover_metadata().unwrap()) == counters_before);
     assert_eq!(receipt_files(&path), receipts_before);
     drop(node);
 
     let mut node = reopen_online(path.clone(), false, RECEIVED + 10).unwrap();
     assert_eq!(recovered(&node).acknowledged, [consumed].into());
     node.set_airplane(false).await.unwrap();
-    let before_retry = node.durable.store.recover_metadata().unwrap();
-    let folded_root = node.durable.store.reference_fact_root().unwrap();
+    let before_retry = node.store_fixture(|d| d.store.recover_metadata().unwrap());
+    let folded_root = node.store_fixture(|d| d.store.reference_fact_root().unwrap());
     assert_ne!(folded_root, root_after);
     drain_physical_cleanup(&mut node);
     assert_eq!(receipt_files(&path).len(), 1);
     assert_eq!(recovered(&node).acknowledged, [consumed].into());
     let second_id = retry.1;
     node.advance_calendar().unwrap();
+    node.wait_fixture().unwrap();
     assert_eq!(message_rows(&mut node), [retry]);
-    assert!(node.durable.processing.is_empty());
+    assert!(node.store_fixture(|d| d.processing.is_empty()));
     assert!(
-        node.durable.store.recover_metadata().unwrap() == before_retry,
+        node.store_fixture(|d| d.store.recover_metadata().unwrap()) == before_retry,
         "retry reprocessed exact body or rewrote progress"
     );
     assert_eq!(
-        node.durable.store.reference_fact_root().unwrap(),
+        node.store_fixture(|d| d.store.reference_fact_root().unwrap()),
         folded_root
     );
     let ring = context(0).ring;
@@ -1647,7 +1623,7 @@ async fn check_c15_ack_reopen(reopen_online: fn(PathBuf, bool, u64) -> Result<No
             .iter()
             .any(|effect| matches!(effect, Effect::Persist(_)))
     );
-    assert!(node.durable.store.recover_metadata().unwrap() == before_retry);
+    assert!(node.store_fixture(|d| d.store.recover_metadata().unwrap()) == before_retry);
     let before_mixed = std::fs::read(path.join("current.agstore")).unwrap();
     let before_mixed_files = receipt_files(&path);
     take_persist_work();
@@ -1662,10 +1638,7 @@ async fn check_c15_ack_reopen(reopen_online: fn(PathBuf, bool, u64) -> Result<No
     assert!(mixed.rings[0].seeds.contains(&seed));
     assert_eq!(mixed.acknowledged, [consumed, second_id].into());
     assert_eq!(
-        node.durable
-            .store
-            .recover_metadata()
-            .unwrap()
+        node.store_fixture(|d| d.store.recover_metadata().unwrap())
             .transaction_high_water
             .0,
         before_retry.transaction_high_water.0 + 1,
@@ -1682,7 +1655,9 @@ async fn check_c15_ack_reopen(reopen_online: fn(PathBuf, bool, u64) -> Result<No
         "Mixed ACK + first-hand ring seed: one ordinary store transaction at core {}, both ACK flags and the seed reopened",
         mixed.transaction.0
     );
-    let before_expiry = node.durable.store.usage().unwrap().reference_bytes;
+    let before_expiry = node
+        .store_fixture(|d| d.store.usage().unwrap())
+        .reference_bytes;
     node.set_airplane(true).await.unwrap();
     drop(node);
 
@@ -1692,37 +1667,41 @@ async fn check_c15_ack_reopen(reopen_online: fn(PathBuf, bool, u64) -> Result<No
     node.start().await.unwrap();
     assert!(message_rows(&mut node).is_empty());
     assert!(recovered(&node).acknowledged.is_empty());
-    assert_eq!(node.durable.store.reference_facts().unwrap().count(), 0);
+    assert_eq!(
+        node.store_fixture(|d| d.store.reference_facts().unwrap().count()),
+        0
+    );
     drain_physical_cleanup(&mut node);
     assert_eq!(
         std::fs::read_dir(path.join("boxes/facts")).unwrap().count(),
         1
     );
-    assert!(node.durable.store.usage().unwrap().reference_bytes < before_expiry);
+    assert!(
+        node.store_fixture(|d| d.store.usage().unwrap())
+            .reference_bytes
+            < before_expiry
+    );
     assert_eq!(
         (compact_work, mixed_work),
         ((0, 0), (0, 0)),
         "compact/mixed ACK: live decodes, snapshot copies"
     );
-    let after_expiry = node.durable.store.recover_metadata().unwrap();
+    let after_expiry = node.store_fixture(|d| d.store.recover_metadata().unwrap());
     let receipts_at_expiry = receipt_files(&path);
     node.acknowledge(consumed).await.unwrap();
-    assert!(node.durable.store.recover_metadata().unwrap() == after_expiry);
+    assert!(node.store_fixture(|d| d.store.recover_metadata().unwrap()) == after_expiry);
     assert_eq!(receipt_files(&path), receipts_at_expiry);
 }
 
 fn drain_physical_cleanup(node: &mut Node) {
     // Observe physical counts at quiescence without running the calendar,
     // processing original receipts or admitting network input in the fixture.
-    while node.durable.store.has_cleanup() {
-        node.durable.store.service_cleanup().unwrap();
-    }
+    node.cleanup_fixture();
 }
 
 fn install_test_batch(node: &mut Node, snapshot: Snapshot) {
     let completion = node
-        .durable
-        .execute_operation(
+        .execute_fixture_operation(
             snapshot.transaction,
             PersistOperation::Replace {
                 state: snapshot.encode(STATE_LIMIT).unwrap(),
@@ -1730,7 +1709,7 @@ fn install_test_batch(node: &mut Node, snapshot: Snapshot) {
             0,
         )
         .unwrap();
-    assert!(node.durable.finish_durable(&completion));
+    assert!(node.accept_fixture_receipt(&completion));
 }
 
 fn receipt_files(path: &std::path::Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
@@ -1758,12 +1737,13 @@ fn copy_store(source: &std::path::Path, dest: &std::path::Path) {
 }
 
 fn fact_rows(node: &Node) -> Vec<(Vec<u8>, Vec<u8>)> {
-    node.durable
-        .store
-        .reference_facts()
-        .unwrap()
-        .map(|(key, row)| (key.to_vec(), row.to_vec()))
-        .collect()
+    node.store_fixture(|d| {
+        d.store
+            .reference_facts()
+            .unwrap()
+            .map(|(key, row)| (key.to_vec(), row.to_vec()))
+            .collect()
+    })
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1779,7 +1759,7 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
     let mut node = open(path.clone(), true, RECEIVED + 10).unwrap();
     let proof_path = path.join("boxes/retired/ordinals");
     let empty_proof = std::fs::read(&proof_path).unwrap();
-    assert!(node.durable.store.requires_ordinal_proof().unwrap());
+    assert!(node.store_fixture(|d| d.store.requires_ordinal_proof().unwrap()));
     let mut sizes = Vec::new();
     let mut physical_facts = Vec::new();
     let mut all_ids = BTreeSet::new();
@@ -1814,7 +1794,7 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
         let mut offered = BTreeSet::new();
         for _ in 0..256 {
             let input = next_processing_input(&mut node);
-            node.input(input).unwrap();
+            node.input_fixture(input).unwrap();
             for row in message_rows(&mut node) {
                 let checkpoint = recovered(&node);
                 assert!(
@@ -1823,7 +1803,7 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
                         .audit_entry_ids()
                         .any(|seen| seen == (row.1, true))
                 );
-                let before = node.durable.store.recover_metadata().unwrap();
+                let before = node.store_fixture(|d| d.store.recover_metadata().unwrap());
                 let image = path.join("current.agstore");
                 #[cfg(unix)]
                 let installed = std::fs::File::open(&image).unwrap();
@@ -1831,7 +1811,7 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
                 let proof = std::fs::read(&proof_path).unwrap();
                 let prior_receipts = receipt_files(&path);
                 node.acknowledge(row.1).await.unwrap();
-                let after = node.durable.store.recover_metadata().unwrap();
+                let after = node.store_fixture(|d| d.store.recover_metadata().unwrap());
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt as _;
@@ -1877,7 +1857,7 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
                 let replayed = recovered(&restored);
                 assert_eq!(replayed.acknowledged, all_ids);
                 assert_eq!(replayed.transaction, effective.transaction);
-                assert!(restored.durable.store.recover_metadata().unwrap() == after);
+                assert!(restored.store_fixture(|d| d.store.recover_metadata().unwrap()) == after);
                 assert!(message_rows(&mut restored).is_empty());
                 eprintln!(
                     "ACK #{ack_count}: store {} -> {}, core {} -> {}, unchanged image {} bytes, record {record_bytes} bytes",
@@ -1898,6 +1878,7 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
         assert!(snapshot.batch.marker_durable);
         assert!(snapshot.batch.completed.is_empty());
         assert!(snapshot.batch.processing.is_empty());
+        drain_physical_cleanup(&mut node);
         assert_ne!(
             std::fs::read(&proof_path).unwrap(),
             empty_proof,
@@ -1911,10 +1892,7 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
             Ok(all_ids.len())
         );
         assert!(
-            node.durable
-                .store
-                .recover_metadata()
-                .unwrap()
+            node.store_fixture(|d| d.store.recover_metadata().unwrap())
                 .outbox
                 .is_empty()
         );
@@ -1922,9 +1900,12 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
             .unwrap()
             .len();
         assert_eq!(node.store_status().unwrap().usage.image_bytes, size);
-        if node.durable.store.reference_fact_root().unwrap().is_some() {
+        if node
+            .store_fixture(|d| d.store.reference_fact_root().unwrap())
+            .is_some()
+        {
             assert_eq!(
-                node.durable.store.reference_facts().unwrap().count(),
+                node.store_fixture(|d| d.store.reference_facts().unwrap().count()),
                 3 * all_ids.len()
             );
             drain_physical_cleanup(&mut node);
@@ -1946,7 +1927,8 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
                 .map(|file| file.unwrap().metadata().unwrap().len())
                 .sum();
             assert_eq!(
-                node.durable.store.usage().unwrap().reference_bytes,
+                node.store_fixture(|d| d.store.usage().unwrap())
+                    .reference_bytes,
                 bytes + box_reference_bytes + std::fs::metadata(&proof_path).unwrap().len() + 112
             );
             assert_eq!(
@@ -2003,8 +1985,7 @@ async fn r1_reopened_piece_rebuilds_scanner_without_checkpoint() {
     );
     let mut node = open(path.clone(), true, RECEIVED + 10).unwrap();
     let completion = node
-        .durable
-        .execute_operation(
+        .execute_fixture_operation(
             snapshot.transaction,
             PersistOperation::Replace {
                 state: snapshot.encode(STATE_LIMIT).unwrap(),
@@ -2012,7 +1993,7 @@ async fn r1_reopened_piece_rebuilds_scanner_without_checkpoint() {
             0,
         )
         .unwrap();
-    assert!(node.durable.finish_durable(&completion));
+    assert!(node.accept_fixture_receipt(&completion));
     drop(node);
 
     let reports_message = |node: &mut Node| {
@@ -2029,7 +2010,7 @@ async fn r1_reopened_piece_rebuilds_scanner_without_checkpoint() {
     let mut node = open(path.clone(), false, RECEIVED + 10).unwrap();
     node.start().await.unwrap();
     let input = next_processing_input(&mut node);
-    node.input(input).unwrap();
+    node.input_fixture(input).unwrap();
     let staged = recovered(&node);
     assert_eq!(staged.batch.remaining, Some([body].into()));
     assert!(staged.piece_history.has_sighting(signer, R1_FRAG, 0));
@@ -2039,10 +2020,10 @@ async fn r1_reopened_piece_rebuilds_scanner_without_checkpoint() {
 
     let mut node = open(path, false, RECEIVED + 10).unwrap();
     node.start().await.unwrap();
-    let before = node.durable.store.recover_metadata().unwrap();
+    let before = node.store_fixture(|d| d.store.recover_metadata().unwrap());
     let input = next_processing_input(&mut node);
-    node.input(input).unwrap();
-    let after = node.durable.store.recover_metadata().unwrap();
+    node.input_fixture(input).unwrap();
+    let after = node.store_fixture(|d| d.store.recover_metadata().unwrap());
     assert_eq!(
         after.transaction_high_water, before.transaction_high_water,
         "ordinary restaging wrote a replacement image"
@@ -2056,11 +2037,11 @@ async fn r1_reopened_piece_rebuilds_scanner_without_checkpoint() {
     let [Effect::Persist(persist)] = progress.effects.as_slice() else {
         panic!("expected only reader checkpoint")
     };
-    node.input(Input::Durable(TransactionId(persist.transaction.0 + 1)))
+    node.input_fixture(Input::Durable(TransactionId(persist.transaction.0 + 1)))
         .unwrap();
-    assert!(node.durable.store.recover_metadata().unwrap() == before);
+    assert!(node.store_fixture(|d| d.store.recover_metadata().unwrap()) == before);
     assert!(!reports_message(&mut node));
-    node.drive_effects(progress).unwrap();
+    node.drive_fixture(progress).unwrap();
     let completed = recovered(&node);
     assert_eq!(completed.batch.remaining, Some(Default::default()));
     assert!(!completed.batch.marker_durable);
@@ -2092,7 +2073,7 @@ async fn r1_reopened_piece_rebuilds_scanner_without_checkpoint() {
         )]
     );
     let input = next_processing_input(&mut node);
-    node.input(input).unwrap();
+    node.input_fixture(input).unwrap();
     assert!(recovered(&node).batch.marker_durable);
     assert!(!reports_message(&mut node));
 }
@@ -2110,7 +2091,7 @@ async fn sealed_processing_uses_one_unserved_body_at_zero_room_until_durable_pro
     assert_eq!(status.usage.body_bytes, boxed.bytes().len() as u64);
     assert_eq!(status.usage.reference_count, 1);
     assert_eq!(status.held_for_others, 0);
-    let recovery = node.durable.store.recover_metadata().unwrap();
+    let recovery = node.store_fixture(|d| d.store.recover_metadata().unwrap());
     assert!(recovery.state.as_slice().len() < boxed.bytes().len());
     assert_eq!(
         recovered(&node).batch.processing[&boxed.id()],
@@ -2119,7 +2100,11 @@ async fn sealed_processing_uses_one_unserved_body_at_zero_room_until_durable_pro
             WallTime(Duration::from_secs(RECEIVED))
         ),
     );
-    let file = node.durable.store.box_files().unwrap().next().unwrap();
+    let file = node
+        .store_fixture(|d| d.store.box_files().unwrap().collect::<Vec<_>>())
+        .into_iter()
+        .next()
+        .unwrap();
     assert_eq!(file.header.role, BoxRole::Processing);
     assert_eq!(file.header.protocol_id, boxed.id());
     assert_eq!(
@@ -2128,17 +2113,14 @@ async fn sealed_processing_uses_one_unserved_body_at_zero_room_until_durable_pro
     );
     assert_eq!(file.header.expires, EXPIRY);
     assert_eq!(
-        node.durable.store.read_box(file.key).unwrap(),
+        node.store_fixture(move |d| d.store.read_box(file.key).unwrap()),
         boxed.bytes()
     );
 
     // Install an orphan as if a second reference was written before a crash.
     let mut orphan = file.header;
     orphan.expires += 1;
-    node.durable
-        .store
-        .write_box_reference(orphan, file.body)
-        .unwrap();
+    node.edit_store_fixture(move |d| d.store.write_box_reference(orphan, file.body).unwrap());
     drop(node);
 
     let mut node = open(path, false, EXPIRY - 1).unwrap();
@@ -2147,10 +2129,10 @@ async fn sealed_processing_uses_one_unserved_body_at_zero_room_until_durable_pro
     assert_eq!(node.store_status().unwrap().usage.reference_count, 1);
     node.start().await.unwrap();
     assert_eq!(node.store_status().unwrap().usage.reference_count, 1);
-    let before = node.durable.store.recover_metadata().unwrap();
+    let before = node.store_fixture(|d| d.store.recover_metadata().unwrap());
     let offline = node.poll_event(Duration::ZERO).await.unwrap().unwrap();
     assert_eq!(offline.event, NodeEvent::Offline { airplane: true });
-    assert!(node.durable.store.recover_metadata().unwrap() == before);
+    assert!(node.store_fixture(|d| d.store.recover_metadata().unwrap()) == before);
     node.poll_event(Duration::ZERO).await.unwrap();
     let checkpoint = recovered(&node);
     assert_eq!(checkpoint.batch.remaining, Some(Default::default()));
@@ -2195,28 +2177,34 @@ fn reopened_processing_rejects_missing_live_reference_even_if_body_is_held() {
     let boxed = heartbeat();
     seal(&mut node, boxed.clone());
     let placement = encode_placement(&boxed.placement().placement());
-    node.durable
-        .store
-        .write_box(
-            BoxHeader {
-                own_commit: None,
-                role: BoxRole::Tenant,
-                protocol_id: boxed.id(),
-                shelf: placement,
-                placement,
-                expires: EXPIRY,
-                conversation: None,
-                ring: [0; 9],
-            },
-            boxed.bytes(),
-        )
-        .unwrap();
-    node.durable
-        .store
-        .prune_processing_references(&Default::default())
-        .unwrap();
+    let held = boxed.clone();
+    node.edit_store_fixture(move |d| {
+        d.store
+            .write_box(
+                BoxHeader {
+                    own_commit: None,
+                    role: BoxRole::Tenant,
+                    protocol_id: held.id(),
+                    shelf: placement,
+                    placement,
+                    expires: EXPIRY,
+                    conversation: None,
+                    ring: [0; 9],
+                },
+                held.bytes(),
+            )
+            .unwrap()
+    });
+    node.edit_store_fixture(move |d| {
+        d.store
+            .prune_processing_references(&Default::default())
+            .unwrap()
+    });
     assert_eq!(
-        node.durable.store.read_box_body(boxed.body_hash()).unwrap(),
+        {
+            let hash = boxed.body_hash();
+            node.store_fixture(move |d| d.store.read_box_body(hash).unwrap())
+        },
         boxed.bytes()
     );
     drop(node);
@@ -2235,23 +2223,25 @@ fn archived_processing_descriptor_takes_custody_before_journal_retires() {
     let boxed = heartbeat();
     // Seed a journal-only exact body. The new checkpoint does not carry an
     // author entry: this Erase both takes processing custody and drops the pin.
-    let store = &mut node.durable.store;
-    let original = store.recover_metadata().unwrap().state;
-    let reservation = store.reserve_intent(DurableBytes::new(1, vec![1])).unwrap();
-    store
-        .commit_exact(
-            reservation,
-            DurableBytes::new(1, boxed.bytes().to_vec()),
-            original,
-        )
-        .unwrap();
-    assert_eq!(store.usage().unwrap().body_count, 1);
-    assert_eq!(store.usage().unwrap().reference_count, 0);
+    let journal = boxed.clone();
+    node.edit_store_fixture(move |d| {
+        let store = &mut d.store;
+        let original = store.recover_metadata().unwrap().state;
+        let reservation = store.reserve_intent(DurableBytes::new(1, vec![1])).unwrap();
+        store
+            .commit_exact(
+                reservation,
+                DurableBytes::new(1, journal.bytes().to_vec()),
+                original,
+            )
+            .unwrap();
+        assert_eq!(store.usage().unwrap().body_count, 1);
+        assert_eq!(store.usage().unwrap().reference_count, 0);
+    });
 
     let sealed = sealed_snapshot(boxed.clone().into_archive());
     let completion = node
-        .durable
-        .execute_operation(
+        .execute_fixture_operation(
             sealed.transaction,
             PersistOperation::Erase {
                 state: sealed.encode(STATE_LIMIT).unwrap(),
@@ -2260,22 +2250,23 @@ fn archived_processing_descriptor_takes_custody_before_journal_retires() {
             0,
         )
         .unwrap();
-    assert!(node.durable.finish_durable(&completion));
+    assert!(node.accept_fixture_receipt(&completion));
     assert!(
-        node.durable
-            .store
-            .recover_metadata()
-            .unwrap()
+        node.store_fixture(|d| d.store.recover_metadata().unwrap())
             .outbox
             .is_empty()
     );
     drop(node);
 
     let node = open(path, false, EXPIRY - 1).unwrap();
-    let file = node.durable.store.box_files().unwrap().next().unwrap();
+    let file = node
+        .store_fixture(|d| d.store.box_files().unwrap().collect::<Vec<_>>())
+        .into_iter()
+        .next()
+        .unwrap();
     assert_eq!(file.header.role, BoxRole::Processing);
     assert_eq!(
-        node.durable.store.read_box(file.key).unwrap(),
+        node.store_fixture(move |d| d.store.read_box(file.key).unwrap()),
         boxed.bytes()
     );
     let usage = node.store_status().unwrap().usage;
