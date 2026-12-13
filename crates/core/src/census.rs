@@ -256,6 +256,23 @@ pub struct HeartbeatRecord {
     pub received: WallTime,
     pub released: bool,
 }
+
+/// An authenticated Census body reduced to archive metadata for startup.
+#[derive(Clone)]
+pub struct ArchivedHeartbeat {
+    boxed: VerifiedBox,
+    cohort: u64,
+}
+
+impl ArchivedHeartbeat {
+    pub fn verify(boxed: &VerifiedBox, cohort: u64) -> Option<Self> {
+        open_heartbeat(boxed, cohort, boxed.placement().key()).ok()?;
+        Some(Self {
+            boxed: boxed.clone().into_archive(),
+            cohort,
+        })
+    }
+}
 impl HeartbeatRecord {
     pub fn read_shelf(&self) -> Option<Shelf> {
         Shelf::cut(
@@ -451,17 +468,34 @@ impl CensusState {
         now: WallTime,
         mut resolve: impl FnMut([u8; 32], WallTime) -> Option<VerifiedBox>,
     ) {
+        self.restore_verified_box_references(now, |hash, cohort, received| {
+            ArchivedHeartbeat::verify(&resolve(hash, received)?, cohort)
+        });
+    }
+
+    /// Borrow the checkpoint's unresolved trials without transferring body custody.
+    pub fn box_reference_trials(&self) -> impl Iterator<Item = ([u8; 32], u64, WallTime)> + '_ {
+        self.references
+            .iter()
+            .map(|&(hash, cohort, received, _)| (hash, cohort, received))
+    }
+
+    pub fn restore_verified_box_references(
+        &mut self,
+        now: WallTime,
+        mut resolve: impl FnMut([u8; 32], u64, WallTime) -> Option<ArchivedHeartbeat>,
+    ) {
         for (hash, cohort, received, released) in std::mem::take(&mut self.references) {
             if crate::clock::receipt_expired(received, crate::clock::TENANT_TTL, now) {
                 continue;
             }
-            if let Some(boxed) = resolve(hash, received)
-                && boxed.body_hash() == hash
-                && open_heartbeat(&boxed, cohort, boxed.placement().key()).is_ok()
+            if let Some(proof) = resolve(hash, cohort, received)
+                && proof.cohort == cohort
+                && proof.boxed.body_hash() == hash
             {
                 self.records.push(HeartbeatRecord {
                     cohort,
-                    boxed: boxed.into_archive(),
+                    boxed: proof.boxed,
                     received,
                     released,
                 });

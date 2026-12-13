@@ -24,6 +24,7 @@ use crate::{
         SocketError, UdpMover,
     },
 };
+use airgraph_core::census::ArchivedHeartbeat;
 use airgraph_core::contract::*;
 use airgraph_core::events::{
     Command, Node as CoreNode, decode_event, observed_pointer_input, validated_session_input,
@@ -33,12 +34,12 @@ use airgraph_core::recovery::{
     ArchiveHandoff, ArchiveUploads, Conversation, PersistOperation, PreparedArchive,
     PublicationResult, ReferenceFactDelta, ReferenceImage, STATE_SCHEMA, Snapshot,
 };
-use airgraph_core::tenant::VerifiedBox;
+use airgraph_core::tenant::{Shelf, VerifiedBox};
 use airgraph_crypto::fill_random;
 use airgraph_store::{
-    ArchiveCheckpoint, BoxBody, BoxHeader, BoxRole, BoxSequence, BoxWrite, DurableBytes,
-    DurableReceipt, ErrorKind, FactChange, FactUpdate, FileStore, OpenMode, RecoveryMetadata,
-    Reservation, StoreError, StoreLimits, Transaction,
+    ArchiveCheckpoint, BoxBody, BoxFile, BoxHeader, BoxKey, BoxRole, BoxSequence, BoxWrite,
+    DurableBytes, DurableReceipt, ErrorKind, FactChange, FactUpdate, FileStore, OpenMode,
+    RecoveryMetadata, Reservation, StoreError, StoreLimits, Transaction,
 };
 
 pub use airgraph_core::events::{ConversationInfo, NodeConfig, NodeEvent, RingConfig};
@@ -46,6 +47,7 @@ pub use airgraph_core::pull::ReaderLevers;
 
 type ReadyDatagram = (RingKey, Result<DatagramRead, MoverError>);
 type ProcessingReferences = BTreeSet<([u8; 32], u64)>;
+type CensusTrials = BTreeMap<([u8; 32], u64), BTreeSet<u64>>;
 
 const STORE_MEASURING_LINE: u64 = 8 * 1024 * 1024;
 
@@ -453,6 +455,7 @@ fn recover_processing_references(
     store: &mut FileStore,
     snapshot: &Snapshot,
     now: WallTime,
+    boxes: &mut BTreeMap<BoxKey, OpenBox>,
 ) -> Result<ProcessingReferences, DriverError> {
     let live: BTreeMap<_, _> = snapshot
         .batch
@@ -482,9 +485,8 @@ fn recover_processing_references(
         if file.header != *header || !descriptor.is_archived() {
             return Err(DriverError::PersistenceProtocol);
         }
-        let exact = VerifiedBox::verify(store.read_box(file.key)?, descriptor.placement())
-            .map_err(|_| DriverError::PersistenceProtocol)?;
-        if exact.into_archive() != **descriptor {
+        if !matches!(boxes.remove(&file.key), Some(OpenBox::Processing(Some(exact))) if exact == **descriptor)
+        {
             return Err(DriverError::PersistenceProtocol);
         }
         found += 1;
@@ -495,44 +497,148 @@ fn recover_processing_references(
     Ok(retained)
 }
 
-fn load_retained_boxes(
+enum PlacedBox {
+    Keep(Shelf, VerifiedBox),
+    Invalid,
+    Mismatched,
+    BadMetadata,
+}
+
+enum OpenBox {
+    Ignore,
+    Placed(PlacedBox),
+    Processing(Option<VerifiedBox>),
+    Census(BTreeMap<u64, ArchivedHeartbeat>),
+}
+
+fn restored_expiry(received: WallTime) -> u64 {
+    received
+        .0
+        .as_secs()
+        .saturating_add(airgraph_core::clock::TENANT_TTL.as_secs())
+}
+
+fn census_trials(snapshot: &Snapshot, now: WallTime) -> CensusTrials {
+    let mut trials = CensusTrials::new();
+    for (hash, cohort, received) in snapshot.census.box_reference_trials() {
+        if !airgraph_core::clock::receipt_expired(received, airgraph_core::clock::TENANT_TTL, now) {
+            trials
+                .entry((hash, restored_expiry(received)))
+                .or_default()
+                .insert(cohort);
+        }
+    }
+    trials
+}
+
+fn check_placed_reference(file: &BoxFile, frame: Option<&VerifiedBox>) -> PlacedBox {
+    use airgraph_wire::schema::decode_placement;
+    let Ok(shelf) = decode_placement(&file.header.shelf) else {
+        return PlacedBox::BadMetadata;
+    };
+    let shelf = Shelf::from_placement(shelf);
+    let Some(frame) = frame.filter(|boxed| shelf.covers(boxed.placement())) else {
+        return PlacedBox::Invalid;
+    };
+    if frame.id() != file.header.protocol_id {
+        return PlacedBox::Mismatched;
+    }
+    match decode_placement(&file.header.placement) {
+        Err(_) => PlacedBox::BadMetadata,
+        Ok(placement) if placement != frame.placement().placement() => PlacedBox::Mismatched,
+        Ok(_) => PlacedBox::Keep(shelf, frame.clone().into_archive()),
+    }
+}
+
+fn verify_open_body(
+    bytes: Vec<u8>,
+    refs: &[BoxFile],
+    now: WallTime,
+    trials: &CensusTrials,
+) -> Vec<OpenBox> {
+    let needs_frame = |file: &BoxFile| {
+        file.key.expires > now.0.as_secs()
+            && match file.header.role {
+                BoxRole::Fork => false,
+                BoxRole::Census => trials.contains_key(&(file.body, file.key.expires)),
+                _ => true,
+            }
+    };
+    // A root shelf authenticates the paid placement and exact frame without
+    // assigning the requested prefix of any one holding to another holding.
+    let frame = if refs.iter().any(needs_frame) {
+        VerifiedBox::verify(bytes, Shelf::cut(0, [0; 32]).expect("root shelf")).ok()
+    } else {
+        None
+    };
+    refs.iter()
+        .map(|file| {
+            if !needs_frame(file) {
+                return OpenBox::Ignore;
+            }
+            match file.header.role {
+                BoxRole::Tenant | BoxRole::Own | BoxRole::Indexer => {
+                    OpenBox::Placed(check_placed_reference(file, frame.as_ref()))
+                }
+                BoxRole::Processing => {
+                    OpenBox::Processing(frame.clone().map(VerifiedBox::into_archive))
+                }
+                BoxRole::Census => {
+                    let mut proofs = BTreeMap::new();
+                    if matches!(
+                        check_placed_reference(file, frame.as_ref()),
+                        PlacedBox::Keep(..)
+                    ) {
+                        let boxed = frame.as_ref().expect("checked Census frame");
+                        for &cohort in &trials[&(file.body, file.key.expires)] {
+                            if let Some(proof) = ArchivedHeartbeat::verify(boxed, cohort) {
+                                proofs.insert(cohort, proof);
+                            }
+                        }
+                    }
+                    OpenBox::Census(proofs)
+                }
+                BoxRole::Fork => OpenBox::Ignore,
+            }
+        })
+        .collect()
+}
+
+fn apply_open_box_verdicts(
     store: &FileStore,
     snapshot: &mut Snapshot,
     now: WallTime,
+    mut boxes: BTreeMap<BoxKey, OpenBox>,
 ) -> Result<bool, DriverError> {
-    use airgraph_core::tenant::{Shelf, VerifiedBox};
-    use airgraph_wire::schema::decode_placement;
     let mut deposits = Vec::new();
+    let mut census = BTreeMap::new();
     let mut verified = true;
     for file in store.box_files()? {
-        if !matches!(
-            file.header.role,
-            BoxRole::Tenant | BoxRole::Own | BoxRole::Indexer
-        ) {
-            continue;
-        }
-        let shelf = Shelf::from_placement(
-            decode_placement(&file.header.shelf).map_err(|_| DriverError::PersistenceProtocol)?,
-        );
-        let Ok(bytes) = store.read_box(file.key) else {
-            eprintln!("airgraph: skipping unreadable placed box {:?}", file.key);
-            verified = false;
-            continue;
+        let (shelf, boxed) = match boxes.remove(&file.key) {
+            Some(OpenBox::Placed(PlacedBox::Keep(shelf, boxed))) => (shelf, boxed),
+            Some(OpenBox::Placed(PlacedBox::Invalid)) => {
+                eprintln!("airgraph: skipping invalid placed box {:?}", file.key);
+                verified = false;
+                continue;
+            }
+            Some(OpenBox::Placed(PlacedBox::Mismatched)) => {
+                eprintln!("airgraph: skipping mismatched placed box {:?}", file.key);
+                verified = false;
+                continue;
+            }
+            Some(OpenBox::Placed(PlacedBox::BadMetadata)) => {
+                return Err(DriverError::PersistenceProtocol);
+            }
+            Some(OpenBox::Census(proofs)) => {
+                // `files()` is in BoxKey order. A checked miss at the first
+                // matching reference must not fall through to a later one.
+                census
+                    .entry((file.body, file.key.expires))
+                    .or_insert(proofs);
+                continue;
+            }
+            _ => continue,
         };
-        let Ok(frame) = VerifiedBox::verify(bytes, shelf) else {
-            eprintln!("airgraph: skipping invalid placed box {:?}", file.key);
-            verified = false;
-            continue;
-        };
-        if frame.id() != file.header.protocol_id
-            || frame.placement().placement()
-                != decode_placement(&file.header.placement)
-                    .map_err(|_| DriverError::PersistenceProtocol)?
-        {
-            eprintln!("airgraph: skipping mismatched placed box {:?}", file.key);
-            verified = false;
-            continue;
-        }
         if file.header.role == BoxRole::Indexer {
             let span = airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600;
             let epoch = (file.header.expires / span)
@@ -551,7 +657,7 @@ fn load_retained_boxes(
             deposits.push(airgraph_core::recovery::ArchivedDeposit {
                 ring,
                 shelf,
-                boxed: frame.into_archive(),
+                boxed,
                 epoch,
             });
             continue;
@@ -563,29 +669,18 @@ fn load_retained_boxes(
             .ok_or(DriverError::PersistenceProtocol)?;
         snapshot.held.push((
             shelf,
-            frame.into_archive(),
+            boxed,
             WallTime(std::time::Duration::from_secs(receipt)),
         ));
     }
     snapshot.restore_archive_deposits(deposits)?;
     snapshot
         .census
-        .restore_box_references(now, |hash, received| {
-            let expires = received
-                .0
-                .as_secs()
-                .saturating_add(airgraph_core::clock::TENANT_TTL.as_secs());
-            let file = store.box_files().ok()?.find(|file| {
-                file.body == hash
-                    && file.header.role == BoxRole::Census
-                    && file.header.expires == expires
-            })?;
-            let shelf = Shelf::from_placement(decode_placement(&file.header.shelf).ok()?);
-            let frame = VerifiedBox::verify(store.read_box(file.key).ok()?, shelf).ok()?;
-            (frame.id() == file.header.protocol_id
-                && frame.placement().placement()
-                    == decode_placement(&file.header.placement).ok()?)
-            .then_some(frame)
+        .restore_verified_box_references(now, |hash, cohort, received| {
+            census
+                .get(&(hash, restored_expiry(received)))?
+                .get(&cohort)
+                .cloned()
         });
     Ok(verified)
 }
@@ -1305,26 +1400,44 @@ impl Node {
         } else {
             OpenMode::Existing
         };
-        let mut store =
-            FileStore::open_for_schema(&options.path, mode, STATE_SCHEMA.0).map_err(|error| {
-                if error.kind() == ErrorKind::UnsupportedVersion {
-                    DriverError::UnsupportedStoreSchema
-                } else {
-                    error.into()
-                }
-            })?;
+        let mut prepared = None;
+        let (mut store, mut boxes) = FileStore::open_for_schema_with_box_verifier(
+            &options.path,
+            mode,
+            STATE_SCHEMA.0,
+            |store| {
+                let snapshot = store
+                    .recover_metadata()
+                    .map_err(DriverError::from)
+                    .and_then(|recovery| recover_snapshot(store, &recovery, limit));
+                let trials = snapshot
+                    .as_ref()
+                    .map(|value| census_trials(value, sample.wall))
+                    .unwrap_or_default();
+                prepared = Some(snapshot);
+                move |body, refs: &[BoxFile]| verify_open_body(body, refs, sample.wall, &trials)
+            },
+        )
+        .map_err(|error| {
+            if error.kind() == ErrorKind::UnsupportedVersion {
+                DriverError::UnsupportedStoreSchema
+            } else {
+                error.into()
+            }
+        })?;
         let recovery = store.recover_metadata()?;
-        let mut snapshot = recover_snapshot(&store, &recovery, limit)?;
+        let mut snapshot = prepared.expect("prepared snapshot on successful open")?;
         store.prune_reference_facts()?;
         let geometry =
             airgraph_wire::derive_box_geometry().map_err(|_| DriverError::PersistenceProtocol)?;
         for warning in store.recover_boxes(sample.wall.0.as_secs())? {
             eprintln!("airgraph store box recovery: {warning:?}");
         }
-        let processing = recover_processing_references(&mut store, &snapshot, sample.wall)?;
+        let processing =
+            recover_processing_references(&mut store, &snapshot, sample.wall, &mut boxes)?;
         reconcile_piece_body_availability(&store, &mut snapshot)?;
         prune_evidence_references(&mut store, &snapshot)?;
-        let verified = load_retained_boxes(&store, &mut snapshot, sample.wall)?;
+        let verified = apply_open_box_verdicts(&store, &mut snapshot, sample.wall, boxes)?;
         let durable_airplane = snapshot.airplane;
         let mut durable = Durability::open(store, &snapshot, &recovery)?;
         durable.archive = true;
@@ -2521,6 +2634,26 @@ mod tests {
     mod recognition_reopen;
     mod relay_succession;
     mod session_retirement;
+
+    // Inspect the image of the already-open store after the Census retry test
+    // stops. This is not the startup route and does not reopen the locked store.
+    fn load_retained_boxes(
+        store: &FileStore,
+        snapshot: &mut Snapshot,
+        now: WallTime,
+    ) -> Result<bool, DriverError> {
+        let mut by_body = BTreeMap::<_, Vec<_>>::new();
+        for file in store.box_files()? {
+            by_body.entry(file.body).or_default().push(file);
+        }
+        let trials = census_trials(snapshot, now);
+        let mut verdicts = BTreeMap::new();
+        for (hash, refs) in by_body {
+            let answers = verify_open_body(store.read_box_body(hash)?, &refs, now, &trials);
+            verdicts.extend(refs.iter().map(|file| file.key).zip(answers));
+        }
+        apply_open_box_verdicts(store, snapshot, now, verdicts)
+    }
 
     fn limits() -> StoreLimits {
         StoreLimits {

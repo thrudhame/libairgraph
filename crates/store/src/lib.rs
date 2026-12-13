@@ -18,6 +18,9 @@ use std::{fmt, io};
 use zeroize::Zeroizing;
 
 pub use box_files::group::{BoxBody, BoxWrite};
+#[cfg(feature = "test-box-reads")]
+#[doc(hidden)]
+pub use box_files::test_box_reads;
 pub use box_files::{
     BOX_FILE_HEADER_BYTES, BoxFile, BoxHeader, BoxKey, BoxReference, BoxRole, BoxSequence,
     BoxWarning, box_body_hash,

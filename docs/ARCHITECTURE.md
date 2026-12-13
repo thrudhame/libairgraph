@@ -422,7 +422,12 @@ inactive references do not count toward holdings or ordinal history. Direct
 archive writes retain their immediate authority. Expiry removes references
 durably before removing an unreferenced body. Recovery rebuilds the catalog
 from the file names and verified contents;
-the image is not a catalog. Census checkpoints name their bodies by hash.
+the image is not a catalog. Startup lends each address-checked body and
+its references to the driver once, and retains only per-reference verdicts.
+After existing expiry and pruning, the driver applies verdicts in the same
+reference order and checks exact Processing descriptors against the image.
+The verdicts do not affect archive repair. Later use of an archived descriptor
+reads and checks the exact bytes again. Census checkpoints name their bodies by hash.
 Census posting keeps the greatest committed Network Epoch, suppressing posts
 at or below that epoch even after a clock rollback. This does not govern body
 custody, admission or expiry. Counting keeps exact shelf keys and content IDs

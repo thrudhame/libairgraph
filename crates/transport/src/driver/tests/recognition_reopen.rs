@@ -10,6 +10,8 @@ use airgraph_wire::{
 };
 use std::path::Path;
 
+mod body_reads;
+
 fn fingerprint(boxes: &[&VerifiedBox]) -> Fingerprint {
     fingerprint_from_digest(
         hash_canonical(&set_fingerprint_preimage(boxes.iter().map(|b| b.id()))).unwrap(),

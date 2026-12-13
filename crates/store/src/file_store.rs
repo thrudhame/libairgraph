@@ -1,7 +1,7 @@
 //! Exclusive file-store ownership and fail-closed recovery.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -14,7 +14,7 @@ use crate::{
     FactUpdate, FaultInjector, Operation, Position, ReceiptCheckpoint, Recovery, RecoveryMetadata,
     Reservation, StoreError, StoreLimits, StoreUsage, Transaction, box_body_hash,
     box_files::{
-        BOXES_DIR, BoxFiles,
+        BOXES_DIR, BoxFiles, VerifyOpenBody,
         group::{GroupCut, GroupPhase},
     },
     fact_files::{FactFiles, PreparedFacts},
@@ -82,7 +82,51 @@ impl FileStore {
         mode: OpenMode,
         schema: u32,
     ) -> Result<Self, StoreError> {
-        Self::open_checked(path.as_ref(), mode, Some(schema), Box::new(no_fault))
+        Self::open_checked(
+            path.as_ref(),
+            mode,
+            Some(schema),
+            Box::new(no_fault),
+            |_| None::<fn(Vec<u8>, &[BoxFile])>,
+        )
+    }
+
+    /// As `open_for_schema`, also lend each hash-checked body with its candidate
+    /// references to a caller verifier. Prepare may inspect the installed image
+    /// and facts (not the not-yet-open catalog); return one verdict per input
+    /// reference, in input order. Verdicts never change catalog repair or custody.
+    /// Both callbacks must defer external effects until open succeeds and the
+    /// caller applies the verdicts to its live references in its own order.
+    pub fn open_for_schema_with_box_verifier<V, F>(
+        path: impl AsRef<Path>,
+        mode: OpenMode,
+        schema: u32,
+        prepare: impl FnOnce(&Self) -> F,
+    ) -> Result<(Self, BTreeMap<BoxKey, V>), StoreError>
+    where
+        F: FnMut(Vec<u8>, &[BoxFile]) -> Vec<V>,
+    {
+        let mut verdicts = BTreeMap::new();
+        let output = &mut verdicts;
+        let store = Self::open_checked(
+            path.as_ref(),
+            mode,
+            Some(schema),
+            Box::new(no_fault),
+            |store| {
+                let mut verify = prepare(store);
+                Some(move |body: Vec<u8>, refs: &[BoxFile]| {
+                    let answers = verify(body, refs);
+                    assert_eq!(
+                        answers.len(),
+                        refs.len(),
+                        "one verifier verdict per reference"
+                    );
+                    output.extend(refs.iter().map(|file| file.key).zip(answers));
+                })
+            },
+        )?;
+        Ok((store, verdicts))
     }
 
     /// Compatibility entry point; legacy limits are not applied.
@@ -110,15 +154,21 @@ impl FileStore {
         mode: OpenMode,
         faults: Box<dyn FaultInjector>,
     ) -> Result<Self, StoreError> {
-        Self::open_checked(path.as_ref(), mode, None, faults)
+        Self::open_checked(path.as_ref(), mode, None, faults, |_| {
+            None::<fn(Vec<u8>, &[BoxFile])>
+        })
     }
 
-    fn open_checked(
+    fn open_checked<F>(
         path: &Path,
         mode: OpenMode,
         schema: Option<u32>,
         faults: Box<dyn FaultInjector>,
-    ) -> Result<Self, StoreError> {
+        prepare: impl FnOnce(&Self) -> Option<F>,
+    ) -> Result<Self, StoreError>
+    where
+        F: FnMut(Vec<u8>, &[BoxFile]),
+    {
         fn check_schema(state: &DurableBytes, schema: Option<u32>) -> Result<(), StoreError> {
             if schema.is_some_and(|expected| state.schema() != expected) {
                 return Err(StoreError::new(
@@ -211,7 +261,8 @@ impl FileStore {
             // removes dependencies or another image can advance the fence.
             store.sync_image_authority()?;
         }
-        let (boxes, warnings) = BoxFiles::open_with_image(
+        let mut verify = prepare(&store);
+        let (boxes, warnings) = BoxFiles::open_with_verifier(
             &store.root,
             proof,
             store
@@ -221,6 +272,7 @@ impl FileStore {
                 .iter()
                 .map(|record| record.body),
             installed,
+            verify.as_mut().map(|f| f as &mut VerifyOpenBody<'_>),
         )?;
         if !creating {
             // A staged image is NEVER read or promoted. Reject incompatible
