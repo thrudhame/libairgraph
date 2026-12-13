@@ -1180,13 +1180,25 @@ pub struct OpenedPiece {
     pub entries: Vec<VerifiedEntry>,
 }
 
-struct OpenContext {
-    cert: [u8; 32],
-    stream_index: [u8; 16],
+pub(crate) struct AuthenticatedPiece {
+    pub(crate) cert: [u8; 32],
     certificate: DeviceCert,
     device_key: CheckedVerifyingKey,
+    pub(crate) piece: Piece,
+    pub(crate) epoch: u64,
+}
+
+pub(crate) enum BodyProbe {
+    NoSeal,
+    Rejected,
+    Authenticated(AuthenticatedPiece),
+    Ready(EntryScanner),
+}
+
+struct OpenContext {
+    authenticated: AuthenticatedPiece,
+    stream_index: [u8; 16],
     conv: [u8; 32],
-    piece: Piece,
     tip: crate::stream::Tip,
     encrypted: Vec<Vec<u8>>,
 }
@@ -1207,13 +1219,16 @@ impl EntryScanner {
     }
 
     pub fn epoch(&self) -> u64 {
-        self.context.tip.epoch
+        self.context.authenticated.epoch
     }
     pub fn authenticated_piece(&self) -> ([u8; 32], &Piece) {
-        (self.context.cert, &self.context.piece)
+        (self.authenticated().cert, &self.authenticated().piece)
     }
     pub(crate) fn authenticated_signer(&self) -> [u8; 32] {
-        self.context.certificate.device_pub
+        self.authenticated().signer()
+    }
+    pub(crate) fn authenticated(&self) -> &AuthenticatedPiece {
+        &self.context.authenticated
     }
     pub fn new(
         knowledge: &Knowledge,
@@ -1222,27 +1237,36 @@ impl EntryScanner {
         maximum_derive: u64,
     ) -> Result<Self, ReceiveError> {
         let frame = boxed.checked_frame().map_err(|_| ReceiveError::Outer)?;
-        Self::from_context(open_context(knowledge, &frame, |_| epochs, maximum_derive)?)?
-            .ok_or(ReceiveError::Seal)
+        let context = open_context(knowledge, &frame, |_| epochs, maximum_derive)?
+            .ok_or(ReceiveError::Seal)?;
+        Ok(Self::from_context(context))
     }
 
-    /// PROCESS only. `None` is conclusive for the held scope: every eligible
-    /// family was excluded by its paid prefix or tried without opening.
-    /// A matched seal with unavailable keys or invalid contents is an error.
+    /// PROCESS only. Only `NoSeal` conclusively rules out the held scope.
+    /// A verified piece is independent of whether it can stage inner work.
     pub(crate) fn probe_placement(
         knowledge: &Knowledge,
         frame: &CheckedFrame,
         placement: Shelf,
         epochs: &[u64],
         maximum_derive: u64,
-    ) -> Result<Option<Self>, ReceiveError> {
-        let candidates = seal_candidates(placement, knowledge, epochs)?;
-        Self::from_context(open_context(
-            knowledge,
-            frame,
-            |row| candidates.get(&row).map_or(&[], Vec::as_slice),
-            maximum_derive,
-        )?)
+    ) -> BodyProbe {
+        let Ok(candidates) = seal_candidates(placement, knowledge, epochs) else {
+            return BodyProbe::Rejected;
+        };
+        let (piece, row) = match authenticate_piece(knowledge, frame, |row| {
+            candidates.get(&row).map_or(&[], Vec::as_slice)
+        }) {
+            Ok(Some(authenticated)) => authenticated,
+            Ok(None) => return BodyProbe::NoSeal,
+            Err(_) => return BodyProbe::Rejected,
+        };
+        match piece.entry_material(row, maximum_derive) {
+            Ok(material) => BodyProbe::Ready(Self::from_context(
+                piece.into_context(knowledge, row, material),
+            )),
+            Err(_) => BodyProbe::Authenticated(piece),
+        }
     }
 
     pub(crate) fn probe_row(
@@ -1272,24 +1296,21 @@ impl EntryScanner {
                 maximum_derive,
                 frame,
             )? {
-                return Self::from_context(Some(context));
+                return Ok(Some(Self::from_context(context)));
             }
         }
         Ok(None)
     }
 
-    fn from_context(context: Option<OpenContext>) -> Result<Option<Self>, ReceiveError> {
-        let Some(context) = context else {
-            return Ok(None);
-        };
+    fn from_context(context: OpenContext) -> Self {
         let count = context.encrypted.len();
-        Ok(Some(Self {
+        Self {
             context,
             next: vec![Some(0); count],
             ready: (0..count).map(|_| None).collect(),
             turn: 0,
             finished: false,
-        }))
+        }
     }
     /// A locally committed body has exactly one inner member; only an
     /// image-owned counter can select its verified fork witness directly.
@@ -1347,10 +1368,10 @@ impl EntryScanner {
         self.finished = true;
         Ok(Some(OpenedPiece {
             conv_id: self.context.conv,
-            cert: self.context.cert,
-            signer: self.context.certificate.device_pub,
-            piece: self.context.piece.clone(),
-            epoch: self.context.tip.epoch,
+            cert: self.authenticated().cert,
+            signer: self.authenticated_signer(),
+            piece: self.authenticated().piece.clone(),
+            epoch: self.epoch(),
             entries,
         }))
     }
@@ -1383,10 +1404,10 @@ pub fn verify_open_entry(
     entries.sort_by_key(|entry| entry.position);
     Ok(OpenedPiece {
         conv_id: context.conv,
-        cert: context.cert,
-        signer: context.certificate.device_pub,
-        piece: context.piece,
-        epoch: context.tip.epoch,
+        cert: context.authenticated.cert,
+        signer: context.authenticated.signer(),
+        piece: context.authenticated.piece,
+        epoch: context.authenticated.epoch,
         entries,
     })
 }
@@ -1477,6 +1498,16 @@ fn open_context<'a>(
     epochs_for: impl Fn(usize) -> &'a [u64],
     maximum_derive: u64,
 ) -> Result<Option<OpenContext>, ReceiveError> {
+    authenticate_piece(knowledge, frame, epochs_for)?
+        .map(|(piece, row)| piece.open_context(knowledge, row, maximum_derive))
+        .transpose()
+}
+
+fn authenticate_piece<'a, 'b>(
+    knowledge: &'a Knowledge,
+    frame: &CheckedFrame,
+    epochs_for: impl Fn(usize) -> &'b [u64],
+) -> Result<Option<(AuthenticatedPiece, &'a WriterRow)>, ReceiveError> {
     for (index, row) in knowledge.writers.iter().enumerate() {
         if !row.current_writer() {
             continue;
@@ -1486,16 +1517,10 @@ fn open_context<'a>(
             .map_err(|_| ReceiveError::Certificate)?;
         let cert = cert_digest(&row.cert).map_err(|_| ReceiveError::Certificate)?;
         for &epoch in epochs_for(index) {
-            if let Some(context) = open_stream_piece(
-                knowledge,
-                row,
-                Some(device_key),
-                cert,
-                epoch,
-                maximum_derive,
-                frame,
-            )? {
-                return Ok(Some(context));
+            if let Some(piece) =
+                authenticate_stream_piece(knowledge, row, Some(device_key), cert, epoch, frame)?
+            {
+                return Ok(Some((piece, row)));
             }
         }
     }
@@ -1511,6 +1536,19 @@ fn open_stream_piece(
     maximum_derive: u64,
     frame: &CheckedFrame,
 ) -> Result<Option<OpenContext>, ReceiveError> {
+    authenticate_stream_piece(knowledge, row, device_key, cert, epoch, frame)?
+        .map(|piece| piece.open_context(knowledge, row, maximum_derive))
+        .transpose()
+}
+
+fn authenticate_stream_piece(
+    knowledge: &Knowledge,
+    row: &WriterRow,
+    device_key: Option<CheckedVerifyingKey>,
+    cert: [u8; 32],
+    epoch: u64,
+    frame: &CheckedFrame,
+) -> Result<Option<AuthenticatedPiece>, ReceiveError> {
     #[cfg(test)]
     crate::tenant::verify_box_work::record(|work| work.seals += 1);
     let key =
@@ -1531,41 +1569,82 @@ fn open_stream_piece(
     if piece.frag.kind != 0 || piece.frag.count != 1 || piece.frag.index != 0 {
         return Err(ReceiveError::Shape);
     }
-    let payload = decode_strict(&piece.payload).map_err(|_| ReceiveError::Shape)?;
-    let fields = tuple(&payload, 2).map_err(|_| ReceiveError::Shape)?;
-    if fields[0].uint().map_err(|_| ReceiveError::Shape)? != u64::from(TYPE_ENTRIES) {
-        return Err(ReceiveError::Shape);
-    }
-    let tip = row
-        .tip
-        .as_ref()
-        .ok_or(ReceiveError::Unopenable)?
-        .advance(epoch, maximum_derive)
-        .map_err(|_| ReceiveError::Unopenable)?;
-    let encrypted = fields[1]
-        .array()
-        .map_err(|_| ReceiveError::Shape)?
-        .iter()
-        .map(|entry| {
-            entry
-                .bytes()
-                .map(<[u8]>::to_vec)
-                .map_err(|_| ReceiveError::Shape)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if encrypted.is_empty() {
-        return Err(ReceiveError::Shape);
-    }
-    Ok(Some(OpenContext {
+    Ok(Some(AuthenticatedPiece {
         cert,
-        stream_index: row.stream_index,
         certificate: row.cert,
         device_key,
-        conv: knowledge.conv_id,
         piece,
-        tip,
-        encrypted,
+        epoch,
     }))
+}
+
+struct EntryMaterial {
+    tip: crate::stream::Tip,
+    encrypted: Vec<Vec<u8>>,
+}
+
+impl AuthenticatedPiece {
+    pub(crate) fn signer(&self) -> [u8; 32] {
+        self.certificate.device_pub
+    }
+
+    fn entry_material(
+        &self,
+        row: &WriterRow,
+        maximum_derive: u64,
+    ) -> Result<EntryMaterial, ReceiveError> {
+        let payload = decode_strict(&self.piece.payload).map_err(|_| ReceiveError::Shape)?;
+        let fields = tuple(&payload, 2).map_err(|_| ReceiveError::Shape)?;
+        if fields[0].uint().map_err(|_| ReceiveError::Shape)? != u64::from(TYPE_ENTRIES) {
+            return Err(ReceiveError::Shape);
+        }
+        let tip = row
+            .tip
+            .as_ref()
+            .ok_or(ReceiveError::Unopenable)?
+            .advance(self.epoch, maximum_derive)
+            .map_err(|_| ReceiveError::Unopenable)?;
+        let encrypted = fields[1]
+            .array()
+            .map_err(|_| ReceiveError::Shape)?
+            .iter()
+            .map(|entry| {
+                entry
+                    .bytes()
+                    .map(<[u8]>::to_vec)
+                    .map_err(|_| ReceiveError::Shape)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if encrypted.is_empty() {
+            return Err(ReceiveError::Shape);
+        }
+        Ok(EntryMaterial { tip, encrypted })
+    }
+
+    fn open_context(
+        self,
+        knowledge: &Knowledge,
+        row: &WriterRow,
+        maximum_derive: u64,
+    ) -> Result<OpenContext, ReceiveError> {
+        let material = self.entry_material(row, maximum_derive)?;
+        Ok(self.into_context(knowledge, row, material))
+    }
+
+    fn into_context(
+        self,
+        knowledge: &Knowledge,
+        row: &WriterRow,
+        material: EntryMaterial,
+    ) -> OpenContext {
+        OpenContext {
+            authenticated: self,
+            stream_index: row.stream_index,
+            conv: knowledge.conv_id,
+            tip: material.tip,
+            encrypted: material.encrypted,
+        }
+    }
 }
 
 fn recover_signed_branch(
@@ -1694,7 +1773,7 @@ fn open_inner(
     let mut inner = parsed.map_err(|_| ReceiveError::Shape)?;
     let signed_content = verify_inner(
         &inner,
-        &context.device_key,
+        &context.authenticated.device_key,
         context.conv,
         Position {
             epoch: context.tip.epoch,
@@ -1705,7 +1784,7 @@ fn open_inner(
     Ok(Some(VerifiedEntry {
         entry_id: hash_raw(encrypted),
         signed_content: signed_content?,
-        author_cert: context.cert,
+        author_cert: context.authenticated.cert,
         stream_index: context.stream_index,
         position: inner.position,
         parents: inner.parents,
@@ -1713,7 +1792,7 @@ fn open_inner(
         payload,
         encrypted: encrypted.to_vec(),
         signed: SignedBranch {
-            certificate: context.certificate,
+            certificate: context.authenticated.certificate,
             bytes: Zeroizing::new(inner_bytes.as_slice()[..used].to_vec()),
         },
     }))

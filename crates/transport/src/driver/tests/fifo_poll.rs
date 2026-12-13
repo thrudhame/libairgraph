@@ -311,7 +311,9 @@ async fn r1_fifo_returns_durable_head_before_unrelated_scanner() {
     let mut node = Node::open_with_wall_clock(options(path, false), 0, clock).unwrap();
     node.start().await.unwrap();
     // Prepare through normal deadline/effects ownership, without public polling
-    // away the first Message. Stop at the first matched terminal receipt.
+    // away the first Message. Drain the earlier probe signals and stop at the
+    // first matched terminal receipt.
+    let mut arrivals = 0;
     let first = (0..3)
         .find_map(|_| {
             let (token, _) = due_scanner(&node);
@@ -334,11 +336,21 @@ async fn r1_fifo_returns_durable_head_before_unrelated_scanner() {
                 {
                     return Some(message.clone());
                 }
+                if matches!(
+                    output,
+                    Output::Event(OwnedEvent {
+                        event: NodeEvent::PieceArrived { .. },
+                        ..
+                    })
+                ) {
+                    arrivals += 1;
+                }
                 node.events.pop_front();
             }
             None
         })
         .expect("first exact Message became durable");
+    assert_eq!(arrivals, 2);
     let (before, checkpoint) = recovered(&node);
     let remaining = checkpoint.batch.remaining.unwrap();
     assert_eq!(remaining.len(), 1);
@@ -385,10 +397,8 @@ async fn r1_fifo_returns_durable_head_before_unrelated_scanner() {
     );
     assert!(recovered(&node).0 == after);
     assert_eq!(due_scanner(&node), marker);
-    let output = node.poll_event(Duration::ZERO).await.unwrap().unwrap();
-    assert!(matches!(output.event, NodeEvent::PieceArrived { .. }));
-    assert!(recovered(&node).1.batch.marker_durable);
     let output = event(node.poll_output(Duration::ZERO).await.unwrap());
+    assert!(recovered(&node).1.batch.marker_durable);
     assert_eq!(
         (output.command, output.event),
         (None, expected.remove(&pending).unwrap())

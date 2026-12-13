@@ -3755,20 +3755,26 @@ fn clock_progress_prunes_old_bundle_roots_and_keeps_listener_and_writer_live() {
 }
 
 #[test]
-fn authenticated_piece_evidence_survives_even_when_the_inner_signature_fails() {
-    use kernel::Kernel;
+fn c06_authenticated_piece_evidence_survives_even_when_the_inner_signature_fails() {
     let writer = snapshot(7);
     let mut invalid = inner_case(0, 100);
     invalid.bad_signature = true;
     let boxed = authenticated_batch(&writer, &[invalid]);
-    let mut state = listener(&writer);
+    assert_eq!(
+        verify_open_entry(knowledge(&writer), &boxed, &[10], 0..1, 8).err(),
+        Some(ReceiveError::InnerSignature)
+    );
     let shelf = airgraph_core::tenant::Shelf::cut(4, boxed.placement().key()).unwrap();
-    state.held.push((shelf, boxed, wall(72000)));
     let root = tempfile::tempdir().unwrap();
-    let mut kernel = Kernel::new(root.path(), vec![config()], vec![state], wall(72000));
-    kernel.command(0, Command::Start);
+    let mut kernel = c06_body_probe(root.path(), listener(&writer), (shelf, boxed.clone()));
+    c06_assert_probe_receipt(&mut kernel, &writer);
+    assert_eq!(
+        kernel.recovered(0).batch.remaining,
+        Some([boxed.id()].into())
+    );
     kernel.until_process_marker(0, 0);
     kernel.drain();
+    assert_eq!(c06_arrivals(&kernel.events), [([71; 32], 0, 1, 0)]);
     assert!(
         !kernel
             .events
@@ -3778,6 +3784,261 @@ fn authenticated_piece_evidence_survives_even_when_the_inner_signature_fails() {
     let saved = kernel.recovered(0);
     let signer = knowledge(&writer).writers[0].cert.device_pub;
     assert!(saved.piece_history.has_sighting(signer, [71; 32], 0));
+}
+
+fn c06_config() -> NodeConfig {
+    NodeConfig {
+        rings: vec![],
+        ..config()
+    }
+}
+
+// Return after the real file-store write made by the body probe, but before
+// delivering its receipt or firing any scanner deadline.
+fn c06_body_probe(
+    root: &std::path::Path,
+    mut state: Snapshot,
+    (shelf, boxed): (airgraph_core::tenant::Shelf, VerifiedBox),
+) -> kernel::Kernel {
+    let now = wall(72000);
+    let body = boxed.id();
+    state.held.push((shelf, boxed, now));
+    let mut kernel = kernel::Kernel::new(root, vec![c06_config()], vec![state], now);
+    kernel.command(0, Command::Start);
+    kernel.until(|k| k.recovered(0).batch.remaining == Some([body].into()));
+    kernel.drain();
+    let sealed = kernel.recovered(0);
+    let probe = kernel.hold_due_calendar(0);
+    kernel.release_deadline(0, probe);
+    kernel.fire(0, probe);
+    assert!(kernel.step_queued());
+    let probed = kernel.recovered(0);
+    assert!(probed.transaction.0 > sealed.transaction.0);
+    assert!(kernel.receipt_queued(0, probed.transaction));
+    assert!(probed.batch.completed.is_empty());
+    assert!(!probed.batch.marker_durable);
+    assert_eq!(kernel.journal_marker(0), None);
+    assert!(
+        c06_arrivals(&kernel.events).is_empty(),
+        "signal before probe receipt"
+    );
+    kernel
+}
+
+fn c06_arrivals(events: &[(usize, NodeEvent)]) -> Vec<([u8; 32], u64, u64, u8)> {
+    events
+        .iter()
+        .filter_map(|(node, event)| match (node, event) {
+            (
+                0,
+                NodeEvent::PieceArrived {
+                    blob_ref,
+                    index,
+                    count,
+                    kind,
+                },
+            ) => Some((*blob_ref, *index, *count, *kind)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn c06_assert_probe_receipt(kernel: &mut kernel::Kernel, writer: &Snapshot) {
+    let transaction = kernel.recovered(0).transaction;
+    kernel.input_next(0, Input::Durable(TransactionId(transaction.0 + 1)));
+    assert!(kernel.step_queued());
+    assert!(
+        c06_arrivals(&kernel.events).is_empty(),
+        "wrong receipt emitted signal"
+    );
+    assert!(kernel.receipt_queued(0, transaction));
+    assert!(kernel.step_queued());
+    assert_eq!(
+        c06_arrivals(&kernel.events),
+        [([71; 32], 0, 1, 0)],
+        "matching probe receipt must emit exactly one arrival before scanner or marker"
+    );
+    assert!(kernel.recovered(0).piece_history.has_sighting(
+        knowledge(writer).writers[0].cert.device_pub,
+        [71; 32],
+        0
+    ));
+    assert_eq!(kernel.journal_marker(0), None);
+    assert!(
+        !kernel
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
+    );
+}
+
+#[test]
+fn c06_piece_arrival_when_retained_tip_cannot_derive_the_seal_epoch() {
+    let writer = snapshot(7);
+    let boxed = authenticated_batch(&writer, &[inner_case(0, 100)]);
+    verify_open_entry(knowledge(&writer), &boxed, &[10], 0..1, 8).unwrap();
+    let mut state = listener(&writer);
+    let retained = &mut state.sole_conversation_mut().unwrap().knowledge;
+    let row = &mut retained.writers[0];
+    row.tip = Some(row.tip.as_ref().unwrap().advance(11, 1).unwrap());
+    // The store checks the runtime fields against the original bundle. Use
+    // a real bundle with the later tip and the same roster, seal and clock.
+    let bundle = sign_knowledge_bundle(
+        retained.conv_id,
+        retained.generation,
+        &retained.secret,
+        retained.clock,
+        &retained.writers,
+        &author(&writer).identity.local.device_seed,
+        100,
+    )
+    .unwrap();
+    *retained =
+        verify_import_bundle(&bundle, retained.bundle_fingerprint().unwrap(), None).unwrap();
+    assert_eq!(
+        verify_open_entry(knowledge(&state), &boxed, &[10], 0..1, 8).err(),
+        Some(ReceiveError::Unopenable)
+    );
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = c06_body_probe(root.path(), state, (boxed.placement(), boxed));
+    c06_assert_probe_receipt(&mut kernel, &writer);
+    kernel.until_process_marker(0, 0);
+    kernel.drain();
+    assert_eq!(c06_arrivals(&kernel.events), [([71; 32], 0, 1, 0)]);
+    assert!(
+        !kernel
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
+    );
+}
+
+#[test]
+fn c06_readable_piece_arrives_once_before_its_message() {
+    let writer = snapshot(7);
+    let boxed = authenticated_batch(&writer, &[inner_case(0, 100)]);
+    let opened = verify_open_entry(knowledge(&writer), &boxed, &[10], 0..1, 8).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = c06_body_probe(root.path(), listener(&writer), (boxed.placement(), boxed));
+    c06_assert_probe_receipt(&mut kernel, &writer);
+    kernel.until_process_marker(0, 0);
+    kernel.drain();
+    assert_eq!(c06_arrivals(&kernel.events), [([71; 32], 0, 1, 0)]);
+    c06_assert_one_message(&kernel, &opened);
+}
+
+fn c06_assert_one_message(kernel: &kernel::Kernel, opened: &OpenedPiece) {
+    let messages: Vec<_> = kernel
+        .events
+        .iter()
+        .filter_map(|(node, event)| match (node, event) {
+            (
+                0,
+                NodeEvent::Message {
+                    entry_id, payload, ..
+                },
+            ) => Some((*entry_id, payload.as_slice())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        messages,
+        [(
+            opened.entries[0].entry_id,
+            opened.entries[0].payload.as_slice()
+        )]
+    );
+}
+
+#[test]
+fn c06_reopen_does_not_signal_a_durable_sighting_even_before_delivery() {
+    let writer = snapshot(7);
+    let boxed = authenticated_batch(&writer, &[inner_case(0, 100)]);
+    let opened = verify_open_entry(knowledge(&writer), &boxed, &[10], 0..1, 8).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = c06_body_probe(
+        root.path(),
+        listener(&writer),
+        (boxed.placement(), boxed.clone()),
+    );
+    let probed = kernel.recovered(0);
+    assert_eq!(probed.batch.remaining, Some([boxed.id()].into()));
+    assert!(
+        probed
+            .piece_history
+            .has_sighting(opened.signer, [71; 32], 0)
+    );
+    // Crash after the image write, before acknowledging it to core.
+    kernel.restart(0, c06_config());
+    kernel.command(0, Command::Start);
+    kernel.until_process_marker(0, 0);
+    kernel.drain();
+    assert_eq!(kernel.recovered(0).batch.number, probed.batch.number);
+    c06_assert_one_message(&kernel, &opened);
+    assert!(
+        c06_arrivals(&kernel.events).is_empty(),
+        "reopen offered a durable sighting again"
+    );
+}
+
+#[test]
+fn c06_no_arrival_for_a_seal_miss_or_bad_piece_signature() {
+    let writer = snapshot(7);
+    let boxed = authenticated_batch(&writer, &[inner_case(0, 100)]);
+    let frame = BoxFrame::decode(boxed.bytes()).unwrap();
+    let knowledge = knowledge(&writer);
+    let held_seal = airgraph_core::stream::stream_seal(&knowledge.secret, &[5; 16], 10).unwrap();
+    let plaintext = aead_open(&held_seal, &[], &frame.wire_piece).unwrap();
+    let mut piece = Piece::decode(plaintext.as_slice()).unwrap();
+    let missed = aead_seal(&Secret::new([44; 32]), &[45; 24], &[], plaintext.as_slice()).unwrap();
+    piece.piece_sig[0] ^= 1;
+    let rejected = aead_seal(
+        &held_seal,
+        &[46; 24],
+        &[],
+        &encode_canonical(&piece.value()),
+    )
+    .unwrap();
+    for (wire_piece, expected) in [
+        (missed, ReceiveError::Seal),
+        (rejected, ReceiveError::PieceSignature),
+    ] {
+        let seed = Secret::new([47; 32]);
+        let mut frame = BoxFrame {
+            outer_key: public_key(&seed),
+            outer_sig: sign(&seed, &wire_piece),
+            wire_piece,
+            ..frame.clone()
+        };
+        // Both controls have valid outer verification and the matching paid
+        // placement. The seal miss actually reaches the AEAD trial.
+        frame.proof = mine_outer_postage(&frame).unwrap();
+        let candidate = VerifiedBox::verify(frame.encode(), boxed.placement()).unwrap();
+        assert_eq!(
+            verify_open_entry(knowledge, &candidate, &[10], 0..1, 8).err(),
+            Some(expected)
+        );
+        let root = tempfile::tempdir().unwrap();
+        let mut kernel = c06_body_probe(
+            root.path(),
+            listener(&writer),
+            (candidate.placement(), candidate),
+        );
+        kernel.until_process_marker(0, 0);
+        kernel.drain();
+        assert!(c06_arrivals(&kernel.events).is_empty(), "{expected:?}");
+        assert!(
+            !kernel
+                .events
+                .iter()
+                .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
+        );
+        assert!(!kernel.recovered(0).piece_history.has_sighting(
+            knowledge.writers[0].cert.device_pub,
+            [71; 32],
+            0
+        ));
+    }
 }
 
 #[test]
@@ -3845,13 +4106,35 @@ fn c14_reopen_skips_process_for_app_acknowledged_box() {
     c14_reopen_before_marker(true);
 }
 
+fn write_tenant_body(kernel: &mut kernel::Kernel, boxed: &VerifiedBox, received: WallTime) {
+    use airgraph_store::{BoxHeader, BoxRole};
+    let shelf = airgraph_wire::schema::encode_placement(&boxed.placement().placement());
+    kernel
+        .store(0)
+        .write_box(
+            BoxHeader {
+                own_commit: None,
+                role: BoxRole::Tenant,
+                protocol_id: boxed.id(),
+                shelf,
+                placement: shelf,
+                expires: (received.0 + airgraph_core::clock::TENANT_TTL).as_secs(),
+                conversation: None,
+                ring: [0; 9],
+            },
+            boxed.bytes(),
+        )
+        .unwrap();
+}
+
 fn c14_reopen_before_marker(ack: bool) {
-    use kernel::Kernel;
+    use kernel::{Kernel, Trace};
     use std::collections::BTreeSet;
 
     let now = wall(72000);
     let writer = snapshot(7);
     let mut state = listener(&writer);
+    let mut bodies = Vec::new();
     let fixtures = [(0, 80), (1, 81)].map(|(counter, tag)| {
         let boxed = authenticated_batch_variant(&writer, &[inner_case(counter, 1)], tag, [tag; 32]);
         let opened =
@@ -3859,8 +4142,16 @@ fn c14_reopen_before_marker(ack: bool) {
         let [entry] = opened.entries.as_slice() else {
             panic!("expected one valid entry in each retained box");
         };
-        let ids = (entry.entry_id, boxed.id(), opened.piece.frag.blob_ref);
-        state.held.push((boxed.placement(), boxed, now));
+        let ids = (
+            entry.entry_id,
+            boxed.id(),
+            boxed.body_hash(),
+            opened.piece.frag.blob_ref,
+        );
+        state
+            .held
+            .push((boxed.placement(), boxed.clone().into_archive(), now));
+        bodies.push(boxed);
         ids
     });
     assert_ne!(fixtures[0].0, fixtures[1].0);
@@ -3874,6 +4165,9 @@ fn c14_reopen_before_marker(ack: bool) {
     };
     let root = tempfile::tempdir().unwrap();
     let mut kernel = Kernel::new(root.path(), vec![config()], vec![state], now);
+    for boxed in &bodies {
+        write_tenant_body(&mut kernel, boxed, now);
+    }
     let messages = |events: &[(usize, NodeEvent)]| {
         events
             .iter()
@@ -3890,9 +4184,21 @@ fn c14_reopen_before_marker(ack: bool) {
         panic!("expected exactly one Message at the crash cut, got {delivered:?}");
     };
     let first = *first;
-    let (_, _, completed_piece) = fixtures.iter().find(|f| f.0 == first).copied().unwrap();
-    let (second, remaining_box, remaining_piece) =
+    let (_, _, completed_body, completed_piece) =
+        fixtures.iter().find(|f| f.0 == first).copied().unwrap();
+    let (second, remaining_box, remaining_body, remaining_piece) =
         fixtures.iter().copied().find(|f| f.0 != first).unwrap();
+    let mut arrivals: Vec<_> = c06_arrivals(&kernel.events)
+        .iter()
+        .map(|signal| signal.0)
+        .collect();
+    arrivals.sort();
+    let mut expected_arrivals = [completed_piece, remaining_piece];
+    expected_arrivals.sort();
+    assert_eq!(
+        arrivals, expected_arrivals,
+        "both pieces arrived before the first Message"
+    );
 
     let checkpoint = kernel.recovered(0);
     let original = checkpoint.batch.number;
@@ -3931,18 +4237,23 @@ fn c14_reopen_before_marker(ack: bool) {
     );
     kernel.drain_current();
     let restarted = &kernel.events[restart_events..];
-    let processed: Vec<_> = restarted
-        .iter()
-        .filter_map(|(node, event)| match (node, event) {
-            (0, NodeEvent::PieceArrived { blob_ref, .. }) => Some(*blob_ref),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        !processed.contains(&completed_piece),
-        "durable PROCESS was repeated after reopening (ack={ack})"
+    assert!(c06_arrivals(restarted).is_empty());
+    let reads =
+        |hash| {
+            kernel.trace[restart_trace..].iter().filter(|trace| {
+        matches!(trace, Trace::BodyRead { node: 0, hash: read } if *read == hash)
+    }).count()
+        };
+    assert_eq!(
+        reads(completed_body),
+        usize::from(!ack),
+        "completed body is read only for its unacknowledged original receipt, never PROCESS"
     );
-    assert_eq!(processed, [remaining_piece]);
+    assert_eq!(
+        reads(remaining_body),
+        1,
+        "unfinished body must still run PROCESS"
+    );
     let mut required = vec![second];
     if !ack {
         required.push(first);
@@ -4064,6 +4375,18 @@ fn c14_import_evaluates_new_conversation_without_reprocessing_covered_context() 
             author_fingerprint: knowledge(&unknown).bundle_fingerprint().unwrap(),
         },
     );
+    kernel.until(|k| k.recovered(0).batch.remaining.is_some());
+    kernel.drain();
+    let probe = kernel.hold_due_calendar(0);
+    kernel.release_deadline(0, probe);
+    kernel.fire(0, probe);
+    kernel.drain();
+    assert_eq!(
+        kernel.recovered(0).batch.remaining,
+        Some([second.id()].into()),
+        "the covered original body must not stage entry work for its old conversation"
+    );
+    assert_eq!(c06_arrivals(&kernel.events[cut..]), [([72; 32], 0, 1, 0)]);
     kernel.drain_current();
     let pieces: Vec<_> = kernel.events[cut..]
         .iter()
@@ -4080,7 +4403,7 @@ fn c14_import_evaluates_new_conversation_without_reprocessing_covered_context() 
 
 #[test]
 fn c14_same_protocol_id_with_changed_outer_bytes_still_runs_process() {
-    use kernel::Kernel;
+    use kernel::{Kernel, Trace};
     let now = wall(72000);
     let writer = snapshot(7);
     let mut reader = listener(&writer);
@@ -4110,17 +4433,26 @@ fn c14_same_protocol_id_with_changed_outer_bytes_still_runs_process() {
     processed.acknowledged.insert(entry_id);
     // Provision a copy of the checkpoint whose holding contains the valid
     // variant, without modifying the authenticated PROCESS and ACK metadata.
-    processed.held = vec![(variant.placement(), variant, now)];
+    let hash = variant.body_hash();
+    processed.held = vec![(variant.placement(), variant.clone().into_archive(), now)];
     let copied = tempfile::tempdir().unwrap();
     let mut kernel = Kernel::new(copied.path(), vec![config()], vec![processed], now);
+    write_tenant_body(&mut kernel, &variant, now);
     kernel.restart(0, config());
     kernel.command(0, Command::Start);
     kernel.drain_current();
-    assert!(
-        kernel
-            .events
+    let reads_variant = |trace: &[Trace]| {
+        trace
             .iter()
-            .any(|(_, event)| matches!(event, NodeEvent::PieceArrived { .. }))
+            .any(|event| matches!(event, Trace::BodyRead { node: 0, hash: read } if *read == hash))
+    };
+    assert!(
+        reads_variant(&kernel.trace),
+        "distinct exact body must run PROCESS"
+    );
+    assert!(
+        c06_arrivals(&kernel.events).is_empty(),
+        "same piece key must not signal again"
     );
     assert!(
         !kernel
@@ -4128,6 +4460,16 @@ fn c14_same_protocol_id_with_changed_outer_bytes_still_runs_process() {
             .iter()
             .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
     );
+    let cut = kernel.trace.len();
+    let batch = kernel.recovered(0).batch.number;
+    kernel.restart(0, config());
+    kernel.command(0, Command::Start);
+    kernel.drain_current();
+    assert!(
+        !reads_variant(&kernel.trace[cut..]),
+        "completed variant must have its own durable coverage"
+    );
+    assert_eq!(kernel.recovered(0).batch.number, batch);
 }
 
 #[test]
