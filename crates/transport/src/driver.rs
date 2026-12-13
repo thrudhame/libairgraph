@@ -41,7 +41,7 @@ use airgraph_core::contract::*;
 use airgraph_core::events::{
     Command, Node as CoreNode, decode_event, observed_pointer_input, validated_session_input,
 };
-use airgraph_core::recognition_history::{ServingLifetime, ServingProjection};
+use airgraph_core::recognition_history::{RecognitionDelta, ServingLifetime, ServingProjection};
 use airgraph_core::recovery::{
     ArchiveHandoff, ArchiveUploads, Conversation, HeldBox, PersistOperation, PreparedArchive,
     PublicationResult, ReferenceFactDelta, ReferenceImage, STATE_SCHEMA, Snapshot,
@@ -49,9 +49,9 @@ use airgraph_core::recovery::{
 use airgraph_core::tenant::{Shelf, VerifiedBox};
 use airgraph_crypto::fill_random;
 use airgraph_store::{
-    ArchiveCheckpoint, BoxBody, BoxFile, BoxHeader, BoxKey, BoxRole, BoxSequence, BoxWrite,
-    CommittedRef, DurableBytes, DurableReceipt, ErrorKind, FactChange, FactUpdate, FileStore,
-    OpenMode, RecoveryMetadata, Reservation, StoreError, StoreLimits, Transaction,
+    ArchiveCheckpoint, BoxBody, BoxFile, BoxHeader, BoxKey, BoxReference, BoxRole, BoxSequence,
+    BoxWrite, CommittedRef, DurableBytes, DurableReceipt, ErrorKind, FactChange, FactUpdate,
+    FileStore, OpenMode, RecoveryMetadata, Reservation, StoreError, StoreLimits, Transaction,
 };
 
 pub use airgraph_core::events::{ConversationInfo, NodeConfig, NodeEvent, RingConfig};
@@ -872,14 +872,54 @@ struct OrderedRecognition {
     nonserving_removals: Vec<u64>,
 }
 
+fn serving_lifetime(fact: BoxReference) -> Result<Option<ServingLifetime>, ()> {
+    use airgraph_wire::schema::decode_placement;
+
+    if !matches!(
+        fact.header.role,
+        BoxRole::Own | BoxRole::Tenant | BoxRole::Indexer
+    ) {
+        // In particular, a Census custody pin never starts tenancy.
+        return Ok(None);
+    }
+    let placement = |bytes: &[u8]| decode_placement(bytes).map(Shelf::from_placement);
+    let shelf = placement(&fact.header.shelf).map_err(|_| ())?;
+    let paid = placement(&fact.header.placement).map_err(|_| ())?;
+    if !shelf.covers(paid) {
+        return Err(());
+    }
+    let projection = if fact.header.role == BoxRole::Indexer {
+        let family = match fact.header.ring[8] {
+            4 => AddressFamily::Ipv4,
+            6 => AddressFamily::Ipv6,
+            _ => return Err(()),
+        };
+        ServingProjection::Mailbox {
+            ring: RingKey {
+                connection: ConnectionId(u64::from_be_bytes(
+                    fact.header.ring[..8].try_into().expect("ring width"),
+                )),
+                family,
+            },
+            shelf,
+        }
+    } else {
+        ServingProjection::Shared { paid }
+    };
+    Ok(Some(ServingLifetime {
+        id: fact.header.protocol_id,
+        projection,
+        admitted: fact.admission.0,
+        removed: fact.removal.map(|ordinal| ordinal.0),
+    }))
+}
+
 fn ordered_recognition(
     store: &FileStore,
     high_water: BoxSequence,
     proof: bool,
     maintenance: bool,
 ) -> Result<Option<OrderedRecognition>, DriverError> {
-    use airgraph_core::tenant::Shelf;
-    use airgraph_wire::schema::decode_placement;
     let facts = if proof {
         let Some((_, facts)) = store.complete_box_reference_history()? else {
             return Ok(None);
@@ -900,53 +940,18 @@ fn ordered_recognition(
         }
         facts
     };
-    let placement = |bytes: &[u8]| decode_placement(bytes).ok().map(Shelf::from_placement);
     let mut serving = Vec::new();
     let mut nonserving_removals = Vec::new();
     for fact in facts {
-        if !matches!(
-            fact.header.role,
-            BoxRole::Own | BoxRole::Tenant | BoxRole::Indexer
-        ) {
-            // In particular, a Census custody pin never starts tenancy.
-            if maintenance && let Some(removed) = fact.removal {
-                nonserving_removals.push(removed.0);
+        match serving_lifetime(fact) {
+            Ok(Some(lifetime)) => serving.push(lifetime),
+            Ok(None) => {
+                if maintenance && let Some(removed) = fact.removal {
+                    nonserving_removals.push(removed.0);
+                }
             }
-            continue;
+            Err(()) => return Ok(None),
         }
-        let Some(shelf) = placement(&fact.header.shelf) else {
-            return Ok(None);
-        };
-        let Some(paid) = placement(&fact.header.placement) else {
-            return Ok(None);
-        };
-        if !shelf.covers(paid) {
-            return Ok(None);
-        }
-        let projection = if fact.header.role == BoxRole::Indexer {
-            let family = match fact.header.ring[8] {
-                4 => AddressFamily::Ipv4,
-                6 => AddressFamily::Ipv6,
-                _ => return Ok(None),
-            };
-            ServingProjection::Mailbox {
-                ring: RingKey {
-                    connection: ConnectionId(u64::from_be_bytes(
-                        fact.header.ring[..8].try_into().expect("ring width"),
-                    )),
-                    family,
-                },
-                shelf,
-            }
-        } else {
-            ServingProjection::Shared { paid }
-        };
-        serving.push(ServingLifetime {
-            id: fact.header.protocol_id,
-            projection,
-            admitted: fact.admission.0,
-            removed: fact.removal.map(|ordinal| ordinal.0),
-        });
     }
     Ok(Some(OrderedRecognition {
         serving,
@@ -1916,7 +1921,7 @@ impl Node {
                 (geometry.box_bytes + airgraph_store::BOX_FILE_HEADER_BYTES) as u64,
             );
             let recognition = verified
-                .then(|| collect_recognition(&durable.store, true, None))
+                .then(|| collect_recognition(&mut durable.store, true, None))
                 .transpose()?;
             let cut = Arc::new(StoreCut::capture(&mut durable.store, None)?);
             let last_store = durable.last_store;
@@ -2005,7 +2010,7 @@ impl Node {
             ingress_admitted: None,
         };
         if let Some(recognition) = recognition {
-            node.install_recognition(recognition);
+            node.install_recognition(recognition)?;
         }
         Ok(node)
     }
@@ -2511,36 +2516,47 @@ impl Node {
         Ok(expiry.update)
     }
 
-    fn install_recognition(&mut self, recognition: RecognitionUpdate) {
+    fn install_recognition(&mut self, recognition: RecognitionUpdate) -> Result<(), DriverError> {
+        use live_store::RecognitionChange;
+
         let RecognitionUpdate {
-            history,
-            removals_since,
-            compact,
+            change,
+            compact_nonserving,
         } = recognition;
-        if let Some(history) = history {
-            self.core
-                .set_archive_recognition(Some(history.serving), removals_since);
-            if compact {
-                let serving = self.core.reclaimable_archive_removals();
-                if !serving.is_empty() || !history.nonserving_removals.is_empty() {
-                    self.removal_proof = Some(RemovalProof {
-                        sequence: self.cut.sequence,
-                        serving,
-                        nonserving: history.nonserving_removals,
-                    });
-                }
+        match change {
+            RecognitionChange::Replace {
+                sequence,
+                serving,
+                removals_since,
+            } => self
+                .core
+                .set_archive_recognition_cut(sequence.0, serving, removals_since),
+            RecognitionChange::Delta(delta) => {
+                self.core
+                    .apply_archive_recognition_delta(&delta)
+                    .map_err(|_| DriverError::PersistenceProtocol)?;
             }
-        } else {
-            self.core.set_archive_recognition(None, removals_since);
         }
+        if let Some(nonserving) = compact_nonserving {
+            let serving = self.core.reclaimable_archive_removals();
+            if !serving.is_empty() || !nonserving.is_empty() {
+                self.removal_proof = Some(RemovalProof {
+                    sequence: self.cut.sequence,
+                    serving,
+                    nonserving,
+                });
+            }
+        }
+        Ok(())
     }
 
-    fn install_cut(&mut self, update: StoreUpdate) {
+    fn install_cut(&mut self, update: StoreUpdate) -> Result<(), DriverError> {
         self.cleanup_needed = update.cut.cleanup;
         self.cut = update.cut;
         if let Some(recognition) = update.recognition {
-            self.install_recognition(recognition);
+            self.install_recognition(recognition)?;
         }
+        Ok(())
     }
 
     fn reap_cleanup(&mut self) {
@@ -2555,13 +2571,16 @@ impl Node {
                     return;
                 }
             };
-            self.core.discard_archive_removals(&result.retired);
             if result.sequence == self.cut.sequence {
                 self.cleanup_needed = result.more;
                 if let Some(recognition) = result.update {
-                    self.install_recognition(recognition);
+                    if let Err(error) = self.install_recognition(recognition) {
+                        self.cleanup_error = Some(error);
+                    }
+                    return;
                 }
             }
+            self.core.discard_archive_removals(&result.retired);
         }
     }
 
@@ -2601,8 +2620,10 @@ impl Node {
                                 && receipt.store > self.last_receipt.0
                                 && Some(receipt.serial) == self.last_receipt.1.checked_add(1) =>
                         {
+                            if let Err(error) = self.install_cut(update) {
+                                return self.fail_commit(transaction, error);
+                            }
                             self.last_receipt = (receipt.store, receipt.serial);
-                            self.install_cut(update);
                         }
                         (ArchiveExecution::PublishRefused, None) => {}
                         _ => {
@@ -2628,7 +2649,12 @@ impl Node {
                             return Err(error);
                         }
                     };
-                    self.install_cut(update);
+                    if let Err(error) = self.install_cut(update) {
+                        if let Some(ready) = self.ready_commit.take() {
+                            return self.fail_commit(ready.transaction, error);
+                        }
+                        return Err(error);
+                    }
                     self.expiry_owed = self.expiry_owed.filter(|&owed| owed > through);
                 }
                 (_, Err(error)) => return Err(error),

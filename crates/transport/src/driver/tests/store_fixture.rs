@@ -27,7 +27,7 @@ impl Node {
             let update = StoreUpdate::capture(durable, &before, verified);
             (value, update, (durable.last_store, durable.serial))
         });
-        self.install_cut(update.unwrap());
+        self.install_cut(update.unwrap()).unwrap();
         self.last_receipt = position;
         value
     }

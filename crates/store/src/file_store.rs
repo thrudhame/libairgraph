@@ -381,6 +381,29 @@ impl FileStore {
         Ok(self.boxes()?.complete_history())
     }
 
+    #[doc(hidden)]
+    pub fn track_box_reference_deltas(&mut self, enabled: bool) -> Result<(), StoreError> {
+        self.active()?;
+        self.boxes_mut().track_reference_deltas(enabled);
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn take_box_reference_delta(
+        &mut self,
+        from: BoxSequence,
+    ) -> Result<Option<crate::BoxReferenceDelta>, StoreError> {
+        self.active()?;
+        Ok(self.boxes_mut().take_reference_delta(from))
+    }
+
+    #[doc(hidden)]
+    pub fn retired_box_references(
+        &self,
+    ) -> Result<impl Iterator<Item = &BoxReference>, StoreError> {
+        Ok(self.boxes()?.removed_references())
+    }
+
     /// Publish the discard proof before reclaiming these complete lifetimes.
     /// The caller selects distinct, currently retained removal ordinals and
     /// proves their eligibility. Legacy formats and incomplete timelines cannot

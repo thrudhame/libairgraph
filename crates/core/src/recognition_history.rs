@@ -18,6 +18,18 @@ pub enum ServingProjection {
     Mailbox { ring: RingKey, shelf: Shelf },
 }
 
+impl ServingProjection {
+    pub(crate) fn includes(self, ring: RingKey, shelf: Shelf) -> bool {
+        match self {
+            Self::Shared { paid } => (shelf.key()..=prefix_end(shelf)).contains(&paid.key()),
+            Self::Mailbox {
+                ring: owner,
+                shelf: held,
+            } => owner == ring && held == shelf,
+        }
+    }
+}
+
 /// A verified local holding fact. It does not authorize serving any body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServingLifetime {
@@ -25,6 +37,16 @@ pub struct ServingLifetime {
     pub projection: ServingProjection,
     pub admitted: u64,
     pub removed: Option<u64>,
+}
+
+/// The store supplies exact changes between two durable reference ordinals.
+#[doc(hidden)]
+pub struct RecognitionDelta {
+    pub from: u64,
+    pub to: u64,
+    pub added: Vec<ServingLifetime>,
+    pub removed: Vec<ServingLifetime>,
+    pub pruned: Vec<u64>,
 }
 
 pub(crate) type OrderedIds = Arc<[NodeId]>;
@@ -105,11 +127,18 @@ impl RecentSets {
     }
 }
 
+type Lifetimes = BTreeMap<u64, ServingLifetime>;
+
 #[derive(Default)]
 pub(crate) struct ArchiveHistory {
-    shared: BTreeMap<NodeId, Vec<ServingLifetime>>,
-    mailbox: HashMap<Shelf, HashMap<RingKey, Vec<ServingLifetime>>>,
+    shared: BTreeMap<NodeId, Lifetimes>,
+    mailbox: HashMap<Shelf, HashMap<RingKey, Lifetimes>>,
+    live_admissions: HashMap<u64, ServingProjection>,
+    removals: HashMap<u64, (u64, ServingProjection)>,
     usable: bool,
+    sequence: Option<u64>,
+    #[cfg(test)]
+    touched_lifetimes: usize,
     // One projection memo, not an unbounded cache keyed by network requests.
     last: Option<((RingKey, Shelf), RecentSets)>,
 }
@@ -120,18 +149,7 @@ impl ArchiveHistory {
         if let Some(facts) = facts {
             next.usable = true;
             for fact in facts {
-                match fact.projection {
-                    ServingProjection::Shared { paid } => {
-                        next.shared.entry(paid.key()).or_default().push(fact)
-                    }
-                    ServingProjection::Mailbox { ring, shelf } => next
-                        .mailbox
-                        .entry(shelf)
-                        .or_default()
-                        .entry(ring)
-                        .or_default()
-                        .push(fact),
-                }
+                next.insert(fact);
             }
             if let Some(((ring, shelf), _)) = &self.last
                 && self.facts(*ring, *shelf).eq(next.facts(*ring, *shelf))
@@ -142,21 +160,108 @@ impl ArchiveHistory {
         *self = next;
     }
 
+    pub(crate) fn set_sequence(&mut self, sequence: u64) {
+        self.sequence = self.usable.then_some(sequence);
+    }
+
+    fn projection_mut(&mut self, projection: ServingProjection) -> &mut Lifetimes {
+        match projection {
+            ServingProjection::Shared { paid } => self.shared.entry(paid.key()).or_default(),
+            ServingProjection::Mailbox { ring, shelf } => self
+                .mailbox
+                .entry(shelf)
+                .or_default()
+                .entry(ring)
+                .or_default(),
+        }
+    }
+
+    fn invalidate(&mut self, projection: ServingProjection) {
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|((ring, shelf), _)| projection.includes(*ring, *shelf))
+        {
+            self.last = None;
+        }
+    }
+
+    fn insert(&mut self, fact: ServingLifetime) {
+        #[cfg(test)]
+        {
+            self.touched_lifetimes += 1;
+        }
+        self.invalidate(fact.projection);
+        match fact.removed {
+            Some(removed) => {
+                self.removals
+                    .insert(removed, (fact.admitted, fact.projection));
+            }
+            None => {
+                self.live_admissions.insert(fact.admitted, fact.projection);
+            }
+        }
+        self.projection_mut(fact.projection)
+            .insert(fact.admitted, fact);
+    }
+
+    pub(crate) fn apply_delta(&mut self, delta: &RecognitionDelta) -> bool {
+        if self.sequence != Some(delta.from) || delta.to < delta.from {
+            return false;
+        }
+        let new_ordinal = |ordinal| ordinal > delta.from && ordinal <= delta.to;
+        let additions: HashMap<_, _> = delta
+            .added
+            .iter()
+            .map(|fact| (fact.admitted, fact.projection))
+            .collect();
+        if additions.len() != delta.added.len()
+            || delta
+                .added
+                .iter()
+                .any(|fact| !new_ordinal(fact.admitted) || fact.removed.is_some())
+            || delta.removed.iter().any(|fact| {
+                !fact
+                    .removed
+                    .is_some_and(|removed| new_ordinal(removed) && removed > fact.admitted)
+                    || self
+                        .live_admissions
+                        .get(&fact.admitted)
+                        .or_else(|| additions.get(&fact.admitted))
+                        != Some(&fact.projection)
+            })
+        {
+            return false;
+        }
+        for &fact in &delta.added {
+            self.insert(fact);
+        }
+        for &fact in &delta.removed {
+            self.live_admissions.remove(&fact.admitted);
+            self.insert(fact);
+        }
+        self.discard(&delta.pruned);
+        self.sequence = Some(delta.to);
+        true
+    }
+
     fn shared_range(
         &self,
         shelf: Shelf,
-    ) -> std::collections::btree_map::Range<'_, NodeId, Vec<ServingLifetime>> {
+    ) -> std::collections::btree_map::Range<'_, NodeId, Lifetimes> {
         self.shared.range(shelf.key()..=prefix_end(shelf))
     }
 
     fn facts(&self, ring: RingKey, shelf: Shelf) -> impl Iterator<Item = &ServingLifetime> {
-        self.shared_range(shelf).flat_map(|(_, facts)| facts).chain(
-            self.mailbox
-                .get(&shelf)
-                .and_then(|rings| rings.get(&ring))
-                .into_iter()
-                .flatten(),
-        )
+        self.shared_range(shelf)
+            .flat_map(|(_, facts)| facts.values())
+            .chain(
+                self.mailbox
+                    .get(&shelf)
+                    .and_then(|rings| rings.get(&ring))
+                    .into_iter()
+                    .flat_map(Lifetimes::values),
+            )
     }
 
     /// Order an already selected cut without granting servability. An ID's
@@ -227,7 +332,7 @@ impl ArchiveHistory {
         let mut cutoffs = Cutoffs::default();
         let mut removals = Vec::new();
         for (paid, facts) in &self.shared {
-            let mut retired = facts.iter().filter_map(|fact| fact.removed).peekable();
+            let mut retired = facts.values().filter_map(|fact| fact.removed).peekable();
             if retired.peek().is_some() {
                 // Enumerate prefixes of the full padded key, not just the
                 // prefixes at or above the advertised paid depth.
@@ -243,7 +348,7 @@ impl ArchiveHistory {
         }
         for (&shelf, rings) in &self.mailbox {
             for (&ring, facts) in rings {
-                let mut retired = facts.iter().filter_map(|fact| fact.removed).peekable();
+                let mut retired = facts.values().filter_map(|fact| fact.removed).peekable();
                 if retired.peek().is_some() {
                     let cutoff = cutoffs.with_mailbox(self, ring, shelf);
                     removals.extend(retired.filter(|&removed| removed <= cutoff));
@@ -256,29 +361,32 @@ impl ArchiveHistory {
 
     /// Called only after durable publication of the selected removal proof.
     pub(crate) fn discard(&mut self, removals: &[u64]) {
-        if removals.is_empty() {
-            return;
+        for removed in removals {
+            let Some((admitted, projection)) = self.removals.remove(removed) else {
+                continue;
+            };
+            #[cfg(test)]
+            {
+                self.touched_lifetimes += 1;
+            }
+            self.invalidate(projection);
+            let facts = self.projection_mut(projection);
+            facts.remove(&admitted);
+            if facts.is_empty() {
+                match projection {
+                    ServingProjection::Shared { paid } => {
+                        self.shared.remove(&paid.key());
+                    }
+                    ServingProjection::Mailbox { ring, shelf } => {
+                        let rings = self.mailbox.get_mut(&shelf).expect("mailbox projection");
+                        rings.remove(&ring);
+                        if rings.is_empty() {
+                            self.mailbox.remove(&shelf);
+                        }
+                    }
+                }
+            }
         }
-        let keep = |fact: &ServingLifetime| {
-            fact.removed
-                .is_none_or(|at| removals.binary_search(&at).is_err())
-        };
-        if let Some(((ring, shelf), _)) = &self.last
-            && self.facts(*ring, *shelf).any(|fact| !keep(fact))
-        {
-            self.last = None;
-        }
-        self.shared.retain(|_, facts| {
-            facts.retain(keep);
-            !facts.is_empty()
-        });
-        self.mailbox.retain(|_, rings| {
-            rings.retain(|_, facts| {
-                facts.retain(keep);
-                !facts.is_empty()
-            });
-            !rings.is_empty()
-        });
     }
 }
 
@@ -307,8 +415,12 @@ impl Cutoffs {
         let mut cutoff = range.next().map_or(u64::MAX, |(&first, _)| {
             let last = range.next_back().map_or(first, |(&key, _)| key);
             *self.shared.entry((first, last)).or_insert_with(|| {
-                MembershipWalk::new(archive.shared_range(shelf).flat_map(|(_, facts)| facts))
-                    .recent(|_| {})
+                MembershipWalk::new(
+                    archive
+                        .shared_range(shelf)
+                        .flat_map(|(_, facts)| facts.values()),
+                )
+                .recent(|_| {})
             })
         });
         if let Some(rings) = archive.mailbox.get(&shelf) {
@@ -422,6 +534,100 @@ fn rebuild<'a>(facts: impl Iterator<Item = &'a ServingLifetime>) -> RecentSets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r3_incremental_lifetimes_match_full_cuts_and_touch_only_the_delta() {
+        use crate::contract::{AddressFamily, ConnectionId};
+        let ring = RingKey {
+            connection: ConnectionId(1),
+            family: AddressFamily::Ipv4,
+        };
+        let other_ring = RingKey {
+            connection: ConnectionId(2),
+            ..ring
+        };
+        let prefix = Shelf::cut(1, [0; 32]).unwrap();
+        let narrower = Shelf::cut(2, [0x40; 32]).unwrap();
+        let other = Shelf::cut(1, [0x80; 32]).unwrap();
+        let mut full: Vec<_> = (1..=128)
+            .map(|admitted| ServingLifetime {
+                id: [admitted as u8; 32],
+                projection: ServingProjection::Shared { paid: other },
+                admitted,
+                removed: None,
+            })
+            .collect();
+        let mut archive = ArchiveHistory::default();
+        archive.replace(Some(full.clone()));
+        archive.set_sequence(128);
+        let original = ServingLifetime {
+            id: [200; 32],
+            projection: ServingProjection::Shared { paid: narrower },
+            admitted: 129,
+            removed: None,
+        };
+        let mailbox = ServingLifetime {
+            projection: ServingProjection::Mailbox {
+                ring,
+                shelf: prefix,
+            },
+            admitted: 130,
+            ..original
+        };
+        let assert_cuts = |archive: &mut ArchiveHistory, full: &[ServingLifetime]| {
+            let mut rebuilt = ArchiveHistory::default();
+            rebuilt.replace(Some(full.to_vec()));
+            for queried in [ring, other_ring] {
+                for shelf in [prefix, narrower, other] {
+                    let facts: Vec<_> = archive.facts(queried, shelf).copied().collect();
+                    assert_eq!(
+                        facts,
+                        rebuilt.facts(queried, shelf).copied().collect::<Vec<_>>()
+                    );
+                    let cuts = |history: &mut ArchiveHistory| {
+                        history
+                            .for_shelf(queried, shelf)
+                            .unwrap()
+                            .0
+                            .iter()
+                            .map(|cut| (cut.fingerprint, cut.ids.clone()))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(cuts(archive), cuts(&mut rebuilt));
+                }
+            }
+        };
+        let delta = |from, to, added, removed, pruned| RecognitionDelta {
+            from,
+            to,
+            added,
+            removed,
+            pruned,
+        };
+        archive.for_shelf(ring, other).unwrap();
+        let count = archive.touched_lifetimes;
+        assert!(archive.apply_delta(&delta(128, 129, vec![original], vec![], vec![])));
+        assert_eq!(archive.touched_lifetimes - count, 1);
+        assert!(archive.last.is_some(), "unrelated memo must survive");
+        full.push(original);
+        assert_cuts(&mut archive, &full);
+        assert!(archive.apply_delta(&delta(129, 130, vec![mailbox], vec![], vec![])));
+        full.push(mailbox);
+        assert_cuts(&mut archive, &full);
+        let retired = ServingLifetime {
+            removed: Some(131),
+            ..original
+        };
+        let count = archive.touched_lifetimes;
+        assert!(archive.apply_delta(&delta(130, 131, vec![], vec![retired], vec![])));
+        assert_eq!(archive.touched_lifetimes - count, 1);
+        full[128] = retired;
+        assert_cuts(&mut archive, &full);
+        assert!(!archive.apply_delta(&delta(130, 131, vec![], vec![], vec![131])));
+        assert!(archive.apply_delta(&delta(131, 131, vec![], vec![], vec![131])));
+        full.remove(128);
+        assert_cuts(&mut archive, &full);
+    }
 
     #[test]
     fn r1_newest_first_ranks_only_live_owners_in_the_serving_projection() {
