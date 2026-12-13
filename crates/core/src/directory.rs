@@ -5,6 +5,7 @@ use crate::tenant::{Shelf, VerifiedBox};
 use airgraph_wire::codec::{Value, WireError};
 use airgraph_wire::schema::{b, tuple};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[cfg(test)]
 thread_local! {
@@ -43,6 +44,11 @@ pub struct Directory {
     deposit_budget: usize,
     used: usize,
     listings: BTreeMap<Shelf, BTreeSet<ListingEntry>>,
+    mailbox: Arc<Mailbox>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Mailbox {
     deposits: BTreeMap<NodeId, VerifiedBox>,
     references: BTreeMap<Shelf, BTreeSet<NodeId>>,
 }
@@ -54,6 +60,46 @@ pub fn nearer_classes(own: Peer, shelf: Shelf, book: &[Peer], seats: usize) -> V
         .filter(|seat| xor_distance(&seat.members[0].id, &shelf.key()) < own_distance)
         .map(|seat| seat.members[0].id)
         .collect()
+}
+
+impl Mailbox {
+    fn remove_reference(&mut self, shelf: Shelf, id: NodeId, body: [u8; 32]) -> Option<usize> {
+        if self.deposits.get(&id)?.body_hash() != body
+            || !self.references.get_mut(&shelf)?.remove(&id)
+        {
+            return None;
+        }
+        if self.references[&shelf].is_empty() {
+            self.references.remove(&shelf);
+        }
+        let bytes = if self.references.values().any(|ids| ids.contains(&id)) {
+            0
+        } else {
+            self.deposits
+                .remove(&id)
+                .expect("referenced deposit")
+                .byte_len()
+        };
+        Some(bytes)
+    }
+
+    pub(crate) fn retire_reference(&mut self, shelf: Shelf, id: NodeId, body: [u8; 32]) -> bool {
+        self.remove_reference(shelf, id, body).is_some()
+    }
+
+    pub(crate) fn deposited_members(&self, shelf: Shelf) -> impl Iterator<Item = &VerifiedBox> {
+        self.references
+            .get(&shelf)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.deposits.get(id))
+    }
+    pub(crate) fn deposited_member(&self, shelf: Shelf, id: &NodeId) -> Option<&VerifiedBox> {
+        if !self.references.get(&shelf)?.contains(id) {
+            return None;
+        }
+        self.deposits.get(id)
+    }
 }
 
 impl Directory {
@@ -93,7 +139,8 @@ impl Directory {
                     .collect(),
             ),
             Value::Array(
-                self.deposits
+                self.mailbox
+                    .deposits
                     .iter()
                     .filter(|_| inline)
                     .map(|(id, boxed)| {
@@ -111,7 +158,8 @@ impl Directory {
                     .collect(),
             ),
             Value::Array(
-                self.references
+                self.mailbox
+                    .references
                     .iter()
                     .filter(|_| inline)
                     .map(|(shelf, ids)| {
@@ -181,14 +229,16 @@ impl Directory {
                 VerifiedBox::verify(bytes, Shelf::from_placement(frame.placement))
                     .map_err(|_| WireError::Schema("deposit verification"))?
             };
-            if boxed.id() != id || directory.deposits.contains_key(&id) {
+            if boxed.id() != id || directory.mailbox.deposits.contains_key(&id) {
                 return Err(WireError::Schema("deposit id"));
             }
             directory.used = directory
                 .used
                 .checked_add(boxed.byte_len())
                 .ok_or(WireError::ResourceLimit)?;
-            directory.deposits.insert(id, boxed);
+            Arc::make_mut(&mut directory.mailbox)
+                .deposits
+                .insert(id, boxed);
         }
         for reference in fields[5].array()? {
             let pair = tuple(reference, 2)?;
@@ -197,6 +247,7 @@ impl Directory {
             for id in pair[1].array()? {
                 let id = id.fixed()?;
                 let boxed = directory
+                    .mailbox
                     .deposits
                     .get(&id)
                     .ok_or(WireError::Schema("missing deposit"))?;
@@ -205,7 +256,9 @@ impl Directory {
                 }
                 ids.insert(id);
             }
-            directory.references.insert(shelf, ids);
+            Arc::make_mut(&mut directory.mailbox)
+                .references
+                .insert(shelf, ids);
         }
         Ok(directory)
     }
@@ -225,8 +278,7 @@ impl Directory {
             deposit_budget,
             used: 0,
             listings: BTreeMap::new(),
-            deposits: BTreeMap::new(),
-            references: BTreeMap::new(),
+            mailbox: Arc::default(),
         }
     }
     fn proximity(&self, shelf: Shelf, book: &[Peer]) -> Option<Admission> {
@@ -301,11 +353,15 @@ impl Directory {
             return Admission::Unvalidated;
         }
         let id = box_bytes.id();
-        let duplicate = self.deposits.contains_key(&id);
+        let duplicate = self.mailbox.deposits.contains_key(&id);
         if !duplicate && box_bytes.byte_len() > self.deposit_budget.saturating_sub(self.used) {
             return Admission::Capacity;
         }
-        let new_reference = self.references.entry(shelf).or_default().insert(id);
+        let new_reference = Arc::make_mut(&mut self.mailbox)
+            .references
+            .entry(shelf)
+            .or_default()
+            .insert(id);
         // One paid blob may back several admitted prefixes. A new reference
         // still needs durable publication even when the bytes are already held.
         if duplicate {
@@ -316,7 +372,9 @@ impl Directory {
             };
         }
         self.used += box_bytes.byte_len();
-        self.deposits.insert(id, box_bytes);
+        Arc::make_mut(&mut self.mailbox)
+            .deposits
+            .insert(id, box_bytes);
         Admission::Accepted
     }
     pub fn index(&self, shelf: Shelf, epoch: u64) -> Option<Listing> {
@@ -330,6 +388,7 @@ impl Directory {
                 .map(|entries| entries.iter().copied().collect())
                 .unwrap_or_default(),
             holder: self
+                .mailbox
                 .references
                 .get(&shelf)
                 .filter(|ids| !ids.is_empty())
@@ -339,6 +398,7 @@ impl Directory {
     pub(crate) fn index_reply_bytes(&self, shelf: Shelf, epoch: u64) -> usize {
         let holder = self.epoch == epoch
             && self
+                .mailbox
                 .references
                 .get(&shelf)
                 .is_some_and(|ids| !ids.is_empty());
@@ -351,21 +411,29 @@ impl Directory {
             None => airgraph_wire::schema::Response::listing_bytes(std::iter::empty(), holder),
         }
     }
-    pub fn held_deposits(&self, shelf: Shelf) -> Vec<&VerifiedBox> {
-        self.deposited_members(shelf).collect()
-    }
-    pub(crate) fn deposited_members(&self, shelf: Shelf) -> impl Iterator<Item = &VerifiedBox> {
-        self.references
-            .get(&shelf)
-            .into_iter()
-            .flatten()
-            .filter_map(|id| self.deposits.get(id))
-    }
-    pub(crate) fn deposited_member(&self, shelf: Shelf, id: &NodeId) -> Option<&VerifiedBox> {
-        if !self.references.get(&shelf)?.contains(id) {
-            return None;
+    pub(crate) fn retire_deposit(
+        &mut self,
+        shelf: Shelf,
+        epoch: u64,
+        id: NodeId,
+        body: [u8; 32],
+    ) -> bool {
+        if self.epoch != epoch {
+            return false;
         }
-        self.deposits.get(id)
+        let Some(released) = Arc::make_mut(&mut self.mailbox).remove_reference(shelf, id, body)
+        else {
+            return false;
+        };
+        self.used -= released;
+        true
+    }
+
+    pub fn held_deposits(&self, shelf: Shelf) -> Vec<&VerifiedBox> {
+        self.mailbox.deposited_members(shelf).collect()
+    }
+    pub(crate) fn mailbox(&self) -> &Arc<Mailbox> {
+        &self.mailbox
     }
     pub fn used(&self) -> usize {
         self.used
@@ -383,13 +451,12 @@ impl Directory {
             self.epoch = epoch;
             self.listings.clear();
             self.registration_count = 0;
-            self.deposits.clear();
-            for (&shelf, ids) in &self.references {
+            for (&shelf, ids) in &self.mailbox.references {
                 for &id in ids {
                     removed(shelf, id);
                 }
             }
-            self.references.clear();
+            self.mailbox = Arc::default();
             self.used = 0;
         }
     }

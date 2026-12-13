@@ -1761,7 +1761,7 @@ impl Snapshot {
     /// Erase policy runs before ordinary networking. Restored pending reservations
     /// are already absent but their high-water mark was encoded and survives.
     pub fn erase_expired(&mut self, now: WallTime, ttl: Duration) -> bool {
-        self.erase_due(now, ttl, true, true, true)
+        self.erase_due(now, ttl, true, true, true, true)
     }
 
     pub(crate) fn outbox_expiry(&self, entry: &CommittedEntry, now: WallTime) -> WallTime {
@@ -1829,6 +1829,7 @@ impl Snapshot {
         wall_due: bool,
         epoch_due: bool,
         backwards: bool,
+        expire_held: bool,
     ) -> bool {
         // Outbox entries require exact current-family epoch, not just a
         // lower recovery floor. A backwards turn can invalidate one before its cut.
@@ -1846,12 +1847,14 @@ impl Snapshot {
         if !wall_due && !epoch_due {
             return false;
         }
-        if wall_due {
+        if wall_due && expire_held {
             self.held.retain(|(_, _, received)| {
                 #[cfg(test)]
                 crate::expiry_work::visit(|w| &mut w.held);
                 now.0 < received.0.saturating_add(ttl)
             });
+        }
+        if wall_due {
             self.census.records.retain(|record| {
                 #[cfg(test)]
                 crate::expiry_work::visit(|w| &mut w.census);

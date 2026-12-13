@@ -502,7 +502,7 @@ impl From<&VerifiedBox> for TenantOwner {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct HeldOwners {
     // Durable references are in admission order, even across backwards wall
     // samples. The first surviving reference owns the usage charge.
@@ -545,7 +545,7 @@ impl HeldOwners {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Tenant {
     shelf: Shelf,
     ttl: Duration,
@@ -764,14 +764,39 @@ impl Tenant {
         expiry: WallTime,
         mut removed: impl FnMut(TenantOwner),
     ) -> bool {
+        self.remove_owner_in(id, hash, expiry, expiry, &mut removed)
+    }
+
+    pub(crate) fn remove_archive_owner(
+        &mut self,
+        id: NodeId,
+        hash: [u8; 32],
+        expiry: u64,
+        removed: impl FnMut(TenantOwner),
+    ) -> bool {
+        // Archive headers have second precision; in-memory admission keeps
+        // the sub-second sample. Do not match a different expiry second.
+        let earliest = WallTime(Duration::from_secs(expiry));
+        let latest = WallTime(Duration::new(expiry, 999_999_999));
+        self.remove_owner_in(id, hash, earliest, latest, removed)
+    }
+
+    fn remove_owner_in(
+        &mut self,
+        id: NodeId,
+        hash: [u8; 32],
+        earliest: WallTime,
+        latest: WallTime,
+        mut removed: impl FnMut(TenantOwner),
+    ) -> bool {
         let Some(held) = self.boxes.get_mut(&id) else {
             return false;
         };
-        let Some(order) = self
+        let Some(&(expiry, _, order)) = self
             .due
-            .range((expiry, id, 0)..=(expiry, id, u64::MAX))
-            .map(|&(_, _, order)| order)
-            .find(|&order| {
+            .range((earliest, id, 0)..=(latest, id, u64::MAX))
+            .filter(|(_, candidate, _)| *candidate == id)
+            .find(|&&(_, _, order)| {
                 let owner = if order == held.first_order {
                     Some(&held.first)
                 } else {

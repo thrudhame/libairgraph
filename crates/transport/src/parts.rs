@@ -142,6 +142,11 @@ impl Reassembler {
                     .iter()
                     .any(|p| p.key == key && p.lifetime == lifetime))
     }
+    #[cfg(test)]
+    pub(crate) fn completed_messages_for_test(&self) -> usize {
+        self.completed.len()
+    }
+
     pub(crate) fn active_messages(&self) -> usize {
         self.pending.len() + self.completed.len() + self.retained_requests.len()
     }

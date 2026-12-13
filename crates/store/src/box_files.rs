@@ -9,10 +9,12 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Weak},
 };
 
 mod eviction;
 mod expiry;
+pub use expiry::ExpiryDecision;
 pub(crate) mod group;
 
 const SEMANTIC_BYTES: usize = 184;
@@ -403,12 +405,40 @@ pub mod test_box_reads {
         (result, TRACE.take().unwrap())
     }
 
+    pub fn recording() -> bool {
+        TRACE.with_borrow(Option::is_some)
+    }
+
+    pub fn extend(reads: Vec<([u8; 32], bool)>) {
+        TRACE.with_borrow_mut(|trace| trace.as_mut().expect("active box-read trace").extend(reads));
+    }
+
     pub(super) fn record(hash: [u8; 32], checked: bool) {
         TRACE.with_borrow_mut(|trace| {
             if let Some(trace) = trace {
                 trace.push((hash, checked));
             }
         });
+    }
+}
+
+type BodySet = BTreeSet<[u8; 32]>;
+
+/// Receipt candidate's read-only catalog cut. It cannot see later bodies and
+/// keeps exactly these files available until the last reader releases the cut.
+#[doc(hidden)]
+pub struct CommittedBoxReader {
+    directory: PathBuf,
+    bodies: Arc<BodySet>,
+    _lock: Arc<platform::StoreLock>,
+}
+
+impl CommittedBoxReader {
+    pub fn read(&self, hash: [u8; 32]) -> Result<Vec<u8>, StoreError> {
+        if !self.bodies.contains(&hash) {
+            return Err(corrupt("body not held by committed reader"));
+        }
+        read_body(&self.directory, hash)
     }
 }
 
@@ -427,6 +457,7 @@ pub(crate) struct BoxFiles {
     complete: bool,
     superseded_count: usize,
     bodies_live: BTreeMap<[u8; 32], BodyUse>,
+    readers: Vec<Weak<BodySet>>,
     obsolete_bodies: BTreeMap<[u8; 32], bool>,
     obsolete_tombstones: BTreeSet<BoxKey>,
     expiry: expiry::Expiry,
@@ -534,6 +565,7 @@ impl BoxFiles {
             complete: false,
             superseded_count: 0,
             bodies_live: BTreeMap::new(),
+            readers: Vec::new(),
             obsolete_bodies: BTreeMap::new(),
             obsolete_tombstones: BTreeSet::new(),
             expiry: expiry::Expiry::default(),
@@ -929,18 +961,25 @@ impl BoxFiles {
     }
 
     fn body_location(&self, hash: [u8; 32]) -> (PathBuf, String) {
-        let file = hex_digest(hash);
-        (self.bodies.join(&file[..2]), file)
+        body_location(&self.bodies, hash)
     }
 
     fn read_body(&self, hash: [u8; 32]) -> Result<Vec<u8>, StoreError> {
-        let (directory, name) = self.body_location(hash);
-        platform::open_directory(&directory).map_err(missing_box)?;
-        let path = directory.join(name);
-        let checked = read_addressed(&path, hash, "body hash");
-        #[cfg(feature = "test-box-reads")]
-        test_box_reads::record(hash, checked.is_ok());
-        checked
+        read_body(&self.bodies, hash)
+    }
+
+    pub(crate) fn committed_reader(
+        &mut self,
+        lock: Arc<platform::StoreLock>,
+    ) -> CommittedBoxReader {
+        self.readers.retain(|reader| reader.strong_count() != 0);
+        let bodies = Arc::new(self.bodies_live.keys().copied().collect());
+        self.readers.push(Arc::downgrade(&bodies));
+        CommittedBoxReader {
+            directory: self.bodies.clone(),
+            bodies,
+            _lock: lock,
+        }
     }
 
     fn add_reference(&mut self, meta: BoxFile, width: usize) -> Result<(), StoreError> {
@@ -1461,8 +1500,16 @@ impl BoxFiles {
     ) -> Result<(), StoreError> {
         let mut batch = crate::cleanup::UnlinkBatch::default();
         let mut evicted = false;
-        for _ in 0..budget.min(self.obsolete_bodies.len()) {
-            let (hash, eviction) = self.obsolete_bodies.pop_first().expect("queued body");
+        let readers: Vec<_> = self.readers.iter().filter_map(Weak::upgrade).collect();
+        let sweep: Vec<_> = self
+            .obsolete_bodies
+            .keys()
+            .take(budget)
+            .copied()
+            .filter(|hash| !readers.iter().any(|reader| reader.contains(hash)))
+            .collect();
+        for hash in sweep {
+            let eviction = self.obsolete_bodies.remove(&hash).expect("queued body");
             let (dir, name) = self.body_location(hash);
             if eviction && !evicted {
                 reach(faults, Operation::BoxEvictionSweep, Boundary::Before)?;
@@ -1479,6 +1526,21 @@ impl BoxFiles {
         }
         Ok(())
     }
+}
+
+fn body_location(bodies: &Path, hash: [u8; 32]) -> (PathBuf, String) {
+    let file = hex_digest(hash);
+    (bodies.join(&file[..2]), file)
+}
+
+fn read_body(bodies: &Path, hash: [u8; 32]) -> Result<Vec<u8>, StoreError> {
+    let (directory, name) = body_location(bodies, hash);
+    platform::open_directory(&directory).map_err(missing_box)?;
+    let path = directory.join(name);
+    let checked = read_addressed(&path, hash, "body hash");
+    #[cfg(feature = "test-box-reads")]
+    test_box_reads::record(hash, checked.is_ok());
+    checked
 }
 
 pub(crate) fn publish_file(

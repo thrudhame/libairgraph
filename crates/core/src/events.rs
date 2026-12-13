@@ -5,7 +5,8 @@ use crate::book::{Contact, MaintenanceResult, Observation, ProbeWitness};
 use crate::census::{HeartbeatRecord, heartbeat_moment, make_heartbeat};
 use crate::contract::*;
 use crate::directory::{
-    Admission, CopyCheck, Directory, Listing, ListingEntry, finish_copy_check, plan_ancestor_copies,
+    Admission, CopyCheck, Directory, Listing, ListingEntry, Mailbox, finish_copy_check,
+    plan_ancestor_copies,
 };
 use crate::helper::{Helper, RequesterSession, ScopeOffer, ScopeOwner};
 use crate::identity::{IdentityError, verify_import_bundle};
@@ -47,6 +48,7 @@ use airgraph_wire::schema::{NodeInfo, Response, Verb, b, tuple};
 use airgraph_wire::v0;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
@@ -893,7 +895,7 @@ impl RingHistories {
                 observer.invalidate_if_changed(owner.id, || {
                     ServingView {
                         tenants,
-                        directory,
+                        mailbox: directory.mailbox(),
                         shelf,
                     }
                     .owner(&owner.id)
@@ -1365,6 +1367,7 @@ struct ReaderDataPage {
     offers: Vec<VerifiedBox>,
     duplicates: Vec<NodeId>,
     accepted: Option<usize>,
+    retired: BTreeSet<[u8; 32]>,
     copy_ids: Vec<NodeId>,
 }
 
@@ -1407,7 +1410,7 @@ impl ServingSweep {
 
 struct ServingView<'a> {
     tenants: &'a BTreeMap<Shelf, Tenant>,
-    directory: &'a Directory,
+    mailbox: &'a Mailbox,
     shelf: Shelf,
 }
 
@@ -1418,7 +1421,7 @@ impl<'a> ServingView<'a> {
         self.tenants
             .values()
             .flat_map(|tenant| tenant.visible_members(self.shelf))
-            .chain(self.directory.deposited_members(self.shelf))
+            .chain(self.mailbox.deposited_members(self.shelf))
     }
 
     fn ids(&self) -> OrderedIds {
@@ -1447,7 +1450,7 @@ impl<'a> ServingView<'a> {
         self.tenants
             .values()
             .find_map(|tenant| tenant.visible_member(self.shelf, id))
-            .or_else(|| self.directory.deposited_member(self.shelf, id))
+            .or_else(|| self.mailbox.deposited_member(self.shelf, id))
     }
 }
 
@@ -1627,13 +1630,66 @@ impl HoldingIndex {
     }
 }
 
+// Copies of the serving cut share descriptors, not a separate body cache.
+// Mutations detach the policy tables, never the receipt's immutable view.
+#[derive(Default)]
+struct Tenants(Arc<BTreeMap<Shelf, Tenant>>);
+
+impl Deref for Tenants {
+    type Target = BTreeMap<Shelf, Tenant>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for Tenants {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+#[derive(Clone, Default)]
+struct CommittedServing {
+    tenants: Arc<BTreeMap<Shelf, Tenant>>,
+    rings: HashMap<RingKey, CommittedServingRing>,
+    epoch: u64,
+}
+
+#[derive(Clone)]
+struct CommittedServingRing {
+    context: GenerationContext,
+    peer: Peer,
+    ready: bool,
+    mailbox: Arc<Mailbox>,
+}
+
+struct GetSelection {
+    metadata: NetworkMetadata,
+    recognition: Recognition,
+    now: MonotonicTime,
+    committed: bool,
+}
+
+/// One exact archive reference retired by its owning durable watermark.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExpiredTenantHolding {
+    pub shelf: Shelf,
+    pub id: NodeId,
+    pub body: [u8; 32],
+    pub expiry: u64,
+}
+
 pub struct Node {
     config: NodeConfig,
     state: Snapshot,
     holding_index: HoldingIndex,
     rings: HashMap<RingKey, RingWork>,
-    tenants: BTreeMap<Shelf, Tenant>,
+    tenants: Tenants,
+    committed_serving: Option<CommittedServing>,
     tenant_expiry: BTreeSet<(WallTime, Shelf)>,
+    archive_held_compacted: bool,
     snapshot_expiry: Option<WallTime>,
     expiry_imported: bool,
     expiry_examined: bool,
@@ -1716,8 +1772,10 @@ impl Node {
             state: Snapshot::default(),
             holding_index: HoldingIndex::default(),
             rings: HashMap::new(),
-            tenants: BTreeMap::new(),
+            tenants: Tenants::default(),
+            committed_serving: None,
             tenant_expiry: BTreeSet::new(),
+            archive_held_compacted: false,
             snapshot_expiry: None,
             expiry_imported: false,
             expiry_examined: false,
@@ -2401,6 +2459,113 @@ impl Node {
         self.tenant_serving_deltas(removed);
     }
 
+    /// Apply only the exact retired holdings, even when wall time has rolled
+    /// back. Updating the committed projection must not publish other live
+    /// state from an as-yet-unreleased image.
+    #[doc(hidden)]
+    pub fn apply_archive_tenant_expiry(&mut self, retired: &[ExpiredTenantHolding]) {
+        if retired.is_empty() {
+            return;
+        }
+        let mut rows = BTreeMap::<_, usize>::new();
+        let mut removed = Vec::new();
+        for &holding @ ExpiredTenantHolding {
+            shelf,
+            id,
+            body,
+            expiry,
+        } in retired
+        {
+            *rows.entry(holding).or_default() += 1;
+            if let Some(tenant) = self.tenants.get_mut(&shelf) {
+                let previous = tenant.next_expiry();
+                if tenant.remove_archive_owner(id, body, expiry, |owner| removed.push(owner)) {
+                    if let Some(previous) = previous {
+                        self.tenant_expiry.remove(&(previous, shelf));
+                    }
+                    if let Some(next) = tenant.next_expiry() {
+                        self.tenant_expiry.insert((next, shelf));
+                    }
+                }
+            }
+            if let Some(cut) = &mut self.committed_serving
+                && let Some(tenant) = Arc::make_mut(&mut cut.tenants).get_mut(&shelf)
+            {
+                tenant.remove_archive_owner(id, body, expiry, |_| {});
+            }
+            // A physically committed DATA prefix can reach the watermark
+            // before its admission continuation runs. Keep its receipt count
+            // and suppress only the retired offers when the prefix is applied.
+            if let Some((_, AfterDurable::ReaderData(page))) = &mut self.pending
+                && page.ask.shelf == shelf
+                && page
+                    .received
+                    .0
+                    .as_secs()
+                    .saturating_add(Self::ttl().as_secs())
+                    == expiry
+                && page
+                    .offers
+                    .iter()
+                    .any(|boxed| boxed.id() == id && boxed.body_hash() == body)
+            {
+                page.retired.insert(body);
+            }
+        }
+        let before = self.state.held.len();
+        self.state.held.retain(|(shelf, boxed, received)| {
+            let key = ExpiredTenantHolding {
+                shelf: *shelf,
+                id: boxed.id(),
+                body: boxed.body_hash(),
+                expiry: received.0.saturating_add(Self::ttl()).as_secs(),
+            };
+            let Some(left) = rows.get_mut(&key).filter(|left| **left > 0) else {
+                return true;
+            };
+            *left -= 1;
+            false
+        });
+        if self.state.held.len() != before {
+            self.archive_held_compacted = true;
+            self.holding_index.rebuild(&self.state.held);
+        }
+        for &owner in &removed {
+            self.reader_membership.expire(owner);
+        }
+        self.tenant_serving_deltas(removed);
+    }
+
+    /// The ended edition's durable retirement removes its exact orphan
+    /// reference, not another prefix backed by the same body or an admission
+    /// in a later edition. The committed mailbox may be an older snapshot.
+    #[doc(hidden)]
+    pub fn apply_archive_deposit_expiry(
+        &mut self,
+        ring: RingKey,
+        shelf: Shelf,
+        epoch: u64,
+        id: NodeId,
+        body: [u8; 32],
+    ) {
+        if let Some(work) = self.rings.get_mut(&ring)
+            && work.directory.retire_deposit(shelf, epoch, id, body)
+            && let Some(observer) = work.histories.get_mut(&shelf)
+        {
+            observer.invalidate_if_changed(id, || {
+                self.tenants
+                    .values()
+                    .any(|t| t.visible_member(shelf, &id).is_some())
+            });
+        }
+        if let Some(cut) = &mut self.committed_serving
+            && cut.epoch == epoch
+            && let Some(owner) = cut.rings.get_mut(&ring)
+        {
+            Arc::make_mut(&mut owner.mailbox).retire_reference(shelf, id, body);
+        }
+    }
+
     /// The last admission may cross the measuring line. Existing holdings
     /// and already committed writes never depend on remaining headroom.
     fn archive_tenant_slots(&self) -> usize {
@@ -2515,6 +2680,9 @@ impl Node {
         })))
     }
     fn reply(&self, metadata: NetworkMetadata, response: Response) -> Result<Effect, StepError> {
+        Self::make_reply(metadata, response)
+    }
+    fn make_reply(metadata: NetworkMetadata, response: Response) -> Result<Effect, StepError> {
         let bytes = response.encode().map_err(|_| StepError::InvalidInput)?;
         let length = bytes.len();
         Ok(Effect::Send(Box::new(NetworkEnvelope {
@@ -4137,10 +4305,11 @@ impl Node {
         }
         boxes.into_values().collect()
     }
+    #[cfg(test)]
     fn serving_view(&self, ring: RingKey, shelf: Shelf) -> ServingView<'_> {
         ServingView {
             tenants: &self.tenants,
-            directory: &self.rings[&ring].directory,
+            mailbox: self.rings[&ring].directory.mailbox(),
             shelf,
         }
     }
@@ -4859,43 +5028,197 @@ impl Node {
         read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
         let ring = metadata.request.context.ring;
+        let work = self.rings.get_mut(&ring).expect("request ring");
+        let effects = GetSelection {
+            metadata,
+            recognition,
+            now: self.last_clock.monotonic,
+            committed: false,
+        }
+        .select(
+            ServingView {
+                tenants: &self.tenants,
+                mailbox: work.directory.mailbox(),
+                shelf,
+            },
+            work.histories.entry(shelf).or_default(),
+            &mut self.recognition,
+            &mut self.archive_history,
+            entropy,
+            read,
+        )?;
+        if effects.is_empty() && metadata.origin == metadata.recipient {
+            // A local interrupted sweep closes its existing reader; the
+            // remote case leaves the exact mover give-up with its requester.
+            self.attempts.remove(&metadata.request);
+            self.close_failed_reader(metadata.request);
+            let mut effects = self.advance_pulls(entropy)?;
+            effects.extend(self.advance_copies(ring, entropy)?);
+            return Ok(effects);
+        }
+        Ok(effects)
+    }
+
+    /// Enable the driver-only cut after restore. Core-only users do not
+    /// duplicate archive membership and still use the same GET selection.
+    #[doc(hidden)]
+    pub fn enable_committed_serving(&mut self) {
+        self.committed_serving = Some(CommittedServing::default());
+        self.capture_committed_serving();
+    }
+
+    fn capture_committed_serving(&mut self) {
+        let epoch = Self::network_epoch(self.last_clock);
+        if let Some(cut) = self.committed_serving.as_mut() {
+            cut.epoch = epoch;
+            cut.tenants = Arc::clone(&self.tenants.0);
+            cut.rings.clear();
+            if self.online && !self.state.airplane {
+                cut.rings.extend(self.rings.iter().map(|(&key, work)| {
+                    (
+                        key,
+                        CommittedServingRing {
+                            peer: work.ring.peer(),
+                            context: work.ring.context(),
+                            ready: work.ring.phase() == RingPhase::Ready,
+                            mailbox: Arc::clone(work.directory.mailbox()),
+                        },
+                    )
+                }));
+            }
+        }
+    }
+
+    /// Preflight a possibly fast-served ingress before taking its FIFO charge.
+    #[doc(hidden)]
+    pub fn can_serve_committed_get(&self, metadata: NetworkMetadata, clock: ClockSample) -> bool {
+        let ring = metadata.request.context.ring;
+        let Some(cut) = self.committed_serving.as_ref() else {
+            return false;
+        };
+        let Some(owner) = cut.rings.get(&ring) else {
+            return false;
+        };
+        self.pending.is_some()
+            && Self::network_epoch(clock) == cut.epoch
+            && self.context_for(ring) == Some(owner.context)
+            && metadata.request.context == owner.context
+            && metadata.origin_validation == OriginValidation::ReturnRoutable
+            && metadata.reverse_path.is_some()
+            && metadata.origin != owner.peer
+            && (metadata.recipient.id == [0; 32] || metadata.recipient.id == owner.peer.id)
+            && !self.attempts.contains_key(&metadata.request)
+    }
+
+    /// Serve only an adapter-admitted remote GET from the committed inventory.
+    /// The existing GET owner still runs recognition and encodes the reply.
+    /// This does not step live core or observe the contact speculatively.
+    #[doc(hidden)]
+    pub fn serve_committed_get(
+        &mut self,
+        envelope: &NetworkEnvelope,
+        clock: ClockSample,
+        entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<Option<Effects>, StepError> {
+        let mut metadata = envelope.metadata;
+        let ring = metadata.request.context.ring;
+        let Some(cut) = self.committed_serving.as_ref() else {
+            return Ok(None);
+        };
+        let Some(owner) = cut.rings.get(&ring) else {
+            return Ok(None);
+        };
+        if !self.can_serve_committed_get(metadata, clock) {
+            return Ok(None);
+        }
+        let Ok(Verb::Get { shelf, recognition }) =
+            airgraph_wire::schema::decode_verb(envelope.body.as_slice())
+        else {
+            return Ok(None);
+        };
+        metadata.recipient = owner.peer;
+        if !owner.ready {
+            return Ok(Some(vec![Self::make_reply(
+                metadata,
+                Response::Refused { closer: Vec::new() },
+            )?]));
+        }
+        let shelf = Shelf::from_placement(shelf);
+        let work = self.rings.get_mut(&ring).expect("matching live context");
+        let effects = GetSelection {
+            metadata,
+            recognition,
+            now: clock.monotonic,
+            committed: true,
+        }
+        .select(
+            ServingView {
+                tenants: &cut.tenants,
+                mailbox: &owner.mailbox,
+                shelf,
+            },
+            work.histories.entry(shelf).or_default(),
+            &mut self.recognition,
+            &mut self.archive_history,
+            entropy,
+            read,
+        )?;
+        Ok(Some(effects))
+    }
+}
+
+impl GetSelection {
+    fn select(
+        self,
+        view: ServingView<'_>,
+        history: &mut RingHistory,
+        recognitions: &mut HashMap<RecognitionKey, LiveRecognition>,
+        archive_history: &mut ArchiveHistory,
+        entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<Effects, StepError> {
+        let Self {
+            metadata,
+            recognition,
+            now,
+            committed,
+        } = self;
+        let ring = metadata.request.context.ring;
+        let shelf = view.shelf;
         let key = (metadata.request, metadata.origin, shelf);
-        let now = self.last_clock.monotonic;
         let token = metadata.request.id.0;
-        if let Some(live) = self.recognition.get(&key) {
+        if let Some(live) = recognitions.get(&key) {
             if now >= live.expires {
-                self.recognition.remove(&key);
+                recognitions.remove(&key);
             } else if live.sweep.is_some() {
                 // Only the recognized same-ask repeat can take the existing cut.
                 if matches!(&recognition, Recognition::Bloom { bloom, .. } if live.challenge.accepts_bloom(bloom))
                 {
-                    let live = self.recognition.remove(&key).expect("matching sweep owner");
-                    return self.serve_sweep(key, live, metadata, read, entropy);
+                    let live = recognitions.remove(&key).expect("matching sweep owner");
+                    return Self::sweep(recognitions, key, live, metadata, view, read);
                 }
-                return Ok(vec![
-                    self.reply(metadata, Response::Refused { closer: Vec::new() })?,
-                ]);
+                return Ok(vec![Node::make_reply(
+                    metadata,
+                    Response::Refused { closer: Vec::new() },
+                )?]);
             }
         }
-        let RingWork {
-            directory,
-            histories,
-            ..
-        } = self.rings.get_mut(&ring).expect("request ring");
-        let view = ServingView {
-            tenants: &self.tenants,
-            directory,
-            shelf,
+        let archive = archive_history.for_observer(ring, shelf, &history.sets);
+        // Speculative changes may already have invalidated the live current
+        // memo. Remember the observed IDs but don't replace that live memo.
+        let cut = if committed {
+            let old = history.current.take();
+            let observed = history.observe_serving(archive, || view.ids()).clone();
+            history.current = old;
+            observed
+        } else {
+            history.observe_serving(archive, || view.ids()).clone()
         };
-        let history = histories.entry(shelf).or_default();
-        let archive = self
-            .archive_history
-            .for_observer(ring, shelf, &history.sets);
-        let cut = history.observe_serving(archive, || view.ids()).clone();
         let snapshot = cut.fingerprint;
 
         let mut fresh_challenge = RecognitionChallenge::new(token);
-        let live = self.recognition.get_mut(&key);
+        let live = recognitions.get_mut(&key);
         if let Recognition::Bloom { bloom, .. } = &recognition
             && bloom.has_high_false_positive_risk()
         {
@@ -4911,20 +5234,18 @@ impl Node {
                 #[cfg(test)]
                 crate::tenant::get_serving_work::record(|work| work.shuffled_ids += ids.len());
                 shuffle(&mut ids, entropy)?;
-                self.archive_history.order_for_sweep(ring, shelf, &mut ids);
+                archive_history.order_for_sweep(ring, shelf, &mut ids);
                 live.sweep = Some(ServingSweep {
                     snapshot,
                     cursor: InventoryCursor::from_shuffled_ids(ids),
                 });
-                let live = self
-                    .recognition
-                    .remove(&key)
-                    .expect("validated sweep owner");
-                return self.serve_sweep(key, live, metadata, read, entropy);
+                let live = recognitions.remove(&key).expect("validated sweep owner");
+                return Self::sweep(recognitions, key, live, metadata, view, read);
             }
-            return Ok(vec![
-                self.reply(metadata, Response::Refused { closer: Vec::new() })?,
-            ]);
+            return Ok(vec![Node::make_reply(
+                metadata,
+                Response::Refused { closer: Vec::new() },
+            )?]);
         }
         let selection = live.map_or(&fresh_challenge, |live| &live.challenge).basis(
             token,
@@ -4938,15 +5259,16 @@ impl Node {
                 let salt = if let Some(salt) = previous {
                     salt
                 } else {
-                    if self.recognition.len() >= v0::MAX_SESSIONS * v0::MAX_SESSION_MESSAGES {
-                        return Ok(vec![
-                            self.reply(metadata, Response::Refused { closer: Vec::new() })?,
-                        ]);
+                    if recognitions.len() >= v0::MAX_SESSIONS * v0::MAX_SESSION_MESSAGES {
+                        return Ok(vec![Node::make_reply(
+                            metadata,
+                            Response::Refused { closer: Vec::new() },
+                        )?]);
                     }
                     let mut salt = [0; v0::BLOOM_SALT_BYTES];
                     entropy.fill(&mut salt).map_err(StepError::Entropy)?;
                     fresh_challenge.issue_salt(salt);
-                    self.recognition.insert(
+                    recognitions.insert(
                         key,
                         LiveRecognition {
                             expires: MonotonicTime(
@@ -4977,38 +5299,30 @@ impl Node {
             _ => Response::Refused { closer: Vec::new() },
         };
         let terminal = matches!(response, Response::Data(_));
-        let send = self.reply(metadata, response)?;
+        let send = Node::make_reply(metadata, response)?;
         if terminal {
-            self.recognition.remove(&key);
+            recognitions.remove(&key);
         }
         Ok(vec![send])
     }
 
-    fn serve_sweep(
-        &mut self,
+    fn sweep(
+        recognitions: &mut HashMap<RecognitionKey, LiveRecognition>,
         key: RecognitionKey,
         mut live: LiveRecognition,
         metadata: NetworkMetadata,
+        view: ServingView<'_>,
         read: &mut ReadBoxBody<'_>,
-        entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
         let sweep = live.sweep.as_mut().expect("negotiated sweep");
-        let Some(boxes) = sweep.read_batch(self.serving_view(key.0.context.ring, key.2), read)
-        else {
+        let Some(boxes) = sweep.read_batch(view, read) else {
             // A live descriptor with no verified body interrupts this ask.
             // No successful DATA (including an empty one) or new wire refusal.
             // A remote requester still owns its ordinary mover give-up.
-            if metadata.origin == metadata.recipient {
-                self.attempts.remove(&metadata.request);
-                self.close_failed_reader(metadata.request);
-                let mut effects = self.advance_pulls(entropy)?;
-                effects.extend(self.advance_copies(key.0.context.ring, entropy)?);
-                return Ok(effects);
-            }
             return Ok(Vec::new());
         };
         let more = !boxes.is_empty();
-        let send = self.reply(
+        let send = Node::make_reply(
             metadata,
             Response::Data(Verb::Data {
                 shelf: key.2.placement(),
@@ -5017,7 +5331,7 @@ impl Node {
             }),
         )?;
         if more {
-            self.recognition.insert(key, live);
+            recognitions.insert(key, live);
         }
         Ok(vec![send])
     }
@@ -5181,18 +5495,28 @@ impl Node {
         admission
     }
 
-    fn dispatch_request(
+    /// Apply the same book observation after the owner resumes normal input.
+    #[doc(hidden)]
+    pub fn observe_served_get(
         &mut self,
         metadata: NetworkMetadata,
-        verb: Verb,
-        forward_round: Option<ForwardRound>,
-        replacing_relay: bool,
         entropy: &mut dyn Entropy,
-        read: &mut ReadBoxBody<'_>,
+    ) -> Result<Effects, StepError> {
+        if !self.online
+            || self.state.airplane
+            || self.context_for(metadata.request.context.ring) != Some(metadata.request.context)
+        {
+            return Ok(Vec::new());
+        }
+        self.observe_request_contact(metadata, entropy)
+    }
+
+    fn observe_request_contact(
+        &mut self,
+        metadata: NetworkMetadata,
+        entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
         let key = metadata.request.context.ring;
-        let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
-        let ready = self.rings[&key].ring.phase() == RingPhase::Ready;
         let mut effects = Vec::new();
         let observed = self.observe_book_contact(
             metadata.request.context,
@@ -5213,6 +5537,23 @@ impl Node {
                 entropy,
             )?);
         }
+        Ok(effects)
+    }
+
+    fn dispatch_request(
+        &mut self,
+        metadata: NetworkMetadata,
+        verb: Verb,
+        forward_round: Option<ForwardRound>,
+        replacing_relay: bool,
+        entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<Effects, StepError> {
+        let key = metadata.request.context.ring;
+        let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
+        let ready = self.rings[&key].ring.phase() == RingPhase::Ready;
+        let mut effects = Vec::new();
+        effects.extend(self.observe_request_contact(metadata, entropy)?);
         match verb {
             Verb::FindNode { target } => {
                 let nodes = self.rings[&key].ring.book().nearest(&target, v0::K_REPLY);
@@ -5987,6 +6328,7 @@ impl Node {
                         offers,
                         duplicates,
                         accepted: None,
+                        retired: BTreeSet::new(),
                         copy_ids: verified.iter().map(VerifiedBox::id).collect(),
                     })));
                 }
@@ -6041,6 +6383,7 @@ impl Node {
                     offers: Vec::new(),
                     duplicates: Vec::new(),
                     accepted: None,
+                    retired: BTreeSet::new(),
                     copy_ids: Vec::new(),
                 };
                 effects = self.finish_reader_page(
@@ -6108,34 +6451,30 @@ impl Node {
         let accepted = page.accepted.ok_or(StepError::InvalidInput)?;
         let shelf = page.ask.shelf;
         let live = !crate::clock::receipt_expired(page.received, Self::ttl(), self.current_wall());
-        let added = if live {
-            let held = page.offers[..accepted]
+        let mut admitted = Vec::new();
+        if self.committed_serving.is_some() || live {
+            let held: Vec<_> = page.offers[..accepted]
                 .iter()
+                .filter(|boxed| !page.retired.contains(&boxed.body_hash()))
                 .cloned()
                 .map(VerifiedBox::into_archive)
                 .collect();
-            let merged = self.merge_tenant(shelf, held, page.received);
-            if merged.new_boxes != accepted || merged.rejected != 0 {
+            admitted.extend(held.iter().map(VerifiedBox::id));
+            let merged = self.merge_tenant(shelf, held.clone(), page.received);
+            if merged.new_boxes != admitted.len() || merged.rejected != 0 {
                 return Err(StepError::InvalidInput);
             }
-            for boxed in &page.offers[..accepted] {
-                self.hold_box((shelf, boxed.clone().into_archive(), page.received));
+            for boxed in held {
+                self.hold_box((shelf, boxed, page.received));
             }
-            merged.new_boxes
-        } else {
-            0
-        };
+        }
+        let added = admitted.len();
         if self.context_for(page.ask.context.ring) != Some(page.ask.context) || !self.online {
+            self.capture_committed_serving();
             return Ok(Vec::new());
         }
-        self.withhold_merge(
-            shelf,
-            &page.offers[..added]
-                .iter()
-                .map(VerifiedBox::id)
-                .collect::<Vec<_>>(),
-            entropy,
-        )?;
+        self.withhold_merge(shelf, &admitted, entropy)?;
+        self.capture_committed_serving();
         let mut effects = Vec::new();
         if page.single_copy_checked {
             effects.extend(self.finish_copy_consumers_for_ids(
@@ -6155,7 +6494,14 @@ impl Node {
                 .all(|id| self.holding_index.contains(shelf, *id));
         if live {
             for boxed in &page.offers {
-                self.queue_received_box_at(boxed, &page.consumers, page.ask.remote, page.received);
+                if !page.retired.contains(&boxed.body_hash()) {
+                    self.queue_received_box_at(
+                        boxed,
+                        &page.consumers,
+                        page.ask.remote,
+                        page.received,
+                    );
+                }
             }
         }
         self.finish_reader_page(page, effects, all_admitted, added, entropy, read)
@@ -7790,9 +8136,15 @@ impl Node {
             || imported
             || examined
             || self.state.recovery_floor_changed(previous_wall, clock.wall);
-        self.scrub_pending |=
-            self.state
-                .erase_due(clock.wall, Self::ttl(), wall_due, epoch_due, backwards);
+        let archive_managed = self.committed_serving.is_some();
+        self.scrub_pending |= self.state.erase_due(
+            clock.wall,
+            Self::ttl(),
+            wall_due,
+            epoch_due,
+            backwards,
+            !archive_managed,
+        );
         if wall_due {
             // Early removal can leave a stale lower bound, but a sweep always
             // replaces it, so that stale bound cannot trigger another sweep.
@@ -7802,8 +8154,11 @@ impl Node {
         if held_compacted {
             self.holding_index.rebuild(&self.state.held);
         }
-        self.expire_tenants(clock.wall);
-        if (held_compacted
+        if !archive_managed {
+            self.expire_tenants(clock.wall);
+        }
+        if (std::mem::take(&mut self.archive_held_compacted)
+            || held_compacted
             || before.2 != self.state.census.records.len()
             || (previous_wall != clock.wall
                 && self.state.conversations.values().any(|conv| {
@@ -8709,6 +9064,7 @@ impl Node {
         self.archive_checkpoint = None;
         let batch_finished =
             matches!(after, AfterDurable::BatchMarker) || self.marker_wipe.is_some();
+        let data = matches!(&after, AfterDurable::ReaderData(_));
         let effects = match after {
             AfterDurable::Start => {
                 self.rejoin_pending = false;
@@ -8868,6 +9224,9 @@ impl Node {
             }
             AfterDurable::Scrub(effects) => effects,
         };
+        if !data {
+            self.capture_committed_serving();
+        }
         // A durable disk result cannot revive an offline or retired network context.
         let mut effects = self.filter_current_effects(effects);
         if self.pending.is_none() && self.advance_marker_wipe()? {
@@ -9692,6 +10051,9 @@ impl Node {
         read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
         let effects = self.step_owned(input, round, clock, entropy, read, false)?;
+        if self.pending.is_none() {
+            self.capture_committed_serving();
+        }
         let cancellations = std::mem::take(&mut self.registration_cancellations);
         let current = effects.into_iter().filter(
             |effect| !matches!(effect, Effect::ArmDeadline(d) if cancellations.contains(&d.token)),

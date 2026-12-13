@@ -179,6 +179,14 @@ impl Expiry {
     }
 }
 
+/// Exact metadata from one published watermark, in removal ordinal order.
+#[doc(hidden)]
+pub struct ExpiryDecision {
+    pub through: u64,
+    pub fence: BoxSequence,
+    pub retired: Vec<BoxFile>,
+}
+
 impl BoxFiles {
     pub(crate) fn has_expiry_cleanup(&self) -> bool {
         self.expiry.has_cleanup()
@@ -188,7 +196,7 @@ impl BoxFiles {
         &mut self,
         now: u64,
         faults: &mut dyn FaultInjector,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<ExpiryDecision>, StoreError> {
         let due: Vec<_> = self
             .index
             .values()
@@ -196,7 +204,7 @@ impl BoxFiles {
             .copied()
             .collect();
         if due.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let wave = Wave {
             through: now,
@@ -216,7 +224,7 @@ impl BoxFiles {
         )?;
         reach(faults, operation, Boundary::After)?;
         let mut pending = VecDeque::new();
-        for (i, file) in due.into_iter().enumerate() {
+        for (i, file) in due.iter().copied().enumerate() {
             let mut reference = BoxReference {
                 removal: Some(BoxSequence(wave.fence.0 + 1 + i as u64)),
                 ..file.into()
@@ -227,7 +235,11 @@ impl BoxFiles {
             pending.push_back(reference);
         }
         self.expiry.waves.insert(wave.fence.0, pending);
-        Ok(())
+        Ok(Some(ExpiryDecision {
+            through: wave.through,
+            fence: wave.fence,
+            retired: due,
+        }))
     }
 
     pub(crate) fn sweep_expiry(
