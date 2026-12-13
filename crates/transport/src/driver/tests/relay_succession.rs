@@ -125,6 +125,228 @@ async fn exchange_until(
     panic!("ordinary loopback exchange did not reach its selected consumer");
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn r2_cleanup_expiry_serves_real_get_and_publishes_before_body_sweep_finishes() {
+    use airgraph_wire::schema::encode_placement;
+    use std::sync::atomic::Ordering;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("holder");
+    let now = 10_010 + airgraph_core::clock::TENANT_TTL.as_secs();
+    let wall = Arc::new(AtomicU64::new(now));
+    let (knowledge, author) = super::processing_custody::receipt_author_at(now);
+    let conversation = knowledge.conv_id;
+    let mut store = FileStore::open(
+        &path,
+        OpenMode::Create(to_store(
+            Snapshot::with_conversation(knowledge, Some(author))
+                .encode_reference_state(ByteLimit(1024 * 1024))
+                .unwrap(),
+        )),
+    )
+    .unwrap();
+    let shelf = Shelf::cut(0, [0; 32]).unwrap().placement();
+    let mut expiring = Vec::new();
+    let mut reference_bytes = Vec::new();
+    for _ in 0..192 {
+        let boxed = make_heartbeat(0, 1, &mut OsEntropy).unwrap();
+        let file = store
+            .write_box(
+                BoxHeader {
+                    role: BoxRole::Tenant,
+                    protocol_id: boxed.id(),
+                    shelf: encode_placement(&shelf),
+                    placement: encode_placement(&boxed.placement().placement()),
+                    expires: now + 1,
+                    conversation: None,
+                    ring: [0; 9],
+                    own_commit: None,
+                },
+                boxed.bytes(),
+            )
+            .unwrap();
+        let name: String = file.body.iter().map(|b| format!("{b:02x}")).collect();
+        expiring.push(path.join("boxes/bodies").join(&name[..2]).join(name));
+        let name: String = file.key.digest.iter().map(|b| format!("{b:02x}")).collect();
+        let reference = path
+            .join("boxes/refs")
+            .join((now + 1).to_string())
+            .join(name);
+        reference_bytes.push((reference.clone(), std::fs::read(reference).unwrap()));
+    }
+    drop(store);
+    let ring = context(0).ring;
+    let pointer = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let expiry_records = path.join("boxes/refs/expiry");
+    let mut hub = Node::open_with_wall_clock(
+        OpenOptions {
+            path,
+            create: false,
+            core: NodeConfig {
+                rings: vec![RingConfig {
+                    key: ring,
+                    pointer,
+                    seeds: vec![],
+                }],
+                levers: ReaderLevers {
+                    ask_while_discovering: true,
+                    withhold: false,
+                },
+                read_depth: 4,
+                minimum_depth: 4,
+                tenant_capacity: 16 * 1024 * 1024,
+                deposit_capacity: 1024 * 1024,
+                registration_capacity: 64,
+                state_limit: ByteLimit(1024 * 1024),
+                max_derive_ahead_epochs: 128,
+                max_counter_trials: 128,
+            },
+            store_limits: limits(),
+        },
+        64 * 1024 * 1024,
+        wall.clone(),
+    )
+    .unwrap();
+    hub.start().await.unwrap();
+    make_join_due(&mut hub, ring);
+    assert!(matches!(
+        hub.poll_event(Duration::ZERO).await.unwrap().unwrap().event,
+        NodeEvent::LocalReady { .. }
+    ));
+    let warm = hub
+        .publish_keyed(conversation, 1, b"before expiry".to_vec())
+        .await
+        .unwrap();
+    assert!(matches!(
+        hub.wait_for_publish(warm, conversation, 1).await.unwrap(),
+        PublishOutcome::Committed(_)
+    ));
+    let due = |hub: &Node| {
+        hub.durable
+            .store
+            .box_files()
+            .unwrap()
+            .filter(|file| file.header.expires == now + 1)
+            .count()
+    };
+    assert_eq!(due(&hub), expiring.len());
+
+    let ctx = hub.core.context_for(ring).unwrap();
+    let holder = hub.core.peer_for(ring).unwrap();
+    let mut reader = UdpMover::offline("127.0.0.1:0".parse().unwrap()).unwrap();
+    let peer = Peer {
+        id: [4; 32],
+        pointer: reader.start().unwrap(),
+    };
+    reader.activate(ctx, peer.id).unwrap();
+    let mut peers = [reader];
+    let survivors = hub
+        .durable
+        .store
+        .box_files()
+        .unwrap()
+        .filter(|file| {
+            matches!(file.header.role, BoxRole::Tenant | BoxRole::Own)
+                && file.header.expires > now + 1
+        })
+        .map(|file| file.header.protocol_id);
+    let live =
+        fingerprint_from_digest(hash_canonical(&set_fingerprint_preimage(survivors)).unwrap());
+    let ask = metadata(ctx, peer, holder, 80);
+    let get = Verb::Get {
+        shelf,
+        recognition: Recognition::Fingerprint(live),
+    };
+    peers[0]
+        .queue(send(ask, get.encode().unwrap()), hub.clock.monotonic().0)
+        .unwrap();
+    eprintln!("R2 BEGIN EXPIRY");
+    wall.store(now + 1, Ordering::Relaxed);
+    let reply = exchange(&mut hub, &mut peers, 0, ask.request.id).await;
+    assert_eq!(
+        Response::decode(reply.body.as_slice()).unwrap(),
+        Response::Data(Verb::Data {
+            shelf,
+            snapshot: live,
+            boxes: vec![],
+        })
+    );
+    eprintln!("R2 GET RECEIVED");
+    let references_pending = || {
+        reference_bytes
+            .iter()
+            .filter(|(path, old)| std::fs::read(path).is_ok_and(|physical| physical == *old))
+            .count()
+    };
+    let at_get = references_pending();
+    assert_eq!(
+        at_get,
+        reference_bytes.len(),
+        "GET followed per-reference expiry IO"
+    );
+    let records: Vec<_> = std::fs::read_dir(&expiry_records)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .collect();
+    assert_eq!(
+        records.len(),
+        1,
+        "GET must follow exactly one expiry record"
+    );
+    assert_eq!(
+        records[0].metadata().unwrap().len(),
+        96,
+        "watermark grows with expiry wave"
+    );
+    let pending = || expiring.iter().filter(|p| p.is_file()).count();
+    let at_reply = pending();
+
+    eprintln!("R2 CLEANUP SLICE BEGIN");
+    hub.service_turn(None).await.unwrap();
+    eprintln!("R2 CLEANUP SLICE END");
+    let publish = hub
+        .publish_keyed(conversation, 2, b"during expiry".to_vec())
+        .await
+        .unwrap();
+    assert!(matches!(
+        hub.wait_for_publish(publish, conversation, 2)
+            .await
+            .unwrap(),
+        PublishOutcome::Committed(_)
+    ));
+    let at_publish = pending();
+    eprintln!("r2 expired files at GET={at_reply}, at publish={at_publish}");
+    assert!(
+        at_reply > 0,
+        "GET arrived only after the whole expiry sweep"
+    );
+    assert!(
+        at_publish > 0,
+        "publish committed only after the whole expiry sweep"
+    );
+    assert!(at_publish < at_reply, "no cleanup slice ran before publish");
+    assert_eq!(due(&hub), 0);
+
+    for _ in 0..expiring.len() {
+        eprintln!("R2 CLEANUP SLICE BEGIN");
+        hub.service_turn(None).await.unwrap();
+        eprintln!("R2 CLEANUP SLICE END");
+        if pending() == 0 && references_pending() == 0 {
+            break;
+        }
+    }
+    assert_eq!(pending(), 0, "normal service turns did not finish cleanup");
+    assert_eq!(
+        references_pending(),
+        0,
+        "expired references never materialized"
+    );
+    assert_eq!(std::fs::read_dir(expiry_records).unwrap().count(), 0);
+}
+
 async fn admit_at_the_occupied_limit(relay: &mut Node, reader: &mut UdpMover, ask: RequestToken) {
     let ring = ask.context.ring;
     let handoffs = |relay: &Node| {

@@ -25,6 +25,7 @@ fn open(path: &Path, mode: OpenMode, now: u64) -> (FileStore, Vec<BoxWarning>) {
 
 fn header(expires: u64) -> BoxHeader {
     BoxHeader {
+        own_commit: None,
         role: BoxRole::Tenant,
         protocol_id: [1; 32],
         shelf: [2; 34],
@@ -249,6 +250,7 @@ fn r1_selected_ranges_coalesce_without_identities_and_keep_an_empty_archive_orde
     assert_eq!(admissions.iter().filter(|(file, _)| !file.starts_with("boxes/refs") && !file.starts_with("boxes/bodies")).cloned().collect::<Vec<_>>(), initial);
     store.expire_boxes(10).unwrap();
     store.expire_boxes(20).unwrap();
+    store.service_cleanup().unwrap();
     let before = r1_store_snapshot(&path);
     let before_usage = store.usage().unwrap();
     store.compact_retired_box_references(&[]).unwrap();
@@ -301,6 +303,7 @@ fn r1_selected_ranges_coalesce_without_identities_and_keep_an_empty_archive_orde
     assert_eq!(r1_retired_ranges(&path), [(1, 2), (4, 5)]);
     assert_eq!(store.read_box(c.key).unwrap(), b"retained C");
     store.expire_boxes(90).unwrap();
+    store.service_cleanup().unwrap();
     store
         .compact_retired_box_references(&[BoxSequence(6)])
         .unwrap();
@@ -423,7 +426,13 @@ fn r1_proof_publication_and_existing_tombstone_unlink_process_exits() {
             assert_eq!(std::fs::read(&first_path).unwrap(), first_bytes);
         }
         assert_eq!(std::fs::read(&middle_path).unwrap(), middle_bytes);
-        assert_eq!(std::fs::read(&last_path).unwrap(), last_bytes);
+        if cut == "BoxCompactUnlink/After" {
+            // After is now the batch's directory barrier. During still
+            // checks the real one-unlinked/one-remaining crash cut.
+            assert!(!last_path.exists(), "{cut}");
+        } else {
+            assert_eq!(std::fs::read(&last_path).unwrap(), last_bytes);
+        }
         assert_eq!(!r1_retired_ranges(&path).is_empty(), installed, "{cut}");
         assert_eq!(
             path.join(RETIRED_STAGE).exists(),
@@ -638,6 +647,7 @@ fn r1_expiring_final_holdings_preserves_durable_order_without_a_body() {
             store
                 .write_box(
                     BoxHeader {
+                        own_commit: None,
                         protocol_id: [id; 32],
                         ..header(90)
                     },
@@ -647,6 +657,7 @@ fn r1_expiring_final_holdings_preserves_durable_order_without_a_body() {
         }
         store.expire_boxes(90).unwrap();
         assert_eq!(store.box_files().unwrap().count(), 0);
+        store.service_cleanup().unwrap();
         assert_eq!(body_count(&path), 0);
         drop(store);
 
@@ -974,6 +985,7 @@ fn shared_body_outlives_its_first_holding() {
     let own = store
         .write_box(
             BoxHeader {
+                own_commit: None,
                 role: BoxRole::Own,
                 ..header(90)
             },
@@ -991,9 +1003,33 @@ fn shared_body_outlives_its_first_holding() {
     store.expire_boxes(101).unwrap();
     assert_eq!(store.usage().unwrap().body_bytes, 0);
     assert_eq!(store.usage().unwrap().reference_count, 0);
+    store.service_cleanup().unwrap();
     for shard in std::fs::read_dir(path.join("boxes/bodies")).unwrap() {
         assert_eq!(std::fs::read_dir(shard.unwrap().path()).unwrap().count(), 0);
     }
+}
+
+#[test]
+fn r2_cleanup_never_unlinks_a_readmitted_body() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = FileStore::open(&path, OpenMode::Create(DurableBytes::new(1, vec![]))).unwrap();
+    let body = b"same exact body, new lifetime";
+    let old = store.write_box(header(90), body).unwrap();
+    store.expire_boxes(90).unwrap();
+    assert!(store.read_box(old.key).is_err());
+    assert!(store.read_box_body(old.body).is_err());
+    assert_eq!(body_count(&path), 1);
+    assert!(store.has_cleanup());
+    let new = store.write_box(header(91), body).unwrap();
+    assert_ne!(old.key, new.key);
+    assert_eq!(old.body, new.body);
+    store.service_cleanup().unwrap();
+    assert!(!store.has_cleanup());
+    assert_eq!(store.read_box(new.key).unwrap(), body);
+    drop(store);
+    let store = FileStore::open(&path, OpenMode::Existing).unwrap();
+    assert_eq!(store.read_box(new.key).unwrap(), body);
 }
 
 #[test]
@@ -1007,6 +1043,7 @@ fn processing_then_tenant_share_one_body_with_separate_usage() {
     let processing = store
         .write_box(
             BoxHeader {
+                own_commit: None,
                 role: BoxRole::Processing,
                 ..tenant_header
             },
@@ -1059,6 +1096,7 @@ fn processing_then_tenant_share_one_body_with_separate_usage() {
     assert_eq!(body_count(&path), 1);
     assert_eq!(store.read_box(tenant.key).unwrap(), exact);
     store.expire_boxes(90).unwrap();
+    store.service_cleanup().unwrap();
     assert_eq!(body_count(&path), 0);
     let expired = store.usage().unwrap();
     assert_eq!(expired.body_bytes, 0);
@@ -1292,6 +1330,7 @@ fn journal_pins_shared_body_across_expiry_and_releases_by_hash_after_reopen() {
     );
     assert_eq!(store.read_box(holding.key).unwrap(), exact);
     store.expire_boxes(91).unwrap();
+    store.service_cleanup().unwrap();
     assert_eq!(body_count(&path), 0);
 }
 

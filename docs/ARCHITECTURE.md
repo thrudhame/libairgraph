@@ -428,6 +428,15 @@ After existing expiry and pruning, the driver applies verdicts in the same
 reference order and checks exact Processing descriptors against the image.
 The verdicts do not affect archive repair. Later use of an archived descriptor
 reads and checks the exact bytes again. Census checkpoints name their bodies by hash.
+Calendar expiry durably selects one checksummed watermark for the due
+references, fenced by their existing archive ordinals. The watermark
+reserves their removal ordinals in reference-key order and takes them out of
+serving and custody immediately. A later admission cannot fall under that
+watermark, even after wall-clock rollback. The exclusive owner materializes
+canonical removal records in bounded service passes, sharing a directory
+barrier among the records in each touched bucket. Reopen validates and
+replays the same decision before lending bodies; proof compaction can only
+discard its tombstones after the watermark is durably redundant.
 Census posting keeps the greatest committed Network Epoch, suppressing posts
 at or below that epoch even after a clock rollback. This does not govern body
 custody, admission or expiry. Counting keeps exact shelf keys and content IDs
@@ -491,6 +500,16 @@ author reconciles only an undisputed own head; a changed head must receive its
 matching durable receipt before reserve. Offline and no-pull publication retain
 their local path. Deferred writes keep per-stream FIFO without blocking a
 different eligible writer.
+
+The exact own-commit journal reference binds the body address to conversation,
+certificate, stream and protocol position (not the store reservation
+ordinal). Its fragment identity comes from the signing operation. The
+ordinary Own archive reference can inherit this proof only from the matching
+live journal under the same image authority. Legacy references without it
+remain readable but provide no proof. C19 skips covered exact history at or
+below the durable mark, opens uncovered holder data normally, and opens a
+covered witness only when an independently authenticated candidate names its
+position or piece. PROCESS never uses this proof to skip work.
 
 Restart and import exclude completed PROCESS at the exact body hash and
 authenticated conversation generation, before staging or reading its body.

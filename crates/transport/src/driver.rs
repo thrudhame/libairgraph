@@ -262,6 +262,7 @@ fn plan_retained_boxes<'a>(
             6
         };
         let header = BoxHeader {
+            own_commit: None,
             role: BoxRole::Indexer,
             protocol_id: deposit.boxed.id(),
             shelf: encode_placement(&deposit.shelf.placement()),
@@ -278,6 +279,7 @@ fn plan_retained_boxes<'a>(
             .ok_or(DriverError::PersistenceProtocol)?;
         writes.push(BoxWrite {
             header: BoxHeader {
+                own_commit: None,
                 role: BoxRole::Census,
                 protocol_id: record.boxed.id(),
                 shelf: encode_placement(&shelf.placement()),
@@ -314,33 +316,45 @@ fn plan_held_boxes<'a>(
         // An earlier placement pass may already have dropped the in-core WAL
         // reference while the previous durable owner is still the journal.
         let journal_own = recovery.outbox.iter().any(|record| record.body == body);
-        let conversation = own.or_else(|| {
-            if !journal_own {
-                return None;
-            }
-            let original = if boxed.is_archived() {
-                airgraph_core::tenant::VerifiedBox::verify(store.read_box_body(body).ok()?, *shelf)
+        let own_commit = recovery
+            .outbox
+            .iter()
+            .find(|row| row.body == body)
+            .and_then(|row| row.own_commit);
+        let conversation = own_commit
+            .map(|proof| proof.conversation)
+            .or(own)
+            .or_else(|| {
+                if !journal_own {
+                    return None;
+                }
+                let original = if boxed.is_archived() {
+                    airgraph_core::tenant::VerifiedBox::verify(
+                        store.read_box_body(body).ok()?,
+                        *shelf,
+                    )
                     .ok()?
-            } else {
-                boxed.clone()
-            };
-            conversations.values().find_map(|conv| {
-                let author = conv.author.as_ref()?;
-                let received = WallTime(Duration::from_secs(received.0.as_secs()));
-                let epoch = conv.knowledge.clock.epoch(received);
-                let scan = airgraph_core::receiver::EntryScanner::new(
-                    &conv.knowledge,
-                    &original,
-                    &[epoch],
-                    0,
-                )
-                .ok()?;
-                (airgraph_core::identity::cert_digest(&author.identity.local.cert).ok()?
-                    == scan.authenticated_piece().0)
-                    .then_some(conv.knowledge.conv_id)
-            })
-        });
+                } else {
+                    boxed.clone()
+                };
+                conversations.values().find_map(|conv| {
+                    let author = conv.author.as_ref()?;
+                    let received = WallTime(Duration::from_secs(received.0.as_secs()));
+                    let epoch = conv.knowledge.clock.epoch(received);
+                    let scan = airgraph_core::receiver::EntryScanner::new(
+                        &conv.knowledge,
+                        &original,
+                        &[epoch],
+                        0,
+                    )
+                    .ok()?;
+                    (airgraph_core::identity::cert_digest(&author.identity.local.cert).ok()?
+                        == scan.authenticated_piece().0)
+                        .then_some(conv.knowledge.conv_id)
+                })
+            });
         let header = BoxHeader {
+            own_commit,
             role: if own.is_some() || journal_own {
                 BoxRole::Own
             } else {
@@ -400,6 +414,7 @@ fn plan_fork_bodies<'a>(
         .collect::<BTreeSet<_>>();
     for hash in hashes.difference(&pinned).copied().collect::<Vec<_>>() {
         let header = BoxHeader {
+            own_commit: None,
             role: BoxRole::Fork,
             protocol_id: hash,
             shelf: [0; 34],
@@ -466,6 +481,7 @@ fn prune_evidence_references(
 fn processing_header(boxed: &VerifiedBox, received: WallTime) -> BoxHeader {
     let placement = airgraph_wire::schema::encode_placement(&boxed.placement().placement());
     BoxHeader {
+        own_commit: None,
         role: BoxRole::Processing,
         protocol_id: boxed.id(),
         shelf: placement,
@@ -695,6 +711,9 @@ fn apply_open_box_verdicts(
             .expires
             .checked_sub(airgraph_core::clock::TENANT_TTL.as_secs())
             .ok_or(DriverError::PersistenceProtocol)?;
+        if let Some(proof) = file.header.own_commit {
+            lend_own_commit(snapshot, file.body, proof)?;
+        }
         snapshot.held.push((
             shelf,
             boxed,
@@ -808,7 +827,7 @@ fn refresh_archive_recognition(
     removals_since: Option<u64>,
 ) -> Result<(), DriverError> {
     let proof = store.requires_ordinal_proof()?;
-    let maintenance = maintenance && proof;
+    let maintenance = maintenance && proof && !store.has_expiry_cleanup();
     let Some(history) = ordered_recognition(store, high_water, proof, maintenance)? else {
         core.set_archive_recognition(None, removals_since);
         return Ok(());
@@ -823,7 +842,7 @@ fn refresh_archive_recognition(
             .map(BoxSequence)
             .collect();
         if !ordinals.is_empty() {
-            store.compact_retired_box_references(&ordinals)?;
+            store.retire_proved_box_references(&ordinals)?;
             core.discard_archive_removals(&removals);
         }
     }
@@ -888,10 +907,65 @@ fn recover_snapshot(
 ) -> Result<Snapshot, DriverError> {
     let mut snapshot = Snapshot::decode(to_core(&recovery.state, limit)?)?;
     snapshot.restore_reference_facts(store.reference_facts()?)?;
+    for record in &recovery.outbox {
+        let Some(proof) = record.own_commit else {
+            continue;
+        };
+        let Some(entry) = snapshot
+            .outbox
+            .iter()
+            .find(|entry| entry.boxed.body_hash() == record.body)
+        else {
+            return Err(DriverError::PersistenceProtocol);
+        };
+        let author = snapshot
+            .conversations
+            .get(&entry.conv_id)
+            .and_then(|conv| conv.author.as_ref())
+            .ok_or(DriverError::PersistenceProtocol)?;
+        if (
+            entry.conv_id,
+            entry.stream_index,
+            entry.position.epoch,
+            entry.position.counter,
+        ) != (proof.conversation, proof.stream, proof.epoch, proof.counter)
+            || airgraph_core::identity::cert_digest(&author.identity.local.cert)
+                .map_err(|_| DriverError::PersistenceProtocol)?
+                != proof.cert
+        {
+            return Err(DriverError::PersistenceProtocol);
+        }
+        lend_own_commit(&mut snapshot, record.body, proof)?;
+    }
     if let Some(floor) = store.receipt_core_high_water()? {
         snapshot.transaction = snapshot.transaction.max(TransactionId(floor));
     }
     Ok(snapshot)
+}
+
+fn lend_own_commit(
+    snapshot: &mut Snapshot,
+    body: [u8; 32],
+    proof: airgraph_store::OwnCommit,
+) -> Result<(), DriverError> {
+    let proof = airgraph_core::recovery::OwnCommitProof {
+        conversation: proof.conversation,
+        cert: proof.cert,
+        stream: proof.stream,
+        blob_ref: proof.blob_ref,
+        position: airgraph_core::stream::Position {
+            epoch: proof.epoch,
+            counter: proof.counter,
+        },
+    };
+    if snapshot
+        .own_commit_proofs
+        .insert(body, proof)
+        .is_some_and(|old| old != proof)
+    {
+        return Err(DriverError::PersistenceProtocol);
+    }
+    Ok(())
 }
 
 fn recover_commit_map(
@@ -1240,6 +1314,31 @@ impl Durability {
                     exact.bytes.as_slice(),
                 );
                 let exact = to_store(exact);
+                let proof = if let Some(blob_ref) = uploads.own_commit_blob_ref {
+                    let author = conversations
+                        .get(&scope.conv_id)
+                        .and_then(|conv| conv.author.as_ref())
+                        .ok_or(DriverError::PersistenceProtocol)?;
+                    if author.identity.stream_index != scope.stream_index {
+                        return Err(DriverError::PersistenceProtocol);
+                    }
+                    Some(airgraph_store::OwnCommit {
+                        blob_ref,
+                        conversation: scope.conv_id,
+                        cert: airgraph_core::identity::cert_digest(&author.identity.local.cert)
+                            .map_err(|_| DriverError::PersistenceProtocol)?,
+                        stream: scope.stream_index,
+                        epoch: scope.position.epoch,
+                        counter: scope.position.counter,
+                    })
+                } else {
+                    // The generic opaque-operation harness bypasses the
+                    // signing step and therefore has no proof to lend.
+                    if !cfg!(test) {
+                        return Err(DriverError::PersistenceProtocol);
+                    }
+                    None
+                };
                 let removals;
                 if let Some(protected) = protected {
                     let files = self.retention_candidates(
@@ -1249,24 +1348,43 @@ impl Durability {
                         Some(exact.as_slice()),
                     )?;
                     let keys: Vec<_> = files.iter().map(|file| file.key).collect();
-                    let Some(fitting) = self.store.fit_exact_checkpoint(
-                        reservation,
-                        &exact,
-                        digest,
-                        &checkpoint,
-                        &keys,
-                        self.measuring_line.0,
-                    )?
-                    else {
+                    let fitting = if let Some(proof) = proof {
+                        self.store.fit_own_exact_checkpoint(
+                            reservation,
+                            (&exact, proof),
+                            digest,
+                            &checkpoint,
+                            &keys,
+                            self.measuring_line.0,
+                        )?
+                    } else {
+                        self.store.fit_exact_checkpoint(
+                            reservation,
+                            &exact,
+                            digest,
+                            &checkpoint,
+                            &keys,
+                            self.measuring_line.0,
+                        )?
+                    };
+                    let Some(fitting) = fitting else {
                         return Ok(ArchiveExecution::PublishRefused);
                     };
                     evicted.extend(files.into_iter().take(fitting.len()));
                     removals = fitting;
                     checkpoint.removals = &removals;
                 }
-                let receipt =
+                let receipt = if let Some(proof) = proof {
+                    self.store.commit_own_exact_checkpoint(
+                        reservation,
+                        (exact, proof),
+                        digest,
+                        checkpoint,
+                    )?
+                } else {
                     self.store
-                        .commit_exact_checkpoint(reservation, exact, digest, checkpoint)?;
+                        .commit_exact_checkpoint(reservation, exact, digest, checkpoint)?
+                };
                 self.reservations.remove(&intent);
                 self.committed.insert(core, receipt.transaction);
                 receipt
@@ -1641,7 +1759,7 @@ impl Node {
         store.prune_reference_facts()?;
         let geometry =
             airgraph_wire::derive_box_geometry().map_err(|_| DriverError::PersistenceProtocol)?;
-        for warning in store.recover_boxes(sample.wall.0.as_secs())? {
+        for warning in store.recover_boxes_sliced(sample.wall.0.as_secs())? {
             eprintln!("airgraph store box recovery: {warning:?}");
         }
         let processing =
@@ -1730,8 +1848,9 @@ impl Node {
         clock: ClockSample,
     ) -> Result<ProducedEffects, DriverError> {
         if self.durable.archive {
-            self.durable
-                .remove_archive_boxes(|store| Ok(store.expire_boxes(clock.wall.0.as_secs())?))?;
+            self.durable.remove_archive_boxes(|store| {
+                Ok(store.decide_box_expiry(clock.wall.0.as_secs())?)
+            })?;
             let removed = std::mem::take(&mut self.durable.removed_boxes);
             if let Some(previous) = self.recognition_source {
                 let high_water = self.durable.store.box_reference_high_water()?;
@@ -1750,11 +1869,11 @@ impl Node {
             }
             let (line, cost) = self.durable.measuring_line;
             self.core.set_store_room(
-                line.saturating_sub(self.durable.store.usage()?.total_bytes),
+                line.saturating_sub(self.durable.store.post_sweep_usage()?.total_bytes),
                 cost,
             );
             if matches!(&input, Input::Command(_))
-                && self.durable.store.usage()?.total_bytes >= line
+                && self.durable.store.post_sweep_usage()?.total_bytes >= line
             {
                 let protected = self.core.processing_custody();
                 let can_reclaim = !self
@@ -2369,7 +2488,7 @@ impl Node {
             }
         }
         Ok(StoreStatus {
-            usage: self.durable.store.usage()?,
+            usage: self.durable.store.post_sweep_usage()?,
             held_for_others: others.difference(&own).count(),
         })
     }
@@ -2727,6 +2846,20 @@ impl Node {
         // and keep them available even if the turn hit a later fatal error.
         self.events.extend(receive_warnings);
         result?;
+        let finishing_expiry = self.durable.store.has_expiry_cleanup();
+        self.durable.store.service_cleanup()?;
+        if finishing_expiry
+            && !self.durable.store.has_expiry_cleanup()
+            && let Some(high_water) = self.recognition_source
+        {
+            refresh_archive_recognition(
+                &mut self.core,
+                &mut self.durable.store,
+                high_water,
+                true,
+                None,
+            )?;
+        }
         // Shared with the keyed wait: only a completed turn pays the debt.
         self.service_turn_owed = false;
         Ok(())
@@ -2761,6 +2894,10 @@ impl Node {
             let remaining = until.map(|until| until.saturating_duration_since(Instant::now()));
             if remaining == Some(Duration::ZERO) {
                 return Ok(None);
+            }
+            if self.durable.store.has_cleanup() {
+                tokio::task::yield_now().await;
+                continue;
             }
             let clock = self.clock.sample()?;
             let sleep = remaining

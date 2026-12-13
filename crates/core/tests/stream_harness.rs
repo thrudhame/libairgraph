@@ -3250,6 +3250,7 @@ fn d_c10_entry_fork_custody(archive_first: bool) {
             .store(1)
             .write_box(
                 airgraph_store::BoxHeader {
+                    own_commit: None,
                     role: airgraph_store::BoxRole::Tenant,
                     protocol_id: first.id(),
                     shelf: [0; 34],
@@ -4159,6 +4160,7 @@ fn c14_unchanged_multiple_conversations_skip_process_before_archive_read() {
         .store(0)
         .write_box(
             BoxHeader {
+                own_commit: None,
                 role: BoxRole::Tenant,
                 protocol_id: boxed.id(),
                 shelf: stored_shelf,
@@ -4871,4 +4873,359 @@ fn late_entry_receipt_cannot_release_expired_plaintext_or_keep_old_keys() {
     let tip = knowledge(&expired).writers[0].tip.as_ref().unwrap();
     assert!(tip.epoch > entry.position.epoch && tip.advance(entry.position.epoch, 1).is_err());
     assert!(no_message(&kernel));
+}
+
+fn r2_proof(
+    state: &Snapshot,
+    entry: &airgraph_core::author::CommittedEntry,
+) -> airgraph_store::OwnCommit {
+    airgraph_store::OwnCommit {
+        conversation: entry.conv_id,
+        cert: cert_digest(&author(state).identity.local.cert).unwrap(),
+        stream: entry.stream_index,
+        epoch: entry.position.epoch,
+        counter: entry.position.counter,
+        blob_ref: entry.own_blob_ref().unwrap(),
+    }
+}
+
+#[test]
+fn c19_r2_282_proved_bodies_need_no_gate_opens() {
+    c19_r2_restore_cut(282, false);
+}
+
+// Create actual durable reservations and signed commits. Seed the retained
+// holdings in a single final archive checkpoint rather than repeatedly
+// copying the harness's compatibility snapshot while building the fixture.
+fn r2_commit_history(
+    store: &mut FileStore,
+    state: &mut Snapshot,
+    now: WallTime,
+    count: u64,
+    entropy: &mut RestartEntropy,
+) -> Vec<airgraph_core::author::CommittedEntry> {
+    (0..count)
+        .map(|i| {
+            let reserve = TransactionId(state.transaction.0 + 1);
+            let commit = TransactionId(reserve.0 + 1);
+            author_mut(state)
+                .reserve_position(i.to_be_bytes().to_vec(), 10, reserve)
+                .unwrap();
+            state.transaction = reserve;
+            let reservation = store
+                .reserve_intent_with_state_and_facts(
+                    DurableBytes::new(1, author(state).pending_digest().unwrap().to_vec()),
+                    state_bytes(state),
+                    airgraph_store::FactUpdate::Unchanged,
+                )
+                .unwrap();
+            let conv = state.sole_conversation_mut().unwrap();
+            conv.author
+                .as_mut()
+                .unwrap()
+                .commit_entry(
+                    reserve,
+                    commit,
+                    &conv.knowledge,
+                    CommitContext {
+                        read_depth: 4,
+                        timestamp: now.0.as_secs(),
+                        now,
+                        ttl: Duration::from_secs(460800),
+                        maximum_derive: 8,
+                    },
+                    entropy,
+                )
+                .unwrap();
+            state.transaction = commit;
+            let exact = author(state).pending_committed().unwrap();
+            store
+                .commit_own_exact_checkpoint(
+                    reservation,
+                    (
+                        DurableBytes::new(1, exact.boxed.bytes().to_vec()),
+                        r2_proof(state, exact),
+                    ),
+                    exact.boxed.body_hash(),
+                    airgraph_store::ArchiveCheckpoint {
+                        state: state_bytes(state),
+                        facts: airgraph_store::FactUpdate::Unchanged,
+                        writes: &[],
+                        removals: &[],
+                    },
+                )
+                .unwrap();
+            author_mut(state).place_committed(commit).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn c19_r2_intact_2250_reserves_on_own_pull_terminal() {
+    c19_r2_restore_cut(2250, false);
+}
+
+#[test]
+fn c19_r2_stale_restore_authenticates_only_the_new_head_before_reserve() {
+    c19_r2_restore_cut(40, true);
+}
+
+fn c19_r2_restore_cut(count: u64, stale: bool) {
+    use airgraph_core::events::PolicyObservation;
+    use airgraph_core::tenant::Shelf;
+    use airgraph_store::{ArchiveCheckpoint, BoxBody, BoxHeader, BoxRole, BoxWrite, FactUpdate};
+    use airgraph_wire::schema::{Response, Verb, encode_placement};
+    use kernel::{Kernel, Trace};
+
+    let now = wall(72000);
+    let root = tempfile::tempdir().unwrap();
+    let shelf = Shelf::cut(0, [0; 32]).unwrap();
+    let writer = || network_config(2, vec![peer(129).pointer]);
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![
+            network_config(193, vec![peer(129).pointer]),
+            writer(),
+            network_config(129, vec![]),
+        ],
+        vec![Snapshot::default(), snapshot(7), Snapshot::default()],
+        now,
+    );
+    let mut state = snapshot(7);
+    // Counters are zero-based. Abandon a genuine durable reservation at zero
+    // to put exactly `count` committed entries at 1..=count without reuse.
+    author_mut(&mut state)
+        .reserve_position(Vec::new(), 10, TransactionId(1))
+        .unwrap();
+    state.transaction = TransactionId(1);
+    kernel
+        .store(1)
+        .reserve_intent_with_state_and_facts(
+            DurableBytes::new(1, author(&state).pending_digest().unwrap().to_vec()),
+            state_bytes(&state),
+            airgraph_store::FactUpdate::Unchanged,
+        )
+        .unwrap();
+    kernel.restart(1, writer());
+    state = kernel.recovered(1);
+    assert_eq!(author(&state).high_water().unwrap().counter, 0);
+    assert!(author(&state).pending_intent().is_none());
+    let mut entropy = RestartEntropy::default();
+    let historical = r2_commit_history(kernel.store(1), &mut state, now, count, &mut entropy);
+    let at_mark = historical.last().unwrap();
+
+    let offered = if stale {
+        // Continue the exact writer on a separate file store. The restoring
+        // writer will start again from the independently persisted old cut.
+        let mut fork = Snapshot::decode(state.encode(ByteLimit(16 << 20)).unwrap()).unwrap();
+        let mut store = FileStore::open_exclusive(
+            root.path().join("later-writer"),
+            OpenMode::Create(state_bytes(&fork)),
+            limits(),
+        )
+        .unwrap();
+        r2_commit_history(&mut store, &mut fork, now, 2, &mut entropy)
+            .pop()
+            .unwrap()
+    } else {
+        at_mark.clone()
+    };
+    let archive: Vec<_> = historical
+        .iter()
+        .map(|entry| BoxWrite {
+            header: BoxHeader {
+                own_commit: Some(r2_proof(&state, entry)),
+                role: BoxRole::Own,
+                protocol_id: entry.boxed.id(),
+                shelf: encode_placement(&shelf.placement()),
+                placement: encode_placement(&entry.boxed.placement().placement()),
+                expires: entry.expires.0.as_secs(),
+                conversation: Some(entry.conv_id),
+                ring: [0; 9],
+            },
+            body: BoxBody::Existing(entry.boxed.body_hash()),
+        })
+        .collect();
+    state.held = historical
+        .iter()
+        .map(|entry| (shelf, entry.boxed.clone().into_archive(), now))
+        .collect();
+    state.batch.number = 1;
+    state.batch.remaining = Some(state.held.iter().map(|(_, boxed, _)| boxed.id()).collect());
+    let encoded = state.encode(ByteLimit(16 << 20)).unwrap();
+    kernel
+        .store(1)
+        .erase_expired_checkpoint(
+            &[],
+            ArchiveCheckpoint {
+                state: DurableBytes::new(encoded.version.0, encoded.bytes.into_vec()),
+                facts: FactUpdate::Unchanged,
+                writes: &archive,
+                removals: &[],
+            },
+        )
+        .unwrap();
+    kernel.restart_with_commit_proofs(1, writer());
+    let restored = kernel.recovered(1);
+    assert_eq!(restored.held.len() as u64, count);
+    assert_eq!(author(&restored).high_water(), Some(at_mark.position));
+    assert_eq!(author(&restored).parents(), &[at_mark.entry_id]);
+    assert_eq!(
+        at_mark.position,
+        Position {
+            epoch: 10,
+            counter: count
+        }
+    );
+    // Same checked placement across both boxes, even when the offered inner
+    // counter is above the cut. Prove the offered bytes independently.
+    assert_eq!(offered.boxed.placement(), at_mark.boxed.placement());
+    let opened = verify_open_entry(
+        knowledge(&restored),
+        &offered.boxed,
+        &[10],
+        offered.position.counter..offered.position.counter + 1,
+        8,
+    )
+    .unwrap();
+    assert_eq!(opened.entries[0].position, offered.position);
+
+    let mut holder = Snapshot::default();
+    holder.held.push((shelf, offered.boxed.clone(), now));
+    kernel
+        .store(0)
+        .replace_durable(state_bytes(&holder))
+        .unwrap();
+    kernel.restart(0, network_config(193, vec![peer(129).pointer]));
+    kernel.set_entropy(RestartEntropy(1_000_000));
+    for node in [2, 0] {
+        kernel.command(node, Command::Start);
+        kernel.until(|kernel| ready(kernel, node));
+    }
+    kernel.request(
+        0,
+        2,
+        Verb::Register {
+            shelf: shelf.placement(),
+            epoch: 0,
+            write_depth: offered.boxed.placement().depth(),
+        },
+    );
+    kernel.drain();
+    assert!(matches!(
+        kernel.replies.pop(),
+        Some((2, _, Response::Accepted))
+    ));
+    kernel.nodes[1].core.enable_observations();
+    kernel.command(1, Command::Start);
+    kernel.drain();
+    let _process = kernel.hold_due_calendar(1);
+    // The intact case need not force a DATA reply for already-held boxes:
+    // any ordinary terminal result releases the command. The stale fixture
+    // withholds the real later DATA until after observing the durable mark.
+    let held = if stale {
+        kernel.until(|kernel| ready(kernel, 1));
+        Some(kernel.take_paced_reply(1, |_, _, reply| {
+            matches!(reply, Response::Data(Verb::Data { boxes, .. }) if boxes.iter().any(|bytes| bytes == offered.boxed.bytes()))
+        }))
+    } else {
+        None
+    };
+    let begin = kernel.trace.len();
+    kernel.input_next(1, keyed(offered.conv_id, 9, b"first after restore", 51));
+    assert!(kernel.step_queued());
+    assert_eq!(
+        author(&kernel.recovered(1)).high_water(),
+        Some(at_mark.position)
+    );
+
+    let terminal = |kernel: &Kernel| {
+        kernel.trace[begin..].iter().any(|record| matches!(record,
+            Trace::Policy { node: 1, observation: PolicyObservation::PullFinished { shelf: actual, .. }} if *actual == shelf))
+    };
+    if let Some(held) = held {
+        kernel.input(1, Input::Network(held));
+    }
+    kernel.until(terminal);
+    kernel.drain();
+    let reserved = |kernel: &Kernel| {
+        kernel.trace[begin..].iter().any(|record| {
+            matches!(
+                record,
+                Trace::Durable {
+                    node: 1,
+                    operation: "reserve"
+                }
+            )
+        })
+    };
+    if stale {
+        // No turn-count or time ceiling: observe the actual reserve and look
+        // back for historical archive reads while ordinary PROCESS is held.
+        kernel.drain_current_until(|kernel| {
+            author(&kernel.recovered(1)).parents() == [offered.entry_id] || reserved(kernel)
+        });
+        let reconciled = kernel.recovered(1);
+        assert_eq!(author(&reconciled).high_water(), Some(offered.position));
+        assert!(!reserved(&kernel));
+        assert!(kernel.receipt_queued(1, reconciled.transaction));
+        kernel.drain();
+    }
+    if !stale && !reserved(&kernel) {
+        let deadline = kernel.hold_due_calendar(1);
+        kernel.release_deadline(1, deadline);
+        kernel.fire(1, deadline);
+        kernel.drain();
+        assert!(kernel.trace[begin..].iter().any(|item| matches!(item,
+            Trace::BodyRead { node: 1, hash } if *hash == historical[0].boxed.body_hash())));
+        assert_eq!(
+            author(&kernel.recovered(1)).high_water(),
+            Some(at_mark.position)
+        );
+        panic!(
+            "own pull ended but archived counter 1 was reopened instead of reserving {}",
+            count + 1
+        );
+    }
+    let expected = Position {
+        epoch: 10,
+        counter: offered.position.counter + 1,
+    };
+    let durable = kernel.recovered(1);
+    assert_eq!(author(&durable).high_water(), Some(expected));
+    assert!(kernel.first_process_marker(1, begin).is_none());
+    assert!(
+        kernel.publication_outcomes.iter().any(|item| matches!(item,
+        (1, CommandId(51), NodeEvent::PublishCommitted { position, .. }) if *position == expected))
+    );
+    {
+        let reserve = kernel.trace[begin..]
+            .iter()
+            .position(|item| {
+                matches!(
+                    item,
+                    Trace::Durable {
+                        node: 1,
+                        operation: "reserve"
+                    }
+                )
+            })
+            .unwrap();
+        let historical_hashes: BTreeSet<_> = historical
+            .iter()
+            .map(|entry| entry.boxed.body_hash())
+            .collect();
+        let rescanned = kernel.trace[begin..begin + reserve]
+            .iter()
+            .filter(|item| {
+                matches!(item,
+            Trace::BodyRead { node: 1, hash } if historical_hashes.contains(hash))
+            })
+            .count();
+        assert_eq!(
+            rescanned, 0,
+            "authenticated counter {} reconciled and reserved at {}, but redundant history was read first",
+            offered.position.counter, expected.counter
+        );
+    }
 }

@@ -87,6 +87,14 @@ pub struct CommittedEntry {
     pub boxed: VerifiedBox,
     pub received: WallTime,
     pub expires: WallTime,
+    pub(crate) blob_ref: Option<[u8; 32]>,
+}
+
+impl CommittedEntry {
+    /// Only a freshly signed local split supplies this private proof field.
+    pub fn own_blob_ref(&self) -> Option<[u8; 32]> {
+        self.blob_ref
+    }
 }
 
 #[derive(Debug)]
@@ -230,6 +238,7 @@ impl Author {
             position: intent.position,
             entry_id: boxed.0,
             boxed: boxed.1,
+            blob_ref: Some(boxed.2),
             received: context.now,
             expires: WallTime(context.now.0.saturating_add(context.ttl)),
         };
@@ -311,7 +320,7 @@ fn build_entry(
     parents: &[[u8; 32]],
     context: &CommitContext,
     entropy: &mut dyn Entropy,
-) -> Result<([u8; 32], VerifiedBox), AuthorError> {
+) -> Result<([u8; 32], VerifiedBox, [u8; 32]), AuthorError> {
     let position = intent.position;
     let read_depth = context.read_depth;
     let geometry = airgraph_wire::schema::derive_box_geometry().map_err(|_| AuthorError::Size)?;
@@ -379,5 +388,5 @@ fn build_entry(
     frame.proof = mine_outer_postage(&frame)?;
     let bytes = frame.encode();
     let boxed = VerifiedBox::verify(bytes, placement)?;
-    Ok((entry_id, boxed))
+    Ok((entry_id, boxed, frag.blob_ref))
 }

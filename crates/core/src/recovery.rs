@@ -15,6 +15,17 @@ use std::time::Duration;
 
 pub type HeldBox = (Shelf, VerifiedBox, WallTime);
 
+/// Local image-authorized evidence for an exact archived commit, not wire
+/// or reader PROCESS state. Indexed by exact body hash only during restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnCommitProof {
+    pub conversation: [u8; 32],
+    pub cert: [u8; 32],
+    pub stream: [u8; 16],
+    pub position: Position,
+    pub blob_ref: [u8; 32],
+}
+
 /// Archive write dependencies captured before in-core descriptor conversion.
 pub struct ArchiveUploads {
     pub held: Vec<HeldBox>,
@@ -23,6 +34,7 @@ pub struct ArchiveUploads {
     pub processing: Vec<(VerifiedBox, WallTime)>,
     pub census: Vec<crate::census::HeartbeatRecord>,
     pub held_owners: BTreeMap<[u8; 32], [u8; 32]>,
+    pub own_commit_blob_ref: Option<[u8; 32]>,
 }
 
 pub struct PreparedArchive {
@@ -1096,6 +1108,8 @@ pub struct Snapshot {
     pub piece_history: PieceHistory,
     pub process_coverage: ProcessCoverage,
     #[doc(hidden)]
+    pub own_commit_proofs: BTreeMap<[u8; 32], OwnCommitProof>,
+    #[doc(hidden)]
     pub compact_reference_facts: bool,
 }
 
@@ -1118,6 +1132,7 @@ impl Default for Snapshot {
             membership_heals_armed: BTreeSet::new(),
             piece_history: PieceHistory::default(),
             process_coverage: ProcessCoverage::default(),
+            own_commit_proofs: BTreeMap::new(),
             compact_reference_facts: false,
         }
     }
@@ -1416,6 +1431,11 @@ impl Snapshot {
         ArchiveUploads {
             held,
             held_owners,
+            own_commit_blob_ref: self
+                .conversations
+                .values()
+                .filter_map(|conv| conv.author.as_ref()?.pending_committed())
+                .find_map(CommittedEntry::own_blob_ref),
             deposits: std::mem::take(&mut self.deposit_uploads),
             fork: std::mem::take(&mut self.fork_uploads),
             processing: self.batch.processing.values().cloned().collect(),
@@ -2161,6 +2181,7 @@ fn parse_snapshot(
             }
         };
         let entry = CommittedEntry {
+            blob_ref: None,
             conv_id: item[6].fixed()?,
             stream_index: item[7].fixed()?,
             transaction: TransactionId(item[5].uint()?),
@@ -2243,6 +2264,7 @@ fn parse_snapshot(
             .collect::<Result<_, _>>()?,
         piece_history: PieceHistory::restore(&fields[16])?,
         process_coverage: ProcessCoverage::restore(&fields[17])?,
+        own_commit_proofs: BTreeMap::new(),
         compact_reference_facts: false,
     })
 }
@@ -2279,6 +2301,7 @@ mod tests {
         let mut snapshot = Snapshot {
             transaction: tx,
             outbox: vec![CommittedEntry {
+                blob_ref: None,
                 conv_id: scope.conv_id,
                 stream_index: scope.stream_index,
                 transaction: tx,

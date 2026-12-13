@@ -52,6 +52,130 @@ fn groups(path: &Path) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+fn seed_obsolete_groups(path: &Path) -> FileStore {
+    let mut store = seed(path);
+    for generation in 1..48u8 {
+        let change = [FactChange {
+            key: b"expires",
+            value: Some(std::slice::from_ref(&generation)),
+        }];
+        store
+            .replace_with_facts(bytes(1), FactUpdate::Delta(&change))
+            .unwrap();
+    }
+    assert_eq!(groups(path).len(), 48);
+    store
+}
+
+#[test]
+fn r2_cleanup_commit_receipt_precedes_fact_reclamation() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = seed_obsolete_groups(&path);
+    eprintln!("R2 BEGIN COMMIT");
+    let receipt = store
+        .erase_expired_with_facts(bytes(2), &[], FactUpdate::Compact(CHANGES))
+        .unwrap();
+    assert_eq!(
+        store.recover_metadata().unwrap().transaction_high_water,
+        receipt.transaction
+    );
+    assert_state(&store, true);
+    let pending = groups(&path).len();
+    eprintln!("r2 fact groups at durable receipt: {pending}");
+    eprintln!("R2 BEGIN CLEANUP");
+    store.prune_reference_facts().unwrap();
+    eprintln!("R2 END CLEANUP");
+    assert_eq!(groups(&path).len(), 1);
+    assert_eq!(
+        pending, 49,
+        "durable receipt waited for obsolete file cleanup"
+    );
+}
+
+#[test]
+fn r2_cleanup_process_exit_after_first_unlink() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    drop(seed_obsolete_groups(&path));
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "fact_child", "--nocapture"])
+        .env("AIRGRAPH_C15_FACT_PATH", &path)
+        .env("AIRGRAPH_C15_FACT_CUT", "FactPrune/During")
+        .env("AIRGRAPH_C15_FACT_COMPACT", "1")
+        .status()
+        .unwrap();
+    assert_eq!(
+        child.code(),
+        Some(EXIT_AT_CUT),
+        "did not exit within cleanup"
+    );
+    assert_eq!(
+        groups(&path).len(),
+        48,
+        "one of 48 obsolete groups unlinked"
+    );
+    let mut recovered = FileStore::open(&path, OpenMode::Existing).unwrap();
+    assert_state(&recovered, true);
+    recovered.prune_reference_facts().unwrap();
+    assert_eq!(groups(&path).len(), 1);
+    assert_state(&recovered, true);
+}
+
+#[test]
+fn r2_cleanup_never_unlinks_a_reactivated_fact_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = seed(&path);
+    let first = store.reference_fact_root().unwrap();
+    store
+        .replace_with_facts(bytes(2), FactUpdate::Compact(CHANGES))
+        .unwrap();
+    assert_eq!(groups(&path).len(), 2);
+    store
+        .replace_with_facts(bytes(1), FactUpdate::Compact(BASE))
+        .unwrap();
+    assert_eq!(store.reference_fact_root().unwrap(), first);
+    store.service_cleanup().unwrap();
+    assert_eq!(groups(&path).len(), 1);
+    drop(store);
+    assert_state(&FileStore::open(&path, OpenMode::Existing).unwrap(), false);
+}
+
+#[test]
+fn r2_cleanup_requires_reopen_after_uncertain_image_replacement() {
+    use airgraph_store::{Boundary, CutPoint, Operation};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    drop(seed(&path));
+    let mut store = FileStore::open_with_faults(
+        &path,
+        OpenMode::Existing,
+        Box::new(|point: CutPoint| {
+            if (point.operation, point.boundary) == (Operation::Replace, Boundary::After) {
+                return Err(std::io::Error::other("uncertain replacement"));
+            }
+            Ok(())
+        }),
+    )
+    .unwrap();
+    assert!(
+        store
+            .replace_with_facts(bytes(2), FactUpdate::Compact(CHANGES))
+            .is_err()
+    );
+    assert_eq!(
+        store.service_cleanup().unwrap_err().kind(),
+        ErrorKind::Poisoned
+    );
+    drop(store);
+    let mut store = FileStore::open(&path, OpenMode::Existing).unwrap();
+    assert_state(&store, true);
+    store.prune_reference_facts().unwrap();
+    assert_eq!(groups(&path).len(), 1);
+}
+
 fn assert_state(store: &FileStore, installed: bool) {
     let state = if installed { 2 } else { 1 };
     assert_eq!(store.recover_metadata().unwrap().state, bytes(state));
@@ -90,6 +214,7 @@ fn fact_child() {
         FactUpdate::Delta(CHANGES)
     };
     store.replace_with_facts(bytes(2), facts).unwrap();
+    store.prune_reference_facts().unwrap();
     panic!("dependent write returned without reaching the requested cut");
 }
 
@@ -267,7 +392,7 @@ fn c15_marker_own_commit_and_erase_share_the_fact_image() {
         .erase_expired_with_facts(bytes(3), &[], FactUpdate::Compact(&clear))
         .unwrap();
     drop(store);
-    let store = FileStore::open(&path, OpenMode::Existing).unwrap();
+    let mut store = FileStore::open(&path, OpenMode::Existing).unwrap();
     assert_eq!(
         store.recover_metadata().unwrap().transaction_high_water,
         erase.transaction
@@ -275,6 +400,7 @@ fn c15_marker_own_commit_and_erase_share_the_fact_image() {
     assert_eq!(store.recover_metadata().unwrap().state, bytes(3));
     assert_eq!(store.usage().unwrap().body_count, 0);
     assert_eq!(store.usage().unwrap().journal_bytes, 0);
+    store.prune_reference_facts().unwrap();
     assert_eq!(groups(&path).len(), 1);
     assert_eq!(store.reference_facts().unwrap().count(), 0);
     assert!(
@@ -291,6 +417,7 @@ fn c15_image_is_flat_and_fact_bytes_do_not_pin_or_enter_journal() {
     store
         .write_box(
             BoxHeader {
+                own_commit: None,
                 role: BoxRole::Tenant,
                 protocol_id: [1; 32],
                 shelf: [2; 34],
@@ -353,6 +480,7 @@ fn c15_image_is_flat_and_fact_bytes_do_not_pin_or_enter_journal() {
     store
         .replace_with_facts(bytes(2), FactUpdate::Compact(&compact))
         .unwrap();
+    store.prune_reference_facts().unwrap();
     assert_eq!(groups(&path).len(), 1);
     assert_eq!(store.reference_facts().unwrap().count(), 127);
     assert_eq!(store.placement_bytes(own.transaction).unwrap(), bytes(7));

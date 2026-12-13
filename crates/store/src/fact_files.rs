@@ -63,7 +63,9 @@ pub(crate) struct FactFiles {
     directory: PathBuf,
     ready: bool,
     physical: BTreeMap<FactRoot, u64>,
-    reachable: BTreeSet<FactRoot>,
+    reachable: BTreeMap<FactRoot, u64>,
+    obsolete: BTreeMap<FactRoot, u64>,
+    reachable_bytes: u64,
     projection: BTreeMap<Vec<u8>, Vec<u8>>,
     receipt_dirty: BTreeSet<Vec<u8>>,
     pub bytes: u64,
@@ -72,10 +74,10 @@ pub(crate) struct FactFiles {
 impl FactFiles {
     pub(crate) fn bytes_after(&self, prepared: Option<&PreparedFacts<'_>>) -> Option<u64> {
         match prepared {
-            None => Some(self.bytes),
+            None => Some(self.reachable_bytes),
             Some(facts) if facts.compact => Some(facts.frame.len() as u64),
-            Some(facts) if self.physical.contains_key(&facts.root) => Some(self.bytes),
-            Some(facts) => self.bytes.checked_add(facts.frame.len() as u64),
+            Some(facts) if self.reachable.contains_key(&facts.root) => Some(self.reachable_bytes),
+            Some(facts) => self.reachable_bytes.checked_add(facts.frame.len() as u64),
         }
     }
 
@@ -88,7 +90,9 @@ impl FactFiles {
             directory,
             ready: false,
             physical: BTreeMap::new(),
-            reachable: BTreeSet::new(),
+            reachable: BTreeMap::new(),
+            obsolete: BTreeMap::new(),
+            reachable_bytes: 0,
             projection: BTreeMap::new(),
             receipt_dirty: BTreeSet::new(),
             bytes: 0,
@@ -115,10 +119,15 @@ impl FactFiles {
         // Newest first: even a deletion must block all older values.
         let mut projection = BTreeMap::new();
         while let Some(root) = next {
-            if !self.reachable.insert(root) {
+            if self.reachable.contains_key(&root) {
                 return Err(corrupt("cyclic fact group"));
             }
             let bytes = read_addressed(&self.path(root), root.0, "fact group hash")?;
+            self.reachable.insert(root, bytes.len() as u64);
+            self.reachable_bytes = self
+                .reachable_bytes
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| corrupt("reachable fact byte count"))?;
             next = decode(&bytes, |key, value| {
                 projection
                     .entry(key.to_vec())
@@ -158,6 +167,9 @@ impl FactFiles {
             .checked_add(len)
             .ok_or_else(|| corrupt("fact byte count"))?;
         self.physical.insert(root, len);
+        if !self.reachable.contains_key(&root) {
+            self.obsolete.insert(root, len);
+        }
         Ok(())
     }
 
@@ -296,9 +308,15 @@ impl FactFiles {
     pub(crate) fn install(&mut self, prepared: PreparedFacts<'_>) {
         self.receipt_dirty.clear();
         if prepared.compact {
-            self.reachable.clear();
+            self.obsolete.append(&mut self.reachable);
+            self.reachable_bytes = 0;
         }
-        self.reachable.insert(prepared.root);
+        let len = prepared.frame.len() as u64;
+        self.obsolete.remove(&prepared.root);
+        if self.reachable.insert(prepared.root, len).is_none() {
+            // The reachable subset cannot exceed the checked physical total.
+            self.reachable_bytes += len;
+        }
         for (key, value) in prepared.changes {
             if let Some(value) = value {
                 self.projection.insert(key.to_vec(), value.to_vec());
@@ -309,22 +327,22 @@ impl FactFiles {
     }
 
     /// Caller has synced the exact authoritative image before this step.
-    pub(crate) fn prune(&mut self, faults: &mut dyn FaultInjector) -> Result<(), StoreError> {
-        let stale: Vec<_> = self
-            .physical
-            .keys()
-            .filter(|key| !self.reachable.contains(key))
-            .copied()
-            .collect();
-        if stale.is_empty() {
-            return Ok(());
-        }
-        reach(faults, Operation::FactPrune, Boundary::Before)?;
-        for root in stale {
-            unlink_synced(&self.path(root))?;
-            self.bytes -= self.physical.remove(&root).expect("inventoried group");
-        }
-        reach(faults, Operation::FactPrune, Boundary::After)
+    pub(crate) fn prune(
+        &mut self,
+        budget: usize,
+        faults: &mut dyn FaultInjector,
+    ) -> Result<usize, StoreError> {
+        let directory = &self.directory;
+        crate::cleanup::prune_groups(
+            (&mut self.physical, &mut self.obsolete, &mut self.bytes),
+            (budget, Operation::FactPrune),
+            |root| directory.join(hex_digest(root.0)),
+            faults,
+        )
+    }
+
+    pub(crate) fn has_cleanup(&self) -> bool {
+        !self.obsolete.is_empty()
     }
 }
 

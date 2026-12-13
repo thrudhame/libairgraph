@@ -1523,6 +1523,10 @@ struct RestoredWriter {
     generation: u64,
     rings: HashMap<RingKey, InitialOwnPulls>,
     candidates: BTreeMap<[u8; 32], OwnCandidate>,
+    covered: BTreeMap<[u8; 32], crate::recovery::OwnCommitProof>,
+    covered_by_piece: BTreeMap<[u8; 32], Vec<[u8; 32]>>,
+    opened_covered: BTreeSet<[u8; 32]>,
+    covered_by_position: BTreeMap<Position, Vec<[u8; 32]>>,
     pending_bodies: VecDeque<[u8; 32]>,
     scanner: Option<(EntryScanner, [u8; 32])>,
     observations: crate::receiver::OwnHistory,
@@ -1549,7 +1553,9 @@ impl RestoredWriter {
                 boxed: boxed.clone(),
                 received,
             });
-            self.pending_bodies.push_back(hash);
+            if !self.covered.contains_key(&hash) {
+                self.pending_bodies.push_back(hash);
+            }
             self.oldest = Some(self.oldest.map_or(received, |old| old.min(received)));
         }
     }
@@ -2188,7 +2194,14 @@ impl Node {
         self.archive_history.discard(removals);
     }
 
-    fn install_restored(&mut self, state: Snapshot) {
+    fn install_restored(&mut self, mut state: Snapshot) {
+        let mut proofs = BTreeMap::<_, BTreeMap<_, _>>::new();
+        for (hash, proof) in std::mem::take(&mut state.own_commit_proofs) {
+            proofs
+                .entry(proof.conversation)
+                .or_default()
+                .insert(hash, proof);
+        }
         self.recovery_batch = state.batch.remaining.is_some();
         self.marker_wipe = state.batch.wipe_cutoff;
         self.restored_writers = state
@@ -2199,6 +2212,28 @@ impl Node {
                 let cert = crate::identity::cert_digest(&author.identity.local.cert)
                     .expect("verified restored author certificate");
                 let stream = author.identity.stream_index;
+                let covered: BTreeMap<_, _> = proofs
+                    .remove(&id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, proof)| {
+                        proof.cert == cert
+                            && proof.stream == stream
+                            && Some(proof.position) <= author.high_water()
+                    })
+                    .collect();
+                let mut covered_by_position = BTreeMap::<_, Vec<_>>::new();
+                let mut covered_by_piece = BTreeMap::<_, Vec<_>>::new();
+                for (&hash, proof) in &covered {
+                    covered_by_piece
+                        .entry(proof.blob_ref)
+                        .or_default()
+                        .push(hash);
+                    covered_by_position
+                        .entry(proof.position)
+                        .or_default()
+                        .push(hash);
+                }
                 Some((
                     id,
                     RestoredWriter {
@@ -2212,6 +2247,10 @@ impl Node {
                             .map(|ring| (ring.key, InitialOwnPulls::default()))
                             .collect(),
                         candidates: BTreeMap::new(),
+                        covered,
+                        covered_by_position,
+                        covered_by_piece,
+                        opened_covered: BTreeSet::new(),
                         pending_bodies: VecDeque::new(),
                         scanner: None,
                         observations: crate::receiver::OwnHistory::default(),
@@ -8030,11 +8069,14 @@ impl Node {
         }
         for entry in &self.state.outbox {
             if let Some(writer) = self.restored_writers.get_mut(&entry.conv_id)
-                // A retiring journal can lose its archive reference before the
-                // pull ends. Share its exact bytes until C19 is done with it.
-                && let Ok(boxed) = entry.boxed.materialize(read)
+            // A retiring journal can lose its archive reference before the
+            // pull ends. Share its exact bytes until C19 is done with it.
             {
-                writer.observe_body(&boxed, entry.received);
+                if writer.covered.contains_key(&entry.boxed.body_hash()) {
+                    writer.observe_body(&entry.boxed, entry.received);
+                } else if let Ok(boxed) = entry.boxed.materialize(read) {
+                    writer.observe_body(&boxed, entry.received);
+                }
             }
         }
     }
@@ -8166,6 +8208,16 @@ impl Node {
                     hash,
                 )
                 .map_err(|_| StepError::InvalidInput)?;
+                if let Some(hashes) = writer.covered_by_piece.remove(&piece.frag.blob_ref) {
+                    Self::observe_covered_candidates(
+                        conv,
+                        &mut writer,
+                        hashes,
+                        &epochs,
+                        max_derive,
+                        read,
+                    )?;
+                }
                 writer.pieces.entry(sighting.id).or_default().push(sighting);
                 writer.scanner = Some((scanner, hash));
             }
@@ -8176,6 +8228,16 @@ impl Node {
                 Ok(Some(opened)) => {
                     let piece = PieceId::of(opened.signer, &opened.piece);
                     for entry in &opened.entries {
+                        if let Some(hashes) = writer.covered_by_position.remove(&entry.position) {
+                            Self::observe_covered_candidates(
+                                conv,
+                                &mut writer,
+                                hashes,
+                                &epochs,
+                                max_derive,
+                                read,
+                            )?;
+                        }
                         writer.observations.observe(entry, hash, piece);
                     }
                     effects = self.establish_own_forks(
@@ -8209,6 +8271,52 @@ impl Node {
             read,
         );
         self.reconcile_own_history(id, writer, &epochs, effects)
+    }
+
+    // A newly verified candidate naming a known position or fragment may
+    // conflict. Open just the exact local witnesses, never the old history.
+    fn observe_covered_candidates(
+        conv: &crate::recovery::Conversation,
+        writer: &mut RestoredWriter,
+        hashes: Vec<[u8; 32]>,
+        epochs: &std::ops::RangeInclusive<u64>,
+        max_derive: u64,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<(), StepError> {
+        for hash in hashes {
+            let position = writer.covered[&hash].position;
+            if !epochs.contains(&position.epoch) || writer.opened_covered.contains(&hash) {
+                continue;
+            }
+            let Some(candidate) = writer.candidates.get(&hash) else {
+                continue;
+            };
+            let Ok(frame) = candidate.boxed.open_frame(read) else {
+                continue;
+            };
+            let Ok(Some(scanner)) = EntryScanner::probe_row(
+                &conv.knowledge,
+                writer.cert,
+                writer.stream,
+                &frame,
+                &[position.epoch],
+                max_derive,
+            ) else {
+                continue;
+            };
+            let Ok(opened) = scanner.open_own_commit_at(position.counter) else {
+                continue;
+            };
+            let piece = PieceId::of(opened.signer, &opened.piece);
+            let sighting = PieceSighting::new(opened.signer, opened.epoch, &opened.piece, hash)
+                .map_err(|_| StepError::InvalidInput)?;
+            writer.pieces.entry(piece).or_default().push(sighting);
+            writer.opened_covered.insert(hash);
+            for entry in &opened.entries {
+                writer.observations.observe(entry, hash, piece);
+            }
+        }
+        Ok(())
     }
 
     fn establish_own_forks(
@@ -8622,7 +8730,26 @@ impl Node {
                     }
                     self.own_pull_consumers
                         .retain(|_, owners| !owners.is_empty());
-                    writer.pending_bodies = writer.candidates.keys().copied().collect();
+                    writer.pending_bodies = writer
+                        .candidates
+                        .keys()
+                        .copied()
+                        .filter(|hash| !writer.covered.contains_key(hash))
+                        .collect();
+                    writer.opened_covered.clear();
+                    for (&hash, proof) in &writer.covered {
+                        let by_position = writer
+                            .covered_by_position
+                            .entry(proof.position)
+                            .or_default();
+                        if !by_position.contains(&hash) {
+                            by_position.push(hash);
+                        }
+                        let by_piece = writer.covered_by_piece.entry(proof.blob_ref).or_default();
+                        if !by_piece.contains(&hash) {
+                            by_piece.push(hash);
+                        }
+                    }
                     writer.scanner = None;
                     writer.observations = crate::receiver::OwnHistory::default();
                     writer.pieces.clear();
@@ -11615,6 +11742,7 @@ mod observation_tests {
         let boxed = make_heartbeat(0, 1, &mut entropy).unwrap();
         let received = node.current_wall();
         node.state.outbox.push(crate::author::CommittedEntry {
+            blob_ref: None,
             conv_id: [0; 32],
             stream_index: [0; 16],
             transaction: TransactionId(1),

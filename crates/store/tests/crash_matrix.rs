@@ -48,6 +48,7 @@ const GROUP_REF_BYTES: usize = BOX_FILE_HEADER_BYTES - 16 + 8 + 32;
 
 fn processing_header() -> BoxHeader {
     BoxHeader {
+        own_commit: None,
         role: BoxRole::Processing,
         protocol_id: [1; 32],
         shelf: [2; 34],
@@ -301,6 +302,7 @@ fn perform(
             } else {
                 store.replace_checkpoint(checkpoint)?;
             }
+            store.service_cleanup()?;
         }
         _ => panic!("unknown action"),
     }
@@ -310,6 +312,7 @@ fn perform(
 
 fn archive_header(role: BoxRole, id: u8, expires: u64) -> BoxHeader {
     BoxHeader {
+        own_commit: None,
         role,
         protocol_id: [id; 32],
         expires,
@@ -1092,6 +1095,7 @@ fn reached_replace(action: &str, point: CutPoint) -> bool {
         | Operation::BoxBodyBarrier
         | Operation::BoxReferenceBarrier
         | Operation::BoxRemove
+        | Operation::ExpiryMaterialize
         | Operation::BoxEvictionStage
         | Operation::BoxCompact
         | Operation::BoxCompactReplace
@@ -1196,6 +1200,7 @@ fn assert_recovery(root: &Path, action: &str, cut: CutPoint, base: Transaction) 
                 store.placement_bytes(base).unwrap_err().kind(),
                 ErrorKind::InvalidOperation
             );
+            store.service_cleanup().unwrap();
         }
         "publish" => {
             assert_eq!(recovered.outbox.len(), 1);
@@ -1450,6 +1455,7 @@ fn processing_process_exit_matrix_recovers_admission_in_publication_order() {
             BTreeSet::new()
         };
         store.prune_processing_references(&retained).unwrap();
+        store.service_cleanup().unwrap();
         assert_eq!(
             store.box_files().unwrap().count(),
             usize::from(has_image),
