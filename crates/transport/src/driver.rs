@@ -32,8 +32,8 @@ use crate::{
         state_trace,
     },
     udp::{
-        DatagramRead, DatagramSent, MoverEvent, MoverOutput, QueueAdmission, SessionSlotsSnapshot,
-        SocketError, UdpMover,
+        DatagramRead, DatagramSent, MoverEvent, MoverOutput, QueueAdmission, RequestWork,
+        SessionSlotsSnapshot, SocketError, UdpMover,
     },
 };
 use airgraph_core::census::ArchivedHeartbeat;
@@ -1770,7 +1770,8 @@ pub struct Node {
     recognition_verified: bool,
     removal_proof: Option<RemovalProof>,
     deferred: VecDeque<DeferredInput>,
-    parked: Option<(RingKey, NetworkMetadata)>,
+    parked: Option<(RingKey, NetworkMetadata, Option<RequestWork>)>,
+    retired_request_ops: u64,
     finished_ingress: VecDeque<(RingKey, Option<GenerationContext>, MoverOutput)>,
     measuring_line: (u64, u64),
     command_reclaim: Option<bool>,
@@ -1974,6 +1975,7 @@ impl Node {
             removal_proof: None,
             deferred: VecDeque::new(),
             parked: None,
+            retired_request_ops: 0,
             finished_ingress: VecDeque::new(),
             measuring_line,
             command_reclaim: None,
@@ -2186,6 +2188,15 @@ impl Node {
             step,
             effects,
         } = effects;
+        // The entire list is outstanding before its first effect can sync
+        // the movers. Keep only exact work references through that transition.
+        let _requests: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Send(envelope) => self.retain_request_work(envelope.metadata),
+                _ => None,
+            })
+            .collect();
         let mut completions = VecDeque::new();
         for (effect, work) in effects.into_iter().enumerate() {
             match work {
@@ -2203,7 +2214,7 @@ impl Node {
                         Ok(None) => {}
                         Err(DriverError::Mover(
                             MoverError::UnknownRequest | MoverError::Expired,
-                        )) if self.parked.is_some_and(|(_, ingress)| {
+                        )) if self.parked.as_ref().is_some_and(|(_, ingress, _)| {
                             ingress.reverse_path == metadata.reverse_path
                         }) => {}
                         Err(error) => return Err(error),
@@ -2313,8 +2324,18 @@ impl Node {
         mut envelope: NetworkEnvelope,
         origin: Producer,
     ) -> Result<Option<Box<NetworkCompletion>>, DriverError> {
-        let context = envelope.metadata.request.context;
-        if !self.network_permitted() || self.core.context_for(context.ring) != Some(context) {
+        let original = envelope.metadata;
+        let context = original.request.context;
+        let _work = self.retain_request_work(original);
+        if self.skip_retired_request(original, "send") {
+            self.core.settle_named_scope(original, false);
+            return Ok(None);
+        }
+        let current = self.core.context_for(context.ring);
+        if self.network_permitted() && current != Some(context) && original.reverse_path.is_some() {
+            return Err(MoverError::UnknownRequest.into());
+        }
+        if !self.network_permitted() || current != Some(context) {
             self.core.settle_named_scope(envelope.metadata, false);
             if self.observe {
                 let reason = if !self.network_permitted() {
@@ -2332,6 +2353,10 @@ impl Node {
             return Ok(None);
         }
         self.sync_network()?;
+        if self.skip_retired_request(original, "send") {
+            self.core.settle_named_scope(original, false);
+            return Ok(None);
+        }
         self.core.guard_named_scope_send(&mut envelope)?;
         let now = self.clock.sample()?.monotonic.0;
         let metadata = envelope.metadata;
@@ -2640,9 +2665,12 @@ impl Node {
     }
 
     fn finish_parked_ingress(&mut self) -> Result<(), DriverError> {
-        let Some((ring, metadata)) = self.parked.take() else {
+        let Some((ring, metadata, _work)) = self.parked.take() else {
             return Ok(());
         };
+        if self.skip_retired_request(metadata, "durable completion") {
+            return Ok(());
+        }
         if let Some(mover) = self.movers.get_mut(&ring) {
             let before = mover.active_context();
             match mover.finish_durable_ingress(metadata, self.clock.monotonic().0) {
@@ -2773,6 +2801,21 @@ impl Node {
     fn network_permitted(&self) -> bool {
         self.running && !self.durable_airplane && !self.fenced
     }
+    fn retain_request_work(&self, metadata: NetworkMetadata) -> Option<RequestWork> {
+        self.movers
+            .get(&metadata.request.context.ring)?
+            .retain_request_work(metadata)
+    }
+
+    fn skip_retired_request(&mut self, metadata: NetworkMetadata, operation: &str) -> bool {
+        skip_retired_request(
+            self.movers.get(&metadata.request.context.ring),
+            &mut self.retired_request_ops,
+            metadata,
+            operation,
+        )
+    }
+
     fn sync_helper_scopes(&mut self) {
         for mover in self.movers.values_mut() {
             if let Some(context) = mover.active_context() {
@@ -2780,7 +2823,14 @@ impl Node {
                     .core
                     .retire_helper_owners(context, |session| mover.names_live_session(session))
                 {
-                    mover.retire_scope_ingress(ingress);
+                    if !skip_retired_request(
+                        Some(mover),
+                        &mut self.retired_request_ops,
+                        ingress,
+                        "scope retirement",
+                    ) {
+                        mover.retire_scope_ingress(ingress);
+                    }
                 }
             }
         }
@@ -3192,6 +3242,9 @@ impl Node {
                         )?;
                     }
                     MoverEvent::Completion(completion) => {
+                        if self.skip_retired_request(completion.metadata, "network completion") {
+                            continue;
+                        }
                         if completion.outcome == airgraph_core::contract::NetworkOutcome::GaveUp
                             && self.movers.get(&ring).is_some_and(|mover| {
                                 !mover.relay_ingress_present(completion.metadata)
@@ -3212,6 +3265,10 @@ impl Node {
                     }
                     MoverEvent::Network(envelope) => {
                         let metadata = envelope.metadata;
+                        let work = self.retain_request_work(metadata);
+                        if self.skip_retired_request(metadata, "ingress") {
+                            continue;
+                        }
                         if self.core.context_for(ring) != Some(metadata.request.context)
                             || !self.network_permitted()
                         {
@@ -3244,12 +3301,18 @@ impl Node {
                             Err(error) => return Err(error),
                         };
                         if accepted && !committed && self.store_busy() {
+                            if self.skip_retired_request(metadata, "park") {
+                                continue;
+                            }
                             let mover = self
                                 .movers
                                 .get_mut(&ring)
                                 .ok_or(DriverError::PersistenceProtocol)?;
                             mover.hold_ingress_for_durable(metadata)?;
-                            self.parked = Some((ring, metadata));
+                            self.parked = Some((ring, metadata, work));
+                            continue;
+                        }
+                        if self.skip_retired_request(metadata, "request completion") {
                             continue;
                         }
                         if let Some(mover) = self.movers.get_mut(&ring) {
@@ -3747,6 +3810,23 @@ fn record_datagram_sent(
     }
 }
 
+fn skip_retired_request(
+    mover: Option<&UdpMover>,
+    counter: &mut u64,
+    metadata: NetworkMetadata,
+    operation: &str,
+) -> bool {
+    if !mover.is_some_and(|mover| mover.request_was_retired(metadata)) {
+        return false;
+    }
+    *counter = counter.saturating_add(1);
+    eprintln!(
+        "airgraph: skipped {operation} for a generation-retired request (generation {}, retired_request_ops={counter})",
+        metadata.request.context.generation.0
+    );
+    true
+}
+
 fn peer_rejection(error: &MoverError) -> bool {
     !matches!(
         error,
@@ -3787,6 +3867,7 @@ mod tests {
     mod receive_order;
     mod recognition_reopen;
     mod relay_succession;
+    mod retired_handle;
     mod review_corrections;
     mod session_retirement;
     mod store_worker;

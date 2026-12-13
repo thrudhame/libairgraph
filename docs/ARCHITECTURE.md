@@ -155,6 +155,12 @@ Local context is not a remote-supplied field. A newly received peer request
 is assigned to the receiving ring's current input owner only after the
 adapter has performed the relevant packet/session checks.
 
+When changing generation, the mover records the exact issued request and
+reverse handle for outstanding driver work only. The driver's common check
+skips and counts operations on those retired owners, not arbitrary missing
+handles. Releasing the last work reference erases the record. This keeps
+neither a live reply path nor any deadline, credit, body, or durable state.
+
 Node-owned calendar deadlines remain active while offline and through ring
 retirement. `ClockAdvanced` permits explicit calendar processing without
 network progress. Neither sleep, airplane mode, a processing backlog nor

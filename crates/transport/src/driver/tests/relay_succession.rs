@@ -1157,7 +1157,7 @@ async fn held_mover_get(cross_epoch: bool, roll_back: bool, fill_slots: bool) {
             break;
         }
     }
-    assert_eq!(hub.parked.unwrap().1.request, deposit.request);
+    assert_eq!(hub.parked.as_ref().unwrap().1.request, deposit.request);
     (&mut held.entered).await.unwrap();
     if cross_epoch {
         let wall = Arc::clone(&wall);
@@ -1197,7 +1197,7 @@ async fn held_mover_get(cross_epoch: bool, roll_back: bool, fill_slots: bool) {
         hub.ingress_admitted.is_none(),
         "the admission cut hook was not reached"
     );
-    assert_eq!(hub.parked.unwrap().1.request, deposit.request);
+    assert_eq!(hub.parked.as_ref().unwrap().1.request, deposit.request);
     assert!(
         !outcomes
             .iter()
