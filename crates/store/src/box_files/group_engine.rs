@@ -143,8 +143,8 @@ fn ordered_distinct_roles_and_actual_phase_barriers() {
     let [tenant, processing, census, own] = [
         header(BoxRole::Tenant, 1, 10),
         header(BoxRole::Processing, 1, 10),
-        header(BoxRole::Census, 2, 20),
-        header(BoxRole::Own, 3, 20),
+        header(BoxRole::Census, 2, REF_BUCKET_SECS + 20),
+        header(BoxRole::Own, 3, REF_BUCKET_SECS + 20),
     ];
     let writes = [
         new(tenant, a),
@@ -244,7 +244,7 @@ fn ordered_distinct_roles_and_actual_phase_barriers() {
                 (Bodies, shards[1].clone()),
                 (Bodies, boxes.bodies.clone()),
                 (References, boxes.bucket(10)),
-                (References, boxes.bucket(20)),
+                (References, boxes.bucket(REF_BUCKET_SECS + 20)),
                 (References, boxes.refs.clone()),
             ]
         );

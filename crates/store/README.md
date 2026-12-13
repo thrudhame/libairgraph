@@ -109,7 +109,8 @@ not forgery, encryption or rollback. CBOR uses the workspace's selected minicbor
 
 No migration is performed. Provision old stores separately. Body files live
 under `boxes/bodies/<hash prefix>/` keyed by unpersonalized BLAKE2b-256, and
-ordinary holding references under `boxes/refs/<expiry>/`. `write_box` orders
+ordinary holding references under `boxes/refs/<expiry / 3600>/`, with exact
+whole-second expiry in each record. `write_box` orders
 body before reference; the caller places the reference before its checkpoint.
 Expiry removes holdings before collecting unreferenced bodies. On startup the
 installed image alone determines the live journal pins before the archive

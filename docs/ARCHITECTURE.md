@@ -443,7 +443,8 @@ them. Completion grants neither PROCESS coverage nor archive custody.
 
 The archive stores one exact body per BLAKE2b-256 digest under
 `boxes/bodies/<prefix>/`. Each holding has its own hashed file under
-`boxes/refs/<expiry>/`. One typed Persist syncs the new body files and their
+`boxes/refs/<expiry / 3600>/`, with its exact expiry in the record. One typed
+Persist syncs the new body files and their
 touched directories, then the references and their directories, before facts
 and the one runtime image. Grouped references become authoritative at that
 image, not at their own rename. Reopen syncs the checked installed image

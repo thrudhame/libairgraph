@@ -247,6 +247,15 @@ impl BoxFiles {
         budget: usize,
         faults: &mut dyn FaultInjector,
     ) -> Result<(), StoreError> {
+        self.sweep_expiry_at_barrier(budget, faults, &mut |_| Ok(()))
+    }
+
+    fn sweep_expiry_at_barrier(
+        &mut self,
+        budget: usize,
+        faults: &mut dyn FaultInjector,
+        observe: &mut impl FnMut(group::GroupCut<'_>) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         let mut phase = group::Phase::new(group::GroupPhase::References);
         let operation = Operation::ExpiryMaterialize;
         let mut work = 0;
@@ -267,7 +276,7 @@ impl BoxFiles {
                     file_bytes: 0,
                 };
                 phase.publish(
-                    &self.refs.join(file.key.expires.to_string()),
+                    &reference_bucket(&self.refs, file.key.expires),
                     &hex_digest(file.key.digest),
                     &Record::removal_bytes(file, reference.removal.expect("expiry ordinal")),
                     operation,
@@ -287,7 +296,7 @@ impl BoxFiles {
                 break;
             }
         }
-        phase.finish(&self.refs, &mut |_| Ok(()))?;
+        phase.finish(&self.refs, observe)?;
         if work > 0 {
             reach(faults, operation, Boundary::After)?;
         }
@@ -300,4 +309,49 @@ impl BoxFiles {
         }
         batch.sync()
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn r3_a_same_hour_expiry_wave_syncs_one_reference_bucket() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("store");
+    platform::create_directory(&root).unwrap();
+    let (mut boxes, _) = BoxFiles::open(&root, None, []).unwrap();
+    let bytes = b"one body with separate exact receipt expiries";
+    let hash = box_body_hash(bytes);
+    boxes.put_body(hash, bytes, || Ok(())).unwrap();
+    for n in 0..200u64 {
+        boxes
+            .put_reference(
+                BoxHeader {
+                    own_commit: None,
+                    role: BoxRole::Tenant,
+                    protocol_id: [n as u8; 32],
+                    shelf: [2; 34],
+                    placement: [3; 34],
+                    expires: REF_BUCKET_SECS + n,
+                    conversation: None,
+                    ring: [0; 9],
+                },
+                hash,
+            )
+            .unwrap();
+    }
+    let mut faults = |_| Ok(());
+    let decision = boxes
+        .decide_expiry(REF_BUCKET_SECS + 199, &mut faults)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision.retired.len(), 200);
+    let mut synced = Vec::new();
+    boxes
+        .sweep_expiry_at_barrier(usize::MAX, &mut faults, &mut |event| {
+            if let group::GroupCut::DirectorySynced(group::GroupPhase::References, path) = event {
+                synced.push(path.to_owned());
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(synced, [boxes.bucket(REF_BUCKET_SECS)]);
 }

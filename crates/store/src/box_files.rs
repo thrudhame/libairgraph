@@ -20,11 +20,15 @@ pub(crate) mod group;
 
 const SEMANTIC_BYTES: usize = 184;
 const ADMISSION_BYTES: usize = SEMANTIC_BYTES + 8;
+// Independent exact-expiry witness for a damaged live header. The directory
+// carries only the hour, so the ordinal tag must authenticate this second.
+const LIVE_ORDER_BYTES: usize = ADMISSION_BYTES + 8;
 const ORDER_TAG_BYTES: usize = 16;
-pub const BOX_FILE_HEADER_BYTES: usize = ADMISSION_BYTES + ORDER_TAG_BYTES;
+pub const BOX_FILE_HEADER_BYTES: usize = LIVE_ORDER_BYTES + ORDER_TAG_BYTES;
 const REMOVAL_TAG: u8 = 0x80;
 const REMOVAL_BYTES: usize = ADMISSION_BYTES + 8 + 32;
-const WATERMARK_BYTES: usize = 2 + 8 + 32;
+const WATERMARK_BYTES: usize = 2 + 8 + 8 + 32;
+const REF_BUCKET_SECS: u64 = 3600;
 pub(crate) const BOXES_DIR: &str = "boxes";
 pub(crate) const TEMP: &str = "box.next";
 const VERSION: u8 = 3;
@@ -55,8 +59,8 @@ pub struct BoxHeader {
     pub protocol_id: [u8; 32],
     pub shelf: [u8; 34],
     pub placement: [u8; 34],
-    /// Absolute, caller-owned expiry in whole seconds. A bucket contains only
-    /// files with its exact expiry, so bucket cleanup changes no TTL deadline.
+    /// Absolute, caller-owned expiry in whole seconds. Directory bucketing
+    /// changes no TTL deadline or expiry ordering.
     pub expires: u64,
     pub conversation: Option<[u8; 32]>,
     /// The ring owning an indexer's shelf reference; zero for other roles.
@@ -196,8 +200,9 @@ impl Record {
     fn live_bytes(prefix: &[u8; ADMISSION_BYTES], key: BoxKey) -> [u8; BOX_FILE_HEADER_BYTES] {
         let mut bytes = [0; BOX_FILE_HEADER_BYTES];
         bytes[..ADMISSION_BYTES].copy_from_slice(prefix);
-        bytes[ADMISSION_BYTES..]
-            .copy_from_slice(&record_checksum(key, &prefix[SEMANTIC_BYTES..])[..ORDER_TAG_BYTES]);
+        bytes[ADMISSION_BYTES..LIVE_ORDER_BYTES].copy_from_slice(&key.expires.to_be_bytes());
+        let tag = record_checksum(key, &bytes[SEMANTIC_BYTES..LIVE_ORDER_BYTES]);
+        bytes[LIVE_ORDER_BYTES..].copy_from_slice(&tag[..ORDER_TAG_BYTES]);
         bytes
     }
 
@@ -288,26 +293,57 @@ impl Record {
         let mut bytes = [0; WATERMARK_BYTES];
         bytes[0] = VERSION;
         bytes[2..10].copy_from_slice(&sequence.0.to_be_bytes());
-        let digest = record_checksum(key, &bytes[..10]);
-        bytes[10..].copy_from_slice(&digest);
+        bytes[10..18].copy_from_slice(&key.expires.to_be_bytes());
+        let digest = record_checksum(key, &bytes[..18]);
+        bytes[18..].copy_from_slice(&digest);
         bytes
     }
 
-    fn decode(bytes: &[u8], key: BoxKey) -> Result<Self, StoreError> {
-        if matches!(bytes.first(), Some(&GROUP_VERSION | &OWN_GROUP_VERSION)) {
-            return Self::decode_group(bytes, key);
-        }
+    fn check_version(bytes: &[u8]) -> Result<(), StoreError> {
         if let Some(&version) = bytes.first()
-            && version != VERSION
+            && !matches!(version, VERSION | GROUP_VERSION | OWN_GROUP_VERSION)
         {
             return Err(StoreError::new(
                 ErrorKind::UnsupportedVersion,
                 "box reference version",
             ));
         }
+        Ok(())
+    }
+
+    fn scan_key(bytes: &[u8], digest: [u8; 32], bucket: u64) -> Result<BoxKey, StoreError> {
+        Self::check_version(bytes)?;
+        let number = |fields: &[u8]| u64::from_be_bytes(fields.try_into().expect("expiry width"));
+        let expires = if bytes.get(1) == Some(&0) && bytes.len() == WATERMARK_BYTES {
+            number(&bytes[10..18])
+        } else {
+            let field = bytes.get(103..111).ok_or_else(|| corrupt("box expiry"))?;
+            let expires = number(field);
+            if bytes.len() == BOX_FILE_HEADER_BYTES {
+                let witness = number(&bytes[ADMISSION_BYTES..LIVE_ORDER_BYTES]);
+                if witness != expires && box_body_hash(&bytes[..ADMISSION_BYTES]) != digest {
+                    witness
+                } else {
+                    expires
+                }
+            } else {
+                expires
+            }
+        };
+        if expires / REF_BUCKET_SECS != bucket {
+            return Err(corrupt("box reference in wrong expiry bucket"));
+        }
+        Ok(BoxKey { expires, digest })
+    }
+
+    fn decode(bytes: &[u8], key: BoxKey) -> Result<Self, StoreError> {
+        Self::check_version(bytes)?;
+        if matches!(bytes.first(), Some(&GROUP_VERSION | &OWN_GROUP_VERSION)) {
+            return Self::decode_group(bytes, key);
+        }
         match bytes.get(1) {
             Some(0) if bytes.len() == WATERMARK_BYTES => {
-                if bytes[10..] != record_checksum(key, &bytes[..10]) {
+                if bytes[18..] != record_checksum(key, &bytes[..18]) {
                     return Err(corrupt("reference watermark integrity"));
                 }
                 Ok(Self::Watermark(decode_sequence(&bytes[2..10])?))
@@ -329,8 +365,9 @@ impl Record {
                 Ok(Self::Reference(Box::new(reference)))
             }
             Some(kind) if kind & REMOVAL_TAG == 0 && bytes.len() == BOX_FILE_HEADER_BYTES => {
-                let (prefix, tag) = bytes.split_at(ADMISSION_BYTES);
-                let expected = record_checksum(key, &prefix[SEMANTIC_BYTES..]);
+                let (data, tag) = bytes.split_at(LIVE_ORDER_BYTES);
+                let prefix = &data[..ADMISSION_BYTES];
+                let expected = record_checksum(key, &data[SEMANTIC_BYTES..]);
                 match (
                     Self::decode_prefix(prefix, key),
                     tag == &expected[..ORDER_TAG_BYTES],
@@ -790,7 +827,7 @@ impl BoxFiles {
             if name == expiry::DIRECTORY {
                 continue;
             }
-            let expires = name
+            let bucket = name
                 .to_str()
                 .and_then(|s| s.parse::<u64>().ok().filter(|n| n.to_string() == s))
                 .ok_or_else(|| corrupt("box bucket name"))?;
@@ -807,22 +844,21 @@ impl BoxFiles {
                     continue;
                 }
                 if let Some(name) = name.strip_suffix(eviction::SUFFIX) {
-                    let key = BoxKey {
-                        expires,
-                        digest: parse_digest(name).ok_or_else(|| corrupt("eviction filename"))?,
-                    };
+                    let digest = parse_digest(name).ok_or_else(|| corrupt("eviction filename"))?;
                     let installed =
                         installed.ok_or_else(|| corrupt("eviction requires image authority"))?;
-                    let (owner, reference) =
-                        eviction::decode(&read_data(&file, Some(eviction::FRAME_BYTES))?, key)?;
+                    let data = read_data(&file, Some(eviction::FRAME_BYTES))?;
+                    let removal = data
+                        .get(..REMOVAL_BYTES)
+                        .ok_or_else(|| corrupt("eviction frame"))?;
+                    let key = Record::scan_key(removal, digest, bucket)?;
+                    let (owner, reference) = eviction::decode(&data, key)?;
                     evictions.insert(key, (owner <= installed, reference, file));
                     continue;
                 }
-                let key = BoxKey {
-                    expires,
-                    digest: parse_digest(name).ok_or_else(|| corrupt("box filename"))?,
-                };
+                let digest = parse_digest(name).ok_or_else(|| corrupt("box filename"))?;
                 let data = read_reference_data(&file)?;
+                let key = Record::scan_key(&data, digest, bucket)?;
                 if matches!(data.first(), Some(&GROUP_VERSION | &OWN_GROUP_VERSION))
                     && installed.is_none()
                 {
@@ -1011,7 +1047,7 @@ impl BoxFiles {
     }
 
     fn bucket(&self, expires: u64) -> PathBuf {
-        self.refs.join(expires.to_string())
+        reference_bucket(&self.refs, expires)
     }
 
     fn reference_path(&self, key: BoxKey) -> PathBuf {
@@ -1602,7 +1638,7 @@ impl BoxFiles {
                 .pop_first()
                 .expect("queued tombstone");
             batch.unlink(&self.reference_path(key))?;
-            buckets.insert(key.expires);
+            buckets.insert(self.bucket(key.expires));
             if i == 0 {
                 reach(faults, Operation::BoxCompactUnlink, Boundary::During)?;
             }
@@ -1610,8 +1646,8 @@ impl BoxFiles {
         batch.sync()?;
         reach(faults, Operation::BoxCompactUnlink, Boundary::After)?;
         let mut removed_bucket = false;
-        for expires in buckets {
-            removed_bucket |= remove_empty_directory(&self.bucket(expires))?;
+        for bucket in buckets {
+            removed_bucket |= remove_empty_directory(&bucket)?;
         }
         if removed_bucket {
             sync_archive_directory(&self.refs, "sync empty box bucket removal")?;
@@ -1653,6 +1689,10 @@ impl BoxFiles {
         }
         Ok(())
     }
+}
+
+fn reference_bucket(refs: &Path, expires: u64) -> PathBuf {
+    refs.join((expires / REF_BUCKET_SECS).to_string())
 }
 
 fn body_location(bodies: &Path, hash: [u8; 32]) -> (PathBuf, String) {
