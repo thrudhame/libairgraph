@@ -12,6 +12,7 @@ use std::{
 };
 
 mod eviction;
+mod expiry;
 pub(crate) mod group;
 
 const SEMANTIC_BYTES: usize = 184;
@@ -25,6 +26,11 @@ pub(crate) const BOXES_DIR: &str = "boxes";
 pub(crate) const TEMP: &str = "box.next";
 const VERSION: u8 = 3;
 const GROUP_VERSION: u8 = 4;
+// Only image-owned Own references may carry an exact-commit proof. The
+// full record checksum binds its suffix to the body and image owner. Legacy
+// records and non-live (tombstone) records never lend a proof.
+const OWN_GROUP_VERSION: u8 = 5;
+const OWN_GROUP_BYTES: usize = GROUP_BYTES + crate::OwnCommit::WIDTH;
 const GROUP_BYTES: usize = ADMISSION_BYTES + 8 + 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +47,7 @@ pub enum BoxRole {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoxHeader {
+    pub own_commit: Option<crate::OwnCommit>,
     pub role: BoxRole,
     pub protocol_id: [u8; 32],
     pub shelf: [u8; 34],
@@ -87,6 +94,7 @@ impl BoxHeader {
             _ => return None,
         };
         (bytes[0] == VERSION).then_some(Self {
+            own_commit: None,
             role,
             protocol_id: bytes[3..35].try_into().ok()?,
             shelf: bytes[35..69].try_into().ok()?,
@@ -168,37 +176,72 @@ impl Record {
         bytes
     }
 
-    fn group_bytes(file: BoxFile, owner: Transaction) -> [u8; GROUP_BYTES] {
-        let mut bytes = [0; GROUP_BYTES];
+    fn group_width(header: BoxHeader) -> usize {
+        if header.own_commit.is_some() {
+            OWN_GROUP_BYTES
+        } else {
+            GROUP_BYTES
+        }
+    }
+
+    fn group_bytes(file: BoxFile, owner: Transaction) -> Vec<u8> {
+        let mut bytes = vec![0; Self::group_width(file.header)];
         bytes[..ADMISSION_BYTES].copy_from_slice(&Self::live_prefix(
             file.header,
             file.body,
             file.admission,
         ));
         bytes[0] = GROUP_VERSION;
-        let (data, checksum) = bytes.split_at_mut(ADMISSION_BYTES + 8);
-        data[ADMISSION_BYTES..].copy_from_slice(&owner.0.to_be_bytes());
+        let proof_start = ADMISSION_BYTES + 8;
+        let checksum_start = bytes.len() - 32;
+        let (data, checksum) = bytes.split_at_mut(checksum_start);
+        data[ADMISSION_BYTES..proof_start].copy_from_slice(&owner.0.to_be_bytes());
+        if let Some(proof) = file.header.own_commit {
+            data[0] = OWN_GROUP_VERSION;
+            data[proof_start..].copy_from_slice(&proof.encode());
+        }
         checksum.copy_from_slice(&record_checksum(file.key, data));
         bytes
     }
 
     fn decode_group(bytes: &[u8], key: BoxKey) -> Result<Self, StoreError> {
-        if bytes.len() != GROUP_BYTES {
+        let has_proof = bytes[0] == OWN_GROUP_VERSION;
+        if bytes.len()
+            != if has_proof {
+                OWN_GROUP_BYTES
+            } else {
+                GROUP_BYTES
+            }
+        {
             return Err(corrupt("grouped reference frame"));
         }
-        let (data, checksum) = bytes.split_at(ADMISSION_BYTES + 8);
+        let proof_start = ADMISSION_BYTES + 8;
+        let (data, checksum) = bytes.split_at(bytes.len() - 32);
         if checksum != record_checksum(key, data) {
             // Without the binding, even a plausible future owner is untrusted.
             return Err(corrupt("grouped reference integrity"));
         }
-        let owner = u64::from_be_bytes(data[ADMISSION_BYTES..].try_into().expect("owner width"));
+        let owner = u64::from_be_bytes(
+            data[ADMISSION_BYTES..proof_start]
+                .try_into()
+                .expect("owner width"),
+        );
         if owner == 0 {
             return Err(corrupt("zero grouped reference owner"));
         }
         let mut prefix = [0; ADMISSION_BYTES];
         prefix.copy_from_slice(&data[..ADMISSION_BYTES]);
         prefix[0] = VERSION;
-        let reference = Self::decode_prefix(&prefix, key)?;
+        let mut reference = Self::decode_prefix(&prefix, key)?;
+        if has_proof {
+            let proof = crate::OwnCommit::decode(&data[proof_start..])
+                .filter(|proof| {
+                    reference.header.role == BoxRole::Own
+                        && reference.header.conversation == Some(proof.conversation)
+                })
+                .ok_or_else(|| corrupt("own commit reference"))?;
+            reference.header.own_commit = Some(proof);
+        }
         Ok(Self::Grouped(Box::new(reference), Transaction(owner)))
     }
 
@@ -226,7 +269,7 @@ impl Record {
     }
 
     fn decode(bytes: &[u8], key: BoxKey) -> Result<Self, StoreError> {
-        if bytes.first() == Some(&GROUP_VERSION) {
+        if matches!(bytes.first(), Some(&GROUP_VERSION | &OWN_GROUP_VERSION)) {
             return Self::decode_group(bytes, key);
         }
         if let Some(&version) = bytes.first()
@@ -384,6 +427,9 @@ pub(crate) struct BoxFiles {
     complete: bool,
     superseded_count: usize,
     bodies_live: BTreeMap<[u8; 32], BodyUse>,
+    obsolete_bodies: BTreeMap<[u8; 32], bool>,
+    obsolete_tombstones: BTreeSet<BoxKey>,
+    expiry: expiry::Expiry,
 }
 
 #[derive(Default)]
@@ -488,6 +534,9 @@ impl BoxFiles {
             complete: false,
             superseded_count: 0,
             bodies_live: BTreeMap::new(),
+            obsolete_bodies: BTreeMap::new(),
+            obsolete_tombstones: BTreeSet::new(),
+            expiry: expiry::Expiry::default(),
         };
         inspect_optional_directory(&this.bodies)?;
         // Collect opaque records to learn every reference to a body before
@@ -496,7 +545,9 @@ impl BoxFiles {
         // body I/O error or the live journal check.
         let mut cleanup = ScanCleanup::default();
         let mut records = Vec::new();
-        let scan = this.scan_buckets(&mut cleanup, &mut records, installed);
+        let scan = this
+            .scan_buckets(&mut cleanup, &mut records, installed)
+            .and_then(|()| this.expiry.recover(&this.refs, &mut records));
         let mut bodies = OpenBodies {
             by_hash: BTreeMap::new(),
             invalid: BTreeSet::new(),
@@ -642,6 +693,9 @@ impl BoxFiles {
             let entry = entry.map_err(|err| io_error("read box bucket", err))?;
             let path = entry.path();
             let name = entry.file_name();
+            if name == expiry::DIRECTORY {
+                continue;
+            }
             let expires = name
                 .to_str()
                 .and_then(|s| s.parse::<u64>().ok().filter(|n| n.to_string() == s))
@@ -675,7 +729,9 @@ impl BoxFiles {
                     digest: parse_digest(name).ok_or_else(|| corrupt("box filename"))?,
                 };
                 let data = read_reference_data(&file)?;
-                if data.first() == Some(&GROUP_VERSION) && installed.is_none() {
+                if matches!(data.first(), Some(&GROUP_VERSION | &OWN_GROUP_VERSION))
+                    && installed.is_none()
+                {
                     return Err(StoreError::new(
                         ErrorKind::UnsupportedVersion,
                         "grouped reference requires image authority",
@@ -687,7 +743,7 @@ impl BoxFiles {
                             cleanup.inactive.push(file);
                             continue;
                         }
-                        (Record::Reference(reference), GROUP_BYTES)
+                        (Record::Reference(reference), data.len())
                     }
                     record => (record, BOX_FILE_HEADER_BYTES),
                 };
@@ -725,7 +781,14 @@ impl BoxFiles {
                         ..removed
                     };
                     match &*record {
-                        ScanRecord::Live(reference, _) if *reference == live => (),
+                        ScanRecord::Live(reference, _)
+                            if BoxReference {
+                                header: BoxHeader {
+                                    own_commit: None,
+                                    ..reference.header
+                                },
+                                ..*reference
+                            } == live => {}
                         ScanRecord::Removed(reference) if committed && *reference == removed => (),
                         _ => return Err(corrupt("eviction does not match its reference")),
                     }
@@ -775,6 +838,7 @@ impl BoxFiles {
         cleanup: ScanCleanup,
         grouped: bool,
     ) -> Result<Vec<BoxWarning>, StoreError> {
+        self.expiry.sync_recovered(&self.refs)?;
         if self.proof.is_some() {
             OrdinalProof::remove_staging(&self.root)?;
         }
@@ -795,9 +859,11 @@ impl BoxFiles {
             // The prior process may have exited after rename, before sync.
             // Reestablish the installed proof's authority before deletion.
             OrdinalProof::sync_installed(&self.root)?;
+            let mut batch = crate::cleanup::UnlinkBatch::default();
             for key in cleanup.superseded {
-                unlink_synced(&self.reference_path(key))?;
+                batch.unlink(&self.reference_path(key))?;
             }
+            batch.sync()?;
             self.superseded_count = 0;
         }
         let mut warnings = Vec::new();
@@ -1002,6 +1068,9 @@ impl BoxFiles {
                 journal: false,
             },
         );
+        // A later write can publish the same content address before its
+        // queued unlink. It is live again only with this new ownership.
+        self.obsolete_bodies.remove(&hash);
         Ok(())
     }
 
@@ -1012,12 +1081,12 @@ impl BoxFiles {
             .journal = true;
     }
 
-    pub(crate) fn unpin_journal(&mut self, hash: [u8; 32]) -> Result<(), StoreError> {
+    pub(crate) fn unpin_journal(&mut self, hash: [u8; 32]) {
         self.bodies_live
             .get_mut(&hash)
             .expect("pinned journal body")
             .journal = false;
-        self.collect_body(hash)
+        self.queue_unused_body(hash, false);
     }
 
     pub(crate) fn put_body(
@@ -1041,6 +1110,9 @@ impl BoxFiles {
         header: BoxHeader,
         body: [u8; 32],
     ) -> Result<BoxFile, StoreError> {
+        if header.own_commit.is_some() {
+            return Err(corrupt("own commit proof requires grouped image"));
+        }
         let len = self
             .bodies_live
             .get(&body)
@@ -1100,16 +1172,8 @@ impl BoxFiles {
         now: u64,
         faults: &mut dyn FaultInjector,
     ) -> Result<(), StoreError> {
-        while let Some(file) = self
-            .index
-            .values()
-            .next()
-            .copied()
-            .filter(|f| f.key.expires <= now)
-        {
-            self.remove_reference(file, faults)?;
-        }
-        Ok(())
+        self.decide_expiry(now, faults)?;
+        self.sweep_expiry(usize::MAX, faults)
     }
 
     /// Fork roots are selected by the authoritative reader checkpoint, not
@@ -1177,10 +1241,13 @@ impl BoxFiles {
                 ..file.into()
             },
         );
-        self.collect_body(file.body)
+        self.queue_unused_body(file.body, false);
+        Ok(())
     }
 
-    fn detach_reference(&mut self, file: BoxFile, removed: BoxReference) {
+    fn detach_reference(&mut self, file: BoxFile, mut removed: BoxReference) {
+        // Canonical tombstones strip live commit proof exactly as on reopen.
+        removed.header.own_commit = None;
         let removal = removed.removal.expect("removal ordinal");
         self.high_water = removal;
         self.removed.insert(removal, removed);
@@ -1200,6 +1267,12 @@ impl BoxFiles {
         oldest_cut: BoxSequence,
         faults: &mut dyn FaultInjector,
     ) -> Result<(), StoreError> {
+        if self.has_expiry_cleanup() {
+            return Err(StoreError::new(
+                ErrorKind::InvalidOperation,
+                "expiry materialization pending",
+            ));
+        }
         if oldest_cut == self.high_water
             && let Some(newest) = self.removed.get(&self.high_water)
         {
@@ -1237,6 +1310,12 @@ impl BoxFiles {
         &self,
         removals: &[BoxSequence],
     ) -> Result<Vec<BoxReference>, StoreError> {
+        if self.has_expiry_cleanup() {
+            return Err(StoreError::new(
+                ErrorKind::InvalidOperation,
+                "expiry materialization pending",
+            ));
+        }
         if !self.has_proof() {
             return Err(StoreError::new(
                 ErrorKind::UnsupportedVersion,
@@ -1294,10 +1373,9 @@ impl BoxFiles {
                 .publish_selected(&self.root, selected, faults)?,
         );
         for reference in selected {
-            // Never change body custody: these are already verified tombstones.
-            let cut = |boundary| reach(faults, Operation::BoxCompactUnlink, boundary);
-            unlink_synced_with_cut(&self.reference_path(reference.key), cut)?;
-            remove_empty_bucket(&self.refs, &self.bucket(reference.key.expires))?;
+            // The proof already provides the exact admission/removal pair.
+            // Until that proof exists the checksummed tombstone is authority.
+            self.obsolete_tombstones.insert(reference.key);
             self.removed
                 .remove(&reference.removal.expect("selected removal"));
         }
@@ -1326,34 +1404,78 @@ impl BoxFiles {
         remove_empty_bucket(&self.refs, &self.bucket(key.expires))
     }
 
-    fn collect_body(&mut self, hash: [u8; 32]) -> Result<(), StoreError> {
-        self.collect_body_with_cut(hash, || Ok(()))
-    }
-
-    fn collect_body_with_cut(
-        &mut self,
-        hash: [u8; 32],
-        after_unlink: impl FnOnce() -> Result<(), StoreError>,
-    ) -> Result<(), StoreError> {
+    fn queue_unused_body(&mut self, hash: [u8; 32], eviction: bool) {
         let body = self.bodies_live.get(&hash).expect("tracked body");
         if !body.journal && body.refs == 0 {
-            let (dir, name) = self.body_location(hash);
-            let lock = open_directory(&dir)?;
-            match remove_file(&dir.join(name)) {
-                Ok(()) => {
-                    after_unlink()?;
-                    platform::sync_directory(&lock)
-                        .map_err(|err| io_error("sync body removal", err))?;
-                }
-                Err(error)
-                    if error
-                        .source
-                        .as_ref()
-                        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
-                Err(error) => return Err(error),
-            }
             self.body_bytes -= body.len;
             self.bodies_live.remove(&hash);
+            self.obsolete_bodies.insert(hash, eviction);
+        }
+    }
+
+    pub(crate) fn has_cleanup(&self) -> bool {
+        !self.obsolete_bodies.is_empty()
+            || !self.obsolete_tombstones.is_empty()
+            || self.has_expiry_cleanup()
+    }
+
+    pub(crate) fn sweep_tombstones(
+        &mut self,
+        budget: usize,
+        faults: &mut dyn FaultInjector,
+    ) -> Result<(), StoreError> {
+        let count = budget.min(self.obsolete_tombstones.len());
+        if count == 0 {
+            return Ok(());
+        }
+        let mut batch = crate::cleanup::UnlinkBatch::default();
+        let mut buckets = BTreeSet::new();
+        reach(faults, Operation::BoxCompactUnlink, Boundary::Before)?;
+        for i in 0..count {
+            let key = self
+                .obsolete_tombstones
+                .pop_first()
+                .expect("queued tombstone");
+            batch.unlink(&self.reference_path(key))?;
+            buckets.insert(key.expires);
+            if i == 0 {
+                reach(faults, Operation::BoxCompactUnlink, Boundary::During)?;
+            }
+        }
+        batch.sync()?;
+        reach(faults, Operation::BoxCompactUnlink, Boundary::After)?;
+        let mut removed_bucket = false;
+        for expires in buckets {
+            removed_bucket |= remove_empty_directory(&self.bucket(expires))?;
+        }
+        if removed_bucket {
+            sync_archive_directory(&self.refs, "sync empty box bucket removal")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sweep_bodies(
+        &mut self,
+        budget: usize,
+        faults: &mut dyn FaultInjector,
+    ) -> Result<(), StoreError> {
+        let mut batch = crate::cleanup::UnlinkBatch::default();
+        let mut evicted = false;
+        for _ in 0..budget.min(self.obsolete_bodies.len()) {
+            let (hash, eviction) = self.obsolete_bodies.pop_first().expect("queued body");
+            let (dir, name) = self.body_location(hash);
+            if eviction && !evicted {
+                reach(faults, Operation::BoxEvictionSweep, Boundary::Before)?;
+            }
+            batch.unlink_optional(&dir.join(name))?;
+            if eviction && !evicted {
+                reach(faults, Operation::BoxEvictionSweep, Boundary::During)?;
+                evicted = true;
+            }
+        }
+        batch.sync()?;
+        if evicted {
+            reach(faults, Operation::BoxEvictionSweep, Boundary::After)?;
         }
         Ok(())
     }
@@ -1424,7 +1546,7 @@ fn stage_and_replace(
 }
 
 fn read_reference_data(path: &Path) -> Result<Vec<u8>, StoreError> {
-    read_data(path, Some(REMOVAL_BYTES))
+    read_data(path, Some(OWN_GROUP_BYTES))
 }
 
 pub(crate) fn read_addressed(

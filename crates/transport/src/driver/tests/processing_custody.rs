@@ -365,6 +365,15 @@ pub(super) fn receipt_author() -> (
     airgraph_core::identity::Knowledge,
     airgraph_core::author::Author,
 ) {
+    receipt_author_at(RECEIVED + 10)
+}
+
+pub(super) fn receipt_author_at(
+    wall: u64,
+) -> (
+    airgraph_core::identity::Knowledge,
+    airgraph_core::author::Author,
+) {
     use airgraph_core::{
         author::{Author, LocalIdentity, WriterIdentity},
         clock::FamilyClock,
@@ -377,7 +386,7 @@ pub(super) fn receipt_author() -> (
     let persona_seed = Secret::new([11; 32]);
     let device_seed = Secret::new([12; 32]);
     let cert = mint_device_cert(&persona_seed, public_key(&device_seed)).unwrap();
-    let now = WallTime(Duration::from_secs(RECEIVED + 10));
+    let now = WallTime(Duration::from_secs(wall));
     let family = FamilyClock::new(2, 2, 8192).unwrap();
     let tip = |n| Tip {
         epoch: family.epoch(now),
@@ -1087,6 +1096,7 @@ async fn f1_retention_image_cut_child() {
         }),
     );
     node.drive_effects(batch).unwrap();
+    node.durable.store.service_cleanup().unwrap();
     panic!("image cut not reached");
 }
 
@@ -1319,6 +1329,7 @@ async fn f1_retention_metadata_no_fit_abandons_position_without_exposing_or_evic
             .store
             .write_box_reference(
                 BoxHeader {
+                    own_commit: None,
                     role: BoxRole::Indexer,
                     protocol_id: entry.boxed.id(),
                     shelf: encode_placement(&page.shelf.placement()),
@@ -1339,6 +1350,7 @@ async fn f1_retention_metadata_no_fit_abandons_position_without_exposing_or_evic
         .store
         .write_box(
             BoxHeader {
+                own_commit: None,
                 role: BoxRole::Indexer,
                 protocol_id: [0; 32],
                 shelf: [0; 34],
@@ -1532,6 +1544,7 @@ async fn check_c15_ack_reopen(reopen_online: fn(PathBuf, bool, u64) -> Result<No
             .store
             .write_box(
                 BoxHeader {
+                    own_commit: None,
                     role: BoxRole::Tenant,
                     protocol_id: boxed.id(),
                     shelf: placement,
@@ -1584,6 +1597,7 @@ async fn check_c15_ack_reopen(reopen_online: fn(PathBuf, bool, u64) -> Result<No
     let before_retry = node.durable.store.recover_metadata().unwrap();
     let folded_root = node.durable.store.reference_fact_root().unwrap();
     assert_ne!(folded_root, root_after);
+    drain_physical_cleanup(&mut node);
     assert_eq!(receipt_files(&path).len(), 1);
     assert_eq!(recovered(&node).acknowledged, [consumed].into());
     let second_id = retry.1;
@@ -1679,6 +1693,7 @@ async fn check_c15_ack_reopen(reopen_online: fn(PathBuf, bool, u64) -> Result<No
     assert!(message_rows(&mut node).is_empty());
     assert!(recovered(&node).acknowledged.is_empty());
     assert_eq!(node.durable.store.reference_facts().unwrap().count(), 0);
+    drain_physical_cleanup(&mut node);
     assert_eq!(
         std::fs::read_dir(path.join("boxes/facts")).unwrap().count(),
         1
@@ -1694,6 +1709,14 @@ async fn check_c15_ack_reopen(reopen_online: fn(PathBuf, bool, u64) -> Result<No
     node.acknowledge(consumed).await.unwrap();
     assert!(node.durable.store.recover_metadata().unwrap() == after_expiry);
     assert_eq!(receipt_files(&path), receipts_at_expiry);
+}
+
+fn drain_physical_cleanup(node: &mut Node) {
+    // Observe physical counts at quiescence without running the calendar,
+    // processing original receipts or admitting network input in the fixture.
+    while node.durable.store.has_cleanup() {
+        node.durable.store.service_cleanup().unwrap();
+    }
 }
 
 fn install_test_batch(node: &mut Node, snapshot: Snapshot) {
@@ -1904,6 +1927,7 @@ async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
                 node.durable.store.reference_facts().unwrap().count(),
                 3 * all_ids.len()
             );
+            drain_physical_cleanup(&mut node);
             let mut bytes = 0;
             for file in std::fs::read_dir(path.join("boxes/facts")).unwrap() {
                 let data = std::fs::read(file.unwrap().path()).unwrap();
@@ -2175,6 +2199,7 @@ fn reopened_processing_rejects_missing_live_reference_even_if_body_is_held() {
         .store
         .write_box(
             BoxHeader {
+                own_commit: None,
                 role: BoxRole::Tenant,
                 protocol_id: boxed.id(),
                 shelf: placement,

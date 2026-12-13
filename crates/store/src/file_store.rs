@@ -11,8 +11,8 @@ use zeroize::Zeroizing;
 use crate::{
     Boundary, BoxFile, BoxHeader, BoxKey, BoxReference, BoxSequence, BoxWarning, BoxWrite,
     Committed, CommittedRef, CutPoint, DurableBytes, DurableReceipt, ErrorKind, FactRoot,
-    FactUpdate, FaultInjector, Operation, Position, ReceiptCheckpoint, Recovery, RecoveryMetadata,
-    Reservation, StoreError, StoreLimits, StoreUsage, Transaction, box_body_hash,
+    FactUpdate, FaultInjector, Operation, OwnCommit, Position, ReceiptCheckpoint, Recovery,
+    RecoveryMetadata, Reservation, StoreError, StoreLimits, StoreUsage, Transaction, box_body_hash,
     box_files::{
         BOXES_DIR, BoxFiles, VerifyOpenBody,
         group::{GroupCut, GroupPhase},
@@ -311,6 +311,13 @@ impl FileStore {
         Ok(std::mem::take(&mut self.box_warnings))
     }
 
+    /// Startup selects the calendar decision but leaves canonical reference
+    /// materialization to the existing exclusive owner's service turns.
+    pub fn recover_boxes_sliced(&mut self, now: u64) -> Result<Vec<BoxWarning>, StoreError> {
+        self.decide_box_expiry(now)?;
+        Ok(std::mem::take(&mut self.box_warnings))
+    }
+
     pub fn box_files(&self) -> Result<impl Iterator<Item = BoxFile> + '_, StoreError> {
         Ok(self.boxes()?.files())
     }
@@ -363,6 +370,18 @@ impl FileStore {
         &mut self,
         removals: &[BoxSequence],
     ) -> Result<(), StoreError> {
+        self.retire_proved_box_references(removals)?;
+        let boxes = self.boxes.as_mut().expect("open boxes");
+        let result = boxes.sweep_tombstones(usize::MAX, self.faults.as_mut());
+        self.retire_on_error(result)
+    }
+
+    /// Install the verified proof now; the owner can reclaim the superseded
+    /// tombstones on its ordinary bounded cleanup turns.
+    pub fn retire_proved_box_references(
+        &mut self,
+        removals: &[BoxSequence],
+    ) -> Result<(), StoreError> {
         let selected = self.boxes()?.select_retired(removals)?;
         let boxes = self.boxes.as_mut().expect("open boxes");
         let result = boxes.compact_selected(&selected, self.faults.as_mut());
@@ -375,10 +394,25 @@ impl FileStore {
     }
 
     pub fn usage(&self) -> Result<StoreUsage, StoreError> {
+        self.usage_with_group_bytes(
+            self.facts.bytes,
+            self.receipts.as_ref().map_or(0, |r| r.bytes),
+        )
+    }
+
+    /// The exact measuring line excludes already unreachable files. Their
+    /// deletion may take later service turns and cannot change an admission.
+    pub fn post_sweep_usage(&self) -> Result<StoreUsage, StoreError> {
+        let facts = self.facts.bytes_after(None).ok_or_else(usage_overflow)?;
+        let receipts = self.receipts.as_ref().map_or(0, ReceiptFiles::live_bytes);
+        self.usage_with_group_bytes(facts, receipts)
+    }
+
+    fn usage_with_group_bytes(&self, facts: u64, receipts: u64) -> Result<StoreUsage, StoreError> {
         let (body_bytes, body_count, reference_count, reference_bytes) = self.boxes()?.counts()?;
         let reference_bytes = reference_bytes
-            .checked_add(self.facts.bytes)
-            .and_then(|n| n.checked_add(self.receipts.as_ref().map_or(0, |r| r.bytes)))
+            .checked_add(facts)
+            .and_then(|n| n.checked_add(receipts))
             .ok_or_else(usage_overflow)?;
         let total_bytes = self
             .lengths
@@ -423,18 +457,61 @@ impl FileStore {
         // parent sync. Do not remove that previous image's dependencies until
         // we have reasserted the installed authority's publication boundary.
         self.sync_image_authority()?;
-        self.prune_synced_reference_facts()?;
-        self.prune_synced_receipts()
+        self.prune_synced_groups(usize::MAX)
     }
 
-    fn prune_synced_reference_facts(&mut self) -> Result<(), StoreError> {
-        let result = self.facts.prune(self.faults.as_mut());
-        self.retire_on_error(result)
+    /// Schedule another normal owner turn while unreachable files remain.
+    pub fn has_cleanup(&self) -> bool {
+        self.facts.has_cleanup()
+            || self
+                .receipts
+                .as_ref()
+                .is_some_and(ReceiptFiles::has_cleanup)
+            || self.boxes.as_ref().is_some_and(BoxFiles::has_cleanup)
     }
 
-    fn prune_synced_receipts(&mut self) -> Result<(), StoreError> {
+    pub fn has_expiry_cleanup(&self) -> bool {
+        self.boxes
+            .as_ref()
+            .is_some_and(BoxFiles::has_expiry_cleanup)
+    }
+
+    /// One bounded reclamation slice on the exclusive store owner. No
+    /// transaction selects or waits for this advisory work.
+    pub fn service_cleanup(&mut self) -> Result<(), StoreError> {
+        // An uncertain replacement may have selected a new authority that
+        // this retired handle still considers obsolete. Reopen is mandatory.
+        self.active()?;
+        if self.has_cleanup() {
+            self.sync_image_authority()?;
+            self.prune_synced_groups(64)?;
+            let result = self
+                .boxes
+                .as_mut()
+                .expect("open boxes")
+                .sweep_expiry(16, self.faults.as_mut());
+            self.retire_on_error(result)?;
+            let result = self
+                .boxes
+                .as_mut()
+                .expect("open boxes")
+                .sweep_bodies(16, self.faults.as_mut());
+            self.retire_on_error(result)?;
+            let result = self
+                .boxes
+                .as_mut()
+                .expect("open boxes")
+                .sweep_tombstones(16, self.faults.as_mut());
+            self.retire_on_error(result)?;
+        }
+        Ok(())
+    }
+
+    fn prune_synced_groups(&mut self, budget: usize) -> Result<(), StoreError> {
+        let result = self.facts.prune(budget, self.faults.as_mut());
+        self.retire_on_error(result)?;
         if let Some(receipts) = &mut self.receipts {
-            let result = receipts.prune(self.faults.as_mut());
+            let result = receipts.prune(budget, self.faults.as_mut());
             self.retire_on_error(result)?;
         }
         Ok(())
@@ -520,6 +597,15 @@ impl FileStore {
         self.retire_on_error(result)
     }
 
+    /// Commit expiry before exposing its logical effects; no reference file
+    /// is rewritten or deleted here.
+    pub fn decide_box_expiry(&mut self, now: u64) -> Result<(), StoreError> {
+        self.active()?;
+        let boxes = self.boxes.as_mut().expect("open boxes");
+        let result = boxes.decide_expiry(now, self.faults.as_mut());
+        self.retire_on_error(result)
+    }
+
     pub fn prune_checkpoint_references(
         &mut self,
         forks: &std::collections::BTreeSet<[u8; 32]>,
@@ -546,6 +632,9 @@ impl FileStore {
     }
 
     pub fn write_box(&mut self, header: BoxHeader, bytes: &[u8]) -> Result<BoxFile, StoreError> {
+        if header.own_commit.is_some() {
+            return Err(invalid("own commit proof requires image authority"));
+        }
         let body = box_body_hash(bytes);
         self.active()?;
         self.reach(Operation::BoxWrite, Boundary::Before)?;
@@ -560,6 +649,9 @@ impl FileStore {
         header: BoxHeader,
         body: [u8; 32],
     ) -> Result<BoxFile, StoreError> {
+        if header.own_commit.is_some() {
+            return Err(invalid("own commit proof requires image authority"));
+        }
         self.read_box_body(body)?;
         self.reach(Operation::BoxWrite, Boundary::Before)?;
         self.publish_reference(header, body)
@@ -709,7 +801,30 @@ impl FileStore {
         digest: [u8; 32],
         checkpoint: ArchiveCheckpoint<'_>,
     ) -> Result<DurableReceipt, StoreError> {
-        let next = self.exact_commit_image(reservation, &exact, digest, checkpoint.state)?;
+        self.commit_exact_with_proof(reservation, exact, digest, checkpoint, None)
+    }
+
+    /// The typed adapter lends the protocol scope of the exact signed bytes
+    /// owned by this reservation. The store binds it to their computed hash.
+    pub fn commit_own_exact_checkpoint(
+        &mut self,
+        reservation: Reservation,
+        (exact, proof): (DurableBytes, OwnCommit),
+        digest: [u8; 32],
+        checkpoint: ArchiveCheckpoint<'_>,
+    ) -> Result<DurableReceipt, StoreError> {
+        self.commit_exact_with_proof(reservation, exact, digest, checkpoint, Some(proof))
+    }
+
+    fn commit_exact_with_proof(
+        &mut self,
+        reservation: Reservation,
+        exact: DurableBytes,
+        digest: [u8; 32],
+        checkpoint: ArchiveCheckpoint<'_>,
+        proof: Option<OwnCommit>,
+    ) -> Result<DurableReceipt, StoreError> {
+        let next = self.exact_commit_image(reservation, &exact, digest, checkpoint.state, proof)?;
         self.persist_checkpoint(
             next,
             Some(reservation.position),
@@ -731,7 +846,28 @@ impl FileStore {
         candidates: &[BoxKey],
         line: u64,
     ) -> Result<Option<Vec<BoxKey>>, StoreError> {
-        let next = self.exact_commit_image(reservation, exact, digest, checkpoint.state.clone())?;
+        let next =
+            self.exact_commit_image(reservation, exact, digest, checkpoint.state.clone(), None)?;
+        self.fit_checkpoint_image(next, checkpoint, Some(exact.as_slice()), candidates, line)
+    }
+
+    /// Price exactly the journal extension installed by the own-commit path.
+    pub fn fit_own_exact_checkpoint(
+        &self,
+        reservation: Reservation,
+        (exact, proof): (&DurableBytes, OwnCommit),
+        digest: [u8; 32],
+        checkpoint: &ArchiveCheckpoint<'_>,
+        candidates: &[BoxKey],
+        line: u64,
+    ) -> Result<Option<Vec<BoxKey>>, StoreError> {
+        let next = self.exact_commit_image(
+            reservation,
+            exact,
+            digest,
+            checkpoint.state.clone(),
+            Some(proof),
+        )?;
         self.fit_checkpoint_image(next, checkpoint, Some(exact.as_slice()), candidates, line)
     }
 
@@ -758,16 +894,17 @@ impl FileStore {
         if !checkpoint.removals.is_empty() {
             return Err(invalid("fit selects the eviction prefix"));
         }
+        self.check_own_commit_writes(&next, checkpoint.writes)?;
         let facts = self.prepare_facts(&mut next, checkpoint.facts)?;
         let (_, lengths) = journal::encode(&next)?;
         let fact_bytes = self
             .facts
             .bytes_after(facts.as_ref())
             .ok_or_else(usage_overflow)?;
-        let receipt_bytes = match &self.receipts {
-            Some(receipts) => receipts.bytes_after_image().ok_or_else(usage_overflow)?,
-            None => 0,
-        };
+        let receipt_bytes = self
+            .receipts
+            .as_ref()
+            .map_or(0, ReceiptFiles::bytes_after_image);
         let other = lengths
             .frame
             .checked_add(fact_bytes)
@@ -783,12 +920,14 @@ impl FileStore {
         exact: &DurableBytes,
         digest: [u8; 32],
         state: DurableBytes,
+        proof: Option<OwnCommit>,
     ) -> Result<Image, StoreError> {
         self.require_reservation(reservation)?;
         let mut next = self.next_image()?;
         next.pending = None;
         next.current.state = state;
         next.current.outbox.push(CommittedRef {
+            own_commit: proof,
             transaction: next.current.transaction_high_water,
             reservation,
             schema: exact.schema(),
@@ -927,8 +1066,7 @@ impl FileStore {
             None,
         )?;
         for hash in released {
-            let result = self.boxes_mut().unpin_journal(hash);
-            self.retire_on_error(result)?;
+            self.boxes_mut().unpin_journal(hash);
         }
         Ok(receipt)
     }
@@ -1086,6 +1224,7 @@ impl FileStore {
         journal: Option<&[u8]>,
     ) -> Result<DurableReceipt, StoreError> {
         // Pure preparation errors leave the active image and reservation intact.
+        self.check_own_commit_writes(&image, writes)?;
         let prepared = self.prepare_facts(&mut image, update)?;
         let (frame, lengths) = journal::encode(&image)?;
         let owner = image.current.transaction_high_water;
@@ -1128,8 +1267,42 @@ impl FileStore {
                 });
             self.retire_on_error(result)?;
         }
-        self.finish_facts(prepared)?;
+        if let Some(prepared) = prepared {
+            self.facts.install(prepared);
+        }
         Ok(receipt)
+    }
+
+    /// A grouped reference can copy authority only from an exact journal
+    /// row selected by the old or installing image. Generic archive writes,
+    /// including a retained holder reply, cannot mint one.
+    fn check_own_commit_writes(
+        &self,
+        next: &Image,
+        writes: &[BoxWrite<'_>],
+    ) -> Result<(), StoreError> {
+        for write in writes {
+            let Some(proof) = write.header.own_commit else {
+                continue;
+            };
+            let body = match write.body {
+                crate::BoxBody::New(bytes) => box_body_hash(bytes),
+                crate::BoxBody::Existing(hash) => hash,
+            };
+            if write.header.role != crate::BoxRole::Own
+                || write.header.conversation != Some(proof.conversation)
+                || !self
+                    .active()?
+                    .current
+                    .outbox
+                    .iter()
+                    .chain(&next.current.outbox)
+                    .any(|entry| entry.body == body && entry.own_commit == Some(proof))
+            {
+                return Err(invalid("own commit proof does not match exact journal"));
+            }
+        }
+        Ok(())
     }
 
     fn prepare_facts<'a>(
@@ -1150,17 +1323,6 @@ impl FileStore {
             self.retire_on_error(result)?;
         }
         Ok(())
-    }
-
-    fn finish_facts(&mut self, prepared: Option<PreparedFacts<'_>>) -> Result<(), StoreError> {
-        if let Some(prepared) = prepared {
-            let compact = prepared.compact;
-            self.facts.install(prepared);
-            if compact {
-                self.prune_synced_reference_facts()?;
-            }
-        }
-        self.prune_synced_receipts()
     }
 
     fn install(
@@ -1357,6 +1519,7 @@ mod tests {
         )
         .unwrap();
         let processing = BoxHeader {
+            own_commit: None,
             role: BoxRole::Processing,
             protocol_id: [1; 32],
             shelf: [2; 34],
@@ -1370,6 +1533,7 @@ mod tests {
         store
             .write_box_reference(
                 BoxHeader {
+                    own_commit: None,
                     expires: 101,
                     ..processing
                 },
@@ -1380,6 +1544,7 @@ mod tests {
         let tenant = store
             .write_box_reference(
                 BoxHeader {
+                    own_commit: None,
                     role: BoxRole::Tenant,
                     expires: 89,
                     ..processing

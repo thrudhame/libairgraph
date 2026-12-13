@@ -75,7 +75,11 @@ impl BoxFiles {
         let mut bytes = i128::from(other_bytes)
             + i128::from(reference_bytes)
             + i128::from(self.body_bytes)
-            + prepared.references.len() as i128 * GROUP_BYTES as i128
+            + prepared
+                .references
+                .iter()
+                .map(|file| Record::group_width(file.header) as i128)
+                .sum::<i128>()
             + prepared
                 .new_bodies
                 .iter()
@@ -278,23 +282,11 @@ impl BoxFiles {
             affected.insert(file.body);
         }
         for file in group.references {
-            self.add_reference(file, GROUP_BYTES)?;
+            self.add_reference(file, Record::group_width(file.header))?;
             self.high_water = file.admission;
         }
         for hash in affected {
-            if self
-                .bodies_live
-                .get(&hash)
-                .is_some_and(|body| !body.journal && body.refs == 0)
-            {
-                let point = |boundary| CutPoint {
-                    operation: Operation::BoxEvictionSweep,
-                    boundary,
-                };
-                cut(point(Boundary::Before))?;
-                self.collect_body_with_cut(hash, || cut(point(Boundary::During)))?;
-                cut(point(Boundary::After))?;
-            }
+            self.queue_unused_body(hash, true);
         }
         Ok(())
     }
@@ -367,7 +359,21 @@ impl BoxFiles {
                 .map(|key| (self.index[key].header, self.index[key].body))
                 .or_else(|| planned.get(&semantic).copied())
             {
-                if (old_header, old_body) != (header, body) {
+                // The original reference wins, including legacy lack of proof.
+                // Only a newly published reference can acquire an extension.
+                if (
+                    BoxHeader {
+                        own_commit: None,
+                        ..old_header
+                    },
+                    old_body,
+                ) != (
+                    BoxHeader {
+                        own_commit: None,
+                        ..header
+                    },
+                    body,
+                ) {
                     return Err(corrupt("reference identity collision"));
                 }
                 continue;
@@ -382,7 +388,7 @@ impl BoxFiles {
             references.push(BoxFile {
                 key,
                 header,
-                file_bytes: GROUP_BYTES as u64 + lengths[&body],
+                file_bytes: Record::group_width(header) as u64 + lengths[&body],
                 body,
                 admission,
             });
@@ -406,7 +412,7 @@ fn operation(
     }))
 }
 
-struct Phase {
+pub(super) struct Phase {
     kind: GroupPhase,
     directories: BTreeMap<PathBuf, File>,
     #[cfg(unix)]
@@ -416,7 +422,7 @@ struct Phase {
 }
 
 impl Phase {
-    fn new(kind: GroupPhase) -> Self {
+    pub(super) fn new(kind: GroupPhase) -> Self {
         Self {
             kind,
             directories: BTreeMap::new(),
@@ -427,7 +433,7 @@ impl Phase {
         }
     }
 
-    fn publish(
+    pub(super) fn publish(
         &mut self,
         dir: &Path,
         name: &str,
@@ -459,7 +465,7 @@ impl Phase {
         Ok(())
     }
 
-    fn finish(
+    pub(super) fn finish(
         self,
         _parent: &Path,
         cut: &mut impl FnMut(GroupCut<'_>) -> Result<(), StoreError>,

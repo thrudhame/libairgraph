@@ -3,6 +3,7 @@ use super::*;
 
 fn header(role: BoxRole, id: u8, expires: u64) -> BoxHeader {
     BoxHeader {
+        own_commit: None,
         role,
         protocol_id: [id; 32],
         shelf: [id; 34],

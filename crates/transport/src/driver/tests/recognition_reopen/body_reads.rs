@@ -14,6 +14,7 @@ fn reopen(path: &Path, create: bool) -> Result<Node, DriverError> {
 fn header(boxed: &VerifiedBox, role: BoxRole, expires: u64) -> BoxHeader {
     let placement = encode_placement(&boxed.placement().placement());
     BoxHeader {
+        own_commit: None,
         role,
         protocol_id: boxed.id(),
         shelf: placement,

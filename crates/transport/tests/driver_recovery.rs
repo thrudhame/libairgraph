@@ -756,7 +756,7 @@ async fn actual_author_reserve_commit_and_restart_preserve_exact_ciphertext() {
     assert_eq!(before.outbox.len(), 1);
     let exact = before.outbox[0].exact.as_slice().to_vec();
     let image = std::fs::read(path.join("current.agstore")).unwrap();
-    assert_eq!(&image[8..12], &3u32.to_be_bytes());
+    assert_eq!(&image[8..12], &0x103u32.to_be_bytes());
     let journal = FileStore::open_for_schema(&path, OpenMode::Existing, STATE_SCHEMA.0)
         .unwrap()
         .recover_metadata()
@@ -843,6 +843,7 @@ async fn whole_store_line_reports_publish_failure_without_stopping_node() {
     store
         .write_box(
             airgraph_store::BoxHeader {
+                own_commit: None,
                 role: airgraph_store::BoxRole::Tenant,
                 protocol_id: [0; 32],
                 shelf: [0; 34],

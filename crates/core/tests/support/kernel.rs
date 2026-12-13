@@ -69,6 +69,7 @@ pub struct KernelNode {
     commits: HashMap<TransactionId, Transaction>,
     placements: HashMap<[u8; 32], [u8; 32]>,
     path: PathBuf,
+    archive_proof_fixture: bool,
 }
 pub struct Kernel {
     pub nodes: Vec<KernelNode>,
@@ -140,6 +141,7 @@ impl Kernel {
                     commits: HashMap::new(),
                     placements: HashMap::new(),
                     path,
+                    archive_proof_fixture: false,
                 }
             })
             .collect();
@@ -311,7 +313,48 @@ impl Kernel {
                 owned.commits.insert(transaction, receipt.transaction);
             }
             PersistOperation::Replace { state } => {
-                owned.store.replace_durable(durable(state)).unwrap();
+                if owned.archive_proof_fixture {
+                    let prepared = owned
+                        .core
+                        .take_archive_checkpoint(transaction)
+                        .unwrap()
+                        .prepared
+                        .unwrap();
+                    let writes: Vec<_> = prepared
+                        .uploads
+                        .held
+                        .iter()
+                        .filter(|(_, boxed, _)| !boxed.is_archived())
+                        .map(|(shelf, boxed, received)| {
+                            let placement = airgraph_wire::schema::encode_placement;
+                            airgraph_store::BoxWrite {
+                                header: airgraph_store::BoxHeader {
+                                    own_commit: None,
+                                    role: airgraph_store::BoxRole::Tenant,
+                                    protocol_id: boxed.id(),
+                                    shelf: placement(&shelf.placement()),
+                                    placement: placement(&boxed.placement().placement()),
+                                    expires: received.0.as_secs()
+                                        + airgraph_core::clock::TENANT_TTL.as_secs(),
+                                    conversation: None,
+                                    ring: [0; 9],
+                                },
+                                body: airgraph_store::BoxBody::New(boxed.bytes()),
+                            }
+                        })
+                        .collect();
+                    owned
+                        .store
+                        .replace_checkpoint(airgraph_store::ArchiveCheckpoint {
+                            state: durable(state),
+                            facts: airgraph_store::FactUpdate::Unchanged,
+                            writes: &writes,
+                            removals: &[],
+                        })
+                        .unwrap();
+                } else {
+                    owned.store.replace_durable(durable(state)).unwrap();
+                }
             }
             PersistOperation::Erase { state, retain } => {
                 let before = owned.store.recover_current().unwrap();
@@ -337,12 +380,17 @@ impl Kernel {
                         .iter()
                         .find(|(_, held, _)| held.id() == entry.boxed.id())
                     {
-                        assert_eq!(held.bytes(), entry.boxed.bytes());
+                        assert_eq!(held.body_hash(), entry.boxed.body_hash());
                         let core_commit = owned.commits[&entry.transaction];
-                        assert_eq!(
-                            owned.store.placement_bytes(core_commit).unwrap().as_slice(),
-                            held.bytes()
-                        );
+                        let committed = owned.store.placement_bytes(core_commit).unwrap();
+                        if held.is_archived() {
+                            assert_eq!(
+                                owned.store.read_box_body(held.body_hash()).unwrap(),
+                                committed.as_slice()
+                            );
+                        } else {
+                            assert_eq!(held.bytes(), committed.as_slice());
+                        }
                         owned.placements.insert(entry.entry_id, held.id());
                     }
                 }
@@ -795,6 +843,15 @@ impl Kernel {
         .unwrap()
     }
     pub fn restart(&mut self, index: usize, config: NodeConfig) {
+        self.restart_inner(index, config, false);
+    }
+
+    #[allow(dead_code)] // only the stream harness uses the archive proof fixture
+    pub fn restart_with_commit_proofs(&mut self, index: usize, config: NodeConfig) {
+        self.restart_inner(index, config, true);
+    }
+
+    fn restart_inner(&mut self, index: usize, config: NodeConfig, own_proofs: bool) {
         self.queue.retain(|work| match work {
             Work::Input(node, _) => *node != index,
             Work::Request { to, from, .. } => *to != index && *from != index,
@@ -809,24 +866,41 @@ impl Kernel {
             commits,
             placements,
             path,
+            archive_proof_fixture: _,
         } = self.nodes.remove(index);
         drop(store);
         let store = FileStore::open_exclusive(&path, OpenMode::Existing, limits()).unwrap();
         let recovered = store.recover_current().unwrap();
         let mut core = Node::new(config).unwrap();
-        core.step(
-            Input::Restore(VersionedBytes {
-                version: SchemaVersion(recovered.state.schema()),
-                bytes: BoundedBytes::new(
-                    recovered.state.as_slice().to_vec(),
-                    ByteLimit(16 * 1024 * 1024),
-                )
+        let image = VersionedBytes {
+            version: SchemaVersion(recovered.state.schema()),
+            bytes: BoundedBytes::new(recovered.state.as_slice().to_vec(), ByteLimit(16 << 20))
                 .unwrap(),
-            }),
-            self.clock,
-            self.entropy.as_mut(),
-        )
-        .unwrap();
+        };
+        if own_proofs {
+            let mut state = Snapshot::decode(image).unwrap();
+            for file in store.box_files().unwrap() {
+                if let Some(proof) = file.header.own_commit {
+                    state.own_commit_proofs.insert(
+                        file.body,
+                        airgraph_core::recovery::OwnCommitProof {
+                            conversation: proof.conversation,
+                            cert: proof.cert,
+                            blob_ref: proof.blob_ref,
+                            stream: proof.stream,
+                            position: airgraph_core::stream::Position {
+                                epoch: proof.epoch,
+                                counter: proof.counter,
+                            },
+                        },
+                    );
+                }
+            }
+            core.restore_archive(state, self.clock).unwrap();
+        } else {
+            core.step(Input::Restore(image), self.clock, self.entropy.as_mut())
+                .unwrap();
+        }
         self.nodes.insert(
             index,
             KernelNode {
@@ -836,6 +910,7 @@ impl Kernel {
                 commits,
                 placements,
                 path,
+                archive_proof_fixture: own_proofs,
             },
         );
     }

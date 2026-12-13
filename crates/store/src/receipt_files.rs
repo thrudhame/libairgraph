@@ -10,8 +10,7 @@ use crate::{
     Boundary, ErrorKind, FaultInjector, Operation, StoreError, Transaction, box_body_hash,
     box_files::{
         BOXES_DIR, TEMP, ensure_directory, hex_digest, inspect_optional_directory, parse_digest,
-        publish_file, publish_file_with_cut, reach, read_addressed, read_data, remove_file,
-        unlink_synced,
+        publish_file, publish_file_with_cut, reach, read_addressed, read_data, unlink_synced,
     },
     fact_files::FactFiles,
     platform,
@@ -164,14 +163,18 @@ pub(crate) struct ReceiptFiles {
     live_head: Digest,
     live: BTreeSet<Digest>,
     physical: BTreeMap<Digest, u64>,
+    obsolete: BTreeMap<Digest, u64>,
+    live_bytes: u64,
     pub(crate) bytes: u64,
 }
 
 impl ReceiptFiles {
-    pub(crate) fn bytes_after_image(&self) -> Option<u64> {
-        self.physical
-            .values()
-            .try_fold(self.bytes, |bytes, length| bytes.checked_sub(*length))
+    pub(crate) fn bytes_after_image(&self) -> u64 {
+        HEAD_BYTES as u64
+    }
+
+    pub(crate) fn live_bytes(&self) -> u64 {
+        self.live_bytes
     }
 
     pub(crate) fn open(
@@ -189,6 +192,8 @@ impl ReceiptFiles {
             live_head: ZERO,
             live: BTreeSet::new(),
             physical: BTreeMap::new(),
+            obsolete: BTreeMap::new(),
+            live_bytes: HEAD_BYTES as u64,
             bytes: HEAD_BYTES as u64,
         };
         if creating {
@@ -286,6 +291,11 @@ impl ReceiptFiles {
             .checked_add(len)
             .ok_or_else(|| corrupt("receipt byte count"))?;
         self.physical.insert(digest, len);
+        if self.live.contains(&digest) {
+            self.live_bytes += len;
+        } else {
+            self.obsolete.insert(digest, len);
+        }
         Ok(())
     }
 
@@ -346,7 +356,10 @@ impl ReceiptFiles {
         )?;
         reach(faults, Operation::ReceiptHead, Boundary::After)?;
         self.live_head = digest;
-        self.live.insert(digest);
+        self.obsolete.remove(&digest);
+        if self.live.insert(digest) {
+            self.live_bytes += frame.len() as u64;
+        }
         Ok(record.patch)
     }
 
@@ -377,32 +390,29 @@ impl ReceiptFiles {
 
     pub(crate) fn installed_new_image(&mut self) {
         self.live_head = ZERO;
-        self.live.clear();
+        self.live_bytes = HEAD_BYTES as u64;
+        for digest in std::mem::take(&mut self.live) {
+            self.obsolete.insert(digest, self.physical[&digest]);
+        }
     }
 
     /// The caller has synced the currently selected image before reclamation.
-    pub(crate) fn prune(&mut self, faults: &mut dyn FaultInjector) -> Result<(), StoreError> {
-        let stale: Vec<_> = self
-            .physical
-            .keys()
-            .filter(|d| !self.live.contains(*d))
-            .copied()
-            .collect();
-        if stale.is_empty() {
-            return Ok(());
-        }
-        reach(faults, Operation::ReceiptPrune, Boundary::Before)?;
-        let directory = platform::open_directory(&self.directory)
-            .map_err(|e| io("open receipt directory", e))?;
-        for (i, digest) in stale.into_iter().enumerate() {
-            remove_file(&self.path(digest))?;
-            self.bytes -= self.physical.remove(&digest).expect("inventoried receipt");
-            if i == 0 {
-                reach(faults, Operation::ReceiptPrune, Boundary::During)?;
-            }
-        }
-        platform::sync_directory(&directory).map_err(|e| io("sync receipt unlink", e))?;
-        reach(faults, Operation::ReceiptPrune, Boundary::After)
+    pub(crate) fn prune(
+        &mut self,
+        budget: usize,
+        faults: &mut dyn FaultInjector,
+    ) -> Result<usize, StoreError> {
+        let directory = &self.directory;
+        crate::cleanup::prune_groups(
+            (&mut self.physical, &mut self.obsolete, &mut self.bytes),
+            (budget, Operation::ReceiptPrune),
+            |digest| directory.join(hex_digest(digest)),
+            faults,
+        )
+    }
+
+    pub(crate) fn has_cleanup(&self) -> bool {
+        !self.obsolete.is_empty()
     }
 }
 

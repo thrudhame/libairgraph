@@ -6,8 +6,8 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
-    CommittedRef, DurableBytes, ErrorKind, FactRoot, Position, RecoveryMetadata, Reservation,
-    StoreError, Transaction,
+    CommittedRef, DurableBytes, ErrorKind, FactRoot, OwnCommit, Position, RecoveryMetadata,
+    Reservation, StoreError, Transaction,
 };
 
 const MAGIC: &[u8; 8] = b"AGSTORE\0";
@@ -18,10 +18,13 @@ const FORMAT: u32 = 3;
 const FACT_FORMAT: u32 = 4;
 const RECEIPT_FORMAT: u32 = 5;
 const ORDINAL_PROOF_FORMAT: u32 = 6;
+// Feature bit fences old openers without conflating proof support with
+// receipt/fact/ordinal format variants. Rows without this bit stay unchanged.
+const OWN_COMMIT_FORMAT: u32 = 0x100;
 const HEADER_LEN: usize = 52;
 // A definite array of four integers and two 32-byte strings.
 const MIN_RECORD_LEN: usize = 1 + 4 + 2 * (2 + 32);
-const MAX_RECORD_LEN: usize = 1 + 3 * 9 + 5 + 2 * (2 + 32);
+const MAX_RECORD_LEN: usize = 1 + 3 * 9 + 5 + 2 * (2 + 32) + 2 + OwnCommit::WIDTH;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ImageLengths {
@@ -108,7 +111,7 @@ fn encode_bytes(e: &mut Encoder<&mut Vec<u8>>, bytes: &DurableBytes) -> Result<(
     Ok(())
 }
 
-fn encode_body(image: &Image, body: &mut Vec<u8>) -> Result<usize, EncodeError> {
+fn encode_body(image: &Image, proofs: bool, body: &mut Vec<u8>) -> Result<usize, EncodeError> {
     let mut e = Encoder::new(body);
     let fields = if image.receipt_core.is_some() {
         8
@@ -138,13 +141,20 @@ fn encode_body(image: &Image, body: &mut Vec<u8>) -> Result<usize, EncodeError> 
     e.array(image.current.outbox.len() as u64)?;
     let records_start = e.writer().len();
     for entry in &image.current.outbox {
-        e.array(6)?
+        e.array(6 + u64::from(proofs))?
             .u64(entry.transaction.0)?
             .u64(entry.reservation.transaction.0)?
             .u64(entry.reservation.position.0)?
             .u32(entry.schema)?
             .bytes(&entry.digest)?
             .bytes(&entry.body)?;
+        if proofs {
+            if let Some(proof) = entry.own_commit {
+                e.bytes(&proof.encode())?;
+            } else {
+                e.null()?;
+            }
+        }
     }
     let journal_len = pending_len + (e.writer().len() - records_start);
     if let Some(root) = image.fact_root {
@@ -199,9 +209,19 @@ pub(crate) fn encode(image: &Image) -> Result<(Zeroizing<Vec<u8>>, ImageLengths)
     } else {
         FORMAT
     };
+    let proofs = image
+        .current
+        .outbox
+        .iter()
+        .any(|row| row.own_commit.is_some());
+    let version = if proofs {
+        version | OWN_COMMIT_FORMAT
+    } else {
+        version
+    };
     frame.extend_from_slice(&version.to_be_bytes());
     frame.resize(HEADER_LEN, 0);
-    let journal = encode_body(image, &mut frame).map_err(|_| corrupt())? as u64;
+    let journal = encode_body(image, proofs, &mut frame).map_err(|_| corrupt())? as u64;
     let frame_len = frame.len() as u64;
     frame[12..20].copy_from_slice(&(frame_len - HEADER_LEN as u64).to_be_bytes());
     let digest = checksum(&frame[..20], &frame[HEADER_LEN..]);
@@ -262,7 +282,7 @@ fn hash(d: &mut Decoder<'_>) -> Result<[u8; 32], StoreError> {
         .ok_or_else(corrupt)
 }
 
-fn decode_body(body: &[u8], version: u32) -> Result<(Image, u64), StoreError> {
+fn decode_body(body: &[u8], version: u32, proofs: bool) -> Result<(Image, u64), StoreError> {
     let mut d = Decoder::new(body);
     let receipts = matches!(version, RECEIPT_FORMAT | ORDINAL_PROOF_FORMAT);
     array(
@@ -308,7 +328,7 @@ fn decode_body(body: &[u8], version: u32) -> Result<(Image, u64), StoreError> {
     let mut outbox = Vec::new();
     outbox.try_reserve_exact(count).map_err(|_| allocation())?;
     for _ in 0..count {
-        array(&mut d, 6)?;
+        array(&mut d, 6 + u64::from(proofs))?;
         let transaction = Transaction(uint(&mut d)?);
         let reservation = Reservation {
             transaction: Transaction(uint(&mut d)?),
@@ -320,6 +340,11 @@ fn decode_body(body: &[u8], version: u32) -> Result<(Image, u64), StoreError> {
             schema: d.u32().map_err(|_| corrupt())?,
             digest: hash(&mut d)?,
             body: hash(&mut d)?,
+            own_commit: if proofs && !is_null(&mut d)? {
+                Some(OwnCommit::decode(d.bytes().map_err(|_| corrupt())?).ok_or_else(corrupt)?)
+            } else {
+                None
+            },
         });
     }
     let journal_len = pending_len + (d.position() - records_start);
@@ -354,6 +379,8 @@ pub(crate) fn decode(frame: &[u8]) -> Result<(Image, ImageLengths), StoreError> 
         return Err(corrupt());
     }
     let version = u32::from_be_bytes(frame[8..12].try_into().map_err(|_| corrupt())?);
+    let proofs = version & OWN_COMMIT_FORMAT != 0;
+    let version = version & !OWN_COMMIT_FORMAT;
     if !matches!(
         version,
         FORMAT | FACT_FORMAT | RECEIPT_FORMAT | ORDINAL_PROOF_FORMAT
@@ -371,7 +398,7 @@ pub(crate) fn decode(frame: &[u8]) -> Result<(Image, ImageLengths), StoreError> 
     if digest.as_slice() != &frame[20..HEADER_LEN] {
         return Err(corrupt());
     }
-    let (image, journal) = decode_body(&frame[HEADER_LEN..], version)?;
+    let (image, journal) = decode_body(&frame[HEADER_LEN..], version, proofs)?;
     Ok((
         image,
         ImageLengths {
@@ -392,6 +419,7 @@ mod tests {
         image.current.position_high_water = Position(2);
         image.current.process_marker = Some(42);
         image.current.outbox.push(CommittedRef {
+            own_commit: None,
             transaction: Transaction(3),
             reservation: Reservation {
                 transaction: Transaction(2),
@@ -471,15 +499,15 @@ mod tests {
 
     #[test]
     fn fixed_shapes_reject_indefinite_arrays_and_unbounded_counts() {
-        assert!(decode_body(&[0x9f, 0xff], FORMAT).is_err());
-        assert!(decode_body(&[0x80], FORMAT).is_err());
+        assert!(decode_body(&[0x9f, 0xff], FORMAT, false).is_err());
+        assert!(decode_body(&[0x80], FORMAT, false).is_err());
         // [1, 0, [1, h''], null, null, array(2^64-1)]
         let bad = [
             0x86, 1, 0, 0x82, 1, 0x40, 0xf6, 0xf6, 0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
             0xff,
         ];
         assert_eq!(
-            decode_body(&bad, FORMAT).unwrap_err().kind(),
+            decode_body(&bad, FORMAT, false).unwrap_err().kind(),
             ErrorKind::Corrupt
         );
         // A declared state byte string larger than the remaining slice.
@@ -487,7 +515,7 @@ mod tests {
             0x86, 1, 0, 0x82, 1, 0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
         ];
         assert_eq!(
-            decode_body(&bad, FORMAT).unwrap_err().kind(),
+            decode_body(&bad, FORMAT, false).unwrap_err().kind(),
             ErrorKind::Corrupt
         );
     }

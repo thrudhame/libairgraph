@@ -196,6 +196,9 @@ fn r1_receipts_recover_exactly_and_fold_before_ordinary_journal_work() {
     assert_eq!(second_reservation.transaction, Transaction(7));
     assert_eq!(second_reservation.position.0, 2);
     assert_ne!(store.reference_fact_root().unwrap(), root);
+    assert_eq!(row(&store, RECEIPT), CONSUMED);
+    assert_eq!(row(&store, SECOND), CONSUMED);
+    store.service_cleanup().unwrap();
     assert_eq!(support::files(&path.join(RECEIPTS)).len(), 1);
     let checkpoint = store.receipt_checkpoint().unwrap().unwrap();
     assert_eq!(
@@ -249,6 +252,7 @@ fn receipt_cut_child() {
     } else {
         fold(&mut store);
     }
+    store.prune_reference_facts().unwrap();
     panic!("operation returned without reaching the requested cut");
 }
 
@@ -473,7 +477,7 @@ fn r1_receipts_96_exact_reopens_and_compact_mixed_fold() {
         .unwrap();
     assert_eq!(fold.transaction, Transaction(99));
     drop(store);
-    let store = open(&path);
+    let mut store = open(&path);
     assert_eq!(store.recover_metadata().unwrap().state, state(3));
     assert_eq!(
         store.recover_metadata().unwrap().transaction_high_water,
@@ -488,6 +492,7 @@ fn r1_receipts_96_exact_reopens_and_compact_mixed_fold() {
     for key in &keys[2..] {
         assert_eq!(row(&store, key), CONSUMED);
     }
+    store.prune_reference_facts().unwrap();
     assert!(records(&path).is_empty());
 }
 

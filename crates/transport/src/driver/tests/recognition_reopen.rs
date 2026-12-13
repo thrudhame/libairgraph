@@ -423,7 +423,37 @@ async fn r1_reopen_reclaims_only_ordinals_outside_all_affected_get_cuts() {
     let open = || Node::open_with_wall_clock(opts(), STORE_MEASURING_LINE, wall.clone()).unwrap();
     drop(store);
     for pass in 0..2 {
-        let mut node = open(); // existing reopen expiry performs selected compaction
+        let mut node = open();
+        if pass == 0 {
+            // Startup decides expiry immediately, but ordinal compaction must
+            // not overtake the watermark's canonical reference publication.
+            assert!(node.durable.store.has_expiry_cleanup());
+            assert!(
+                node.durable
+                    .store
+                    .read_box_body(processing.body_hash())
+                    .is_err()
+            );
+            let (high, facts) = node
+                .durable
+                .store
+                .complete_box_reference_history()
+                .unwrap()
+                .unwrap();
+            assert_eq!(high, BoxSequence(26));
+            assert_eq!(
+                facts
+                    .iter()
+                    .filter_map(|fact| fact.removal)
+                    .collect::<BTreeSet<_>>(),
+                [BoxSequence(5), BoxSequence(6), BoxSequence(26)]
+                    .into_iter()
+                    .collect()
+            );
+        }
+        while node.durable.store.has_expiry_cleanup() {
+            node.service_turn(None).await.unwrap();
+        }
         let store = &node.durable.store;
         let (high, facts) = store.complete_box_reference_history().unwrap().unwrap();
         assert_eq!(high, BoxSequence(26 + pass));
@@ -661,6 +691,7 @@ fn put(
     store
         .write_box(
             BoxHeader {
+                own_commit: None,
                 role,
                 protocol_id: boxed.id(),
                 shelf: encode_placement(&shelf.placement()),

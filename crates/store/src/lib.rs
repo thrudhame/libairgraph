@@ -7,6 +7,7 @@
 //! This store is not a cold vault, an app inbox, or an encrypted-at-rest store.
 
 mod box_files;
+mod cleanup;
 mod fact_files;
 pub mod file_store;
 pub mod journal;
@@ -95,10 +96,51 @@ pub struct Committed {
     pub exact: DurableBytes,
 }
 
+/// Opaque protocol position of a locally signed exact commit. These are not
+/// the store's reservation ordinal. Conversation and exact body are supplied
+/// by the enclosing archive/journal record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnCommit {
+    pub conversation: [u8; 32],
+    pub cert: [u8; 32],
+    pub stream: [u8; 16],
+    pub epoch: u64,
+    pub counter: u64,
+    pub blob_ref: [u8; 32],
+}
+
+impl OwnCommit {
+    const WIDTH: usize = 128;
+
+    fn encode(self) -> [u8; Self::WIDTH] {
+        let mut bytes = [0; Self::WIDTH];
+        bytes[..32].copy_from_slice(&self.conversation);
+        bytes[32..64].copy_from_slice(&self.cert);
+        bytes[64..80].copy_from_slice(&self.stream);
+        bytes[80..88].copy_from_slice(&self.epoch.to_be_bytes());
+        bytes[88..96].copy_from_slice(&self.counter.to_be_bytes());
+        bytes[96..].copy_from_slice(&self.blob_ref);
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; Self::WIDTH] = bytes.try_into().ok()?;
+        Some(Self {
+            conversation: bytes[..32].try_into().ok()?,
+            cert: bytes[32..64].try_into().ok()?,
+            stream: bytes[64..80].try_into().ok()?,
+            epoch: u64::from_be_bytes(bytes[80..88].try_into().ok()?),
+            counter: u64::from_be_bytes(bytes[88..96].try_into().ok()?),
+            blob_ref: bytes[96..].try_into().ok()?,
+        })
+    }
+}
+
 /// Live journal record. `digest` is opaque caller metadata; `body` is the
 /// content address checked by the store. Neither field contains box bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommittedRef {
+    pub own_commit: Option<OwnCommit>,
     pub transaction: Transaction,
     pub reservation: Reservation,
     pub schema: u32,
@@ -214,6 +256,7 @@ pub enum Operation {
     BoxBodyBarrier,
     BoxReferenceBarrier,
     BoxRemove,
+    ExpiryMaterialize,
     BoxEvictionStage,
     BoxEvictionRetire,
     BoxEvictionSweep,

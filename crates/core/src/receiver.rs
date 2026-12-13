@@ -1291,6 +1291,16 @@ impl EntryScanner {
             finished: false,
         }))
     }
+    /// A locally committed body has exactly one inner member; only an
+    /// image-owned counter can select its verified fork witness directly.
+    pub(crate) fn open_own_commit_at(mut self, counter: u64) -> Result<OpenedPiece, ReceiveError> {
+        if self.next.len() != 1 {
+            return Err(ReceiveError::Shape);
+        }
+        self.next[0] = Some(counter);
+        self.advance(1)?.ok_or(ReceiveError::Unopenable)
+    }
+
     /// At most budget actual message-key trials, across the whole piece. All
     /// staged plaintext is zeroizing and caller bounds this scanner by box TTL.
     pub fn advance(&mut self, mut budget: u64) -> Result<Option<OpenedPiece>, ReceiveError> {
