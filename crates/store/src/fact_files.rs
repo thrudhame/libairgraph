@@ -70,6 +70,15 @@ pub(crate) struct FactFiles {
 }
 
 impl FactFiles {
+    pub(crate) fn bytes_after(&self, prepared: Option<&PreparedFacts<'_>>) -> Option<u64> {
+        match prepared {
+            None => Some(self.bytes),
+            Some(facts) if facts.compact => Some(facts.frame.len() as u64),
+            Some(facts) if self.physical.contains_key(&facts.root) => Some(self.bytes),
+            Some(facts) => self.bytes.checked_add(facts.frame.len() as u64),
+        }
+    }
+
     /// Validate required data and inventory pending files before any repair.
     pub(crate) fn open(store: &Path, root: Option<FactRoot>) -> Result<Self, StoreError> {
         let archive = store.join(BOXES_DIR);

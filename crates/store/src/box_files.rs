@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod eviction;
 pub(crate) mod group;
 
 const SEMANTIC_BYTES: usize = 184;
@@ -390,6 +391,7 @@ struct ScanCleanup {
     buckets: Vec<PathBuf>,
     staging: Vec<PathBuf>,
     inactive: Vec<PathBuf>,
+    committed_evictions: Vec<BoxReference>,
     broken: Vec<(BoxKey, BoxSequence)>,
     superseded: Vec<BoxKey>,
 }
@@ -645,6 +647,8 @@ impl BoxFiles {
                 .and_then(|s| s.parse::<u64>().ok().filter(|n| n.to_string() == s))
                 .ok_or_else(|| corrupt("box bucket name"))?;
             open_directory(&path)?;
+            let start = records.len();
+            let mut evictions = BTreeMap::new();
             for item in read_directory(&path)? {
                 let item = item.map_err(|err| io_error("read box entry", err))?;
                 let name = item.file_name();
@@ -652,6 +656,18 @@ impl BoxFiles {
                 let file = item.path();
                 if name == TEMP {
                     cleanup.staging.push(file);
+                    continue;
+                }
+                if let Some(name) = name.strip_suffix(eviction::SUFFIX) {
+                    let key = BoxKey {
+                        expires,
+                        digest: parse_digest(name).ok_or_else(|| corrupt("eviction filename"))?,
+                    };
+                    let installed =
+                        installed.ok_or_else(|| corrupt("eviction requires image authority"))?;
+                    let (owner, reference) =
+                        eviction::decode(&read_data(&file, Some(eviction::FRAME_BYTES))?, key)?;
+                    evictions.insert(key, (owner <= installed, reference, file));
                     continue;
                 }
                 let key = BoxKey {
@@ -693,6 +709,37 @@ impl BoxFiles {
                     }
                 }
             }
+            for record in &mut records[start..] {
+                if evictions.is_empty() {
+                    break;
+                }
+                let key = match &*record {
+                    ScanRecord::Live(reference, _) | ScanRecord::Removed(reference) => {
+                        reference.key
+                    }
+                    ScanRecord::Watermark(key, _) | ScanRecord::Broken(key, _) => *key,
+                };
+                if let Some((committed, removed, file)) = evictions.remove(&key) {
+                    let live = BoxReference {
+                        removal: None,
+                        ..removed
+                    };
+                    match &*record {
+                        ScanRecord::Live(reference, _) if *reference == live => (),
+                        ScanRecord::Removed(reference) if committed && *reference == removed => (),
+                        _ => return Err(corrupt("eviction does not match its reference")),
+                    }
+                    if committed {
+                        *record = ScanRecord::Removed(removed);
+                        cleanup.committed_evictions.push(removed);
+                    } else {
+                        cleanup.inactive.push(file);
+                    }
+                }
+            }
+            if !evictions.is_empty() {
+                return Err(corrupt("eviction without original reference"));
+            }
             cleanup.buckets.push(path);
         }
         Ok(())
@@ -728,15 +775,6 @@ impl BoxFiles {
         cleanup: ScanCleanup,
         grouped: bool,
     ) -> Result<Vec<BoxWarning>, StoreError> {
-        if self.complete && !cleanup.superseded.is_empty() {
-            // The prior process may have exited after rename, before sync.
-            // Reestablish the installed proof's authority before deletion.
-            OrdinalProof::sync_installed(&self.root)?;
-            for key in cleanup.superseded {
-                unlink_synced(&self.reference_path(key))?;
-            }
-            self.superseded_count = 0;
-        }
         if self.proof.is_some() {
             OrdinalProof::remove_staging(&self.root)?;
         }
@@ -749,6 +787,18 @@ impl BoxFiles {
         }
         if grouped {
             Self::discard_inactive(&cleanup.inactive, &cleanup.buckets)?;
+        }
+        for reference in cleanup.committed_evictions {
+            self.finalize_eviction(reference, &mut |_| Ok(()))?;
+        }
+        if self.complete && !cleanup.superseded.is_empty() {
+            // The prior process may have exited after rename, before sync.
+            // Reestablish the installed proof's authority before deletion.
+            OrdinalProof::sync_installed(&self.root)?;
+            for key in cleanup.superseded {
+                unlink_synced(&self.reference_path(key))?;
+            }
+            self.superseded_count = 0;
         }
         let mut warnings = Vec::new();
         for (key, admission) in cleanup.broken {
@@ -1120,14 +1170,20 @@ impl BoxFiles {
             || reach(faults, Operation::BoxRemove, Boundary::During),
         )?;
         reach(faults, Operation::BoxRemove, Boundary::After)?;
-        self.high_water = removal;
-        self.removed.insert(
-            removal,
+        self.detach_reference(
+            file,
             BoxReference {
                 removal: Some(removal),
                 ..file.into()
             },
         );
+        self.collect_body(file.body)
+    }
+
+    fn detach_reference(&mut self, file: BoxFile, removed: BoxReference) {
+        let removal = removed.removal.expect("removal ordinal");
+        self.high_water = removal;
+        self.removed.insert(removal, removed);
         self.index.remove(&file.key);
         self.semantic
             .remove(&box_body_hash(&file.header.encode(file.body)));
@@ -1137,7 +1193,6 @@ impl BoxFiles {
             .expect("reference owns body");
         self.live_reference_bytes -= file.file_bytes - body.len;
         body.refs -= 1;
-        self.collect_body(file.body)
     }
 
     pub(crate) fn compact(
@@ -1272,13 +1327,24 @@ impl BoxFiles {
     }
 
     fn collect_body(&mut self, hash: [u8; 32]) -> Result<(), StoreError> {
+        self.collect_body_with_cut(hash, || Ok(()))
+    }
+
+    fn collect_body_with_cut(
+        &mut self,
+        hash: [u8; 32],
+        after_unlink: impl FnOnce() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         let body = self.bodies_live.get(&hash).expect("tracked body");
         if !body.journal && body.refs == 0 {
             let (dir, name) = self.body_location(hash);
             let lock = open_directory(&dir)?;
             match remove_file(&dir.join(name)) {
-                Ok(()) => platform::sync_directory(&lock)
-                    .map_err(|err| io_error("sync body removal", err))?,
+                Ok(()) => {
+                    after_unlink()?;
+                    platform::sync_directory(&lock)
+                        .map_err(|err| io_error("sync body removal", err))?;
+                }
                 Err(error)
                     if error
                         .source

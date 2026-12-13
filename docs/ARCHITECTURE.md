@@ -451,9 +451,18 @@ retire reader evidence. Neither waits for a PROCESS batch marker.
 The 8 MiB soak measuring line
 counts logical on-disk bytes in the image (including the journal), bodies and
 holding references, including orphan deposits, without double-counting the
-journal. At the line the node stops merging new tenant holdings and reports a
-publish error, but it can read, serve, recover, and finish already committed
-work. Ordinary orphan deposits and ancestor copies still go through the same
+journal. To fit a new tenant holding or exact own commit, the store projects
+all post-sweep bytes and selects the oldest fitting prefix of droppable
+verified tenant references. The own journal, fork evidence and unfinished
+PROCESS (including the open reconnect inventory) protect their dependencies.
+The same image commits removals and admission, followed by reference
+retirement and sweeping. Before that image, reopen keeps the old references.
+DATA retains its verified page and original receipt until the adapter reports
+the owning image's admitted prefix; live membership, fingerprints and
+continuations then use the committed holdings. No-fit DATA remains read-only;
+a no-fit publish leaves no exact commit and never reuses its reserved position.
+Eviction is silent except for logging and the node status counter.
+Ordinary orphan deposits and ancestor copies still go through the same
 directory admission: current edition, proximity (including closer refusal),
 and the existing deposit budget. Admitted deposits expire at the Network Epoch
 turn. The store enforces no disk cap. Re-provision old M1/M2a stores; the old
@@ -504,8 +513,9 @@ the same body store, never a listed or served holding. The owning image
 activates the reference with its other archive writes. The driver drops it
 after the object's progress is durable or ordinary expiry, whichever comes first. If the box
 also has a tenant reference, both references address the same body file.
-Processing is not refused at the measuring line; its bytes count in total
-store usage like any other reference and body.
+New Processing-only custody uses the same exact fit when it can reclaim
+space, but commits without evictions if it cannot fit. It is never refused;
+its bytes count in total usage like any other reference and body.
 
 The test-only `ContractProbe` exercises the seam's ability to express this
 separate acknowledgement and ordered send/signal sequence. It is not a

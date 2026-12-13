@@ -587,6 +587,9 @@ impl Tenant {
     pub fn shelf(&self) -> Shelf {
         self.shelf
     }
+    pub(crate) fn available_bytes(&self) -> usize {
+        self.capacity.saturating_sub(self.used)
+    }
     pub fn ids(&self) -> Vec<NodeId> {
         #[cfg(test)]
         merge_membership_work::record(0, self.boxes.len());
@@ -752,6 +755,44 @@ impl Tenant {
 
     pub(crate) fn next_expiry(&self) -> Option<WallTime> {
         self.due.first().map(|&(expiry, _, _)| expiry)
+    }
+
+    pub(crate) fn remove_exact_owner(
+        &mut self,
+        id: NodeId,
+        hash: [u8; 32],
+        expiry: WallTime,
+        mut removed: impl FnMut(TenantOwner),
+    ) -> bool {
+        let Some(held) = self.boxes.get_mut(&id) else {
+            return false;
+        };
+        let Some(order) = self
+            .due
+            .range((expiry, id, 0)..=(expiry, id, u64::MAX))
+            .map(|&(_, _, order)| order)
+            .find(|&order| {
+                let owner = if order == held.first_order {
+                    Some(&held.first)
+                } else {
+                    held.additional.get(&order)
+                };
+                owner.is_some_and(|boxed| boxed.body_hash() == hash)
+            })
+        else {
+            return false;
+        };
+        self.due.remove(&(expiry, id, order));
+        if let Some((old, new)) = held.expire_due(&[order].into(), &mut removed) {
+            self.used -= old;
+            if let Some(new) = new {
+                self.used += new;
+            } else {
+                self.boxes.remove(&id);
+                self.withheld.remove(&id);
+            }
+        }
+        true
     }
 
     pub fn expire(&mut self, now: WallTime) {

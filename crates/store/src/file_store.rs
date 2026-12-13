@@ -44,6 +44,8 @@ pub struct ArchiveCheckpoint<'a> {
     pub state: DurableBytes,
     pub facts: FactUpdate<'a>,
     pub writes: &'a [BoxWrite<'a>],
+    /// Existing reference keys, ascending by admission, activated only by this image.
+    pub removals: &'a [BoxKey],
 }
 
 impl ArchiveCheckpoint<'_> {
@@ -52,6 +54,7 @@ impl ArchiveCheckpoint<'_> {
             state,
             facts,
             writes: &[],
+            removals: &[],
         }
     }
 }
@@ -617,6 +620,9 @@ impl FileStore {
         intent: DurableBytes,
         checkpoint: ArchiveCheckpoint<'_>,
     ) -> Result<(Reservation, DurableReceipt), StoreError> {
+        if !checkpoint.removals.is_empty() {
+            return Err(invalid("pre-sign intent cannot evict holdings"));
+        }
         let (mut next, reservation) = self.next_reservation(intent)?;
         next.current.state = checkpoint.state;
         let receipt = self.persist_checkpoint(
@@ -624,7 +630,7 @@ impl FileStore {
             Some(reservation.position),
             None,
             checkpoint.facts,
-            checkpoint.writes,
+            (checkpoint.writes, checkpoint.removals),
             None,
         )?;
         Ok((reservation, receipt))
@@ -703,10 +709,85 @@ impl FileStore {
         digest: [u8; 32],
         checkpoint: ArchiveCheckpoint<'_>,
     ) -> Result<DurableReceipt, StoreError> {
+        let next = self.exact_commit_image(reservation, &exact, digest, checkpoint.state)?;
+        self.persist_checkpoint(
+            next,
+            Some(reservation.position),
+            None,
+            checkpoint.facts,
+            (checkpoint.writes, checkpoint.removals),
+            Some(exact.as_slice()),
+        )
+    }
+
+    /// Exact price of the prospective author commit, without archive or
+    /// image publication. The single owner can commit only a fitting prefix.
+    pub fn fit_exact_checkpoint(
+        &self,
+        reservation: Reservation,
+        exact: &DurableBytes,
+        digest: [u8; 32],
+        checkpoint: &ArchiveCheckpoint<'_>,
+        candidates: &[BoxKey],
+        line: u64,
+    ) -> Result<Option<Vec<BoxKey>>, StoreError> {
+        let next = self.exact_commit_image(reservation, exact, digest, checkpoint.state.clone())?;
+        self.fit_checkpoint_image(next, checkpoint, Some(exact.as_slice()), candidates, line)
+    }
+
+    /// Compute the exact fitting prefix for an ordinary replacement image.
+    pub fn fit_replace_checkpoint(
+        &self,
+        checkpoint: &ArchiveCheckpoint<'_>,
+        candidates: &[BoxKey],
+        line: u64,
+    ) -> Result<Option<Vec<BoxKey>>, StoreError> {
+        let mut next = self.next_image()?;
+        next.current.state = checkpoint.state.clone();
+        self.fit_checkpoint_image(next, checkpoint, None, candidates, line)
+    }
+
+    fn fit_checkpoint_image(
+        &self,
+        mut next: Image,
+        checkpoint: &ArchiveCheckpoint<'_>,
+        exact: Option<&[u8]>,
+        candidates: &[BoxKey],
+        line: u64,
+    ) -> Result<Option<Vec<BoxKey>>, StoreError> {
+        if !checkpoint.removals.is_empty() {
+            return Err(invalid("fit selects the eviction prefix"));
+        }
+        let facts = self.prepare_facts(&mut next, checkpoint.facts)?;
+        let (_, lengths) = journal::encode(&next)?;
+        let fact_bytes = self
+            .facts
+            .bytes_after(facts.as_ref())
+            .ok_or_else(usage_overflow)?;
+        let receipt_bytes = match &self.receipts {
+            Some(receipts) => receipts.bytes_after_image().ok_or_else(usage_overflow)?,
+            None => 0,
+        };
+        let other = lengths
+            .frame
+            .checked_add(fact_bytes)
+            .and_then(|n| n.checked_add(receipt_bytes))
+            .ok_or_else(usage_overflow)?;
+        self.boxes()?
+            .fitting_prefix(checkpoint.writes, exact, candidates, other, line)
+    }
+
+    fn exact_commit_image(
+        &self,
+        reservation: Reservation,
+        exact: &DurableBytes,
+        digest: [u8; 32],
+        state: DurableBytes,
+    ) -> Result<Image, StoreError> {
         self.require_reservation(reservation)?;
         let mut next = self.next_image()?;
         next.pending = None;
-        next.current.state = checkpoint.state;
+        next.current.state = state;
         next.current.outbox.push(CommittedRef {
             transaction: next.current.transaction_high_water,
             reservation,
@@ -714,14 +795,7 @@ impl FileStore {
             digest,
             body: box_body_hash(exact.as_slice()),
         });
-        self.persist_checkpoint(
-            next,
-            Some(reservation.position),
-            None,
-            checkpoint.facts,
-            checkpoint.writes,
-            Some(exact.as_slice()),
-        )
+        Ok(next)
     }
 
     /// Generic opaque runtime checkpoint. Does not erase pending intent or outbox,
@@ -746,7 +820,14 @@ impl FileStore {
     ) -> Result<DurableReceipt, StoreError> {
         let mut next = self.next_image()?;
         next.current.state = checkpoint.state;
-        self.persist_checkpoint(next, None, None, checkpoint.facts, checkpoint.writes, None)
+        self.persist_checkpoint(
+            next,
+            None,
+            None,
+            checkpoint.facts,
+            (checkpoint.writes, checkpoint.removals),
+            None,
+        )
     }
 
     pub fn recover_current(&self) -> Result<Recovery, StoreError> {
@@ -842,7 +923,7 @@ impl FileStore {
             None,
             Some(Operation::Erase),
             checkpoint.facts,
-            checkpoint.writes,
+            (checkpoint.writes, checkpoint.removals),
             None,
         )?;
         for hash in released {
@@ -891,7 +972,7 @@ impl FileStore {
             None,
             Some(Operation::ProcessMarker),
             checkpoint.facts,
-            checkpoint.writes,
+            (checkpoint.writes, checkpoint.removals),
             None,
         )
     }
@@ -985,7 +1066,14 @@ impl FileStore {
         position: Option<Position>,
         special: Option<Operation>,
     ) -> Result<DurableReceipt, StoreError> {
-        self.persist_checkpoint(image, position, special, FactUpdate::Unchanged, &[], None)
+        self.persist_checkpoint(
+            image,
+            position,
+            special,
+            FactUpdate::Unchanged,
+            (&[], &[]),
+            None,
+        )
     }
 
     fn persist_checkpoint(
@@ -994,23 +1082,23 @@ impl FileStore {
         position: Option<Position>,
         special: Option<Operation>,
         update: FactUpdate<'_>,
-        writes: &[BoxWrite<'_>],
+        (writes, removals): (&[BoxWrite<'_>], &[BoxKey]),
         journal: Option<&[u8]>,
     ) -> Result<DurableReceipt, StoreError> {
         // Pure preparation errors leave the active image and reservation intact.
         let prepared = self.prepare_facts(&mut image, update)?;
         let (frame, lengths) = journal::encode(&image)?;
         let owner = image.current.transaction_high_water;
-        let group = if writes.is_empty() && journal.is_none() {
+        let group = if writes.is_empty() && removals.is_empty() && journal.is_none() {
             None
         } else {
             let mut publishing = false;
             let faults = self.faults.as_mut();
-            let result = self.boxes.as_ref().expect("open boxes").publish_group(
-                owner,
-                writes,
-                journal,
-                |cut| {
+            let result = self
+                .boxes
+                .as_ref()
+                .expect("open boxes")
+                .publish_group_with_removals(owner, writes, removals, journal, |cut| {
                     publishing = true;
                     if let Some(point) = archive_cut(cut, !writes.is_empty()) {
                         faults
@@ -1018,8 +1106,7 @@ impl FileStore {
                             .map_err(|e| StoreError::io("injected archive cutpoint", e))?;
                     }
                     Ok(())
-                },
-            );
+                });
             Some(if publishing {
                 self.retire_on_error(result)?
             } else {
@@ -1029,7 +1116,16 @@ impl FileStore {
         self.publish_facts(prepared.as_ref())?;
         let receipt = self.install(image, &frame, lengths, position, special)?;
         if let Some(group) = group {
-            let result = self.boxes_mut().install_group(receipt.transaction, group);
+            let faults = self.faults.as_mut();
+            let result = self
+                .boxes
+                .as_mut()
+                .expect("open boxes")
+                .install_group_with_removals(receipt.transaction, group, &mut |cut| {
+                    faults
+                        .reach(cut)
+                        .map_err(|error| StoreError::io("injected eviction cutpoint", error))
+                });
             self.retire_on_error(result)?;
         }
         self.finish_facts(prepared)?;
@@ -1134,11 +1230,19 @@ impl FileStore {
 
 fn archive_cut(cut: GroupCut<'_>, references: bool) -> Option<CutPoint> {
     let barrier = |phase| match phase {
+        GroupPhase::Removals => Operation::BoxEvictionStage,
         GroupPhase::Bodies => Operation::BoxBodyBarrier,
         GroupPhase::References => Operation::BoxReferenceBarrier,
     };
     let (operation, boundary) = match cut {
         GroupCut::Operation(point) => return Some(point),
+        GroupCut::BeforeBarrier(GroupPhase::Removals)
+        | GroupCut::AfterBarrier(GroupPhase::Removals)
+        | GroupCut::Replaced(GroupPhase::Removals, _) => return None,
+        #[cfg(unix)]
+        GroupCut::DirectorySynced(GroupPhase::Removals, _) => return None,
+        #[cfg(windows)]
+        GroupCut::InstalledFileSynced(GroupPhase::Removals, _) => return None,
         _ if !references => return None, // Preserve the journal-only cut trace.
         GroupCut::BeforeBarrier(phase) => (barrier(phase), Boundary::Before),
         GroupCut::AfterBarrier(phase) => (barrier(phase), Boundary::After),
@@ -1148,6 +1252,7 @@ fn archive_cut(cut: GroupCut<'_>, references: bool) -> Option<CutPoint> {
         GroupCut::InstalledFileSynced(phase, _) => (barrier(phase), Boundary::During),
         GroupCut::Replaced(phase, _) => (
             match phase {
+                GroupPhase::Removals => unreachable!("stage cuts at record and barrier"),
                 GroupPhase::Bodies => Operation::BoxBodyReplace,
                 GroupPhase::References => Operation::BoxReferenceReplace,
             },
