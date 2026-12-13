@@ -123,6 +123,7 @@ where
         .subcommand(
             clap::Command::new("node")
                 .about("Run a headless node")
+                .after_help("The running node is the only writer to its .cli-inbox directory. External edits are not supported while it runs and are read at the next start.")
                 .arg(path_arg("state"))
                 .arg(
                     Arg::new("bind")

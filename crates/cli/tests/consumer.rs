@@ -1,5 +1,7 @@
-use serde_json::Value;
-use std::io::Write;
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 #[test]
@@ -113,6 +115,124 @@ fn reopens_same_exclusive_state_with_separate_app_inbox() {
     assert!(root.path().join("node.cli-inbox").is_dir());
 }
 
+fn inbox_fixture(root: &Path) -> (Command, std::path::PathBuf) {
+    let seeds = root.join("seeds.txt");
+    fs::write(&seeds, "").unwrap();
+    let inbox = root.join("node.cli-inbox");
+    fs::create_dir(&inbox).unwrap();
+    let bind = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_airgraph"));
+    command
+        .args(["node", "--state"])
+        .arg(root.join("node"))
+        .args(["--bind", &bind.to_string(), "--seeds"])
+        .arg(seeds)
+        .args(["--profile", "relaxed"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    (command, inbox)
+}
+
+fn saved_item(id: &str, payload: &[u8]) -> Vec<u8> {
+    // The existing disk loader validates the entry ID, not these other IDs.
+    serde_json::to_vec(&json!({
+        "entry_id":id, "conv_id":"as stored", "author_cert":"as stored",
+        "epoch":1, "counter":2, "payload":payload
+    }))
+    .unwrap()
+}
+
+#[test]
+fn running_show_uses_startup_view_and_reopen_sees_disk_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut command, inbox) = inbox_fixture(root.path());
+    let id = "ab".repeat(32);
+    let path = inbox.join(format!("{id}.json"));
+    fs::write(&path, saved_item(&id, b"startup")).unwrap();
+    for expected in ["startup", "edited"] {
+        let mut child = command.spawn().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut started = String::new();
+        stdout.read_line(&mut started).unwrap();
+        if expected == "startup" {
+            fs::write(&path, saved_item(&id, b"edited")).unwrap();
+        }
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"show\nshow\nquit\n")
+            .unwrap();
+        let rows: Vec<Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&started).unwrap()["event"],
+            "started"
+        );
+        let shows: Vec<_> = rows.iter().filter(|row| row["event"] == "show").collect();
+        assert_eq!(shows.len(), 2);
+        for show in shows {
+            assert_eq!(
+                show["items"],
+                json!([{
+                    "event":"saved", "entry_id":id, "conv_id":"as stored", "author_cert":"as stored",
+                    "epoch":1, "position":2, "text":expected, "payload_hex":null
+                }])
+            );
+        }
+    }
+}
+
+#[test]
+fn damaged_inbox_is_rejected_at_start_without_partial_output() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut command, inbox) = inbox_fixture(root.path());
+    let id = "ab".repeat(32);
+    fs::write(inbox.join(format!("{id}.json")), saved_item(&id, b"valid")).unwrap();
+    let other = "cd".repeat(32);
+    for (filename, bytes, diagnostic) in [
+        (
+            format!("{other}.json"),
+            b"{".to_vec(),
+            "EOF while parsing an object",
+        ),
+        (
+            format!("{other}.json"),
+            saved_item(&id, b"wrong filename"),
+            "inbox entry id mismatch",
+        ),
+        (
+            "not-hex.json".into(),
+            saved_item("not-hex", b"invalid ID"),
+            "inbox entry id mismatch",
+        ),
+    ] {
+        let path = inbox.join(filename);
+        fs::write(&path, bytes).unwrap();
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.starts_with(&format!("airgraph: {diagnostic}")),
+            "{stderr}"
+        );
+        fs::remove_file(path).unwrap();
+    }
+}
+
 #[test]
 fn empty_node_shows_no_unverified_content_and_stops() {
     let root = tempfile::tempdir().unwrap();
@@ -133,8 +253,7 @@ fn empty_node_shows_no_unverified_content_and_stops() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    use std::io::BufRead;
-    let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut output = BufReader::new(child.stdout.take().unwrap());
     let mut first = String::new();
     output.read_line(&mut first).unwrap();
     let start: Value = serde_json::from_str(&first).unwrap();

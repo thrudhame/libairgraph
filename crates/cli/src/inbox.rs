@@ -4,6 +4,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LOAD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub entry_id: String,
@@ -14,8 +19,21 @@ pub struct Item {
     pub payload: Vec<u8>,
 }
 
+impl Item {
+    fn display_key(&self) -> (&str, &str, u64, u64, &str) {
+        (
+            &self.conv_id,
+            &self.author_cert,
+            self.epoch,
+            self.counter,
+            &self.entry_id,
+        )
+    }
+}
+
 pub struct Inbox {
     directory: PathBuf,
+    items: Vec<Item>,
 }
 
 impl Inbox {
@@ -45,18 +63,37 @@ impl Inbox {
             }
             Err(err) => return Err(err),
         }
-        Ok(Self { directory })
+        let items = Self::load(&directory)?;
+        Ok(Self { directory, items })
     }
 
-    pub fn show(&self) -> io::Result<Vec<Item>> {
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    pub fn save_once(&mut self, item: &Item) -> io::Result<bool> {
+        let fresh = self.persist_once(item)?;
+        if fresh {
+            let key = item.display_key();
+            let index = self
+                .items
+                .partition_point(|saved| saved.display_key() < key);
+            self.items.insert(index, item.clone());
+        }
+        Ok(fresh)
+    }
+
+    fn load(directory: &Path) -> io::Result<Vec<Item>> {
         let mut items = Vec::new();
-        for file in fs::read_dir(&self.directory)? {
+        for file in fs::read_dir(directory)? {
             let file = file?;
             if file
                 .path()
                 .extension()
                 .is_some_and(|suffix| suffix == "json")
             {
+                #[cfg(test)]
+                LOAD_READS.with(|reads| reads.set(reads.get() + 1));
                 let item: Item = serde_json::from_reader(File::open(file.path())?)?;
                 if file.file_name() != format!("{}.json", item.entry_id).as_str()
                     || !valid_id(&item.entry_id)
@@ -66,16 +103,33 @@ impl Inbox {
                 items.push(item);
             }
         }
-        items.sort_by(|a, b| {
-            (&a.conv_id, &a.author_cert, a.epoch, a.counter, &a.entry_id).cmp(&(
-                &b.conv_id,
-                &b.author_cert,
-                b.epoch,
-                b.counter,
-                &b.entry_id,
-            ))
-        });
+        items.sort_by(|a, b| a.display_key().cmp(&b.display_key()));
         Ok(items)
+    }
+
+    fn persist_once(&self, item: &Item) -> io::Result<bool> {
+        if !valid_id(&item.entry_id) || !valid_id(&item.conv_id) || !valid_id(&item.author_cert) {
+            return Err(io::Error::other("invalid inbox entry id"));
+        }
+        let current = self.directory.join(format!("{}.json", item.entry_id));
+        match File::open(&current) {
+            Ok(file) => {
+                let stored: Item = serde_json::from_reader(file)?;
+                if stored != *item {
+                    return Err(io::Error::other(
+                        "inbox entry conflicts with committed bytes",
+                    ));
+                }
+                // Complete publication sync if an earlier process stopped just after rename.
+                sync_directory(&self.directory)?;
+                return Ok(false);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let stage = self.directory.join(format!("{}.stage", item.entry_id));
+        write_atomic(&stage, &current, item)?;
+        Ok(true)
     }
 }
 
@@ -93,31 +147,6 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-}
-
-pub fn save_inbox_once(inbox: &Inbox, item: &Item) -> io::Result<bool> {
-    if !valid_id(&item.entry_id) || !valid_id(&item.conv_id) || !valid_id(&item.author_cert) {
-        return Err(io::Error::other("invalid inbox entry id"));
-    }
-    let current = inbox.directory.join(format!("{}.json", item.entry_id));
-    match File::open(&current) {
-        Ok(file) => {
-            let stored: Item = serde_json::from_reader(file)?;
-            if stored != *item {
-                return Err(io::Error::other(
-                    "inbox entry conflicts with committed bytes",
-                ));
-            }
-            // Complete publication sync if an earlier process stopped just after rename.
-            sync_directory(&inbox.directory)?;
-            return Ok(false);
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
-    let stage = inbox.directory.join(format!("{}.stage", item.entry_id));
-    write_atomic(&stage, &current, item)?;
-    Ok(true)
 }
 
 pub(crate) fn write_atomic(stage: &Path, current: &Path, item: &impl Serialize) -> io::Result<()> {
@@ -219,20 +248,25 @@ mod tests {
             counter: 2,
             payload: b"demo".to_vec(),
         };
-        let inbox = Inbox::open(&state.path().join("node")).unwrap();
+        let state = state.path().join("node");
+        let inbox = Inbox::open(&state).unwrap();
         fs::write(
             inbox.directory.join(format!("{}.stage", item.entry_id)),
             b"interrupted",
         )
         .unwrap();
-        assert!(inbox.show().unwrap().is_empty());
-        assert!(save_inbox_once(&inbox, &item).unwrap());
-        let inbox = Inbox::open(&state.path().join("node")).unwrap();
-        assert!(!save_inbox_once(&inbox, &item).unwrap());
+        let mut inbox = Inbox::open(&state).unwrap();
+        assert!(inbox.items().is_empty());
+        assert!(inbox.save_once(&item).unwrap());
+        let mut inbox = Inbox::open(&state).unwrap();
+        assert!(!inbox.save_once(&item).unwrap());
         let mut conflict = item.clone();
         conflict.payload.push(0);
-        assert!(save_inbox_once(&inbox, &conflict).is_err());
-        assert_eq!(inbox.show().unwrap(), vec![item]);
+        assert_eq!(
+            inbox.save_once(&conflict).unwrap_err().to_string(),
+            "inbox entry conflicts with committed bytes"
+        );
+        assert_eq!(inbox.items(), &[item]);
     }
 
     #[test]
