@@ -506,6 +506,9 @@ fn event_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
         AG_PIECE_ARRIVED => {
             json!({"event":"piece_arrived", "blob_ref":hex(&v.blob_id), "index":v.index, "count":v.count, "kind":v.piece_kind})
         }
+        AG_PAYLOAD_COMPLETE => {
+            json!({"event":"payload_complete", "blob_ref":hex(&v.blob_id)})
+        }
         AG_CENSUS_PRESSURE => {
             json!({"event":"census_pressure", "cohort":v.cohort, "shelf_keys":v.count, "weighted_sum":hex(data)})
         }
@@ -899,6 +902,21 @@ mod tests {
                      "roles": ["preferred", "candidate"]},
                 ]
             })]
+        );
+    }
+
+    #[test]
+    fn payload_completion_renders_the_fragment_reference() {
+        let event = AgEvent {
+            kind: AG_PAYLOAD_COMPLETE,
+            blob_id: [0x71; 32],
+            ..AgEvent::default()
+        };
+        assert_eq!(
+            event_row(&event, &[]).unwrap(),
+            Some(json!({
+                "event": "payload_complete", "blob_ref": "71".repeat(32),
+            }))
         );
     }
 
