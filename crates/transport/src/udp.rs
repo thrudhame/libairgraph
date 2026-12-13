@@ -785,15 +785,103 @@ struct Incoming {
 }
 
 mod ingress {
-    use super::{HashMap, Incoming, MessageKey, MoverError, ReversePathToken};
+    use super::{
+        HashMap, Incoming, MessageKey, MoverError, NetworkMetadata, RequestToken, ReversePathToken,
+    };
+    use std::sync::{Arc, Mutex};
+
+    type Handle = (RequestToken, ReversePathToken);
+
+    #[derive(Debug, Default)]
+    struct References {
+        live: HashMap<Handle, usize>,
+        retired: HashMap<Handle, usize>,
+    }
+
+    /// Outstanding driver bookkeeping only, not a live reverse path.
+    #[derive(Debug)]
+    pub(crate) struct RequestWork {
+        handle: Handle,
+        references: Arc<Mutex<References>>,
+    }
+
+    impl Drop for RequestWork {
+        fn drop(&mut self) {
+            let mut references = self.references.lock().expect("request references");
+            let map = if references.retired.contains_key(&self.handle) {
+                &mut references.retired
+            } else {
+                &mut references.live
+            };
+            let n = map.get_mut(&self.handle).expect("owned reference");
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.handle);
+            }
+        }
+    }
 
     #[derive(Debug, Default)]
     pub(super) struct Ingress {
         by_key: HashMap<MessageKey, Incoming>,
         by_reverse: HashMap<ReversePathToken, MessageKey>,
+        references: Arc<Mutex<References>>,
     }
 
     impl Ingress {
+        pub(super) fn retain_work(&self, metadata: NetworkMetadata) -> Option<RequestWork> {
+            let token = metadata.reverse_path?;
+            let handle = (metadata.request, token);
+            let mut refs = self.references.lock().expect("request references");
+            if let Some(n) = refs.retired.get_mut(&handle) {
+                *n += 1;
+            } else {
+                let (_, owner) = self.resolve(token)?;
+                if owner.metadata.request != metadata.request {
+                    return None;
+                }
+                *refs.live.entry(handle).or_default() += 1;
+            }
+            Some(RequestWork {
+                handle,
+                references: Arc::clone(&self.references),
+            })
+        }
+
+        pub(super) fn is_retired(&self, metadata: NetworkMetadata) -> bool {
+            metadata.reverse_path.is_some_and(|token| {
+                self.references
+                    .lock()
+                    .expect("request references")
+                    .retired
+                    .contains_key(&(metadata.request, token))
+            })
+        }
+
+        pub(super) fn record_generation_retirement(&self) {
+            let mut refs = self.references.lock().expect("request references");
+            let References { live, retired } = &mut *refs;
+            live.retain(|&(request, token), n| {
+                if self
+                    .resolve(token)
+                    .is_some_and(|(_, owner)| owner.metadata.request == request)
+                {
+                    retired.insert((request, token), *n);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
+        #[cfg(test)]
+        pub(super) fn retired_count(&self) -> usize {
+            self.references
+                .lock()
+                .expect("request references")
+                .retired
+                .len()
+        }
         // This is correlation, not validation. Callers still check request,
         // metadata, and ownership as required by the action they are taking.
         pub(super) fn resolve(
@@ -868,6 +956,8 @@ mod ingress {
         }
     }
 }
+
+pub(crate) use ingress::RequestWork;
 
 #[derive(Clone, Copy, Debug)]
 struct RelayBirth {
@@ -1139,10 +1229,25 @@ impl UdpMover {
             return Err(MoverError::WrongPeer);
         }
         if self.owner != Some((context, local_id)) {
+            if self.owner.is_some_and(|(previous, _)| previous != context) {
+                self.incoming.record_generation_retirement();
+            }
             self.retire_requests();
             self.owner = Some((context, local_id));
         }
         Ok(())
+    }
+    pub(crate) fn retain_request_work(&self, metadata: NetworkMetadata) -> Option<RequestWork> {
+        self.incoming.retain_work(metadata)
+    }
+
+    pub(crate) fn request_was_retired(&self, metadata: NetworkMetadata) -> bool {
+        self.incoming.is_retired(metadata)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retired_request_count(&self) -> usize {
+        self.incoming.retired_count()
     }
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.socket
