@@ -18,8 +18,8 @@ use crate::pull::{
 };
 use crate::receive_batch::{BodyWork, ReconnectInventory};
 use crate::receiver::{
-    BodyProbe, EntryAdmission, EntryPosition, EntryScanner, Installation, OpenedPiece,
-    ReceiptMember, reopen_receipts,
+    BodyProbe, EntryAdmission, EntryPosition, EntryScanner, Installation, ProcessScanner,
+    ReceiptMember, VerifiedEntry, reopen_receipts,
 };
 use crate::recognition_history::{
     ArchiveHistory, OrderedIds, RecentSets, RecognitionDelta, ServingCut, ServingLifetime,
@@ -1347,7 +1347,7 @@ struct PendingArchive {
 }
 
 struct PendingOpen {
-    scanner: EntryScanner,
+    scanner: ProcessScanner,
     received: WallTime,
     source: VerifiedBox,
     replay: bool,
@@ -7134,7 +7134,8 @@ impl Node {
     }
     fn accept_opened(
         &mut self,
-        opened: OpenedPiece,
+        scanner: &ProcessScanner,
+        entries: Vec<VerifiedEntry>,
         source: &VerifiedBox,
         replay: bool,
         expires: WallTime,
@@ -7142,34 +7143,28 @@ impl Node {
     ) -> Result<(Vec<NodeEvent>, Option<BTreeSet<u64>>), StepError> {
         let wall = self.current_wall();
         let private_live = self.private_receive_is_live();
-        let conv_id = opened.conv_id;
+        let conv_id = scanner.conv_id();
+        let authenticated = scanner.authenticated();
+        let piece_id = PieceId::of(authenticated.signer(), &authenticated.piece);
         let conv = self
             .state
             .conversations
             .get_mut(&conv_id)
             .ok_or(StepError::InvalidInput)?;
         let mut events = Vec::new();
-        let piece_conflict = self
-            .state
-            .piece_history
-            .is_conflicted(opened.signer, &opened.piece);
-        let blob_ref = opened.piece.frag.blob_ref;
+        let piece_conflict = self.state.piece_history.conflicted(piece_id);
         let mut pin_source = false;
         let mut opened_receipt = false;
-        let mut complete = !piece_conflict;
-        let mut counters = BTreeSet::new();
         let hash = source.body_hash();
         let admission = if piece_conflict {
             EntryAdmission::EvidenceOnly
         } else {
             EntryAdmission::Install
         };
-        for entry in opened.entries {
+        for entry in entries {
             let installation = conv
                 .reader
                 .record_verified_body(&entry, Some(hash), admission);
-            complete &= !conv.reader.has_dispute(&entry);
-            counters.insert(entry.position.counter);
             match installation {
                 Installation::Fork => {
                     self.state
@@ -7270,24 +7265,35 @@ impl Node {
                 self.state.batch.completed.insert(entry.entry_id);
             }
         }
+        let complete = scanner.completed_positions().filter(|_| !piece_conflict);
+        let coverage = complete.and_then(|(positions, all_verified)| {
+            (all_verified
+                && positions.iter().all(|&position| {
+                    !conv
+                        .reader
+                        .has_dispute_at((authenticated.cert, scanner.stream(), position))
+                }))
+            .then(|| positions.iter().map(|position| position.counter).collect())
+        });
         if opened_receipt {
             self.note_snapshot_expiry(expires);
         }
         if pin_source && self.new_archive_boxes.is_some() && !source.is_archived() {
             self.state.fork_uploads.push(source.clone());
         }
-        // `opened` is terminal and every entry has reached the reader. A
-        // disputed entry may have been kept as evidence, so completion must
-        // not depend on the undisputed-position PROCESS coverage predicate.
-        if !piece_conflict
+        // Completion of the piece and exact coverage of every member are
+        // separate: garbage and disputed entries cannot supply coverage.
+        if complete.is_some()
             && self
                 .state
                 .piece_history
-                .record_completion(PieceId::of(opened.signer, &opened.piece), conv_id)
+                .record_completion(piece_id, conv_id)
         {
-            events.push(NodeEvent::PayloadComplete { blob_ref });
+            events.push(NodeEvent::PayloadComplete {
+                blob_ref: authenticated.piece.frag.blob_ref,
+            });
         }
-        Ok((events, complete.then_some(counters)))
+        Ok((events, coverage))
     }
 
     fn requires_process(&self, hash: &[u8; 32]) -> bool {
@@ -7540,7 +7546,7 @@ impl Node {
                     BodyWork {
                         boxed: boxed.clone(),
                         received: *received,
-                        replay: false,
+                        replay: include_replay && imported.is_none(),
                     },
                 )
             })
@@ -7921,7 +7927,7 @@ impl Node {
         }
         effects.extend(self.schedule_open_entries()?);
         if changed {
-            // The existing image contains each terminal scanner's own
+            // The existing image contains each verified member's
             // reader/conflict and PROCESS progress. Only its receipt releases
             // these ordered effects; the owning batch marker is a later write.
             self.persist(AfterDurable::Effects(effects))
@@ -7951,70 +7957,69 @@ impl Node {
         }
         let offered = slice.min(*budget);
         let mut unused = offered;
-        let advanced = scanner.advance_with_budget(&mut unused);
+        let entries = scanner.advance(&mut unused);
         let spent = offered - unused;
         *budget -= spent;
-        match advanced {
-            Ok(Some(opened)) => {
-                let expires = WallTime(received.0.saturating_add(Self::ttl()));
-                for entry in &opened.entries {
-                    self.message_validity
-                        .entry(entry.entry_id)
-                        .and_modify(|until| *until = (*until).max(expires))
-                        .or_insert(expires);
-                }
-                let epoch = opened.epoch;
-                let piece = PieceId::of(opened.signer, &opened.piece);
-                let cert = opened.cert;
-                let stream = opened.entries[0].stream_index;
-                let (events, complete) =
-                    self.accept_opened(opened, &source, replay, expires, read)?;
-                if let Some(counters) = complete {
-                    // Another family's examined window may have turned while
-                    // this scanner was live. Retire it on the next calendar
-                    // step, just as for a qualified import.
-                    self.expiry_examined |= examined.iter().any(|(conv, scope)| {
-                        !scope.live_for(self.state.conversations.get(conv), self.current_wall())
-                    });
-                    self.state.process_coverage.record(
-                        source.body_hash(),
-                        id.conversation,
-                        ProcessProof {
-                            generation,
-                            received,
-                            epoch,
-                            piece,
-                            cert,
-                            stream,
-                            counters,
-                            examined: (*examined).clone(),
-                        },
-                    );
-                    self.note_snapshot_expiry(expires);
-                }
-                self.complete_body_when_idle(id.blob);
-                effects.extend(events.into_iter().map(|event| Self::emit(event, None)));
-                Ok(true)
+        let finished = scanner.finished();
+        let mut changed = !entries.is_empty();
+        if changed || finished {
+            let expires = WallTime(received.0.saturating_add(Self::ttl()));
+            for entry in &entries {
+                self.message_validity
+                    .entry(entry.entry_id)
+                    .and_modify(|until| *until = (*until).max(expires))
+                    .or_insert(expires);
             }
-            Ok(None) => {
-                if spent < slice {
-                    self.open_slice = Some((id, slice - spent));
-                }
-                self.pending_open.insert(
-                    id,
-                    PendingOpen {
-                        scanner,
-                        received,
-                        source,
-                        replay,
+            let (events, coverage) =
+                self.accept_opened(&scanner, entries, &source, replay, expires, read)?;
+            if let Some(counters) = coverage {
+                let authenticated = scanner.authenticated();
+                // Another family's examined window may have turned while
+                // this scanner was live. Retire it on the next calendar step.
+                self.expiry_examined |= examined.iter().any(|(conv, scope)| {
+                    !scope.live_for(self.state.conversations.get(conv), self.current_wall())
+                });
+                self.state.process_coverage.record(
+                    source.body_hash(),
+                    id.conversation,
+                    ProcessProof {
                         generation,
-                        examined,
+                        received,
+                        epoch: scanner.epoch(),
+                        piece: PieceId::of(authenticated.signer(), &authenticated.piece),
+                        cert: authenticated.cert,
+                        stream: scanner.stream(),
+                        counters,
+                        examined: (*examined).clone(),
                     },
                 );
-                Ok(false)
+                self.note_snapshot_expiry(expires);
             }
-            Err(_) => Ok(self.complete_body_when_idle(id.blob)),
+            changed |= !events.is_empty();
+            effects.extend(events.into_iter().map(|event| Self::emit(event, None)));
         }
+        if finished {
+            changed |= self.complete_body_when_idle(id.blob);
+        } else {
+            if spent < slice && spent != 0 {
+                self.open_slice = Some((id, slice - spent));
+            }
+            if spent == 0 {
+                *budget = 0;
+            }
+            self.pending_open.insert(
+                id,
+                PendingOpen {
+                    scanner,
+                    received,
+                    source,
+                    replay,
+                    generation,
+                    examined,
+                },
+            );
+        }
+        Ok(changed)
     }
 }
 
