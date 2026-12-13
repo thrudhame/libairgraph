@@ -2,7 +2,7 @@
 
 use airgraph::*;
 use commands::{Command, Line, NodeArgs, parse_command, parse_line};
-use inbox::{Inbox, Item, save_inbox_once};
+use inbox::{Inbox, Item};
 use profiles::{Recipe, load_recipe};
 use serde_json::{Value, json};
 use std::ffi::CStr;
@@ -342,13 +342,22 @@ fn render_content(kind: &str, item: &Item) -> Value {
         "text":text, "payload_hex":text.is_none().then(|| hex(&item.payload))})
 }
 
+fn show_inbox(inbox: &Inbox, output: &mut Rows<impl Write>) -> io::Result<()> {
+    let items: Vec<_> = inbox
+        .items()
+        .iter()
+        .map(|item| render_content("saved", item))
+        .collect();
+    output.emit(json!({"event":"show", "items":items}))
+}
+
 fn deliver_once(
-    inbox: &Inbox,
+    inbox: &mut Inbox,
     item: &Item,
-    ack: impl FnOnce() -> io::Result<()>,
+    ack: impl FnOnce(&Inbox) -> io::Result<()>,
 ) -> io::Result<Option<Value>> {
-    let fresh = save_inbox_once(inbox, item)?;
-    ack()?;
+    let fresh = inbox.save_once(item)?;
+    ack(inbox)?;
     Ok(fresh.then(|| render_content("message", item)))
 }
 
@@ -521,7 +530,7 @@ fn event_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
 
 fn drain_events(
     node: &mut Node,
-    inbox: &Inbox,
+    inbox: &mut Inbox,
     output: &mut Rows<impl Write>,
     wait: u32,
 ) -> io::Result<bool> {
@@ -538,7 +547,7 @@ fn drain_events(
             counter: view.position_counter,
             payload: event.data().to_vec(),
         };
-        deliver_once(inbox, &item, || {
+        deliver_once(inbox, &item, |_| {
             node.checked("acknowledge", unsafe {
                 ag_ack_entry(node.0, bytes(&view.id)?)
             })
@@ -568,7 +577,7 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
         &seeds(&args.seeds)?,
         &recipe,
     )?;
-    let inbox = Inbox::open(&args.state)?;
+    let mut inbox = Inbox::open(&args.state)?;
     if args.trace {
         node.checked("enable trace", unsafe { ag_enable_trace(node.0) })?;
     }
@@ -589,7 +598,7 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
             }
         })?;
     loop {
-        drain_events(&mut node, &inbox, output, 50)?;
+        drain_events(&mut node, &mut inbox, output, 50)?;
         let line = match receive.try_recv() {
             Ok(line) => line?,
             Err(TryRecvError::Empty) => continue,
@@ -634,14 +643,7 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
                     Err(err) => return Err(err),
                 }
             }
-            Ok(Some(Line::Show)) => {
-                let items: Vec<_> = inbox
-                    .show()?
-                    .iter()
-                    .map(|item| render_content("saved", item))
-                    .collect();
-                output.emit(json!({"event":"show", "items":items}))?;
-            }
+            Ok(Some(Line::Show)) => show_inbox(&inbox, output)?,
             Ok(Some(Line::Quit)) => break,
             Ok(None) => {}
             Err(error) => {
@@ -650,7 +652,7 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
         }
     }
     node.checked("stop", unsafe { ag_node_stop(node.0) })?;
-    while drain_events(&mut node, &inbox, output, 0)? {}
+    while drain_events(&mut node, &mut inbox, output, 0)? {}
     output.emit(json!({"event":"stopped"}))
 }
 
@@ -671,31 +673,149 @@ mod tests {
         assert_eq!(render_version(), "airgraph 0.0.0 (provisional scaffold)");
     }
 
-    #[test]
-    fn failed_ack_does_not_undo_commit_or_allow_duplicate_display() {
-        let state = tempfile::tempdir().unwrap();
-        let item = Item {
-            entry_id: "a1".repeat(32),
+    fn inbox_item(id: u8, counter: u64, payload: &[u8]) -> Item {
+        Item {
+            entry_id: hex(&[id; 32]),
             conv_id: "b2".repeat(32),
             author_cert: "c3".repeat(32),
             epoch: 2,
-            counter: 1,
-            payload: b"checked".to_vec(),
-        };
-        let inbox = Inbox::open(&state.path().join("node")).unwrap();
-        assert!(
-            deliver_once(&inbox, &item, || {
-                assert_eq!(inbox.show()?, vec![item.clone()]);
-                Err(io::Error::other("cut before durable ack"))
-            })
-            .is_err()
-        );
-        let inbox = Inbox::open(&state.path().join("node")).unwrap();
-        assert!(deliver_once(&inbox, &item, || Ok(())).unwrap().is_none());
+            counter,
+            payload: payload.to_vec(),
+        }
+    }
+
+    #[test]
+    fn two_shows_read_items_only_at_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("node");
+        let mut initial = Inbox::open(&state).unwrap();
+        let first = inbox_item(2, 1, b"first");
+        let second = inbox_item(1, 3, &[0xff, 0x00]);
+        let third = inbox_item(3, 3, b"third");
+        for item in [&third, &second, &first] {
+            assert!(initial.save_once(item).unwrap());
+        }
+        drop(initial);
+
+        inbox::LOAD_READS.with(|reads| reads.set(0));
+        let inbox = Inbox::open(&state).unwrap();
+        let mut counts = vec![inbox::LOAD_READS.with(|reads| reads.get())];
+        let mut output = Rows::new(Vec::new());
+        for _ in 0..2 {
+            show_inbox(&inbox, &mut output).unwrap();
+            counts.push(inbox::LOAD_READS.with(|reads| reads.get()));
+        }
+        let rows: Vec<Value> = String::from_utf8(output.writer)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let items = json!([
+            {"event":"saved", "entry_id":first.entry_id, "conv_id":first.conv_id,
+             "author_cert":first.author_cert, "epoch":2, "position":1, "text":"first", "payload_hex":null},
+            {"event":"saved", "entry_id":second.entry_id, "conv_id":second.conv_id,
+             "author_cert":second.author_cert, "epoch":2, "position":3, "text":null, "payload_hex":"ff00"},
+            {"event":"saved", "entry_id":third.entry_id, "conv_id":third.conv_id,
+             "author_cert":third.author_cert, "epoch":2, "position":3, "text":"third", "payload_hex":null}
+        ]);
         assert_eq!(
-            render_content("saved", &inbox.show().unwrap()[0])["text"],
-            "checked"
+            rows,
+            vec![
+                json!({"event":"show", "items":items, "process":output.process, "seq":1}),
+                json!({"event":"show", "items":items, "process":output.process, "seq":2}),
+            ]
         );
+        eprintln!("inbox item reads at startup/first show/second show: {counts:?}");
+        assert_eq!(counts, [3, 3, 3]);
+    }
+
+    #[test]
+    fn failed_ack_does_not_undo_commit_or_allow_duplicate_display() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("node");
+        let item = inbox_item(1, 1, b"checked");
+        let mut inbox = Inbox::open(&state).unwrap();
+        let err = deliver_once(&mut inbox, &item, |inbox| {
+            assert_eq!(inbox.items(), std::slice::from_ref(&item));
+            assert_eq!(Inbox::open(&state)?.items(), inbox.items());
+            Err(io::Error::other("cut before durable ack"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "cut before durable ack");
+        assert_eq!(inbox.items(), std::slice::from_ref(&item));
+        let mut inbox = Inbox::open(&state).unwrap();
+        let mut acked = 0;
+        assert!(
+            deliver_once(&mut inbox, &item, |_| {
+                acked += 1;
+                Ok(())
+            })
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(acked, 1);
+        let mut conflict = item.clone();
+        conflict.payload.push(0);
+        let err = deliver_once(&mut inbox, &conflict, |_| panic!("conflict ACKed")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "inbox entry conflicts with committed bytes"
+        );
+        assert_eq!(inbox.items(), &[item]);
+    }
+
+    #[test]
+    fn live_save_is_visible_in_order_before_ack_and_in_next_show() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("node");
+        let mut inbox = Inbox::open(&state).unwrap();
+        let first = inbox_item(3, 1, b"first");
+        let middle = inbox_item(2, 2, b"middle");
+        let last = inbox_item(1, 3, b"last");
+        for item in [&last, &first] {
+            inbox.save_once(item).unwrap();
+        }
+        let mut inbox = Inbox::open(&state).unwrap();
+        let expected = [first, middle.clone(), last];
+        let row = deliver_once(&mut inbox, &middle, |inbox| {
+            assert_eq!(inbox.items(), &expected);
+            assert_eq!(Inbox::open(&state)?.items(), &expected);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(row["event"], "message");
+        assert_eq!(row["entry_id"], middle.entry_id);
+        let mut output = Rows::new(Vec::new());
+        show_inbox(&inbox, &mut output).unwrap();
+        let row: Value = serde_json::from_slice(&output.writer).unwrap();
+        assert_eq!(row["event"], "show");
+        assert_eq!(
+            row["items"],
+            Value::Array(
+                expected
+                    .iter()
+                    .map(|item| render_content("saved", item))
+                    .collect()
+            )
+        );
+    }
+
+    #[test]
+    fn failed_save_does_not_enter_show_or_ack() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("node");
+        let mut inbox = Inbox::open(&state).unwrap();
+        let item = inbox_item(1, 1, b"blocked");
+        fs::create_dir(
+            state
+                .with_file_name("node.cli-inbox")
+                .join(format!("{}.stage", item.entry_id)),
+        )
+        .unwrap();
+        assert!(deliver_once(&mut inbox, &item, |_| panic!("failed save ACKed")).is_err());
+        assert!(inbox.items().is_empty());
+        assert!(Inbox::open(&state).unwrap().items().is_empty());
     }
 
     #[test]

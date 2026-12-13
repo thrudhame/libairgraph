@@ -16,6 +16,10 @@ including after reopen. The CLI writes no publication journal.
 
 Use fresh M2a state and its app inbox; the earlier formats are not migrated.
 Fixtures create development state only, not first contact or a card import.
+The CLI loads its app inbox at startup. The running CLI node is its only
+writer: editing the sibling `.cli-inbox` directory while it runs is not
+supported. `show` reflects the startup inbox and new deliveries, not external
+edits. Changes on disk are read at the next start.
 
 ### Terminal chat
 
