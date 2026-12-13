@@ -19,6 +19,7 @@ pub struct BoxWrite<'a> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GroupPhase {
+    Removals,
     Bodies,
     References,
 }
@@ -43,6 +44,7 @@ pub(crate) struct PublishedGroup {
     owner: Transaction,
     new_bodies: Vec<([u8; 32], u64)>,
     references: Vec<BoxFile>,
+    removals: Vec<(BoxFile, BoxSequence)>,
     journal: Option<[u8; 32]>,
 }
 
@@ -58,13 +60,87 @@ struct PreparedGroup<'a> {
 }
 
 impl BoxFiles {
-    /// The exclusive store owner supplies the exact transaction of the image
-    /// it has prepared, not the core transaction or old physical image + 1.
-    /// Compact receipts may have advanced the effective store high-water.
+    /// Price the same prepared unique bodies and references as publication,
+    /// then test oldest-first prefixes against the replacement image charge.
+    pub(crate) fn fitting_prefix(
+        &self,
+        writes: &[BoxWrite<'_>],
+        exact: Option<&[u8]>,
+        candidates: &[BoxKey],
+        other_bytes: u64,
+        line: u64,
+    ) -> Result<Option<Vec<BoxKey>>, StoreError> {
+        let prepared = self.prepare_group(writes, exact, self.high_water, &[])?;
+        let (_, _, _, reference_bytes) = self.counts()?;
+        let mut bytes = i128::from(other_bytes)
+            + i128::from(reference_bytes)
+            + i128::from(self.body_bytes)
+            + prepared.references.len() as i128 * GROUP_BYTES as i128
+            + prepared
+                .new_bodies
+                .iter()
+                .map(|(_, body)| body.len() as i128)
+                .sum::<i128>();
+        let threshold = i128::from(line);
+        if bytes <= threshold {
+            return Ok(Some(Vec::new()));
+        }
+        if prepared.references.is_empty() && prepared.journal.is_none() {
+            return Ok(None);
+        }
+        let mut new_pins: BTreeSet<_> = prepared
+            .references
+            .iter()
+            .map(|reference| reference.body)
+            .collect();
+        new_pins.extend(prepared.journal);
+        let mut removed = BTreeMap::<_, usize>::new();
+        let mut previous = BoxSequence::default();
+        for (index, &key) in candidates.iter().enumerate() {
+            let file = self
+                .index
+                .get(&key)
+                .ok_or_else(|| corrupt("eviction candidate not held"))?;
+            if file.admission <= previous {
+                return Err(corrupt("eviction candidates not in admission order"));
+            }
+            previous = file.admission;
+            if new_pins.contains(&file.body) {
+                return Err(corrupt("eviction candidate has a new custody dependency"));
+            }
+            let body = &self.bodies_live[&file.body];
+            bytes += REMOVAL_BYTES as i128 - i128::from(file.file_bytes - body.len);
+            let count = removed.entry(file.body).or_default();
+            *count += 1;
+            if !body.journal && *count == body.refs {
+                bytes -= i128::from(body.len);
+            }
+            if bytes <= threshold {
+                return Ok(Some(candidates[..=index].to_vec()));
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(test)]
     pub(crate) fn publish_group(
         &self,
         owner: Transaction,
         writes: &[BoxWrite<'_>],
+        exact_journal_body: Option<&[u8]>,
+        cut: impl FnMut(GroupCut<'_>) -> Result<(), StoreError>,
+    ) -> Result<PublishedGroup, StoreError> {
+        self.publish_group_with_removals(owner, writes, &[], exact_journal_body, cut)
+    }
+
+    /// The exclusive store owner supplies the exact transaction of the image
+    /// it has prepared, not the core transaction or old physical image + 1.
+    /// Compact receipts may have advanced the effective store high-water.
+    pub(crate) fn publish_group_with_removals(
+        &self,
+        owner: Transaction,
+        writes: &[BoxWrite<'_>],
+        removal_keys: &[BoxKey],
         exact_journal_body: Option<&[u8]>,
         mut cut: impl FnMut(GroupCut<'_>) -> Result<(), StoreError>,
     ) -> Result<PublishedGroup, StoreError> {
@@ -74,11 +150,47 @@ impl BoxFiles {
                 "zero grouped image owner",
             ));
         }
+        let mut sequence = self.high_water;
+        let mut previous = BoxSequence::default();
+        let removals = removal_keys
+            .iter()
+            .map(|key| {
+                let file = self
+                    .index
+                    .get(key)
+                    .copied()
+                    .ok_or_else(|| corrupt("eviction reference not held"))?;
+                if file.admission <= previous {
+                    return Err(corrupt("evictions not in admission order"));
+                }
+                previous = file.admission;
+                sequence = increment_sequence(sequence)?;
+                Ok((file, sequence))
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
         let PreparedGroup {
             new_bodies,
             references,
             journal,
-        } = self.prepare_group(writes, exact_journal_body)?;
+        } = self.prepare_group(writes, exact_journal_body, sequence, removal_keys)?;
+        if !removals.is_empty() {
+            if references.is_empty() && journal.is_none() {
+                return Err(corrupt("eviction without admission"));
+            }
+            operation(&mut cut, Operation::BoxEvictionStage, Boundary::Before)?;
+            let mut phase = Phase::new(GroupPhase::Removals);
+            for &(file, removed) in &removals {
+                phase.publish(
+                    &self.bucket(file.key.expires),
+                    &eviction::path_name(file.key),
+                    &eviction::encode(file, removed, owner),
+                    Operation::BoxEvictionStage,
+                    &mut cut,
+                )?;
+            }
+            phase.finish(&self.refs, &mut cut)?;
+            operation(&mut cut, Operation::BoxEvictionStage, Boundary::After)?;
+        }
         for _ in &references {
             operation(&mut cut, Operation::BoxWrite, Boundary::Before)?;
         }
@@ -124,16 +236,27 @@ impl BoxFiles {
                 .map(|(hash, bytes)| (hash, bytes.len() as u64))
                 .collect(),
             references,
+            removals,
             journal,
         })
     }
 
     /// Call only after the one intended image has been installed durably.
     /// Pins the exact journal body without creating a holding for it.
+    #[cfg(test)]
     pub(crate) fn install_group(
         &mut self,
         owner: Transaction,
         group: PublishedGroup,
+    ) -> Result<(), StoreError> {
+        self.install_group_with_removals(owner, group, &mut |_| Ok(()))
+    }
+
+    pub(crate) fn install_group_with_removals(
+        &mut self,
+        owner: Transaction,
+        group: PublishedGroup,
+        cut: &mut impl FnMut(CutPoint) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         if owner != group.owner {
             return Err(corrupt("grouped archive image owner mismatch"));
@@ -141,12 +264,37 @@ impl BoxFiles {
         for (hash, len) in group.new_bodies {
             self.track_body(hash, len)?;
         }
+        if let Some(hash) = group.journal {
+            self.pin_journal(hash);
+        }
+        let mut affected = BTreeSet::new();
+        for (file, removal) in group.removals {
+            let removed = BoxReference {
+                removal: Some(removal),
+                ..file.into()
+            };
+            self.finalize_eviction(removed, cut)?;
+            self.detach_reference(file, removed);
+            affected.insert(file.body);
+        }
         for file in group.references {
             self.add_reference(file, GROUP_BYTES)?;
             self.high_water = file.admission;
         }
-        if let Some(hash) = group.journal {
-            self.pin_journal(hash);
+        for hash in affected {
+            if self
+                .bodies_live
+                .get(&hash)
+                .is_some_and(|body| !body.journal && body.refs == 0)
+            {
+                let point = |boundary| CutPoint {
+                    operation: Operation::BoxEvictionSweep,
+                    boundary,
+                };
+                cut(point(Boundary::Before))?;
+                self.collect_body_with_cut(hash, || cut(point(Boundary::During)))?;
+                cut(point(Boundary::After))?;
+            }
         }
         Ok(())
     }
@@ -155,6 +303,8 @@ impl BoxFiles {
         &self,
         writes: &[BoxWrite<'a>],
         exact: Option<&'a [u8]>,
+        mut admission: BoxSequence,
+        removals: &[BoxKey],
     ) -> Result<PreparedGroup<'a>, StoreError> {
         // Record sources in encounter order, then verify each digest once.
         // An Existing request can address a New source in the same group.
@@ -201,10 +351,16 @@ impl BoxFiles {
 
         let mut references = Vec::new();
         let mut planned = BTreeMap::new();
-        let mut admission = self.high_water;
         for (write, body) in writes.iter().zip(hashes) {
             let header = write.header;
             let semantic = box_body_hash(&header.encode(body));
+            if self
+                .semantic
+                .get(&semantic)
+                .is_some_and(|key| removals.contains(key))
+            {
+                return Err(corrupt("same reference admitted and evicted"));
+            }
             if let Some((old_header, old_body)) = self
                 .semantic
                 .get(&semantic)

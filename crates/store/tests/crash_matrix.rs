@@ -35,6 +35,11 @@ const GROUP_STATE: &[u8] = b"author high-water: reserved";
 const GROUP_FACT: &[u8] = b"author fact";
 const GROUP_REPLACE: &str = "group_replace";
 const GROUP_COMMIT_EXACT: &str = "group_commit_exact";
+const EVICT_ADMIT: &str = "evict_admit";
+const EVICT_COMMIT: &str = "evict_commit";
+const EVICT_OLD: &[u8] = b"old droppable holding";
+const EVICT_PIN: &[u8] = b"exact body shared by serving and processing references";
+const EVICT_NEW: &[u8] = b"new replacement holding";
 const GROUP_LATER_STATE: &[u8] = b"tip:later ordinary checkpoint";
 const GROUP_DIGEST: [u8; 32] = [42; 32];
 // The v4 live record replaces the 16-byte legacy binding with its owner
@@ -203,7 +208,7 @@ fn perform(
     // a test-side ordering observation, not a replacement crypto implementation.
     let reservation = if matches!(
         action,
-        "commit" | "group_intent_commit" | GROUP_COMMIT_EXACT
+        "commit" | "group_intent_commit" | GROUP_COMMIT_EXACT | EVICT_COMMIT
     ) {
         let reservation = match action {
             "group_intent_commit" => reserve_group(store)?,
@@ -265,6 +270,38 @@ fn perform(
             store.prune_processing_references(&BTreeSet::new())?;
         }
         GROUP_REPLACE | GROUP_COMMIT_EXACT => publish_archive_group(store, reservation)?,
+        EVICT_ADMIT | EVICT_COMMIT => {
+            let key = store
+                .box_files()?
+                .find(|r| r.body == box_body_hash(EVICT_OLD))
+                .unwrap()
+                .key;
+            let writes = [BoxWrite {
+                header: archive_header(BoxRole::Tenant, 8, 300),
+                body: BoxBody::New(EVICT_NEW),
+            }];
+            let checkpoint = ArchiveCheckpoint {
+                state: bytes(NEW_STATE),
+                facts: FactUpdate::Unchanged,
+                writes: if reservation.is_some() { &[] } else { &writes },
+                removals: &[key],
+            };
+            if let Some(reservation) = reservation {
+                assert_eq!(
+                    store.read_box(key)?,
+                    EVICT_OLD,
+                    "intent must leave the old custody live"
+                );
+                store.commit_exact_checkpoint(
+                    reservation,
+                    bytes(NEW_EXACT),
+                    GROUP_DIGEST,
+                    checkpoint,
+                )?;
+            } else {
+                store.replace_checkpoint(checkpoint)?;
+            }
+        }
         _ => panic!("unknown action"),
     }
     append_trace(root, "returned-success");
@@ -338,6 +375,7 @@ fn publish_archive_group(
         state: bytes(NEW_STATE),
         facts: FactUpdate::Unchanged,
         writes: &writes,
+        removals: &[],
     };
     if let Some(reservation) = reservation {
         store.commit_exact_checkpoint(reservation, bytes(NEW_EXACT), GROUP_DIGEST, checkpoint)?;
@@ -809,6 +847,164 @@ fn group_commit_io_error_matrix() {
     }
 }
 
+fn assert_eviction_recovered(root: &Path, exact: bool, installed: bool, before: StoreUsage) {
+    let mut store = FileStore::open(root.join("store"), OpenMode::Existing).unwrap();
+    let content = if exact { NEW_EXACT } else { EVICT_NEW };
+    let metadata = store.recover_current().unwrap();
+    assert_eq!(
+        metadata.state.as_slice(),
+        if installed { NEW_STATE } else { OLD_STATE }
+    );
+    assert_eq!(metadata.outbox.len(), usize::from(exact && installed));
+    if exact && installed {
+        assert_eq!(metadata.outbox[0].exact.as_slice(), NEW_EXACT);
+    }
+    let (high, history) = store.complete_box_reference_history().unwrap().unwrap();
+    assert_eq!(
+        high,
+        BoxSequence(if !installed {
+            3
+        } else if exact {
+            4
+        } else {
+            5
+        })
+    );
+    let old = history
+        .iter()
+        .find(|entry| entry.body == box_body_hash(EVICT_OLD))
+        .unwrap();
+    assert_eq!(old.removal, installed.then_some(BoxSequence(4)));
+    assert_eq!(store.read_box(old.key).is_ok(), !installed);
+    let live = store.box_files().unwrap().collect::<Vec<_>>();
+    assert_eq!(
+        live.iter()
+            .filter(|file| file.body == box_body_hash(EVICT_PIN))
+            .count(),
+        2
+    );
+    assert_eq!(
+        store.read_box_body(box_body_hash(EVICT_PIN)).unwrap(),
+        EVICT_PIN
+    );
+    assert_eq!(
+        store.read_box_body(box_body_hash(content)).is_ok(),
+        installed
+    );
+    let expected = [EVICT_PIN, if installed { content } else { EVICT_OLD }];
+    let after = store.usage().unwrap();
+    assert_group_disk(&root.join("store"), &expected, after);
+    assert_eq!(
+        after.body_bytes,
+        expected.iter().map(|bytes| bytes.len() as u64).sum()
+    );
+    let reference_growth = if installed {
+        // The ordinary R1 tombstone is the same width as a grouped live ref.
+        // Here the victim was a direct ref, so retaining its tombstone costs 24 bytes.
+        GROUP_REF_BYTES - BOX_FILE_HEADER_BYTES + if exact { 0 } else { GROUP_REF_BYTES }
+    } else {
+        0
+    };
+    assert_eq!(
+        after.reference_bytes,
+        before.reference_bytes + reference_growth as u64
+    );
+    eprintln!(
+        "measured disk body {}->{} reference {}->{} total {}->{}",
+        before.body_bytes,
+        after.body_bytes,
+        before.reference_bytes,
+        after.reference_bytes,
+        before.total_bytes,
+        after.total_bytes
+    );
+    assert!(
+        !support::files(&root.join("store/boxes/refs"))
+            .iter()
+            .any(|path| path.extension().is_some_and(|ext| ext == "evict"))
+    );
+    // A later owner cannot revive a pre-image marker or change any ordinal.
+    store.replace_durable(bytes(GROUP_LATER_STATE)).unwrap();
+    drop(store);
+    let store = FileStore::open(root.join("store"), OpenMode::Existing).unwrap();
+    assert_eq!(
+        store.complete_box_reference_history().unwrap(),
+        Some((high, history))
+    );
+}
+
+fn eviction_matrix(terminate: bool) {
+    use Boundary::{After, Before, During};
+    use Operation::{BoxEvictionRetire, BoxEvictionStage, BoxEvictionSweep, Replace};
+
+    for (action, exact) in [(EVICT_ADMIT, false), (EVICT_COMMIT, true)] {
+        for (cut, installed) in [
+            (point(BoxEvictionStage, During), false),
+            (point(BoxEvictionStage, After), false),
+            (point(Replace, Before), false),
+            (point(Replace, After), true),
+            (point(BoxEvictionRetire, During), true),
+            (point(BoxEvictionRetire, After), true),
+            (point(BoxEvictionSweep, During), true),
+            (point(BoxEvictionSweep, After), true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut store = FileStore::open(
+                root.path().join("store"),
+                OpenMode::CreateWithOrdinalProof(bytes(OLD_STATE)),
+            )
+            .unwrap();
+            store
+                .write_box(archive_header(BoxRole::Tenant, 1, 300), EVICT_OLD)
+                .unwrap();
+            store
+                .write_box(archive_header(BoxRole::Tenant, 2, 300), EVICT_PIN)
+                .unwrap();
+            store
+                .write_box_reference(
+                    archive_header(BoxRole::Processing, 2, 300),
+                    box_body_hash(EVICT_PIN),
+                )
+                .unwrap();
+            let before = store.usage().unwrap();
+            drop(store);
+            eprintln!("{action} {cut:?}, process-exit={terminate}, installed={installed}");
+            if terminate {
+                run_child(root.path(), action, cut);
+            } else {
+                group_error_at(root.path(), action, cut, 1);
+            }
+            let path = root.path().join("store");
+            let marker_count = support::files(&path.join("boxes/refs"))
+                .iter()
+                .filter(|file| file.extension().is_some_and(|ext| ext == "evict"))
+                .count();
+            assert_eq!(
+                marker_count,
+                usize::from(matches!(
+                    (cut.operation, cut.boundary),
+                    (BoxEvictionStage, After) | (Replace, _) | (BoxEvictionRetire, During)
+                ))
+            );
+            assert_eq!(
+                group_body_path(&path, EVICT_OLD).exists(),
+                cut.operation != BoxEvictionSweep
+            );
+            assert_eviction_recovered(root.path(), exact, installed, before);
+        }
+    }
+}
+
+#[test]
+fn eviction_group_recovers_io_cuts() {
+    eviction_matrix(false);
+}
+
+#[test]
+fn eviction_group_recovers_process_exit_cuts() {
+    eviction_matrix(true);
+}
+
 #[test]
 fn group_commit_success_observes_exact_cut_sequence() {
     for action in [GROUP_REPLACE, GROUP_COMMIT_EXACT] {
@@ -896,6 +1092,7 @@ fn reached_replace(action: &str, point: CutPoint) -> bool {
         | Operation::BoxBodyBarrier
         | Operation::BoxReferenceBarrier
         | Operation::BoxRemove
+        | Operation::BoxEvictionStage
         | Operation::BoxCompact
         | Operation::BoxCompactReplace
         | Operation::BoxCompactUnlink
@@ -908,6 +1105,7 @@ fn reached_replace(action: &str, point: CutPoint) -> bool {
         | Operation::Write
         | Operation::FileSync => false,
         Operation::Replace => point.boundary == Boundary::After,
+        Operation::BoxEvictionRetire | Operation::BoxEvictionSweep => true,
         Operation::ParentSync | Operation::Ack | Operation::Publish => true,
         Operation::ProcessMarker => action == "marker" && point.boundary == Boundary::After,
         Operation::Erase => action == "erase" && point.boundary == Boundary::After,

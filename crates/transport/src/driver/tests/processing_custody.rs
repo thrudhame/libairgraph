@@ -417,6 +417,978 @@ pub(super) fn receipt_author() -> (
     (knowledge, author)
 }
 
+struct RetentionPage {
+    path: PathBuf,
+    peer: Peer,
+    shelf: airgraph_core::tenant::Shelf,
+    boxes: [airgraph_core::author::CommittedEntry; 4],
+}
+
+impl RetentionPage {
+    fn new(path: PathBuf) -> Self {
+        let (knowledge, mut author) = receipt_author();
+        let boxes = [1, 3, 5, 7]
+            .map(|tx| author_receipt(&knowledge, &mut author, tx, &[tx as u8], &mut OsEntropy));
+        let shelf = airgraph_core::tenant::Shelf::cut(4, boxes[0].boxed.placement().key()).unwrap();
+        assert!(
+            boxes
+                .iter()
+                .all(|entry| shelf.covers(entry.boxed.placement()))
+        );
+        let snapshot = Snapshot::with_conversation(knowledge, None);
+        drop(
+            FileStore::open(
+                &path,
+                OpenMode::CreateWithOrdinalProof(to_store(
+                    snapshot.encode_reference_state(STATE_LIMIT).unwrap(),
+                )),
+            )
+            .unwrap(),
+        );
+        let peer = Peer {
+            id: shelf.key(),
+            pointer: "127.0.0.65:43072".parse().unwrap(),
+        };
+        Self {
+            path,
+            peer,
+            shelf,
+            boxes,
+        }
+    }
+
+    fn open(&self) -> Node {
+        open_retention_node(self.path.clone(), self.peer)
+    }
+
+    fn data(
+        &self,
+        node: &mut Node,
+        ask: NetworkMetadata,
+        range: std::ops::Range<usize>,
+    ) -> ProducedEffects {
+        let entries = &self.boxes[range];
+        pull_reply(
+            node,
+            ask,
+            self.peer,
+            Response::Data(Verb::Data {
+                shelf: self.shelf.placement(),
+                snapshot: retention_fingerprint(entries.iter().map(|entry| entry.boxed.id())),
+                boxes: entries
+                    .iter()
+                    .map(|entry| entry.boxed.bytes().to_vec())
+                    .collect(),
+            }),
+        )
+    }
+
+    fn ids(&self) -> [[u8; 32]; 4] {
+        self.boxes.each_ref().map(|entry| entry.boxed.id())
+    }
+
+    async fn seed(&self) {
+        let mut node = self.open();
+        node.start().await.unwrap();
+        let ask = initial_get(&mut node, self.peer, self.shelf);
+        let batch = self.data(&mut node, ask, 0..3);
+        node.drive_effects(batch).unwrap();
+        let mut delivered = Vec::new();
+        for _ in 0..32 {
+            if recovered(&node).batch.marker_durable && delivered.len() == 3 {
+                break;
+            }
+            let input = next_processing_input(&mut node);
+            let batch = node.step(input).unwrap();
+            node.drive_effects(batch).unwrap();
+            delivered.extend(message_rows(&mut node));
+        }
+        assert!(recovered(&node).batch.marker_durable);
+        assert_eq!(delivered.len(), 3);
+        assert_eq!(retention_holdings(&node), self.ids()[..3]);
+    }
+
+    async fn at_line(&self) -> (Node, NetworkMetadata) {
+        let mut node = self.open();
+        node.start().await.unwrap();
+        let ask = initial_get(&mut node, self.peer, self.shelf);
+        assert_eq!(retention_holdings(&node), self.ids()[..3]);
+        node.durable.measuring_line.0 = node.durable.store.usage().unwrap().total_bytes;
+        (node, ask)
+    }
+
+    fn pin_fork_bodies(&self, indexes: std::ops::Range<usize>) {
+        use airgraph_wire::schema::{FragHeader, Piece};
+
+        let mut node = self.open();
+        let mut snapshot = recovered(&node);
+        let (&conv_id, conversation) = snapshot.conversations.first_key_value().unwrap();
+        let live_epoch = conversation
+            .knowledge
+            .clock
+            .epoch(WallTime(Duration::from_secs(RECEIVED)));
+        // Use the established piece-evidence fixture pattern: one observed
+        // conflict per branch, with an available and a missing exact body.
+        for (index, entry) in (1_u8..).zip(&self.boxes[indexes.clone()]) {
+            let mut piece = Piece {
+                frag: FragHeader {
+                    blob_ref: [index; 32],
+                    index: 0,
+                    count: 1,
+                    kind: 0,
+                },
+                payload: vec![1],
+                piece_sig: [0; 64],
+            };
+            snapshot
+                .piece_history
+                .observe([50; 32], conv_id, live_epoch, &piece, [53; 32], |_| false)
+                .unwrap();
+            piece.payload[0] = 2;
+            snapshot
+                .piece_history
+                .observe(
+                    [50; 32],
+                    conv_id,
+                    live_epoch,
+                    &piece,
+                    entry.boxed.body_hash(),
+                    |_| true,
+                )
+                .unwrap();
+        }
+        snapshot.transaction.0 += 1;
+        let receipt = node
+            .durable
+            .execute_operation(
+                snapshot.transaction,
+                PersistOperation::Replace {
+                    state: snapshot.encode(STATE_LIMIT).unwrap(),
+                },
+                0,
+            )
+            .unwrap();
+        assert!(node.durable.finish_durable(&receipt));
+        assert_eq!(
+            node.durable
+                .store
+                .box_files()
+                .unwrap()
+                .filter(|file| file.header.role == BoxRole::Fork)
+                .count(),
+            indexes.len()
+        );
+    }
+}
+
+fn open_retention_node(path: PathBuf, peer: Peer) -> Node {
+    let mut options = options(path, false);
+    options.core.rings[0].pointer = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    options.core.rings[0].seeds.push(peer.pointer);
+    Node::open_with_wall_clock(
+        options,
+        STORE_MEASURING_LINE,
+        Arc::new(AtomicU64::new(RECEIVED + 10)),
+    )
+    .unwrap()
+}
+
+fn retention_fingerprint(
+    ids: impl IntoIterator<Item = [u8; 32]>,
+) -> airgraph_wire::recognition::Fingerprint {
+    use airgraph_crypto::digest::hash_canonical;
+    use airgraph_wire::recognition::{fingerprint_from_digest, set_fingerprint_preimage};
+    fingerprint_from_digest(hash_canonical(&set_fingerprint_preimage(ids)).unwrap())
+}
+
+fn retention_holdings(node: &Node) -> Vec<[u8; 32]> {
+    let mut files = node
+        .durable
+        .store
+        .box_files()
+        .unwrap()
+        .filter(|file| file.header.role == BoxRole::Tenant)
+        .collect::<Vec<_>>();
+    files.sort_by_key(|file| file.admission);
+    files
+        .into_iter()
+        .map(|file| file.header.protocol_id)
+        .collect()
+}
+
+fn retention_serve_cut(node: &mut Node, page: &RetentionPage, request: u8) -> Response {
+    use airgraph_wire::recognition::Recognition;
+
+    let ring = context(0).ring;
+    let metadata = NetworkMetadata {
+        request: RequestToken {
+            context: node.core.context_for(ring).unwrap(),
+            id: RequestId([request; 32]),
+        },
+        origin: page.peer,
+        recipient: node.core.peer_for(ring).unwrap(),
+        path: NetworkPath::Direct,
+        origin_validation: OriginValidation::ReturnRoutable,
+        reverse_path: Some(ReversePathToken([request; 32])),
+    };
+    let verb = Verb::Get {
+        shelf: page.shelf.placement(),
+        recognition: Recognition::Fingerprint(retention_fingerprint(
+            page.ids()[..3].iter().copied(),
+        )),
+    };
+    let batch = node
+        .step(Input::Network(NetworkEnvelope {
+            metadata,
+            body: BoundedBytes::new(verb.encode().unwrap(), STATE_LIMIT).unwrap(),
+        }))
+        .unwrap();
+    batch
+        .effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Send(reply) if reply.metadata.request == metadata.request => {
+                Some(Response::decode(reply.body.as_slice()).unwrap())
+            }
+            _ => None,
+        })
+        .expect("response to the old shelf fingerprint")
+}
+
+fn assert_retention_serves_new_or_challenges(response: Response, incoming: &VerifiedBox) {
+    match response {
+        Response::Data(Verb::Data { boxes, .. }) => assert_eq!(boxes, [incoming.bytes()]),
+        Response::RecognitionChallenge { .. } => (),
+        other => panic!("expected retained-cut difference or recognition challenge: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_retention_admits_then_reopens_without_the_oldest_droppable_holding() {
+    let root = tempfile::tempdir().unwrap();
+    let page = RetentionPage::new(root.path().join("node"));
+    page.seed().await;
+    let [oldest, second, newest, incoming] = page.ids();
+    let (mut node, ask) = page.at_line().await;
+    assert!(matches!(retention_serve_cut(&mut node, &page, 91),
+        Response::Data(Verb::Data { boxes, .. }) if boxes.is_empty()));
+    let batch = page.data(&mut node, ask, 3..4);
+    assert_eq!(retention_holdings(&node), [oldest, second, newest]);
+    node.drive_effects(batch).unwrap();
+    let live = retention_holdings(&node);
+    // A body is fixed-width, but its removal record and the new reference
+    // consume metadata bytes. The surviving old references must be a suffix.
+    assert!(
+        live == [second, newest, incoming] || live == [newest, incoming],
+        "at the measuring line verified DATA must replace an oldest droppable prefix: {live:?}"
+    );
+    assert_eq!(node.status().await.unwrap().held_boxes, live.len());
+    assert_eq!(
+        node.status().await.unwrap().evicted_holdings,
+        (4 - live.len()) as u64
+    );
+    assert!(node.store_status().unwrap().usage.total_bytes <= node.durable.measuring_line.0);
+    assert_retention_serves_new_or_challenges(
+        retention_serve_cut(&mut node, &page, 92),
+        &page.boxes[3].boxed,
+    );
+    let history = node
+        .durable
+        .store
+        .complete_box_reference_history()
+        .unwrap()
+        .unwrap()
+        .1;
+    let removed = history
+        .iter()
+        .find(|record| record.header.protocol_id == oldest)
+        .unwrap();
+    let added = history
+        .iter()
+        .find(|record| record.header.protocol_id == incoming)
+        .unwrap();
+    assert!(
+        removed
+            .removal
+            .is_some_and(|removed_at| removed_at < added.admission)
+    );
+    drop(node);
+    let mut reopened = page.open();
+    assert_eq!(retention_holdings(&reopened), live);
+    assert_eq!(reopened.status().await.unwrap().held_boxes, live.len());
+    assert!(
+        reopened
+            .durable
+            .store
+            .read_box_body(page.boxes[0].boxed.body_hash())
+            .is_err()
+    );
+    reopened.start().await.unwrap();
+    initial_get(&mut reopened, page.peer, page.shelf);
+    assert_retention_serves_new_or_challenges(
+        retention_serve_cut(&mut reopened, &page, 93),
+        &page.boxes[3].boxed,
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_retention_processing_only_reclaims_eligible_holdings_at_seal() {
+    let root = tempfile::tempdir().unwrap();
+    let page = RetentionPage::new(root.path().join("node"));
+    page.seed().await;
+    let (mut node, ask) = page.at_line().await;
+    // A serving admission cannot fit at zero. Raise the line only after
+    // DATA: the sealed PROCESS checkpoint has its own admission decision.
+    let line = node.durable.measuring_line.0;
+    node.durable.measuring_line.0 = 0;
+    let batch = page.data(&mut node, ask, 3..4);
+    node.drive_effects(batch).unwrap();
+    assert_eq!(retention_holdings(&node), page.ids()[..3]);
+    node.durable.measuring_line.0 = line;
+    let input = next_processing_input(&mut node);
+    node.input(input).unwrap();
+    let [oldest, _, _, incoming] = page.ids();
+    let files = node.durable.store.box_files().unwrap().collect::<Vec<_>>();
+    assert!(!retention_holdings(&node).contains(&oldest));
+    assert!(!retention_holdings(&node).contains(&incoming));
+    assert!(
+        files
+            .iter()
+            .any(|file| file.header.protocol_id == incoming
+                && file.header.role == BoxRole::Processing)
+    );
+    assert!(node.store_status().unwrap().usage.total_bytes <= line);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_retention_open_reconnect_protects_unfinished_serving_custody() {
+    let root = tempfile::tempdir().unwrap();
+    let page = RetentionPage::new(root.path().join("node"));
+    let mut node = page.open();
+    node.start().await.unwrap();
+    let ask = initial_get(&mut node, page.peer, page.shelf);
+    let batch = page.data(&mut node, ask, 0..3);
+    node.drive_effects(batch).unwrap();
+    // Reopen before PROCESS seals any of the three ordinary references.
+    drop(node);
+    let (mut node, ask) = page.at_line().await;
+    let hashes = node.core.processing_custody();
+    assert!(
+        page.boxes[..3]
+            .iter()
+            .all(|entry| hashes.contains(&entry.boxed.body_hash()))
+    );
+    assert!(
+        node.durable
+            .store
+            .box_files()
+            .unwrap()
+            .all(|file| file.header.role == BoxRole::Tenant)
+    );
+    let batch = page.data(&mut node, ask, 3..4);
+    node.drive_effects(batch).unwrap();
+    assert_eq!(retention_holdings(&node), page.ids()[..3]);
+    assert_eq!(node.status().await.unwrap().evicted_holdings, 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_retention_data_updates_live_admission_only_on_matching_ack() {
+    let root = tempfile::tempdir().unwrap();
+    let page = RetentionPage::new(root.path().join("node"));
+    page.seed().await;
+    for permit_eviction in [false, true] {
+        let (mut node, ask) = page.at_line().await;
+        if !permit_eviction {
+            node.durable.measuring_line.0 = 0;
+        }
+        let challenge = pull_reply(
+            &mut node,
+            ask,
+            page.peer,
+            Response::RecognitionChallenge { salt: [12; 16] },
+        );
+        assert!(challenge.effects.iter().any(|effect| matches!(effect, Effect::Send(envelope) if envelope.metadata.request == ask.request)));
+        // As in initial_get, stand in for the network with validated inputs.
+        // Inspect the exact durable release before the UDP mover consumes it.
+        let batch = page.data(&mut node, ask, 3..4);
+        let [Effect::Persist(persist)] = batch.effects.as_slice() else {
+            panic!("no continuation before the DATA image");
+        };
+        let archive = node
+            .core
+            .take_archive_checkpoint(persist.transaction)
+            .unwrap();
+        let ArchiveExecution::Durable(completion, evicted) = node
+            .durable
+            .execute_archive_retained(archive, node.fence)
+            .unwrap()
+        else {
+            panic!("DATA always commits its non-discretionary state");
+        };
+        assert_eq!(completion.data_admitted, Some(usize::from(permit_eviction)));
+        let incoming = page.ids()[3];
+        assert!(
+            !node
+                .core
+                .archive_holdings()
+                .iter()
+                .any(|(_, boxed, _)| boxed.id() == incoming)
+        );
+        assert!(
+            node.finish_durable(DurableCompletion {
+                serial: completion.serial + 1,
+                ..completion
+            })
+            .unwrap()
+            .is_none()
+        );
+        node.apply_retention_evictions(evicted).unwrap();
+        let released = node.finish_durable(completion).unwrap().unwrap();
+        assert_eq!(
+            node.core
+                .archive_holdings()
+                .iter()
+                .any(|(_, boxed, _)| boxed.id() == incoming),
+            permit_eviction
+        );
+        assert!(
+            !released
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Send(envelope)
+            if envelope.metadata.request == ask.request)),
+            "low-risk Bloom remains terminal"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_retention_crash_before_image_leaves_old_holdings() {
+    retention_interrupted_image(airgraph_store::Boundary::Before).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_retention_crash_after_image_commits_removal_and_admission() {
+    retention_interrupted_image(airgraph_store::Boundary::After).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_retention_skips_oldest_holding_needed_as_fork_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let page = RetentionPage::new(root.path().join("node"));
+    page.seed().await;
+    page.pin_fork_bodies(0..1);
+    let [protected, _, newest, incoming] = page.ids();
+    let (mut node, ask) = page.at_line().await;
+    let batch = page.data(&mut node, ask, 3..4);
+    node.drive_effects(batch).unwrap();
+    let live = retention_holdings(&node);
+    assert!(
+        live == [protected, newest, incoming] || live == [protected, incoming],
+        "the oldest holding is protected; admit by reclaiming the next eligible prefix: {live:?}"
+    );
+    drop(node);
+    let reopened = page.open();
+    assert_eq!(retention_holdings(&reopened), live);
+    assert_eq!(
+        reopened
+            .durable
+            .store
+            .read_box_body(page.boxes[0].boxed.body_hash())
+            .unwrap(),
+        page.boxes[0].boxed.bytes()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_retention_refuses_merge_silently_but_reads_when_only_protected_holdings_remain() {
+    let root = tempfile::tempdir().unwrap();
+    let page = RetentionPage::new(root.path().join("node"));
+    page.seed().await;
+    page.pin_fork_bodies(0..3);
+    let (mut node, ask) = page.at_line().await;
+    node.events.clear();
+    let batch = page.data(&mut node, ask, 3..4);
+    node.drive_effects(batch).unwrap();
+    assert_eq!(retention_holdings(&node), page.ids()[..3]);
+    assert!(
+        !node
+            .events
+            .iter()
+            .any(|output| matches!(output, Output::Event(_) | Output::PollWarning(_)))
+    );
+    let seal = next_processing_input(&mut node);
+    node.input(seal).unwrap();
+    assert!(
+        node.durable
+            .store
+            .box_files()
+            .unwrap()
+            .any(|file| file.header.role == BoxRole::Processing
+                && file.body == page.boxes[3].boxed.body_hash()
+                && file.header.expires
+                    == RECEIVED + 10 + airgraph_core::clock::TENANT_TTL.as_secs())
+    );
+    assert_eq!(retention_holdings(&node), page.ids()[..3]);
+    let mut delivered = Vec::new();
+    for _ in 0..32 {
+        if recovered(&node).batch.marker_durable && !delivered.is_empty() {
+            break;
+        }
+        let input = next_processing_input(&mut node);
+        let batch = node.step(input).unwrap();
+        node.drive_effects(batch).unwrap();
+        delivered.extend(message_rows(&mut node));
+    }
+    assert!(recovered(&node).batch.marker_durable);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].1, page.boxes[3].entry_id);
+    drop(node);
+    let reopened = page.open();
+    assert_eq!(retention_holdings(&reopened), page.ids()[..3]);
+    assert_eq!(reopened.store_status().unwrap().usage.body_count, 3);
+}
+
+async fn retention_interrupted_image(boundary: airgraph_store::Boundary) {
+    let root = tempfile::tempdir().unwrap();
+    let page = RetentionPage::new(root.path().join("node"));
+    page.seed().await;
+    page.pin_fork_bodies(2..3);
+    let (mut node, ask) = page.at_line().await;
+    let reached = retention_install_cut(
+        &mut node,
+        &page.path,
+        airgraph_store::CutPoint {
+            operation: airgraph_store::Operation::Replace,
+            boundary,
+        },
+        false,
+    );
+    let batch = page.data(&mut node, ask, 3..4);
+    assert!(matches!(
+        node.drive_effects(batch),
+        Err(DriverError::Store(_))
+    ));
+    assert!(reached.load(Ordering::SeqCst));
+    drop(node);
+    assert_retention_reopened(&page, boundary);
+}
+
+fn retention_install_cut(
+    node: &mut Node,
+    path: &std::path::Path,
+    cut: airgraph_store::CutPoint,
+    terminate: bool,
+) -> Arc<std::sync::atomic::AtomicBool> {
+    use std::sync::atomic::AtomicBool;
+
+    // Keep the real core and driver, replacing only the store handle with the
+    // normal fault-enabled reopen. A throwaway handle releases the store lock.
+    let stand_in = FileStore::open(
+        path.with_file_name("unused"),
+        OpenMode::Create(airgraph_store::DurableBytes::new(1, vec![])),
+    )
+    .unwrap();
+    drop(std::mem::replace(&mut node.durable.store, stand_in));
+    let reached = Arc::new(AtomicBool::new(false));
+    node.durable.store = FileStore::open_exclusive_with_faults(
+        path,
+        OpenMode::Existing,
+        limits(),
+        Box::new({
+            let reached = Arc::clone(&reached);
+            move |point| {
+                if point == cut {
+                    reached.store(true, Ordering::SeqCst);
+                    if terminate {
+                        eprintln!("F1 DATA cut: {cut:?}");
+                        std::process::exit(86);
+                    }
+                    return Err(std::io::Error::other("interrupt F1 DATA image"));
+                }
+                Ok(())
+            }
+        }),
+    )
+    .unwrap();
+    reached
+}
+
+fn assert_retention_reopened(page: &RetentionPage, boundary: airgraph_store::Boundary) {
+    use airgraph_store::Boundary;
+    let [oldest, second, newest, incoming] = page.ids();
+    let reopened = page.open();
+    let live = retention_holdings(&reopened);
+    let (present, absent) = if boundary == Boundary::Before {
+        assert_eq!(live, [oldest, second, newest]);
+        (0, 3)
+    } else {
+        assert!(
+            live == [second, newest, incoming] || live == [newest, incoming],
+            "installed image must commit both removal and admission: {live:?}"
+        );
+        (3, 0)
+    };
+    assert_eq!(
+        reopened.store_status().unwrap().usage.body_count,
+        live.len() as u64
+    );
+    for index in [2, present] {
+        let boxed = &page.boxes[index].boxed;
+        assert_eq!(
+            reopened
+                .durable
+                .store
+                .read_box_body(boxed.body_hash())
+                .unwrap(),
+            boxed.bytes()
+        );
+    }
+    assert!(
+        reopened
+            .durable
+            .store
+            .read_box_body(page.boxes[absent].boxed.body_hash())
+            .is_err()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_retention_image_cut_child() {
+    let Some(root) = std::env::var_os("AIRGRAPH_F1_IMAGE_CUT_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let cut = retention_cut(&std::env::var("AIRGRAPH_F1_IMAGE_CUT_BOUNDARY").unwrap()).0;
+    let bytes = std::fs::read(root.join("incoming")).unwrap();
+    let boxed = VerifiedBox::verify(bytes, Shelf::cut(0, [0; 32]).unwrap()).unwrap();
+    let shelf = Shelf::cut(4, boxed.placement().key()).unwrap();
+    let peer = Peer {
+        id: shelf.key(),
+        pointer: "127.0.0.65:43072".parse().unwrap(),
+    };
+    let path = root.join("node");
+    let mut node = open_retention_node(path.clone(), peer);
+    node.start().await.unwrap();
+    let ask = initial_get(&mut node, peer, shelf);
+    node.durable.measuring_line.0 = node.durable.store.usage().unwrap().total_bytes;
+    retention_install_cut(&mut node, &path, cut, true);
+    let batch = pull_reply(
+        &mut node,
+        ask,
+        peer,
+        Response::Data(Verb::Data {
+            shelf: shelf.placement(),
+            snapshot: retention_fingerprint([boxed.id()]),
+            boxes: vec![boxed.bytes().to_vec()],
+        }),
+    );
+    node.drive_effects(batch).unwrap();
+    panic!("image cut not reached");
+}
+
+fn retention_cut(name: &str) -> (airgraph_store::CutPoint, airgraph_store::Boundary) {
+    use airgraph_store::{Boundary::*, CutPoint, Operation::*};
+    let (operation, boundary, image) = match name {
+        "before-image" => (Replace, Before, Before),
+        "after-image" => (Replace, After, After),
+        "after-staging" => (BoxEvictionStage, After, Before),
+        "during-retirement" => (BoxEvictionRetire, During, After),
+        "during-sweep" => (BoxEvictionSweep, During, After),
+        _ => panic!("invalid eviction crash cut"),
+    };
+    (
+        CutPoint {
+            operation,
+            boundary,
+        },
+        image,
+    )
+}
+
+async fn retention_process_exit(name: &str) {
+    let (cut, image) = retention_cut(name);
+    let root = tempfile::tempdir().unwrap();
+    let page = RetentionPage::new(root.path().join("node"));
+    page.seed().await;
+    page.pin_fork_bodies(2..3);
+    std::fs::write(root.path().join("incoming"), page.boxes[3].boxed.bytes()).unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "driver::tests::processing_custody::f1_retention_image_cut_child",
+            "--nocapture",
+        ])
+        .env("AIRGRAPH_F1_IMAGE_CUT_ROOT", root.path())
+        .env("AIRGRAPH_F1_IMAGE_CUT_BOUNDARY", name)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(86), "{stderr}");
+    assert!(
+        stderr.contains(&format!("F1 DATA cut: {cut:?}")),
+        "{stderr}"
+    );
+    assert_retention_reopened(&page, image);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_retention_process_exit_before_image() {
+    retention_process_exit("before-image").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_retention_process_exit_after_image() {
+    retention_process_exit("after-image").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_retention_process_exit_after_staging() {
+    retention_process_exit("after-staging").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_retention_process_exit_during_retirement() {
+    retention_process_exit("during-retirement").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_retention_process_exit_during_sweep() {
+    retention_process_exit("during-sweep").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_retention_full_of_unplaced_own_bytes_refuses_publish_nonfatally() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("node");
+    let (knowledge, author) = receipt_author();
+    let conv_id = knowledge.conv_id;
+    let mut snapshot = Snapshot::with_conversation(knowledge, Some(author));
+    snapshot.airplane = true;
+    drop(
+        FileStore::open(
+            &path,
+            OpenMode::CreateWithOrdinalProof(to_store(
+                snapshot.encode_reference_state(STATE_LIMIT).unwrap(),
+            )),
+        )
+        .unwrap(),
+    );
+    let mut node = Node::open_with_wall_clock(
+        options(path.clone(), false),
+        STORE_MEASURING_LINE,
+        Arc::new(AtomicU64::new(RECEIVED + 10)),
+    )
+    .unwrap();
+    node.start().await.unwrap();
+    let first = node
+        .publish_keyed(conv_id, 1, b"own exact unplaced".to_vec())
+        .await
+        .unwrap();
+    assert!(matches!(
+        node.wait_for_publish(first, conv_id, 1).await.unwrap(),
+        PublishOutcome::Committed(_)
+    ));
+    let old = node.durable.store.recover_current().unwrap();
+    assert_eq!(old.outbox.len(), 1);
+    assert!(retention_holdings(&node).is_empty());
+    node.durable.measuring_line.0 = node.durable.store.usage().unwrap().total_bytes;
+    let refused = node
+        .publish_keyed(conv_id, 2, b"cannot drop exact bytes".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        node.wait_for_publish(refused, conv_id, 2).await.unwrap(),
+        PublishOutcome::Full
+    );
+    assert_eq!(node.list_conversations().await.unwrap()[0].conv_id, conv_id);
+    assert_eq!(
+        node.durable.store.recover_current().unwrap().outbox[0].exact,
+        old.outbox[0].exact
+    );
+    drop(node);
+    let reopened = open(path, false, RECEIVED + 10).unwrap();
+    let new = reopened.durable.store.recover_current().unwrap();
+    assert_eq!(new.position_high_water, old.position_high_water);
+    assert_eq!(new.outbox.len(), 1);
+    assert_eq!(new.outbox[0].exact, old.outbox[0].exact);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_retention_own_publish_displaces_oldest_only_with_exact_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let page = RetentionPage::new(root.path().join("node"));
+    page.seed().await;
+    let conv_id = make_retention_writer(&page);
+    let mut node = page.open();
+    node.start().await.unwrap();
+    let line = node.durable.store.usage().unwrap().total_bytes;
+    node.durable.measuring_line.0 = line;
+    let published = node
+        .publish_keyed(conv_id, 1, b"retention funds an exact commit".to_vec())
+        .await
+        .unwrap();
+    let outcome = node.wait_for_publish(published, conv_id, 1).await.unwrap();
+    assert!(
+        matches!(outcome, PublishOutcome::Committed(_)),
+        "expected exact commit at line with droppable custody, got {outcome:?}"
+    );
+    let recovery = node.durable.store.recover_current().unwrap();
+    assert_eq!(recovery.outbox.len(), 1);
+    assert!(!recovery.outbox[0].exact.as_slice().is_empty());
+    let live = retention_holdings(&node);
+    assert!(live == page.ids()[1..3] || live == page.ids()[2..3]);
+    assert_eq!(
+        node.status().await.unwrap().evicted_holdings as usize,
+        3 - live.len()
+    );
+    assert!(node.durable.store.usage().unwrap().total_bytes <= line);
+    drop(node);
+    let reopened = page.open();
+    assert_eq!(retention_holdings(&reopened), live);
+    assert_eq!(
+        reopened.durable.store.recover_current().unwrap().outbox[0].exact,
+        recovery.outbox[0].exact
+    );
+}
+
+fn make_retention_writer(page: &RetentionPage) -> [u8; 32] {
+    use airgraph_core::author::{Author, LocalIdentity, WriterIdentity};
+    use airgraph_crypto::Secret;
+
+    let mut node = page.open();
+    let mut snapshot = recovered(&node);
+    let (&conv_id, conversation) = snapshot.conversations.iter_mut().next().unwrap();
+    // Use the second verified writer, not a reconstructed private writer state
+    // at an already-used position of the fixture's first author.
+    let row = conversation
+        .knowledge
+        .writers
+        .iter()
+        .find(|row| row.stream_index == [21; 16])
+        .unwrap();
+    conversation.author = Some(Author::new(
+        WriterIdentity {
+            local: Arc::new(LocalIdentity {
+                persona_seed: Secret::new([21; 32]),
+                device_seed: Secret::new([22; 32]),
+                cert: row.cert,
+            }),
+            stream_index: row.stream_index,
+        },
+        airgraph_core::stream::Tip {
+            epoch: row.tip.as_ref().unwrap().epoch,
+            chain: Secret::new([21; 32]),
+        },
+        None,
+        vec![],
+    ));
+    snapshot.airplane = true;
+    snapshot.transaction.0 += 1;
+    let receipt = node
+        .durable
+        .execute_operation(
+            snapshot.transaction,
+            PersistOperation::Replace {
+                state: snapshot.encode(STATE_LIMIT).unwrap(),
+            },
+            0,
+        )
+        .unwrap();
+    assert!(node.durable.finish_durable(&receipt));
+    conv_id
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_retention_metadata_no_fit_abandons_position_without_exposing_or_evicting() {
+    let root = tempfile::tempdir().unwrap();
+    let page = RetentionPage::new(root.path().join("node"));
+    page.seed().await;
+    let conv_id = make_retention_writer(&page);
+    let mut node = page.open();
+    node.start().await.unwrap();
+    let initial = node.durable.store.recover_metadata().unwrap();
+    // These existing bodies have independent mailbox owners. Replacing the
+    // Tenant reference cannot reclaim their shared body bytes.
+    for entry in &page.boxes[1..3] {
+        let placement = encode_placement(&entry.boxed.placement().placement());
+        node.durable
+            .store
+            .write_box_reference(
+                BoxHeader {
+                    role: BoxRole::Indexer,
+                    protocol_id: entry.boxed.id(),
+                    shelf: encode_placement(&page.shelf.placement()),
+                    placement,
+                    expires: EXPIRY,
+                    conversation: None,
+                    ring: [0; 9],
+                },
+                entry.boxed.body_hash(),
+            )
+            .unwrap();
+    }
+    // Opaque temporary occupancy only: the ordinary body costs are identical,
+    // but the metadata charge means reclaiming this one eligible body cannot fit.
+    let fixed_width = page.boxes[0].boxed.bytes().len();
+    let filler = node
+        .durable
+        .store
+        .write_box(
+            BoxHeader {
+                role: BoxRole::Indexer,
+                protocol_id: [0; 32],
+                shelf: [0; 34],
+                placement: [0; 34],
+                expires: RECEIVED + 11,
+                conversation: None,
+                ring: [0; 9],
+            },
+            &vec![0; fixed_width],
+        )
+        .unwrap();
+    let line = node.durable.store.usage().unwrap().total_bytes;
+    node.durable.measuring_line.0 = line;
+    let refused = node
+        .publish_keyed(conv_id, 1, b"body fits; metadata does not".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        node.wait_for_publish(refused, conv_id, 1).await.unwrap(),
+        PublishOutcome::Full
+    );
+    let abandoned = node.durable.store.recover_metadata().unwrap();
+    assert_eq!(
+        abandoned.position_high_water.0,
+        initial.position_high_water.0 + 1
+    );
+    assert!(abandoned.outbox.is_empty());
+    assert_eq!(retention_holdings(&node), page.ids()[..3]);
+    assert_eq!(node.status().await.unwrap().evicted_holdings, 0);
+    node.durable
+        .store
+        .expire_boxes(filler.header.expires)
+        .unwrap();
+    assert!(node.durable.store.read_box(filler.key).is_err());
+    let pub_id = node
+        .publish_keyed(conv_id, 1, b"fresh position after space frees".to_vec())
+        .await
+        .unwrap();
+    assert!(matches!(
+        node.wait_for_publish(pub_id, conv_id, 1).await.unwrap(),
+        PublishOutcome::Committed(_)
+    ));
+    let committed = node.durable.store.recover_metadata().unwrap();
+    assert_eq!(committed.outbox.len(), 1);
+    assert_eq!(
+        committed.outbox[0].reservation.position.0,
+        abandoned.position_high_water.0 + 1
+    );
+}
+
 fn author_receipt(
     knowledge: &airgraph_core::identity::Knowledge,
     author: &mut airgraph_core::author::Author,

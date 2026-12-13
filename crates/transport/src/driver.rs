@@ -31,7 +31,7 @@ use airgraph_core::events::{
 };
 use airgraph_core::recognition_history::{ServingLifetime, ServingProjection};
 use airgraph_core::recovery::{
-    ArchiveHandoff, ArchiveUploads, Conversation, PersistOperation, PreparedArchive,
+    ArchiveHandoff, ArchiveUploads, Conversation, HeldBox, PersistOperation, PreparedArchive,
     PublicationResult, ReferenceFactDelta, ReferenceImage, STATE_SCHEMA, Snapshot,
 };
 use airgraph_core::tenant::{Shelf, VerifiedBox};
@@ -208,11 +208,18 @@ struct DurableCompletion {
     serial: u64,
     airplane: bool,
     fence: u64,
+    data_admitted: Option<usize>,
 }
 
 enum EffectCompletion {
+    PublishRefused(TransactionId),
     Durable(DurableCompletion),
     Network(Box<NetworkCompletion>),
+}
+
+enum ArchiveExecution {
+    Durable(DurableCompletion, Vec<BoxFile>),
+    PublishRefused,
 }
 
 struct Durability {
@@ -237,11 +244,73 @@ fn plan_retained_boxes<'a>(
     conversations: &BTreeMap<[u8; 32], Conversation>,
     writes: &mut Vec<BoxWrite<'a>>,
 ) -> Result<(), DriverError> {
+    plan_held_boxes(
+        store,
+        &uploads.held,
+        &uploads.held_owners,
+        conversations,
+        writes,
+    )?;
     use airgraph_wire::schema::encode_placement;
+    let span = airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600;
+    for deposit in &uploads.deposits {
+        let mut ring = [0; 9];
+        ring[..8].copy_from_slice(&deposit.ring.connection.0.to_be_bytes());
+        ring[8] = if deposit.ring.family == AddressFamily::Ipv4 {
+            4
+        } else {
+            6
+        };
+        let header = BoxHeader {
+            role: BoxRole::Indexer,
+            protocol_id: deposit.boxed.id(),
+            shelf: encode_placement(&deposit.shelf.placement()),
+            placement: encode_placement(&deposit.boxed.placement().placement()),
+            expires: deposit.epoch.saturating_add(1).saturating_mul(span),
+            conversation: None,
+            ring,
+        };
+        writes.push(archive_write(header, &deposit.boxed));
+    }
+    for record in &uploads.census {
+        let shelf = record
+            .read_shelf()
+            .ok_or(DriverError::PersistenceProtocol)?;
+        writes.push(BoxWrite {
+            header: BoxHeader {
+                role: BoxRole::Census,
+                protocol_id: record.boxed.id(),
+                shelf: encode_placement(&shelf.placement()),
+                placement: encode_placement(&record.boxed.placement().placement()),
+                expires: record
+                    .received
+                    .0
+                    .as_secs()
+                    .saturating_add(airgraph_core::clock::TENANT_TTL.as_secs()),
+                conversation: None,
+                ring: [0; 9],
+            },
+            body: BoxBody::New(record.boxed.bytes()),
+        });
+    }
+    Ok(())
+}
+
+fn plan_held_boxes<'a>(
+    store: &FileStore,
+    held: &'a [HeldBox],
+    owners: &BTreeMap<[u8; 32], [u8; 32]>,
+    conversations: &BTreeMap<[u8; 32], Conversation>,
+    writes: &mut Vec<BoxWrite<'a>>,
+) -> Result<(), DriverError> {
+    use airgraph_wire::schema::encode_placement;
+    if held.is_empty() {
+        return Ok(());
+    }
     let recovery = store.recover_metadata()?;
-    for (shelf, boxed, received) in &uploads.held {
+    for (shelf, boxed, received) in held {
         let body = boxed.body_hash();
-        let own = uploads.held_owners.get(&body).copied();
+        let own = owners.get(&body).copied();
         // An earlier placement pass may already have dropped the in-core WAL
         // reference while the previous durable owner is still the journal.
         let journal_own = recovery.outbox.iter().any(|record| record.body == body);
@@ -293,47 +362,6 @@ fn plan_retained_boxes<'a>(
             BoxBody::New(boxed.bytes())
         };
         writes.push(BoxWrite { header, body });
-    }
-    let span = airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600;
-    for deposit in &uploads.deposits {
-        let mut ring = [0; 9];
-        ring[..8].copy_from_slice(&deposit.ring.connection.0.to_be_bytes());
-        ring[8] = if deposit.ring.family == AddressFamily::Ipv4 {
-            4
-        } else {
-            6
-        };
-        let header = BoxHeader {
-            role: BoxRole::Indexer,
-            protocol_id: deposit.boxed.id(),
-            shelf: encode_placement(&deposit.shelf.placement()),
-            placement: encode_placement(&deposit.boxed.placement().placement()),
-            expires: deposit.epoch.saturating_add(1).saturating_mul(span),
-            conversation: None,
-            ring,
-        };
-        writes.push(archive_write(header, &deposit.boxed));
-    }
-    for record in &uploads.census {
-        let shelf = record
-            .read_shelf()
-            .ok_or(DriverError::PersistenceProtocol)?;
-        writes.push(BoxWrite {
-            header: BoxHeader {
-                role: BoxRole::Census,
-                protocol_id: record.boxed.id(),
-                shelf: encode_placement(&shelf.placement()),
-                placement: encode_placement(&record.boxed.placement().placement()),
-                expires: record
-                    .received
-                    .0
-                    .as_secs()
-                    .saturating_add(airgraph_core::clock::TENANT_TTL.as_secs()),
-                conversation: None,
-                ring: [0; 9],
-            },
-            body: BoxBody::New(record.boxed.bytes()),
-        });
     }
     Ok(())
 }
@@ -1030,28 +1058,47 @@ impl Durability {
                     airplane: snapshot.airplane,
                     facts,
                     uploads,
+                    data_offers: Vec::new(),
                 }),
                 conversations: &snapshot.conversations,
+                holdings: &snapshot.held,
+                processing_custody: None,
             },
             fence,
         )
     }
 
+    #[cfg(test)]
     fn execute_archive(
         &mut self,
         archive: ArchiveHandoff<'_>,
         fence: u64,
     ) -> Result<DurableCompletion, DriverError> {
+        match self.execute_archive_retained(archive, fence)? {
+            ArchiveExecution::Durable(receipt, _) => Ok(receipt),
+            ArchiveExecution::PublishRefused => Err(DriverError::PersistenceProtocol),
+        }
+    }
+
+    fn execute_archive_retained(
+        &mut self,
+        archive: ArchiveHandoff<'_>,
+        fence: u64,
+    ) -> Result<ArchiveExecution, DriverError> {
         let ArchiveHandoff {
             prepared,
             conversations,
+            holdings,
+            processing_custody,
         } = archive;
+        let protected = processing_custody.as_ref();
         let PreparedArchive {
             transaction: core,
             operation,
             airplane,
             mut facts,
             uploads,
+            data_offers,
         } = prepared?;
         if self.pending.is_some() || core <= self.last_core {
             return Err(DriverError::PersistenceProtocol);
@@ -1082,10 +1129,13 @@ impl Durability {
             | PersistOperation::Erase { state, .. }
             | PersistOperation::ProcessMarker { state, .. } => state,
         };
-        if matches!(operation, PersistOperation::Replace { .. })
+        if data_offers.is_empty()
+            && matches!(operation, PersistOperation::Replace { .. })
             && let Some(receipt) = self.try_app_ack(core, image, &uploads, &facts)?
         {
-            return self.complete(core, receipt, airplane, fence);
+            return self
+                .complete(core, receipt, airplane, fence)
+                .map(|completion| ArchiveExecution::Durable(completion, Vec::new()));
         }
         let mut checkpoint = None;
         let operation =
@@ -1099,6 +1149,7 @@ impl Durability {
         } else {
             BTreeSet::new()
         };
+        let new_processing = !processing.is_subset(&self.processing);
         if self.archive && !facts.fork_bodies().is_empty() {
             let journal_hash = match &operation {
                 PersistOperation::CommitExact { exact, .. } => {
@@ -1130,11 +1181,30 @@ impl Durability {
         } else {
             FactUpdate::Delta(&changes)
         };
-        let checkpoint = ArchiveCheckpoint {
+        let required = writes.len();
+        if !data_offers.is_empty() {
+            if !self.archive
+                || protected.is_none()
+                || !matches!(operation, PersistOperation::Replace { .. })
+            {
+                return Err(DriverError::PersistenceProtocol);
+            }
+            plan_held_boxes(
+                &self.store,
+                &data_offers,
+                &uploads.held_owners,
+                conversations,
+                &mut writes,
+            )?;
+        }
+        let mut checkpoint = ArchiveCheckpoint {
             state: checkpoint,
             facts: update,
             writes: &writes,
+            removals: &[],
         };
+        let mut evicted = Vec::new();
+        let mut data_admitted = None;
         let receipt = match operation {
             PersistOperation::ReserveIntent { scope, intent, .. } => {
                 let (reservation, receipt) = self
@@ -1148,7 +1218,9 @@ impl Durability {
                 {
                     return Err(DriverError::PersistenceProtocol);
                 }
-                return self.complete(core, receipt, airplane, fence);
+                return self
+                    .complete(core, receipt, airplane, fence)
+                    .map(|completion| ArchiveExecution::Durable(completion, Vec::new()));
             }
             PersistOperation::CommitExact {
                 scope,
@@ -1167,17 +1239,54 @@ impl Durability {
                     airgraph_crypto::digest::LocalHashPurpose::ExactCommit,
                     exact.bytes.as_slice(),
                 );
-                let receipt = self.store.commit_exact_checkpoint(
-                    reservation,
-                    to_store(exact),
-                    digest,
-                    checkpoint,
-                )?;
+                let exact = to_store(exact);
+                let removals;
+                if let Some(protected) = protected {
+                    let files = self.retention_candidates(
+                        holdings,
+                        protected,
+                        &writes,
+                        Some(exact.as_slice()),
+                    )?;
+                    let keys: Vec<_> = files.iter().map(|file| file.key).collect();
+                    let Some(fitting) = self.store.fit_exact_checkpoint(
+                        reservation,
+                        &exact,
+                        digest,
+                        &checkpoint,
+                        &keys,
+                        self.measuring_line.0,
+                    )?
+                    else {
+                        return Ok(ArchiveExecution::PublishRefused);
+                    };
+                    evicted.extend(files.into_iter().take(fitting.len()));
+                    removals = fitting;
+                    checkpoint.removals = &removals;
+                }
+                let receipt =
+                    self.store
+                        .commit_exact_checkpoint(reservation, exact, digest, checkpoint)?;
                 self.reservations.remove(&intent);
                 self.committed.insert(core, receipt.transaction);
                 receipt
             }
-            PersistOperation::Replace { .. } => self.store.replace_checkpoint(checkpoint)?,
+            PersistOperation::Replace { .. } => {
+                if let Some(protected) = protected {
+                    let has_data = !data_offers.is_empty();
+                    if has_data || new_processing {
+                        let selected =
+                            self.fit_replacement(&mut checkpoint, required, holdings, protected)?;
+                        evicted = selected;
+                        if has_data {
+                            data_admitted = Some(checkpoint.writes.len() - required);
+                        }
+                    }
+                }
+                let removals: Vec<_> = evicted.iter().map(|file| file.key).collect();
+                checkpoint.removals = &removals;
+                self.store.replace_checkpoint(checkpoint)?
+            }
             PersistOperation::Erase { retain, .. } => {
                 let mut records = Vec::new();
                 for token in &retain {
@@ -1204,7 +1313,106 @@ impl Durability {
                 .write_process_marker_checkpoint(marker, checkpoint)?,
         };
         self.retire_processing(processing)?;
+        self.removed_boxes |= !evicted.is_empty();
         self.complete(core, receipt, airplane, fence)
+            .map(|mut completion| {
+                completion.data_admitted = data_admitted;
+                ArchiveExecution::Durable(completion, evicted)
+            })
+    }
+
+    /// Choose the largest offered DATA prefix and its oldest fitting victim
+    /// prefix. If even required Processing custody will not fit, it still
+    /// commits on its original terms, with no discretionary removals.
+    fn fit_replacement<'a>(
+        &self,
+        checkpoint: &mut ArchiveCheckpoint<'a>,
+        required: usize,
+        holdings: &[HeldBox],
+        protected: &BTreeSet<[u8; 32]>,
+    ) -> Result<Vec<BoxFile>, DriverError> {
+        let line = self.measuring_line.0;
+        if self
+            .store
+            .fit_replace_checkpoint(checkpoint, &[], line)?
+            .is_some()
+        {
+            return Ok(Vec::new());
+        }
+        let writes = checkpoint.writes;
+        for length in (required..=writes.len()).rev() {
+            checkpoint.writes = &writes[..length];
+            // An ordinary image (e.g. census metadata) is not itself an
+            // admission. Do not evict just to write the zero-offer branch.
+            if length == required && length != writes.len() {
+                break;
+            }
+            let candidates =
+                self.retention_candidates(holdings, protected, checkpoint.writes, None)?;
+            let keys: Vec<_> = candidates.iter().map(|file| file.key).collect();
+            if let Some(prefix) = self.store.fit_replace_checkpoint(checkpoint, &keys, line)? {
+                return Ok(candidates.into_iter().take(prefix.len()).collect());
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn retention_candidates(
+        &self,
+        holdings: &[HeldBox],
+        protected: &BTreeSet<[u8; 32]>,
+        writes: &[BoxWrite<'_>],
+        exact: Option<&[u8]>,
+    ) -> Result<Vec<BoxFile>, DriverError> {
+        let mut protected = protected.clone();
+        protected.extend(
+            self.store
+                .recover_metadata()?
+                .outbox
+                .into_iter()
+                .map(|entry| entry.body),
+        );
+        protected.extend(
+            self.store
+                .box_files()?
+                .filter(|file| matches!(file.header.role, BoxRole::Fork | BoxRole::Processing))
+                .map(|file| file.body),
+        );
+        protected.extend(exact.map(airgraph_store::box_body_hash));
+        protected.extend(writes.iter().map(|write| match write.body {
+            BoxBody::New(bytes) => airgraph_store::box_body_hash(bytes),
+            BoxBody::Existing(hash) => hash,
+        }));
+        let live: BTreeSet<_> = holdings
+            .iter()
+            .map(|(shelf, boxed, received)| {
+                (
+                    airgraph_wire::schema::encode_placement(&shelf.placement()),
+                    boxed.id(),
+                    boxed.body_hash(),
+                    received
+                        .0
+                        .as_secs()
+                        .saturating_add(airgraph_core::clock::TENANT_TTL.as_secs()),
+                )
+            })
+            .collect();
+        let mut candidates: Vec<_> = self
+            .store
+            .box_files()?
+            .filter(|file| {
+                matches!(file.header.role, BoxRole::Own | BoxRole::Tenant)
+                    && !protected.contains(&file.body)
+                    && live.contains(&(
+                        file.header.shelf,
+                        file.header.protocol_id,
+                        file.body,
+                        file.header.expires,
+                    ))
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|file| file.admission);
+        Ok(candidates)
     }
 
     fn complete(
@@ -1229,6 +1437,7 @@ impl Durability {
             serial: self.serial,
             airplane,
             fence,
+            data_admitted: None,
         })
     }
     fn finish_durable(&mut self, completion: &DurableCompletion) -> bool {
@@ -1299,6 +1508,7 @@ pub struct NodeStatus {
     pub online: bool,
     pub airplane: bool,
     pub held_boxes: usize,
+    pub evicted_holdings: u64,
     pub open_foreground: usize,
     pub peers: Vec<(RingKey, Peer)>,
     pub bound: Vec<(RingKey, std::net::SocketAddr)>,
@@ -1322,6 +1532,7 @@ pub struct Node {
     clock: SystemClock,
     next_command: u64,
     step_sequence: u64,
+    evicted_holdings: u64,
     running: bool,
     durable_airplane: bool,
     fenced: bool,
@@ -1455,6 +1666,7 @@ impl Node {
         let mut core = CoreNode::new(options.core)?;
         core.defer_scope_settlement();
         core.restore_archive(snapshot, sample)?;
+        core.enable_exact_data_admission();
         let recognition_source = if verified {
             let high_water = durable.store.box_reference_high_water()?;
             // Existing after-expiry archive maintenance also finishes eligible
@@ -1476,6 +1688,7 @@ impl Node {
             clock,
             next_command: 0,
             step_sequence: 0,
+            evicted_holdings: 0,
             running: false,
             durable_airplane,
             fenced: true,
@@ -1540,6 +1753,16 @@ impl Node {
                 line.saturating_sub(self.durable.store.usage()?.total_bytes),
                 cost,
             );
+            if matches!(&input, Input::Command(_))
+                && self.durable.store.usage()?.total_bytes >= line
+            {
+                let protected = self.core.processing_custody();
+                let can_reclaim = !self
+                    .durable
+                    .retention_candidates(self.core.archive_holdings(), &protected, &[], None)?
+                    .is_empty();
+                self.core.allow_exact_prepare_under_pressure(can_reclaim);
+            }
         }
         // Local diagnostic ordering only; this never allocates a protocol ID.
         self.step_sequence = self.step_sequence.saturating_add(1);
@@ -1674,10 +1897,14 @@ impl Node {
                             let mut archive =
                                 self.core.take_archive_checkpoint(persist.transaction)?;
                             archive.prepared = preparation(persist.transaction, archive.prepared);
-                            match self.durable.execute_archive(archive, self.fence) {
-                                Ok(completion) => {
+                            match self.durable.execute_archive_retained(archive, self.fence) {
+                                Ok(ArchiveExecution::Durable(completion, evicted)) => {
+                                    self.apply_retention_evictions(evicted)?;
                                     completions.push_back(EffectCompletion::Durable(completion));
                                 }
+                                Ok(ArchiveExecution::PublishRefused) => completions.push_back(
+                                    EffectCompletion::PublishRefused(persist.transaction),
+                                ),
                                 Err(error) => {
                                     self.suspend_network()?;
                                     let failure = persistence_failure(&error);
@@ -1707,6 +1934,11 @@ impl Node {
                 break;
             };
             batch = match completion {
+                EffectCompletion::PublishRefused(transaction) => Some(ProducedEffects {
+                    input: CoreInput::from(&Input::Durable(transaction)),
+                    step: self.step_sequence,
+                    effects: self.core.refuse_exact_publication(transaction)?,
+                }),
                 EffectCompletion::Durable(completion) => self.finish_durable(completion)?,
                 EffectCompletion::Network(completion) => {
                     Some(self.step(Input::NetworkCompletion(*completion))?)
@@ -1714,6 +1946,27 @@ impl Node {
             };
         }
         self.sync_network()?;
+        Ok(())
+    }
+
+    fn apply_retention_evictions(&mut self, evicted: Vec<BoxFile>) -> Result<(), DriverError> {
+        for file in &evicted {
+            let placement = airgraph_wire::schema::decode_placement(&file.header.shelf)
+                .map_err(|_| DriverError::PersistenceProtocol)?;
+            self.core.retire_archived_holding(
+                Shelf::from_placement(placement),
+                file.header.protocol_id,
+                file.body,
+                WallTime(Duration::from_secs(file.header.expires)),
+            );
+        }
+        if !evicted.is_empty() {
+            self.evicted_holdings = self.evicted_holdings.saturating_add(evicted.len() as u64);
+            eprintln!(
+                "airgraph: evicted {} holdings at the measuring line",
+                evicted.len()
+            );
+        }
         Ok(())
     }
     fn queue_send(
@@ -1795,6 +2048,9 @@ impl Node {
     ) -> Result<Option<ProducedEffects>, DriverError> {
         if !self.durable.finish_durable(&completion) {
             return Ok(None);
+        }
+        if let Some(count) = completion.data_admitted {
+            self.core.confirm_data_admission(completion.core, count)?;
         }
         self.durable_airplane = completion.airplane;
         if completion.fence == self.fence {
@@ -2085,6 +2341,7 @@ impl Node {
             online,
             airplane,
             held_boxes,
+            evicted_holdings: self.evicted_holdings,
             open_foreground,
             peers,
             bound,
@@ -3411,6 +3668,7 @@ mod tests {
             serial: reserve.serial,
             airplane: false,
             fence: 0,
+            data_admitted: None,
         };
         assert!(!durable.finish_durable(&wrong));
         assert_eq!(durable.last_core, TransactionId(0));

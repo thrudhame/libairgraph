@@ -1282,6 +1282,7 @@ enum AfterDurable {
     Commit(Publication),
     CensusCommitted,
     AppAck([u8; 32]),
+    ReaderData(Box<ReaderDataPage>),
     Effects(Effects),
     BatchSealed(Effects),
     BatchMarker,
@@ -1349,6 +1350,22 @@ type RecognitionKey = (RequestToken, Peer, Shelf);
 struct ReaderDataDisposition {
     tenant_admitted: bool,
     copy_checked: bool,
+}
+
+#[derive(Debug)]
+struct ReaderDataPage {
+    attempt: Attempt,
+    ask: Ask,
+    consumers: Vec<PullId>,
+    snapshot: Fingerprint,
+    nonempty: bool,
+    all_valid: bool,
+    single_copy_checked: bool,
+    received: WallTime,
+    offers: Vec<VerifiedBox>,
+    duplicates: Vec<NodeId>,
+    accepted: Option<usize>,
+    copy_ids: Vec<NodeId>,
 }
 
 struct LiveRecognition {
@@ -1648,6 +1665,8 @@ pub struct Node {
     reference_fact_mode: bool,
     archive_checkpoint: Option<PendingArchive>,
     store_room: Option<(u64, u64)>,
+    store_can_reclaim: bool,
+    exact_data_admission: bool,
     validated_sessions: HashMap<(GenerationContext, Peer), [u8; 16]>,
     driver_settles_scopes: bool,
     offered_scopes: HashMap<(RequestToken, ReversePathToken), ScopeOffer>,
@@ -1733,6 +1752,8 @@ impl Node {
             reference_fact_mode: false,
             archive_checkpoint: None,
             store_room: None,
+            store_can_reclaim: false,
+            exact_data_admission: false,
             validated_sessions: HashMap::new(),
             driver_settles_scopes: false,
             offered_scopes: HashMap::new(),
@@ -2013,6 +2034,15 @@ impl Node {
                     airplane: self.state.airplane,
                     facts: self.state.take_reference_delta(receipt),
                     uploads: self.state.take_archive_uploads(held.expect("archive mode")),
+                    data_offers: match &after {
+                        AfterDurable::ReaderData(page) => page
+                            .offers
+                            .iter()
+                            .cloned()
+                            .map(|boxed| (page.ask.shelf, boxed, page.received))
+                            .collect(),
+                        _ => Vec::new(),
+                    },
                 });
             archive_prepared = prepared.is_ok();
             self.archive_checkpoint = Some(PendingArchive {
@@ -2102,7 +2132,33 @@ impl Node {
                 .expect("matched dependency")
                 .prepared,
             conversations: &self.state.conversations,
+            holdings: &self.state.held,
+            processing_custody: Some(self.processing_custody()),
         })
+    }
+
+    pub fn archive_holdings(&self) -> &[HeldBox] {
+        &self.state.held
+    }
+
+    pub fn enable_exact_data_admission(&mut self) {
+        self.exact_data_admission = true;
+    }
+
+    /// The adapter reports the outcome only for the matching durable image.
+    pub fn confirm_data_admission(
+        &mut self,
+        transaction: TransactionId,
+        count: usize,
+    ) -> Result<(), StepError> {
+        let Some((token, AfterDurable::ReaderData(page))) = &mut self.pending else {
+            return Err(StepError::InvalidInput);
+        };
+        if *token != transaction || page.accepted.is_some() || count > page.offers.len() {
+            return Err(StepError::InvalidInput);
+        }
+        page.accepted = Some(count);
+        Ok(())
     }
 
     /// Refresh metadata from the adapter's verified ordered archive. A gap
@@ -2220,6 +2276,90 @@ impl Node {
 
     pub fn set_store_room(&mut self, remaining_below_line: u64, box_cost: u64) {
         self.store_room = Some((remaining_below_line, box_cost));
+        self.store_can_reclaim = false;
+    }
+
+    pub fn allow_exact_prepare_under_pressure(&mut self, can_reclaim: bool) {
+        self.store_can_reclaim = can_reclaim;
+    }
+
+    /// Protect exact bodies still needed by unfinished reader work, including
+    /// sealed work which deliberately borrows an ordinary serving holding.
+    pub fn processing_custody(&self) -> BTreeSet<[u8; 32]> {
+        self.state
+            .batch
+            .processing
+            .values()
+            .map(|(boxed, _)| boxed.body_hash())
+            .chain(self.batch_bodies.iter().map(|work| work.boxed.body_hash()))
+            .chain(self.next_batch.values().map(|work| work.boxed.body_hash()))
+            .chain(
+                self.reconnect_inventory
+                    .iter()
+                    .flat_map(ReconnectInventory::custody_hashes),
+            )
+            .chain(
+                self.pending
+                    .iter()
+                    .flat_map(|(_, after)| match after {
+                        AfterDurable::ReaderData(page) => page.offers.as_slice(),
+                        _ => &[],
+                    })
+                    .map(VerifiedBox::body_hash)
+                    .filter(|hash| self.requires_process(hash)),
+            )
+            .chain(
+                self.closed_reconnects
+                    .iter()
+                    .flatten()
+                    .map(|work| work.boxed.body_hash()),
+            )
+            .chain(
+                self.pending_open
+                    .values()
+                    .map(|work| work.source.body_hash()),
+            )
+            .collect()
+    }
+
+    /// Called by the single owner only once the same archive image has made
+    /// the removal durable. No expired or duplicate owner is substituted.
+    pub fn retire_archived_holding(
+        &mut self,
+        shelf: Shelf,
+        id: NodeId,
+        hash: [u8; 32],
+        expiry: WallTime,
+    ) {
+        let Some(index) = self.state.held.iter().position(|(held, boxed, received)| {
+            *held == shelf
+                && boxed.id() == id
+                && boxed.body_hash() == hash
+                && received.0.saturating_add(Self::ttl()).as_secs() == expiry.0.as_secs()
+        }) else {
+            return;
+        };
+        let expiry = WallTime(self.state.held[index].2.0.saturating_add(Self::ttl()));
+        let Some(tenant) = self.tenants.get_mut(&shelf) else {
+            return;
+        };
+        let previous = tenant.next_expiry();
+        let mut removed = Vec::new();
+        if !tenant.remove_exact_owner(id, hash, expiry, |owner| removed.push(owner)) {
+            return;
+        }
+        if let Some(previous) = previous {
+            self.tenant_expiry.remove(&(previous, shelf));
+        }
+        if let Some(next) = tenant.next_expiry() {
+            self.tenant_expiry.insert((next, shelf));
+        }
+        self.state.held.remove(index);
+        self.holding_index.rebuild(&self.state.held);
+        for &owner in &removed {
+            self.reader_membership.expire(owner);
+        }
+        self.tenant_serving_deltas(removed);
     }
 
     /// The last admission may cross the measuring line. Existing holdings
@@ -5724,6 +5864,7 @@ impl Node {
                 }
                 let consumers = self.asks.consumers(token);
                 let nonempty = !boxes.is_empty();
+                attempt.purpose = Pending::Reader;
                 let mut verified = Vec::new();
                 let mut all_valid = true;
                 for bytes in boxes {
@@ -5733,17 +5874,22 @@ impl Node {
                     }
                 }
                 let single_copy_checked = !finite_get && all_valid;
-                if single_copy_checked {
+                let real_pull = consumers
+                    .iter()
+                    .any(|consumer| self.pulls.contains_key(consumer));
+                let (offers, duplicates, rejected) = if self.exact_data_admission && real_pull {
+                    self.offer_verified_data(ask.shelf, &verified)
+                } else {
+                    (Vec::new(), Vec::new(), false)
+                };
+                if single_copy_checked && offers.is_empty() {
                     effects.extend(self.finish_copy_consumers(
                         &consumers, ask, &verified, snapshot, entropy, read,
                     )?);
                 }
                 // A mailbox single-check reads no tenancy and stores no other
                 // shelf content. Shared real pull consumers retain their own duty.
-                if !consumers
-                    .iter()
-                    .any(|consumer| self.pulls.contains_key(consumer))
-                {
+                if !real_pull {
                     self.finish_reader_data(
                         token,
                         ask,
@@ -5789,6 +5935,22 @@ impl Node {
                         }
                     }
                 }
+                if !offers.is_empty() {
+                    return self.persist(AfterDurable::ReaderData(Box::new(ReaderDataPage {
+                        attempt,
+                        ask,
+                        consumers,
+                        snapshot,
+                        nonempty,
+                        all_valid: all_valid && !rejected,
+                        single_copy_checked,
+                        received: now,
+                        offers,
+                        duplicates,
+                        accepted: None,
+                        copy_ids: verified.iter().map(VerifiedBox::id).collect(),
+                    })));
+                }
                 let mut new = Vec::new();
                 let mut read_only = Vec::new();
                 let mut slots = self.archive_tenant_slots();
@@ -5825,72 +5987,31 @@ impl Node {
                     &new.iter().map(VerifiedBox::id).collect::<Vec<_>>(),
                     entropy,
                 )?;
-                let equal = self.fingerprint(key, ask.shelf)? == snapshot && all_admitted;
                 for boxed in new.iter().chain(&read_only) {
                     self.queue_received_box(boxed, &consumers, ask.remote);
                 }
-                // A negotiated finite cut ends at its empty DATA, not at a
-                // duplicate-only round or fingerprint equality mid-cut.
-                // Invalid/unadmitted content keeps its ordinary terminal path.
-                let continues = finite_get && nonempty && all_admitted;
-                if continues {
-                    attempt.purpose = Pending::Reader;
-                    attempt.delivered = false;
-                    effects.push(attempt.send_current_round()?);
-                    self.attempts.insert(token, attempt);
-                } else {
-                    // A failed nonempty page ends the walk, but cannot prove
-                    // absence for a copy consumer on an incomplete finite cut.
-                    let finite_copy_seen = if finite_get && !nonempty {
-                        attempt.finite_copy_seen.take()
-                    } else {
-                        None
-                    };
-                    self.finish_reader_data(
-                        token,
-                        ask,
-                        &consumers,
-                        ReaderDataDisposition {
-                            tenant_admitted: all_admitted,
-                            copy_checked: single_copy_checked || finite_copy_seen.is_some(),
-                        },
-                    );
-                    if let Some(seen) = finite_copy_seen {
-                        effects.extend(self.finish_copy_consumers_for_ids(
-                            &consumers,
-                            ask,
-                            &seen.into_iter().collect::<Vec<_>>(),
-                            snapshot,
-                            entropy,
-                            read,
-                        )?);
-                    }
-                }
-                let mut released = false;
-                for consumer in consumers {
-                    if let Some(discovery) = self.pulls.get_mut(&consumer) {
-                        if continues {
-                            discovery.pull.observe_continued_data(equal);
-                        } else {
-                            released |= discovery.pull.observe_data(
-                                ask.remote,
-                                nonempty,
-                                equal,
-                                all_admitted,
-                            );
-                        }
-                    }
-                }
-                effects.extend(self.schedule_open_entries()?);
-                if released {
-                    // On DATA, preserve the write merge before the read
-                    // cascade and any waiter fingerprint. The pull pass
-                    // below also reconciles without relying on this edge.
-                    effects.extend(self.reconcile_outbox(entropy)?);
-                }
-                effects.extend(self.cascade_merge(ask.shelf, merged.new_boxes, false, entropy)?);
-                effects.extend(self.advance_pulls(entropy)?);
-                effects.extend(self.advance_copies(key, entropy)?);
+                let page = ReaderDataPage {
+                    attempt,
+                    ask,
+                    consumers,
+                    snapshot,
+                    nonempty,
+                    all_valid,
+                    single_copy_checked,
+                    received: now,
+                    offers: Vec::new(),
+                    duplicates: Vec::new(),
+                    accepted: None,
+                    copy_ids: Vec::new(),
+                };
+                effects = self.finish_reader_page(
+                    page,
+                    effects,
+                    all_admitted,
+                    merged.new_boxes,
+                    entropy,
+                    read,
+                )?;
                 if !new.is_empty() || !read_only.is_empty() || census_changed {
                     return self.persist(AfterDurable::Effects(effects));
                 }
@@ -5906,6 +6027,182 @@ impl Node {
                 effects.extend(self.fail_purpose(purpose, attempt.metadata, entropy)?);
             }
         }
+        effects.extend(self.advance_copies(key, entropy)?);
+        Ok(effects)
+    }
+
+    fn offer_verified_data(
+        &self,
+        shelf: Shelf,
+        verified: &[VerifiedBox],
+    ) -> (Vec<VerifiedBox>, Vec<NodeId>, bool) {
+        let mut available = self
+            .tenants
+            .get(&shelf)
+            .map_or(self.config.tenant_capacity, Tenant::available_bytes);
+        let mut seen = BTreeSet::new();
+        let mut offers = Vec::new();
+        let mut duplicates = Vec::new();
+        let mut rejected = false;
+        for boxed in verified {
+            if !seen.insert(boxed.id()) {
+                continue;
+            }
+            if self.holding_index.contains(shelf, boxed.id()) {
+                duplicates.push(boxed.id());
+            } else if boxed.byte_len() <= available {
+                available -= boxed.byte_len();
+                offers.push(boxed.clone());
+            } else {
+                rejected = true;
+            }
+        }
+        (offers, duplicates, rejected)
+    }
+
+    fn finish_admitted_data(
+        &mut self,
+        page: ReaderDataPage,
+        entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<Effects, StepError> {
+        let accepted = page.accepted.ok_or(StepError::InvalidInput)?;
+        let shelf = page.ask.shelf;
+        let live = !crate::clock::receipt_expired(page.received, Self::ttl(), self.current_wall());
+        let added = if live {
+            let held = page.offers[..accepted]
+                .iter()
+                .cloned()
+                .map(VerifiedBox::into_archive)
+                .collect();
+            let merged = self.merge_tenant(shelf, held, page.received);
+            if merged.new_boxes != accepted || merged.rejected != 0 {
+                return Err(StepError::InvalidInput);
+            }
+            for boxed in &page.offers[..accepted] {
+                self.hold_box((shelf, boxed.clone().into_archive(), page.received));
+            }
+            merged.new_boxes
+        } else {
+            0
+        };
+        if self.context_for(page.ask.context.ring) != Some(page.ask.context) || !self.online {
+            return Ok(Vec::new());
+        }
+        self.withhold_merge(
+            shelf,
+            &page.offers[..added]
+                .iter()
+                .map(VerifiedBox::id)
+                .collect::<Vec<_>>(),
+            entropy,
+        )?;
+        let mut effects = Vec::new();
+        if page.single_copy_checked {
+            effects.extend(self.finish_copy_consumers_for_ids(
+                &page.consumers,
+                page.ask,
+                &page.copy_ids,
+                page.snapshot,
+                entropy,
+                read,
+            )?);
+        }
+        let all_admitted = page.all_valid
+            && added == page.offers.len()
+            && page
+                .duplicates
+                .iter()
+                .all(|id| self.holding_index.contains(shelf, *id));
+        if live {
+            for boxed in &page.offers {
+                self.queue_received_box_at(boxed, &page.consumers, page.ask.remote, page.received);
+            }
+        }
+        self.finish_reader_page(page, effects, all_admitted, added, entropy, read)
+    }
+
+    fn finish_reader_page(
+        &mut self,
+        page: ReaderDataPage,
+        mut effects: Effects,
+        all_admitted: bool,
+        new_boxes: usize,
+        entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<Effects, StepError> {
+        let ReaderDataPage {
+            mut attempt,
+            ask,
+            consumers,
+            snapshot,
+            nonempty,
+            single_copy_checked,
+            ..
+        } = page;
+        let token = attempt.metadata.request;
+        let key = token.context.ring;
+        let finite_get = attempt.finite_get();
+        let equal = self.fingerprint(key, ask.shelf)? == snapshot && all_admitted;
+        // A negotiated finite cut ends at its empty DATA, not at a
+        // duplicate-only round or fingerprint equality mid-cut.
+        // Invalid/unadmitted content keeps its ordinary terminal path.
+        let continues = finite_get && nonempty && all_admitted;
+        if continues {
+            attempt.purpose = Pending::Reader;
+            attempt.delivered = false;
+            effects.push(attempt.send_current_round()?);
+            self.attempts.insert(token, attempt);
+        } else {
+            // A failed nonempty page ends the walk, but cannot prove
+            // absence for a copy consumer on an incomplete finite cut.
+            let finite_copy_seen = if finite_get && !nonempty {
+                attempt.finite_copy_seen.take()
+            } else {
+                None
+            };
+            self.finish_reader_data(
+                token,
+                ask,
+                &consumers,
+                ReaderDataDisposition {
+                    tenant_admitted: all_admitted,
+                    copy_checked: single_copy_checked || finite_copy_seen.is_some(),
+                },
+            );
+            if let Some(seen) = finite_copy_seen {
+                effects.extend(self.finish_copy_consumers_for_ids(
+                    &consumers,
+                    ask,
+                    &seen.into_iter().collect::<Vec<_>>(),
+                    snapshot,
+                    entropy,
+                    read,
+                )?);
+            }
+        }
+        let mut released = false;
+        for consumer in consumers {
+            if let Some(discovery) = self.pulls.get_mut(&consumer) {
+                if continues {
+                    discovery.pull.observe_continued_data(equal);
+                } else {
+                    released |=
+                        discovery
+                            .pull
+                            .observe_data(ask.remote, nonempty, equal, all_admitted);
+                }
+            }
+        }
+        effects.extend(self.schedule_open_entries()?);
+        if released {
+            // On DATA, preserve the write merge before the read
+            // cascade and any waiter fingerprint. The pull pass
+            // below also reconciles without relying on this edge.
+            effects.extend(self.reconcile_outbox(entropy)?);
+        }
+        effects.extend(self.cascade_merge(ask.shelf, new_boxes, false, entropy)?);
+        effects.extend(self.advance_pulls(entropy)?);
         effects.extend(self.advance_copies(key, entropy)?);
         Ok(effects)
     }
@@ -6237,14 +6534,23 @@ impl Node {
         Ok(vec![attempt.send_current_round()?])
     }
     fn queue_received_box(&mut self, boxed: &VerifiedBox, consumers: &[PullId], holder: NodeId) {
-        let wall = self.current_wall();
+        self.queue_received_box_at(boxed, consumers, holder, self.current_wall());
+    }
+
+    fn queue_received_box_at(
+        &mut self,
+        boxed: &VerifiedBox,
+        consumers: &[PullId],
+        holder: NodeId,
+        received: WallTime,
+    ) {
         let blob = boxed.id();
         let hash = boxed.body_hash();
         if !self.requires_process(&hash) {
             return;
         }
         let held = self.holding_index.original(&self.state.held, blob, hash);
-        let received = held.map_or(wall, |(_, _, received)| *received);
+        let received = held.map_or(received, |(_, _, received)| *received);
         let work = BodyWork {
             // Archive holdings already defer custody to the body lane. Keep
             // their descriptors in inventory; inline work retains its proof
@@ -8073,7 +8379,7 @@ impl Node {
         {
             return Ok(vec![publication.committed(key, result)]);
         }
-        if self.store_room.is_some_and(|(remaining, _)| remaining == 0) {
+        if !self.store_can_reclaim && self.store_room.is_some_and(|(remaining, _)| remaining == 0) {
             return Ok(vec![Self::emit(
                 NodeEvent::PublishFull { conv_id },
                 Some(publication.command),
@@ -8416,6 +8722,7 @@ impl Node {
                 effects
             }
             AfterDurable::AppAck(_) => Vec::new(),
+            AfterDurable::ReaderData(page) => self.finish_admitted_data(*page, entropy, read)?,
             AfterDurable::Effects(effects) | AfterDurable::BatchSealed(effects) => effects,
             AfterDurable::BatchMarker => {
                 self.recovery_batch = false;
@@ -8484,6 +8791,35 @@ impl Node {
             conv.author.as_mut().unwrap().abandon_uncommitted();
         }
         effects
+    }
+
+    /// An exact prepare refusal is neither a durability receipt nor an IO
+    /// failure. Cancel the pending reservation durably before reporting Full.
+    pub fn refuse_exact_publication(&mut self, id: TransactionId) -> Result<Effects, StepError> {
+        let Some((token, AfterDurable::Commit(publication))) = self.pending.take() else {
+            return Err(StepError::InvalidInput);
+        };
+        if id != token || self.archive_checkpoint.is_some() {
+            return Err(StepError::InvalidInput);
+        }
+        let conv = self
+            .state
+            .conversations
+            .get_mut(&publication.conv_id)
+            .ok_or(StepError::InvalidInput)?;
+        if let Some(key) = publication.key {
+            conv.undo_publication(key);
+        }
+        conv.author
+            .as_mut()
+            .ok_or(StepError::InvalidInput)?
+            .abandon_uncommitted();
+        self.persist_scrub(vec![Self::emit(
+            NodeEvent::PublishFull {
+                conv_id: publication.conv_id,
+            },
+            Some(publication.command),
+        )])
     }
     fn checkpoint_placement(&mut self, effects: Effects) -> Result<Effects, StepError> {
         self.state
@@ -10285,6 +10621,90 @@ mod observation_tests {
             panic!("expected one checkpoint: {effects:?}");
         };
         decode_persist(persist).unwrap()
+    }
+
+    #[test]
+    fn f1_retention_finite_data_waits_for_exact_admission() {
+        for admitted in [false, true] {
+            let (mut node, mut entropy, pull, _) = pull_input();
+            node.online = true;
+            node.config.tenant_capacity = usize::MAX;
+            node.new_archive_boxes = Some(Vec::new());
+            node.reference_fact_mode = true;
+            node.enable_exact_data_admission();
+            let ring = *node.rings.keys().next().unwrap();
+            let context = node.context_for(ring).unwrap();
+            let target = holder_peer(9);
+            let shelf = Shelf::cut(0, [0; 32]).unwrap();
+            let recognition = Recognition::Bloom {
+                fingerprint: [0; 16],
+                bloom: Box::new(Bloom::from_bits(
+                    [12; v0::BLOOM_SALT_BYTES],
+                    [255; v0::BLOOM_BYTES],
+                )),
+            };
+            assert!(high_risk_salt(&recognition).is_some());
+            let Effect::Send(sent) = node
+                .send_request(
+                    ring,
+                    target,
+                    Verb::Get {
+                        shelf: shelf.placement(),
+                        recognition,
+                    },
+                    Pending::Reader,
+                    None,
+                    &mut entropy,
+                )
+                .unwrap()
+            else {
+                panic!("reader send")
+            };
+            let token = sent.metadata.request;
+            assert_eq!(
+                node.asks.reserve_remote_ask(
+                    pull,
+                    Ask {
+                        context,
+                        shelf,
+                        remote: target.id,
+                        kind: AskKind::Get {
+                            fingerprint: [0; 16]
+                        },
+                    },
+                    token
+                ),
+                Reservation::Started(token)
+            );
+            let boxed = make_heartbeat(0, 1, &mut entropy).unwrap();
+            let effects = receive_answer(
+                &mut node,
+                sent.metadata,
+                Response::Data(Verb::Data {
+                    shelf: shelf.placement(),
+                    snapshot: [0; 16],
+                    boxes: vec![boxed.bytes().to_vec()],
+                }),
+                &mut entropy,
+            );
+            let [Effect::Persist(persist)] = effects.as_slice() else {
+                panic!("DATA must wait for its image")
+            };
+            assert!(!node.holding_index.contains(shelf, boxed.id()));
+            node.confirm_data_admission(persist.transaction, usize::from(admitted))
+                .unwrap();
+            let released = node
+                .finish_durable(
+                    persist.transaction,
+                    node.last_clock,
+                    &mut entropy,
+                    &mut |_| None,
+                )
+                .unwrap();
+            assert_eq!(node.holding_index.contains(shelf, boxed.id()), admitted);
+            assert_eq!(released.iter().any(|effect| matches!(effect, Effect::Send(network) if network.metadata.request == token)), admitted);
+            assert_eq!(node.asks.ask(token).is_some(), admitted);
+        }
     }
 
     fn c23_archive_node() -> Node {

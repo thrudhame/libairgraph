@@ -168,6 +168,12 @@ pub(crate) struct ReceiptFiles {
 }
 
 impl ReceiptFiles {
+    pub(crate) fn bytes_after_image(&self) -> Option<u64> {
+        self.physical
+            .values()
+            .try_fold(self.bytes, |bytes, length| bytes.checked_sub(*length))
+    }
+
     pub(crate) fn open(
         path: &Path,
         creating: bool,

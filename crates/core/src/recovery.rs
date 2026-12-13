@@ -31,11 +31,16 @@ pub struct PreparedArchive {
     pub airplane: bool,
     pub facts: ReferenceFactDelta,
     pub uploads: ArchiveUploads,
+    /// Optional tenant references in verified DATA order. Only the prefix
+    /// chosen by the file owner becomes authoritative at this image.
+    pub data_offers: Vec<HeldBox>,
 }
 
 pub struct ArchiveHandoff<'a> {
     pub prepared: Result<PreparedArchive, StepError>,
     pub conversations: &'a BTreeMap<[u8; 32], Conversation>,
+    pub holdings: &'a [HeldBox],
+    pub processing_custody: Option<BTreeSet<[u8; 32]>>,
 }
 
 /// Reference image encoded by core, at its live transaction.

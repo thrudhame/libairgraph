@@ -23,6 +23,17 @@ pub(crate) struct ReconnectInventory {
 }
 
 impl ReconnectInventory {
+    pub fn custody_hashes(&self) -> impl Iterator<Item = Digest> + '_ {
+        self.retained
+            .values()
+            .map(|body| body.boxed.body_hash())
+            .chain(
+                self.answers
+                    .values()
+                    .map(|(body, _)| body.boxed.body_hash()),
+            )
+    }
+
     pub fn has_work(&self) -> bool {
         !self.retained.is_empty() || !self.answers.is_empty()
     }
