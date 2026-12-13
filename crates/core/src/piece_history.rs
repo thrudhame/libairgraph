@@ -32,6 +32,7 @@ impl PieceId {
 struct Sighting {
     epoch: u64,
     body: Digest,
+    completed: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -41,7 +42,11 @@ struct Record {
 }
 
 #[derive(Debug, Default)]
-pub struct PieceHistory(BTreeMap<PieceId, Record>, BTreeSet<PieceId>);
+pub struct PieceHistory(
+    BTreeMap<PieceId, Record>,
+    BTreeSet<PieceId>,
+    BTreeMap<Digest, usize>,
+);
 
 /// A verified piece observation, without ciphertext or derived material.
 pub(crate) struct PieceSighting {
@@ -154,6 +159,29 @@ impl PieceHistory {
     pub fn is_conflicted(&self, signer: Digest, piece: &Piece) -> bool {
         self.conflicted(PieceId::of(signer, piece))
     }
+
+    /// Completion belongs to the authenticated watch, but the indicator is
+    /// unique across all live watches for the payload reference.
+    pub(crate) fn record_completion(&mut self, id: PieceId, conv: Digest) -> bool {
+        let Some(record) = self.0.get_mut(&id) else {
+            return false;
+        };
+        let Some((_, sighting)) = record
+            .sightings
+            .range_mut((conv, [0; 32])..=(conv, [255; 32]))
+            .next()
+        else {
+            return false;
+        };
+        if !record.evidence.is_empty() || sighting.completed {
+            return false;
+        }
+        sighting.completed = true;
+        self.1.insert(id);
+        let live = self.2.entry(id.1).or_default();
+        *live += 1;
+        *live == 1
+    }
 }
 
 impl Record {
@@ -176,7 +204,11 @@ impl Record {
 
         let mut changed = match self.sightings.entry((conv, version)) {
             Entry::Vacant(slot) => {
-                slot.insert(Sighting { epoch, body });
+                slot.insert(Sighting {
+                    epoch,
+                    body,
+                    completed: false,
+                });
                 true
             }
             Entry::Occupied(mut slot) => {
@@ -218,9 +250,19 @@ impl PieceHistory {
         let mut changed = false;
         self.0.retain(|id, record| {
             let before = record.sightings.len();
-            record
-                .sightings
-                .retain(|(conv, _), sighting| live(*conv, sighting.epoch));
+            record.sightings.retain(|(conv, _), sighting| {
+                if live(*conv, sighting.epoch) {
+                    return true;
+                }
+                if sighting.completed {
+                    let live = self.2.get_mut(&id.1).expect("indexed completion");
+                    *live -= 1;
+                    if *live == 0 {
+                        self.2.remove(&id.1);
+                    }
+                }
+                false
+            });
             if record.sightings.len() != before {
                 changed = true;
                 self.1.insert(*id);
@@ -290,12 +332,16 @@ impl PieceHistory {
                     .sightings
                     .iter()
                     .map(|((conv, version), sighting)| {
-                        Value::Array(vec![
+                        let mut fields = vec![
                             b(conv),
                             b(version),
                             Value::Uint(sighting.epoch),
                             b(&sighting.body),
-                        ])
+                        ];
+                        if sighting.completed {
+                            fields.push(Value::Bool(true));
+                        }
+                        Value::Array(fields)
                     })
                     .collect(),
             ),
@@ -313,21 +359,32 @@ impl PieceHistory {
         let mut history = Self::default();
         for row in value.array()? {
             let row = tuple(row, 5)?;
+            let id = PieceId(row[0].fixed()?, row[1].fixed()?, row[2].uint()?);
             let mut record = Record::default();
             for sighting in row[3].array()? {
-                let fields = tuple(sighting, 4)?;
+                let (conv, version, epoch, body, completed) = match sighting.array()? {
+                    [conv, version, epoch, body] => (conv, version, epoch, body, false),
+                    [conv, version, epoch, body, Value::Bool(true)] => {
+                        (conv, version, epoch, body, true)
+                    }
+                    _ => return Err(WireError::Schema("piece sighting")),
+                };
                 if record
                     .sightings
                     .insert(
-                        (fields[0].fixed()?, fields[1].fixed()?),
+                        (conv.fixed()?, version.fixed()?),
                         Sighting {
-                            epoch: fields[2].uint()?,
-                            body: fields[3].fixed()?,
+                            epoch: epoch.uint()?,
+                            body: body.fixed()?,
+                            completed,
                         },
                     )
                     .is_some()
                 {
                     return Err(WireError::Schema("duplicate piece sighting"));
+                }
+                if completed {
+                    *history.2.entry(id.1).or_default() += 1;
                 }
             }
             for body in row[4].array()? {
@@ -343,15 +400,7 @@ impl PieceHistory {
                     return Err(WireError::Schema("duplicate piece body"));
                 }
             }
-            if record.sightings.is_empty()
-                || history
-                    .0
-                    .insert(
-                        PieceId(row[0].fixed()?, row[1].fixed()?, row[2].uint()?),
-                        record,
-                    )
-                    .is_some()
-            {
+            if record.sightings.is_empty() || history.0.insert(id, record).is_some() {
                 return Err(WireError::Schema("piece history identity"));
             }
         }
@@ -460,5 +509,39 @@ mod tests {
         assert!(history.evidence_bodies().all(|(_, present)| !present));
         assert!(history.expire(|_, _| false));
         assert!(!history.conflicted(PieceId::of(signer, &piece)));
+    }
+
+    #[test]
+    fn payload_completion_reopens_and_retires_with_its_completed_watches() {
+        let mut history = PieceHistory::default();
+        let piece = Piece {
+            frag: FragHeader {
+                blob_ref: [2; 32],
+                index: 0,
+                count: 1,
+                kind: 0,
+            },
+            payload: vec![1],
+            piece_sig: [0; 64],
+        };
+        let conv = [3; 32];
+        let first = PieceSighting::new([1; 32], 4, &piece, [5; 32]).unwrap();
+        let second = PieceSighting::new([2; 32], 5, &piece, [6; 32]).unwrap();
+        let third = PieceSighting::new([3; 32], 6, &piece, [7; 32]).unwrap();
+        history.record_sighting(conv, &first, |_| false);
+        history.record_sighting(conv, &second, |_| false);
+        history.take_dirty();
+        assert!(history.record_completion(first.id, conv));
+        assert!(!history.record_completion(second.id, conv));
+        assert_eq!(history.take_dirty(), BTreeSet::from([first.id, second.id]));
+
+        let mut history = PieceHistory::restore(&history.value()).unwrap();
+        assert!(!history.record_completion(first.id, conv));
+        assert!(history.take_dirty().is_empty());
+        history.record_sighting(conv, &third, |_| false);
+        assert!(history.expire(|_, epoch| epoch > 4));
+        assert_eq!(history.2[&piece.frag.blob_ref], 1);
+        assert!(history.expire(|_, epoch| epoch > 5));
+        assert!(history.record_completion(third.id, conv));
     }
 }

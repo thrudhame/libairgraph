@@ -10,6 +10,7 @@
  * MESSAGE: id (entry), position_epoch, position_counter, verified payload.
  * OFFLINE: airplane. STATUS: airplane, online, held_boxes, open_foreground.
  * PIECE_ARRIVED: blob_id (reference), piece_kind, index, count.
+ * PAYLOAD_COMPLETE: blob_id (reference). Normal poll signal without trace or ACK.
  * CONTENT_FLAGGED: id (author cert digest).
  * CENSUS_PRESSURE: cohort, count (shelf keys), payload (weighted sum).
  * REGISTRANTS_PER_SHELF: connection_id, ring_family, network_epoch,
@@ -118,6 +119,8 @@
 #define AG_PAYLOAD_CONFLICT 29
 
 #define AG_REGISTRANTS_PER_SHELF 30
+
+#define AG_PAYLOAD_COMPLETE 31
 
 #define AG_REQUEST_CONTEXT 1
 

@@ -3775,6 +3775,7 @@ fn c06_authenticated_piece_evidence_survives_even_when_the_inner_signature_fails
     kernel.until_process_marker(0, 0);
     kernel.drain();
     assert_eq!(c06_arrivals(&kernel.events), [([71; 32], 0, 1, 0)]);
+    assert!(c07_completions(&kernel.events).is_empty());
     assert!(
         !kernel
             .events
@@ -3905,6 +3906,7 @@ fn c06_piece_arrival_when_retained_tip_cannot_derive_the_seal_epoch() {
     kernel.until_process_marker(0, 0);
     kernel.drain();
     assert_eq!(c06_arrivals(&kernel.events), [([71; 32], 0, 1, 0)]);
+    assert!(c07_completions(&kernel.events).is_empty());
     assert!(
         !kernel
             .events
@@ -3925,6 +3927,296 @@ fn c06_readable_piece_arrives_once_before_its_message() {
     kernel.drain();
     assert_eq!(c06_arrivals(&kernel.events), [([71; 32], 0, 1, 0)]);
     c06_assert_one_message(&kernel, &opened);
+}
+
+fn c07_completions(events: &[(usize, NodeEvent)]) -> Vec<[u8; 32]> {
+    events
+        .iter()
+        .filter_map(|(node, event)| match (node, event) {
+            (0, NodeEvent::PayloadComplete { blob_ref }) => Some(*blob_ref),
+            _ => None,
+        })
+        .collect()
+}
+
+fn c07_scan_cut(kernel: &mut kernel::Kernel, entries: &BTreeSet<[u8; 32]>) -> TransactionId {
+    kernel.until(|k| installed_entry_ids(&k.recovered(0)) == *entries);
+    let state = kernel.recovered(0);
+    assert!(kernel.receipt_queued(0, state.transaction));
+    assert!(!state.batch.marker_durable);
+    assert_eq!(kernel.journal_marker(0), None);
+    assert!(c07_completions(&kernel.events).is_empty());
+    state.transaction
+}
+
+fn c07_assert_scan_signal(kernel: &mut kernel::Kernel, scan: TransactionId) {
+    kernel.input_next(0, Input::Durable(TransactionId(scan.0 + 1)));
+    assert!(kernel.step_queued());
+    assert!(kernel.receipt_queued(0, scan));
+    assert!(c07_completions(&kernel.events).is_empty());
+    assert!(kernel.step_queued());
+    assert_eq!(kernel.journal_marker(0), None);
+    assert_eq!(
+        c07_completions(&kernel.events),
+        [[71; 32]],
+        "matching scanner receipt before marker"
+    );
+    kernel.input_next(0, Input::Durable(scan));
+    kernel.drain();
+    assert_eq!(c07_completions(&kernel.events), [[71; 32]]);
+}
+
+#[test]
+fn c07_valid_piece_completes_on_matching_durable_scan_not_probe_or_marker() {
+    let writer = snapshot(7);
+    let boxed = authenticated_batch(&writer, &[inner_case(0, 100)]);
+    let opened = verify_open_entry(knowledge(&writer), &boxed, &[10], 0..1, 8).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = c06_body_probe(root.path(), listener(&writer), (boxed.placement(), boxed));
+    c06_assert_probe_receipt(&mut kernel, &writer);
+    assert!(c07_completions(&kernel.events).is_empty());
+    let scan = c07_scan_cut(&mut kernel, &[opened.entries[0].entry_id].into());
+    c07_assert_scan_signal(&mut kernel, scan);
+    c06_assert_one_message(&kernel, &opened);
+}
+
+#[test]
+fn c07_two_entries_straddling_scanner_slices_complete_once() {
+    let writer = snapshot(7);
+    let boxed = authenticated_batch(&writer, &[inner_case(0, 100), inner_case(1, 101)]);
+    let opened = verify_open_entry(knowledge(&writer), &boxed, &[10], 0..2, 8).unwrap();
+    let mut state = listener(&writer);
+    state.held.push((boxed.placement(), boxed, wall(72000)));
+    let config = NodeConfig {
+        max_counter_trials: 1,
+        ..c06_config()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = kernel::Kernel::new(root.path(), vec![config], vec![state], wall(72000));
+    kernel.command(0, Command::Start);
+    kernel.until(|k| !c06_arrivals(&k.events).is_empty());
+    kernel.drain();
+    assert_eq!(c06_arrivals(&kernel.events), [([71; 32], 0, 1, 0)]);
+    let probe = kernel.recovered(0).transaction;
+    let partial = kernel.hold_due_calendar(0);
+    kernel.release_deadline(0, partial);
+    kernel.fire(0, partial);
+    kernel.drain();
+    assert_eq!(
+        kernel.recovered(0).transaction,
+        probe,
+        "first slice cannot install the piece"
+    );
+    assert!(installed_entry_ids(&kernel.recovered(0)).is_empty());
+    assert!(c07_completions(&kernel.events).is_empty());
+    let scan = c07_scan_cut(
+        &mut kernel,
+        &opened.entries.iter().map(|e| e.entry_id).collect(),
+    );
+    c07_assert_scan_signal(&mut kernel, scan);
+    assert_eq!(
+        kernel
+            .events
+            .iter()
+            .filter(|(_, event)| matches!(event, NodeEvent::Message { .. }))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn c07_exact_and_rewrapped_duplicates_are_silent_but_distinct_payload_completes() {
+    let writer = snapshot(7);
+    let original = authenticated_batch(&writer, &[inner_case(0, 100)]);
+    let mut frame = BoxFrame::decode(original.bytes()).unwrap();
+    let new_outer = Secret::new([121; 32]);
+    frame.outer_key = public_key(&new_outer);
+    frame.outer_sig = sign(&new_outer, &frame.wire_piece);
+    frame.proof = mine_outer_postage(&frame).unwrap();
+    let rewrapped = VerifiedBox::verify(frame.encode(), original.placement()).unwrap();
+    assert_eq!(rewrapped.id(), original.id());
+    assert_ne!(rewrapped.body_hash(), original.body_hash());
+    let distinct = authenticated_batch_variant(&writer, &[inner_case(0, 100)], 83, [72; 32]);
+    let mut state = listener(&writer);
+    let mut completions = Vec::new();
+    let mut messages = Vec::new();
+    for boxed in [original.clone(), original, rewrapped, distinct] {
+        state.held = vec![(boxed.placement(), boxed, wall(72000))];
+        let root = tempfile::tempdir().unwrap();
+        let mut k = kernel::Kernel::new(root.path(), vec![c06_config()], vec![state], wall(72000));
+        k.command(0, Command::Start);
+        k.drain_current();
+        completions.push(c07_completions(&k.events));
+        messages.push(
+            k.events
+                .iter()
+                .filter_map(|(_, event)| match event {
+                    NodeEvent::Message { entry_id, .. } => Some(*entry_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        );
+        if let Some(entry_id) = messages[0].first() {
+            k.command(
+                0,
+                Command::Acknowledge {
+                    entry_id: *entry_id,
+                },
+            );
+            k.drain();
+        }
+        state = k.recovered(0);
+        assert!(state.batch.marker_durable);
+        assert_eq!(installed_entry_ids(&state).len(), 1);
+    }
+    assert_eq!(
+        messages.iter().map(Vec::len).collect::<Vec<_>>(),
+        [1, 0, 0, 0]
+    );
+    assert_eq!(
+        completions,
+        [vec![[71; 32]], vec![], vec![], vec![[72; 32]]]
+    );
+}
+
+#[test]
+fn c07_conflict_before_install_blocks_completion_but_late_conflict_preserves_it() {
+    let writer = snapshot(7);
+    let first = authenticated_batch(&writer, &[inner_case(0, 100)]);
+    let second = authenticated_batch(&writer, &[inner_case(1, 101)]);
+    let mut completions = Vec::new();
+    for early in [true, false] {
+        let mut state = listener(&writer);
+        state
+            .held
+            .push((first.placement(), first.clone(), wall(72000)));
+        if early {
+            state
+                .held
+                .push((second.placement(), second.clone(), wall(72000)));
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut k = kernel::Kernel::new(root.path(), vec![c06_config()], vec![state], wall(72000));
+        k.command(0, Command::Start);
+        k.drain_current();
+        let initial = c07_completions(&k.events);
+        if !early {
+            let mut state = k.recovered(0);
+            state.held = vec![(second.placement(), second.clone(), wall(72000))];
+            let later = tempfile::tempdir().unwrap();
+            k = kernel::Kernel::new(later.path(), vec![c06_config()], vec![state], wall(72000));
+            k.command(0, Command::Start);
+            k.drain_current();
+        }
+        assert_eq!(
+            k.events
+                .iter()
+                .filter(|(_, event)| matches!(event,
+                    NodeEvent::PayloadConflict { blob_ref, index: 0 } if *blob_ref == [71; 32]
+                ))
+                .count(),
+            1
+        );
+        assert!(
+            !k.events
+                .iter()
+                .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
+        );
+        let state = k.recovered(0);
+        assert_eq!(installed_entry_ids(&state).len(), usize::from(!early));
+        assert!(
+            !state
+                .certificate_burns
+                .is_burned(&cert_digest(&knowledge(&writer).writers[0].cert).unwrap())
+        );
+        completions.push((initial, c07_completions(&k.events)));
+    }
+    assert_eq!(completions, [(vec![], vec![]), (vec![[71; 32]], vec![])]);
+}
+
+#[test]
+fn c07_distinct_payload_admitted_as_entry_fork_evidence_also_completes() {
+    let writer = snapshot(7);
+    let first = authenticated_batch(&writer, &[inner_case(0, 100)]);
+    let second = authenticated_batch_variant(&writer, &[inner_case(0, 101)], 82, [72; 32]);
+    let opened = verify_open_entry(knowledge(&writer), &second, &[10], 0..1, 8).unwrap();
+    let mut state = listener(&writer);
+    state.held = vec![(first.placement(), first, wall(72000))];
+    let root = tempfile::tempdir().unwrap();
+    let mut k = kernel::Kernel::new(root.path(), vec![c06_config()], vec![state], wall(72000));
+    k.command(0, Command::Start);
+    k.drain_current();
+
+    let mut state = k.recovered(0);
+    state.held.push((second.placement(), second, wall(72000)));
+    let other = tempfile::tempdir().unwrap();
+    let mut k = kernel::Kernel::new(other.path(), vec![c06_config()], vec![state], wall(72000));
+    k.command(0, Command::Start);
+    k.drain_current();
+    let recovered = k.recovered(0);
+    let conv = recovered.sole_conversation().unwrap();
+    assert!(
+        conv.reader
+            .audit_entry_ids()
+            .any(|row| row == (opened.entries[0].entry_id, false))
+    );
+    assert!(recovered.certificate_burns.is_burned(&opened.cert));
+    assert!(
+        !k.events
+            .iter()
+            .any(|(_, event)| matches!(event, NodeEvent::PayloadConflict { .. }))
+    );
+    assert!(!k.events.iter().any(|(_, event)| matches!(event, NodeEvent::Message { entry_id, .. } if *entry_id == opened.entries[0].entry_id)));
+    assert_eq!(c07_completions(&k.events), [[72; 32]]);
+}
+
+#[test]
+fn c07_reopen_at_probe_or_scan_cut_preserves_original_receipt_and_ack() {
+    let writer = snapshot(7);
+    let boxed = authenticated_batch(&writer, &[inner_case(0, 100)]);
+    let opened = verify_open_entry(knowledge(&writer), &boxed, &[10], 0..1, 8).unwrap();
+    let entry_id = opened.entries[0].entry_id;
+    let mut completions = Vec::new();
+    for crash_at_probe in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let mut k = c06_body_probe(
+            root.path(),
+            listener(&writer),
+            (boxed.placement(), boxed.clone()),
+        );
+        if !crash_at_probe {
+            c06_assert_probe_receipt(&mut k, &writer);
+            c07_scan_cut(&mut k, &[entry_id].into());
+        }
+        k.events.clear();
+        k.restart(0, c06_config());
+        k.command(0, Command::Start);
+        k.drain_current();
+        assert!(c06_arrivals(&k.events).is_empty());
+        c06_assert_one_message(&k, &opened);
+        completions.push(c07_completions(&k.events));
+
+        k.events.clear();
+        k.restart(0, c06_config());
+        k.command(0, Command::Start);
+        k.drain_current();
+        c06_assert_one_message(&k, &opened);
+        assert!(c07_completions(&k.events).is_empty());
+        k.command(0, Command::Acknowledge { entry_id });
+        k.drain();
+        assert!(k.recovered(0).acknowledged.contains(&entry_id));
+        k.events.clear();
+        k.restart(0, c06_config());
+        k.command(0, Command::Start);
+        k.drain_current();
+        assert!(
+            !k.events
+                .iter()
+                .any(|(_, event)| matches!(event, NodeEvent::Message { .. }))
+        );
+        assert!(c07_completions(&k.events).is_empty());
+    }
+    assert_eq!(completions, [vec![[71; 32]], vec![]]);
 }
 
 fn c06_assert_one_message(kernel: &kernel::Kernel, opened: &OpenedPiece) {

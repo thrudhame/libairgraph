@@ -328,6 +328,10 @@ pub enum NodeEvent {
         blob_ref: [u8; 32],
         index: u64,
     },
+    /// An ENTRIES payload was durably processed; not an app receipt.
+    PayloadComplete {
+        blob_ref: [u8; 32],
+    },
     CensusPressure {
         cohort: u64,
         weighted_sum: Vec<u8>,
@@ -524,6 +528,7 @@ fn event_value(event: &NodeEvent) -> Value {
         NodeEvent::PayloadConflict { blob_ref, index } => {
             Value::Array(vec![Value::Uint(12), b(blob_ref), Value::Uint(*index)])
         }
+        NodeEvent::PayloadComplete { blob_ref } => Value::Array(vec![Value::Uint(16), b(blob_ref)]),
         NodeEvent::CensusPressure {
             cohort,
             weighted_sum,
@@ -635,6 +640,9 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
         (12, 3) => Ok(NodeEvent::PayloadConflict {
             blob_ref: fields[1].fixed().map_err(bad)?,
             index: fields[2].uint().map_err(bad)?,
+        }),
+        (16, 2) => Ok(NodeEvent::PayloadComplete {
+            blob_ref: fields[1].fixed().map_err(bad)?,
         }),
         (13, 5) => Ok(NodeEvent::PublishCommitted {
             conv_id: fields[1].fixed().map_err(bad)?,
@@ -7112,6 +7120,7 @@ impl Node {
             .state
             .piece_history
             .is_conflicted(opened.signer, &opened.piece);
+        let blob_ref = opened.piece.frag.blob_ref;
         let mut pin_source = false;
         let mut opened_receipt = false;
         let mut complete = !piece_conflict;
@@ -7233,6 +7242,17 @@ impl Node {
         }
         if pin_source && self.new_archive_boxes.is_some() && !source.is_archived() {
             self.state.fork_uploads.push(source.clone());
+        }
+        // `opened` is terminal and every entry has reached the reader. A
+        // disputed entry may have been kept as evidence, so completion must
+        // not depend on the undisputed-position PROCESS coverage predicate.
+        if !piece_conflict
+            && self
+                .state
+                .piece_history
+                .record_completion(PieceId::of(opened.signer, &opened.piece), conv_id)
+        {
+            events.push(NodeEvent::PayloadComplete { blob_ref });
         }
         Ok((events, complete.then_some(counters)))
     }

@@ -271,6 +271,20 @@ async fn r1_fifo_selective_turn_pays_debt_but_queued_keyed_result_does_not() {
 }
 
 async fn two_scanner_messages() -> (tempfile::TempDir, Node, BTreeMap<[u8; 32], NodeEvent>) {
+    let (root, node, expected) = two_scanner_payloads().await;
+    (
+        root,
+        node,
+        expected
+            .into_iter()
+            .map(|(id, (message, _))| (id, message))
+            .collect(),
+    )
+}
+
+type ScannerPayloads = BTreeMap<[u8; 32], (NodeEvent, [u8; 32])>;
+
+async fn two_scanner_payloads() -> (tempfile::TempDir, Node, ScannerPayloads) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("node");
     let clock = Arc::new(AtomicU64::new(NOW));
@@ -284,7 +298,7 @@ async fn two_scanner_messages() -> (tempfile::TempDir, Node, BTreeMap<[u8; 32], 
     for n in [11, 21] {
         let (knowledge, exact, message) = exact_entry(n);
         let id = exact.boxed.id();
-        expected.insert(id, message);
+        expected.insert(id, (message, exact.own_blob_ref().unwrap()));
         snapshot
             .conversations
             .insert(knowledge.conv_id, Conversation::new(knowledge, None));
@@ -315,11 +329,11 @@ async fn two_scanner_messages() -> (tempfile::TempDir, Node, BTreeMap<[u8; 32], 
 
 #[tokio::test(flavor = "current_thread")]
 async fn r1_fifo_returns_durable_head_before_unrelated_scanner() {
-    let (_root, mut node, mut expected) = two_scanner_messages().await;
+    let (_root, mut node, mut expected) = two_scanner_payloads().await;
     // Prepare through normal deadline/effects ownership, without public polling
     // away the first Message. Drain the earlier probe signals and stop at the
     // first matched terminal receipt.
-    let mut arrivals = 0;
+    let mut arrivals = BTreeSet::new();
     let first = (0..3)
         .find_map(|_| {
             let (token, _) = due_scanner(&node);
@@ -342,31 +356,33 @@ async fn r1_fifo_returns_durable_head_before_unrelated_scanner() {
                 {
                     return Some(message.clone());
                 }
-                if matches!(
-                    output,
-                    Output::Event(OwnedEvent {
-                        event: NodeEvent::PieceArrived { .. },
-                        ..
-                    })
-                ) {
-                    arrivals += 1;
+                if let Output::Event(OwnedEvent {
+                    event: NodeEvent::PieceArrived { blob_ref, .. },
+                    ..
+                }) = output
+                {
+                    assert!(arrivals.insert(*blob_ref));
                 }
                 node.events.pop_front();
             }
             None
         })
         .expect("first exact Message became durable");
-    assert_eq!(arrivals, 2);
+    assert_eq!(
+        arrivals,
+        expected.values().map(|(_, blob_ref)| *blob_ref).collect()
+    );
     let (before, checkpoint) = recovered(&node);
     let remaining = checkpoint.batch.remaining.unwrap();
     assert_eq!(remaining.len(), 1);
     let pending = *remaining.iter().next().unwrap();
     let completed = *expected.keys().find(|&id| *id != pending).unwrap();
-    assert_eq!(first, expected[&completed]);
+    let (completed_message, completed_ref) = expected.remove(&completed).unwrap();
+    assert_eq!(first, completed_message);
     let (scanner, at) = due_scanner(&node);
     let status_a = node.command(Command::Status).unwrap();
     let status_b = node.command(Command::Status).unwrap();
-    assert_eq!(node.events.len(), 3);
+    assert_eq!(node.events.len(), 4);
 
     let output = event(node.poll_output(Duration::ZERO).await.unwrap());
     assert_eq!((output.command, output.event), (None, first));
@@ -385,7 +401,15 @@ async fn r1_fifo_returns_durable_head_before_unrelated_scanner() {
     assert_eq!(node.deadlines.entries.get(&scanner), Some(&at));
 
     let second_poll = node.poll_event(Duration::ZERO).await.unwrap().unwrap();
-    assert_eq!(second_poll.command, Some(status_a));
+    assert_eq!(
+        (second_poll.command, second_poll.event),
+        (
+            None,
+            NodeEvent::PayloadComplete {
+                blob_ref: completed_ref
+            }
+        )
+    );
     assert!(!node.deadlines.entries.contains_key(&scanner));
     // Service debt handed its exact due owner to the worker. The older
     // FIFO event, not that submission's receipt, owns the poll return.
@@ -397,22 +421,27 @@ async fn r1_fifo_returns_durable_head_before_unrelated_scanner() {
     assert!(!node.deadlines.entries.contains_key(&scanner));
     let marker = due_scanner(&node);
     eprintln!(
-        "owed service returned status {status_a:?}; second Message checkpoint {:?}; marker still armed {marker:?}",
+        "owed service returned the first payload completion; second Message checkpoint {:?}; marker still armed {marker:?}",
         after.transaction_high_water
     );
 
     assert_eq!(
         event(node.poll_output(Duration::ZERO).await.unwrap()).command,
-        Some(status_b)
+        Some(status_a)
     );
     assert!(recovered(&node).0 == after);
     assert_eq!(due_scanner(&node), marker);
     let output = event(node.poll_output(Duration::ZERO).await.unwrap());
+    assert_eq!(output.command, Some(status_b));
     node.wait_fixture().unwrap();
     assert!(recovered(&node).1.batch.marker_durable);
+    let output = event(node.poll_output(Duration::ZERO).await.unwrap());
+    let (message, blob_ref) = expected.remove(&pending).unwrap();
+    assert_eq!((output.command, output.event), (None, message));
+    let completion = event(node.poll_output(Duration::ZERO).await.unwrap());
     assert_eq!(
-        (output.command, output.event),
-        (None, expected.remove(&pending).unwrap())
+        (completion.command, completion.event),
+        (None, NodeEvent::PayloadComplete { blob_ref })
     );
     assert!(node.poll_output(Duration::ZERO).await.unwrap().is_none());
 }
