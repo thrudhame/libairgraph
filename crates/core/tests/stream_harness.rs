@@ -3981,7 +3981,7 @@ fn c07_valid_piece_completes_on_matching_durable_scan_not_probe_or_marker() {
 }
 
 #[test]
-fn c07_two_entries_straddling_scanner_slices_complete_once() {
+fn c08_first_sibling_is_durable_before_the_second_slot_opens() {
     let writer = snapshot(7);
     let boxed = authenticated_batch(&writer, &[inner_case(0, 100), inner_case(1, 101)]);
     let opened = verify_open_entry(knowledge(&writer), &boxed, &[10], 0..2, 8).unwrap();
@@ -3997,31 +3997,127 @@ fn c07_two_entries_straddling_scanner_slices_complete_once() {
     kernel.until(|k| !c06_arrivals(&k.events).is_empty());
     kernel.drain();
     assert_eq!(c06_arrivals(&kernel.events), [([71; 32], 0, 1, 0)]);
-    let probe = kernel.recovered(0).transaction;
     let partial = kernel.hold_due_calendar(0);
     kernel.release_deadline(0, partial);
     kernel.fire(0, partial);
+    assert!(kernel.step_queued());
+    let partial = kernel.recovered(0);
+    assert_eq!(
+        installed_entry_ids(&partial),
+        BTreeSet::from([opened.entries[0].entry_id])
+    );
+    assert!(kernel.receipt_queued(0, partial.transaction));
+    assert!(c08_message_counters(&kernel).is_empty());
     kernel.drain();
     assert_eq!(
-        kernel.recovered(0).transaction,
-        probe,
-        "first slice cannot install the piece"
+        c08_message_counters(&kernel),
+        [0],
+        "only the matching partial receipt releases the first entry"
     );
-    assert!(installed_entry_ids(&kernel.recovered(0)).is_empty());
     assert!(c07_completions(&kernel.events).is_empty());
     let scan = c07_scan_cut(
         &mut kernel,
         &opened.entries.iter().map(|e| e.entry_id).collect(),
     );
     c07_assert_scan_signal(&mut kernel, scan);
-    assert_eq!(
-        kernel
-            .events
-            .iter()
-            .filter(|(_, event)| matches!(event, NodeEvent::Message { .. }))
-            .count(),
-        2
+    assert_eq!(c08_message_counters(&kernel), [0, 1]);
+}
+
+fn c08_message_counters(kernel: &kernel::Kernel) -> Vec<u64> {
+    kernel
+        .events
+        .iter()
+        .filter_map(|(owner, event)| match event {
+            NodeEvent::Message { position, .. } if *owner == 0 => Some(position.counter),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn c08_bad_inner_signature_does_not_abort_verified_siblings() {
+    let writer = snapshot(7);
+    let mut malformed = inner_case(1, 101);
+    malformed.bad_signature = true;
+    let boxed = authenticated_batch(
+        &writer,
+        &[inner_case(0, 100), malformed, inner_case(2, 102)],
     );
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = c06_body_probe(root.path(), listener(&writer), (boxed.placement(), boxed));
+    c06_assert_probe_receipt(&mut kernel, &writer);
+    kernel.until_process_marker(0, 0);
+    kernel.drain();
+    assert_eq!(c08_message_counters(&kernel), [0, 2]);
+    assert_eq!(c07_completions(&kernel.events), [[71; 32]]);
+    assert_eq!(installed_entry_ids(&kernel.recovered(0)).len(), 2);
+}
+
+#[test]
+fn c08_partial_processing_custody_and_original_receipt_survive_reopen() {
+    let now = wall(72000);
+    let writer = snapshot(7);
+    let boxed = authenticated_batch(
+        &writer,
+        &[inner_case(0, 100), inner_case(1, 101), inner_case(2, 102)],
+    );
+    let id = boxed.id();
+    let opened = verify_open_entry(knowledge(&writer), &boxed, &[10], 0..3, 8).unwrap();
+    let first = opened.entries[0].entry_id;
+    let mut state = listener(&writer);
+    state.batch.number = 1;
+    state.batch.remaining = Some([id].into());
+    state.batch.processing.insert(id, (boxed, now));
+    let config = || NodeConfig {
+        max_counter_trials: 1,
+        ..c06_config()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = kernel::Kernel::new(root.path(), vec![config()], vec![state], now);
+    kernel.command(0, Command::Start);
+    kernel.until(|k| k.recovered(0).batch.completed.contains(&first));
+    let cut = kernel.recovered(0);
+    assert_eq!(cut.batch.completed, BTreeSet::from([first]));
+    assert!(kernel.receipt_queued(0, cut.transaction));
+    assert_eq!(cut.batch.remaining, Some([id].into()));
+    assert!(cut.batch.processing.contains_key(&id));
+    assert_eq!(kernel.journal_marker(0), None);
+    assert!(c08_message_counters(&kernel).is_empty());
+    assert!(c07_completions(&kernel.events).is_empty());
+
+    // Crash before the original partial receipt can release the Message.
+    kernel.restart(0, config());
+    kernel.command(0, Command::Start);
+    kernel.until_process_marker(0, 0);
+    kernel.drain();
+    assert_eq!(c08_message_counters(&kernel), [0, 1, 2]);
+    assert_eq!(c07_completions(&kernel.events), [[71; 32]]);
+    assert!(!kernel.recovered(0).batch.processing.contains_key(&id));
+}
+
+#[test]
+fn c09_process_orders_reversed_members_and_preserves_nonconsecutive_siblings() {
+    let writer = snapshot(7);
+    for (higher, completions) in [(1, vec![[71; 32]]), (2, Vec::new())] {
+        let boxed = authenticated_batch(&writer, &[inner_case(higher, 100), inner_case(0, 101)]);
+        let root = tempfile::tempdir().unwrap();
+        let mut kernel = c06_body_probe(root.path(), listener(&writer), (boxed.placement(), boxed));
+        c06_assert_probe_receipt(&mut kernel, &writer);
+        kernel.until_process_marker(0, 0);
+        kernel.drain();
+        assert_eq!(c08_message_counters(&kernel), [0, higher]);
+        assert_eq!(c07_completions(&kernel.events), completions);
+
+        let since = kernel.trace.len();
+        kernel.restart(0, c06_config());
+        kernel.command(0, Command::Start);
+        kernel.drain_current();
+        assert_eq!(
+            kernel.first_process_marker(0, since).is_some(),
+            higher == 2,
+            "only the consecutive piece is covered and skips PROCESS on reopen"
+        );
+    }
 }
 
 #[test]
@@ -5306,11 +5402,11 @@ fn c18_family_turn(delay_receipt: bool) {
     assert_eq!(scanning.batch.remaining, Some([retiring.id()].into()));
     assert!(scanning.batch.completed.is_empty());
     let delayed = if delay_receipt {
-        kernel.watch_entry_checkpoint(0, first.entry_id);
+        kernel.watch_entry_checkpoint(0, second.entry_id);
         let pending = loop {
             fire(&mut kernel);
             assert!(kernel.step_queued());
-            if let Some((_, pending)) = entry_checkpoint(&kernel.trace, 0, first.entry_id) {
+            if let Some((_, pending)) = entry_checkpoint(&kernel.trace, 0, second.entry_id) {
                 break pending;
             }
             kernel.drain();
@@ -5339,9 +5435,26 @@ fn c18_family_turn(delay_receipt: bool) {
         kernel.drain();
         let partial = kernel.recovered(0);
         assert_eq!(partial.batch.remaining, scanning.batch.remaining);
-        assert!(partial.batch.completed.is_empty());
+        assert_eq!(partial.batch.completed, BTreeSet::from([first.entry_id]));
         None
     };
+    assert_eq!(
+        kernel.events[before..]
+            .iter()
+            .filter_map(|(_, event)| match event {
+                NodeEvent::Message {
+                    conv_id,
+                    position,
+                    entry_id,
+                    ..
+                } if *conv_id == private && position.epoch == RETIRING => Some(*entry_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        [first.entry_id],
+        "the first sibling's durable receipt precedes the family turn"
+    );
+    let before_turn = kernel.events.len();
     let generation = kernel.nodes[0].core.context_for(context().ring).unwrap();
     assert_eq!(kernel.clock.wall.0.as_secs() / 7200, PREVIOUS);
     let cut = kernel.trace.len();
@@ -5360,7 +5473,7 @@ fn c18_family_turn(delay_receipt: bool) {
         kernel.drain();
         processing_turns += 1;
     }
-    assert!(!kernel.events[before..].iter().any(|(_, event)| matches!(event,
+    assert!(!kernel.events[before_turn..].iter().any(|(_, event)| matches!(event,
         NodeEvent::Message { conv_id, position, .. } if *conv_id == private && position.epoch == RETIRING
     )), "retiring private plaintext reached the app");
     assert_eq!(

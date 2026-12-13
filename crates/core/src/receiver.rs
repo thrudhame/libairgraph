@@ -304,9 +304,9 @@ impl Reader {
         changed
     }
 
-    pub(crate) fn has_dispute(&self, entry: &VerifiedEntry) -> bool {
+    pub(crate) fn has_dispute_at(&self, position: EntryPosition) -> bool {
         self.entries
-            .get(&entry.stream_position())
+            .get(&position)
             .is_some_and(|branches| branches.len() > 1)
     }
 
@@ -1192,7 +1192,7 @@ pub(crate) enum BodyProbe {
     NoSeal,
     Rejected,
     Authenticated(AuthenticatedPiece),
-    Ready(EntryScanner),
+    Ready(ProcessScanner),
 }
 
 struct OpenContext {
@@ -1200,26 +1200,72 @@ struct OpenContext {
     stream_index: [u8; 16],
     conv: [u8; 32],
     tip: crate::stream::Tip,
-    encrypted: Vec<Vec<u8>>,
+    encrypted: Vec<Option<Vec<u8>>>,
 }
 
 /// A work cursor is not a protocol counter ceiling. Each encrypted entry has
 /// its own cursor, so batching cannot strand an entry in an earlier slice.
-pub struct EntryScanner {
+struct EntryTrials {
     context: OpenContext,
     next: Vec<Option<u64>>,
-    ready: Vec<Option<VerifiedEntry>>,
     turn: usize,
+}
+
+impl EntryTrials {
+    fn new(context: OpenContext) -> Self {
+        let next = context
+            .encrypted
+            .iter()
+            .map(|slot| slot.as_ref().map(|_| 0))
+            .collect();
+        Self {
+            context,
+            next,
+            turn: 0,
+        }
+    }
+
+    fn trial(
+        &mut self,
+        budget: &mut u64,
+    ) -> Option<(usize, Result<Option<VerifiedEntry>, ReceiveError>)> {
+        if *budget == 0 {
+            return None;
+        }
+        let count = self.next.len();
+        let selected = (0..count)
+            .map(|offset| (self.turn + offset) % count)
+            .find(|&index| self.next[index].is_some())?;
+        self.turn = (selected + 1) % count;
+        let counter = self.next[selected].expect("selected active counter");
+        *budget -= 1;
+        let encrypted = self.context.encrypted[selected]
+            .as_deref()
+            .expect("selected encrypted slot");
+        let result = open_inner(&self.context, counter, encrypted);
+        self.next[selected] = if matches!(result, Ok(None)) {
+            counter.checked_add(1)
+        } else {
+            None
+        };
+        Some((selected, result))
+    }
+}
+
+/// Whole-piece verification for own-history and other strict callers.
+pub struct EntryScanner {
+    trials: EntryTrials,
+    ready: Vec<Option<VerifiedEntry>>,
     finished: bool,
 }
 
 impl EntryScanner {
     pub fn conv_id(&self) -> [u8; 32] {
-        self.context.conv
+        self.trials.context.conv
     }
 
     pub fn epoch(&self) -> u64 {
-        self.context.authenticated.epoch
+        self.authenticated().epoch
     }
     pub fn authenticated_piece(&self) -> ([u8; 32], &Piece) {
         (self.authenticated().cert, &self.authenticated().piece)
@@ -1227,8 +1273,8 @@ impl EntryScanner {
     pub(crate) fn authenticated_signer(&self) -> [u8; 32] {
         self.authenticated().signer()
     }
-    pub(crate) fn authenticated(&self) -> &AuthenticatedPiece {
-        &self.context.authenticated
+    fn authenticated(&self) -> &AuthenticatedPiece {
+        &self.trials.context.authenticated
     }
     pub fn new(
         knowledge: &Knowledge,
@@ -1262,7 +1308,7 @@ impl EntryScanner {
             Err(_) => return BodyProbe::Rejected,
         };
         match piece.entry_material(row, maximum_derive) {
-            Ok(material) => BodyProbe::Ready(Self::from_context(
+            Ok(material) => BodyProbe::Ready(ProcessScanner::from_context(
                 piece.into_context(knowledge, row, material),
             )),
             Err(_) => BodyProbe::Authenticated(piece),
@@ -1305,57 +1351,36 @@ impl EntryScanner {
     fn from_context(context: OpenContext) -> Self {
         let count = context.encrypted.len();
         Self {
-            context,
-            next: vec![Some(0); count],
+            trials: EntryTrials::new(context),
             ready: (0..count).map(|_| None).collect(),
-            turn: 0,
             finished: false,
         }
     }
     /// A locally committed body has exactly one inner member; only an
     /// image-owned counter can select its verified fork witness directly.
     pub(crate) fn open_own_commit_at(mut self, counter: u64) -> Result<OpenedPiece, ReceiveError> {
-        if self.next.len() != 1 {
+        if self.trials.next.len() != 1 {
             return Err(ReceiveError::Shape);
         }
-        self.next[0] = Some(counter);
+        self.trials.next[0] = Some(counter);
         self.advance(1)?.ok_or(ReceiveError::Unopenable)
     }
 
     /// At most budget actual message-key trials, across the whole piece. All
     /// staged plaintext is zeroizing and caller bounds this scanner by box TTL.
     pub fn advance(&mut self, mut budget: u64) -> Result<Option<OpenedPiece>, ReceiveError> {
-        self.advance_with_budget(&mut budget)
-    }
-
-    /// Debit only trials actually attempted, including ones that end in error.
-    pub(crate) fn advance_with_budget(
-        &mut self,
-        remaining: &mut u64,
-    ) -> Result<Option<OpenedPiece>, ReceiveError> {
         if self.finished {
             return Err(ReceiveError::Position);
         }
-        while *remaining != 0 {
-            let count = self.ready.len();
-            if self.ready.iter().all(Option::is_some) {
-                break;
-            }
-            let selected = (0..count)
-                .map(|offset| (self.turn + offset) % count)
-                .find(|index| self.ready[*index].is_none() && self.next[*index].is_some())
-                .ok_or(ReceiveError::Unopenable)?;
-            self.turn = (selected + 1) % count;
-            let counter = self.next[selected].ok_or(ReceiveError::Unopenable)?;
-            self.next[selected] = counter.checked_add(1);
-            *remaining -= 1;
-            if let Some(entry) =
-                open_inner(&self.context, counter, &self.context.encrypted[selected])?
-            {
+        while let Some((selected, result)) = self.trials.trial(&mut budget) {
+            if let Some(entry) = result? {
                 self.ready[selected] = Some(entry);
             }
         }
         if !self.ready.iter().all(Option::is_some) {
+            if budget != 0 {
+                return Err(ReceiveError::Unopenable);
+            }
             return Ok(None);
         }
         let mut entries: Vec<_> = self
@@ -1367,13 +1392,88 @@ impl EntryScanner {
         entries.sort_by_key(|entry| entry.position);
         self.finished = true;
         Ok(Some(OpenedPiece {
-            conv_id: self.context.conv,
+            conv_id: self.conv_id(),
             cert: self.authenticated().cert,
             signer: self.authenticated_signer(),
             piece: self.authenticated().piece.clone(),
             epoch: self.epoch(),
             entries,
         }))
+    }
+}
+
+pub(crate) struct ProcessScanner {
+    trials: EntryTrials,
+    unresolved: usize,
+    positions: Vec<Position>,
+}
+
+impl ProcessScanner {
+    fn from_context(context: OpenContext) -> Self {
+        let unresolved = context
+            .encrypted
+            .iter()
+            .filter(|slot| slot.is_some())
+            .count();
+        Self {
+            trials: EntryTrials::new(context),
+            unresolved,
+            positions: Vec::new(),
+        }
+    }
+
+    pub(crate) fn conv_id(&self) -> [u8; 32] {
+        self.trials.context.conv
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.authenticated().epoch
+    }
+
+    pub(crate) fn stream(&self) -> [u8; 16] {
+        self.trials.context.stream_index
+    }
+
+    pub(crate) fn authenticated(&self) -> &AuthenticatedPiece {
+        &self.trials.context.authenticated
+    }
+
+    pub(crate) fn advance(&mut self, budget: &mut u64) -> Vec<VerifiedEntry> {
+        let mut entries = Vec::new();
+        while let Some((_, result)) = self.trials.trial(budget) {
+            match result {
+                Ok(None) => continue,
+                Ok(Some(entry)) => {
+                    self.positions.push(entry.position);
+                    entries.push(entry);
+                }
+                Err(_) => {}
+            }
+            self.unresolved -= 1;
+        }
+        entries.sort_by_key(|entry| entry.position);
+        if self.finished() {
+            self.positions.sort_unstable();
+        }
+        entries
+    }
+
+    pub(crate) fn finished(&self) -> bool {
+        self.unresolved == 0
+    }
+
+    // Garbage has no signed position. It can finish its slot, but cannot
+    // supply coverage or make a proved duplicate or too-wide span consecutive.
+    pub(crate) fn completed_positions(&self) -> Option<(&[Position], bool)> {
+        let positions = self.positions.as_slice();
+        let first = positions.first()?;
+        let last = positions.last()?;
+        let slots = self.trials.next.len();
+        (self.finished()
+            && first.epoch == last.epoch
+            && last.counter - first.counter < slots as u64
+            && positions.windows(2).all(|pair| pair[0] < pair[1]))
+        .then_some((positions, positions.len() == slots))
     }
 }
 
@@ -1391,6 +1491,7 @@ pub fn verify_open_entry(
         open_context(knowledge, &frame, |_| epochs, maximum_derive)?.ok_or(ReceiveError::Seal)?;
     let mut entries = Vec::new();
     for encrypted in &context.encrypted {
+        let encrypted = encrypted.as_deref().expect("strict encrypted slot");
         let mut found = None;
         for counter in counters.clone() {
             if let Some(entry) = open_inner(&context, counter, encrypted)? {
@@ -1580,7 +1681,7 @@ fn authenticate_stream_piece(
 
 struct EntryMaterial {
     tip: crate::stream::Tip,
-    encrypted: Vec<Vec<u8>>,
+    encrypted: Vec<Option<Vec<u8>>>,
 }
 
 impl AuthenticatedPiece {
@@ -1608,13 +1709,8 @@ impl AuthenticatedPiece {
             .array()
             .map_err(|_| ReceiveError::Shape)?
             .iter()
-            .map(|entry| {
-                entry
-                    .bytes()
-                    .map(<[u8]>::to_vec)
-                    .map_err(|_| ReceiveError::Shape)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|entry| entry.bytes().ok().map(<[u8]>::to_vec))
+            .collect::<Vec<_>>();
         if encrypted.is_empty() {
             return Err(ReceiveError::Shape);
         }
@@ -1628,6 +1724,9 @@ impl AuthenticatedPiece {
         maximum_derive: u64,
     ) -> Result<OpenContext, ReceiveError> {
         let material = self.entry_material(row, maximum_derive)?;
+        if material.encrypted.iter().any(Option::is_none) {
+            return Err(ReceiveError::Shape);
+        }
         Ok(self.into_context(knowledge, row, material))
     }
 
@@ -1725,6 +1824,7 @@ fn open_receipt_member(
     let encrypted = context
         .encrypted
         .iter()
+        .filter_map(|slot| slot.as_deref())
         .find(|bytes| hash_raw(bytes) == entry_id)
         .ok_or(ReceiveError::Unopenable)?;
     let entry =

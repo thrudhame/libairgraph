@@ -432,11 +432,15 @@ An already durable sighting is not signaled again on reopen while it remains
 in PieceHistory, even if the previous signal never reached the app. This is
 an at-most-once indicator, not an acknowledged receipt or PROCESS coverage.
 Own-history and original receipt replay do not produce arrival signals.
-The terminal ENTRIES scan records completion by fragment reference in the
-same transaction as reader progress and releases `PayloadComplete` on that
-receipt, not on the later batch marker. Verified entries may have been
-installed, duplicates, or kept as entry evidence; an already conflicted
-piece does not qualify. Completion shares its authenticated PieceHistory
+An ENTRIES scan commits each newly verified member in position order without
+waiting for other slots. The matching progress receipt releases its Message.
+Pending slots keep the exact Processing body and withhold both completion
+and full coverage. A malformed member is discarded on its own. Once the scan
+is terminal, proved nonconsecutiveness withholds `PayloadComplete` and full
+coverage without undoing verified sibling receipts. Only complete, verified
+and undisputed membership grants full coverage. The terminal progress
+receipt releases `PayloadComplete` before the later batch marker; an already
+conflicted piece does not qualify. Completion shares its authenticated PieceHistory
 watch's recovery lifetime. All live completed watches for the same reference
 suppress repeats, including across reopen, and later disputes do not revoke
 them. Completion grants neither PROCESS coverage nor archive custody.
