@@ -12,6 +12,9 @@ minicbor.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
 
+[features]
+test-box-reads = []
+
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 

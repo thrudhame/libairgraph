@@ -335,6 +335,39 @@ pub enum BoxWarning {
     CorruptRemoved(BoxKey),
 }
 
+#[cfg(feature = "test-box-reads")]
+pub mod test_box_reads {
+    use std::cell::RefCell;
+
+    pub type Read = ([u8; 32], bool);
+
+    thread_local! {
+        static TRACE: RefCell<Option<Vec<Read>>> = const { RefCell::new(None) };
+    }
+
+    pub fn observe<T>(run: impl FnOnce() -> T) -> (T, Vec<Read>) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TRACE.take();
+            }
+        }
+
+        assert!(TRACE.replace(Some(Vec::new())).is_none());
+        let _reset = Reset;
+        let result = run();
+        (result, TRACE.take().unwrap())
+    }
+
+    pub(super) fn record(hash: [u8; 32], checked: bool) {
+        TRACE.with_borrow_mut(|trace| {
+            if let Some(trace) = trace {
+                trace.push((hash, checked));
+            }
+        });
+    }
+}
+
 pub(crate) struct BoxFiles {
     root: PathBuf,
     refs: PathBuf,
@@ -361,6 +394,32 @@ struct ScanCleanup {
     superseded: Vec<BoxKey>,
 }
 
+enum ScanRecord {
+    Live(BoxReference, usize),
+    Removed(BoxReference),
+    Watermark(BoxKey, BoxSequence),
+    Broken(BoxKey, BoxSequence),
+}
+
+pub(crate) type VerifyOpenBody<'a> = dyn FnMut(Vec<u8>, &[BoxFile]) + 'a;
+
+struct OpenBodies<'a, 'b> {
+    by_hash: BTreeMap<[u8; 32], Vec<BoxFile>>,
+    invalid: BTreeSet<[u8; 32]>,
+    verify: Option<&'a mut VerifyOpenBody<'b>>,
+}
+
+impl OpenBodies<'_, '_> {
+    fn verified(&mut self, hash: [u8; 32], bytes: Vec<u8>) {
+        if let Some(mut refs) = self.by_hash.remove(&hash) {
+            for file in &mut refs {
+                file.file_bytes += bytes.len() as u64;
+            }
+            self.verify.as_mut().expect("open verifier")(bytes, &refs);
+        }
+    }
+}
+
 struct BodyUse {
     len: u64,
     refs: usize,
@@ -374,19 +433,30 @@ impl BoxFiles {
         proof: Option<OrdinalProof>,
         journal_hashes: impl IntoIterator<Item = [u8; 32]>,
     ) -> Result<(Self, Vec<BoxWarning>), StoreError> {
-        Self::open_inner(store, proof, journal_hashes, None)
+        Self::open_inner(store, proof, journal_hashes, None, None)
     }
 
     /// The caller validates and reasserts publication of the physical current
     /// image before recovery can retire a reference owned by that image. Never
     /// pass the transaction after overlaying compact receipts.
+    #[cfg(test)]
     pub(crate) fn open_with_image(
         store: &Path,
         proof: Option<OrdinalProof>,
         journal_hashes: impl IntoIterator<Item = [u8; 32]>,
         installed: Transaction,
     ) -> Result<(Self, Vec<BoxWarning>), StoreError> {
-        Self::open_inner(store, proof, journal_hashes, Some(installed))
+        Self::open_inner(store, proof, journal_hashes, Some(installed), None)
+    }
+
+    pub(crate) fn open_with_verifier(
+        store: &Path,
+        proof: Option<OrdinalProof>,
+        journal_hashes: impl IntoIterator<Item = [u8; 32]>,
+        installed: Transaction,
+        verify: Option<&mut VerifyOpenBody<'_>>,
+    ) -> Result<(Self, Vec<BoxWarning>), StoreError> {
+        Self::open_inner(store, proof, journal_hashes, Some(installed), verify)
     }
 
     fn open_inner(
@@ -394,6 +464,7 @@ impl BoxFiles {
         proof: Option<OrdinalProof>,
         journal_hashes: impl IntoIterator<Item = [u8; 32]>,
         installed: Option<Transaction>,
+        verify: Option<&mut VerifyOpenBody<'_>>,
     ) -> Result<(Self, Vec<BoxWarning>), StoreError> {
         let root = store.join(BOXES_DIR);
         let refs = root.join("refs");
@@ -417,27 +488,55 @@ impl BoxFiles {
             bodies_live: BTreeMap::new(),
         };
         inspect_optional_directory(&this.bodies)?;
+        // Collect opaque records to learn every reference to a body before
+        // lending its bytes. Replay their checks in the old scan order. In
+        // particular, a directory/record read error must not mask an earlier
+        // body I/O error or the live journal check.
+        let mut cleanup = ScanCleanup::default();
+        let mut records = Vec::new();
+        let scan = this.scan_buckets(&mut cleanup, &mut records, installed);
+        let mut bodies = OpenBodies {
+            by_hash: BTreeMap::new(),
+            invalid: BTreeSet::new(),
+            verify,
+        };
+        if bodies.verify.is_some() {
+            for record in &records {
+                if let ScanRecord::Live(reference, width) = record {
+                    bodies
+                        .by_hash
+                        .entry(reference.body)
+                        .or_default()
+                        .push(BoxFile {
+                            key: reference.key,
+                            header: reference.header,
+                            body: reference.body,
+                            file_bytes: *width as u64,
+                            admission: reference.admission,
+                        });
+                }
+            }
+        }
         // The installed image is authoritative. Validate its live bodies before
         // archive recovery can discard stale references or sweep any body.
         for hash in journal_hashes {
             if !this.bodies_live.contains_key(&hash) {
-                let len = this
-                    .read_body(hash)
-                    .map_err(|error| {
-                        if error.kind() == ErrorKind::Corrupt {
-                            corrupt("live journal body missing or corrupt")
-                        } else {
-                            error
-                        }
-                    })?
-                    .len() as u64;
-                this.track_body(hash, len)?;
+                let bytes = this.read_body(hash).map_err(|error| {
+                    if error.kind() == ErrorKind::Corrupt {
+                        corrupt("live journal body missing or corrupt")
+                    } else {
+                        error
+                    }
+                })?;
+                this.track_body(hash, bytes.len() as u64)?;
                 this.pin_journal(hash);
+                bodies.verified(hash, bytes);
             }
         }
         // Validate the installed archive, including its versions, before any
         // repair can delete evidence or change even a mixed-format directory.
-        let cleanup = this.scan(installed)?;
+        this.check_records(records, &mut cleanup, &mut bodies)?;
+        scan?;
         ensure_directory(&this.root, store)?;
         ensure_directory(&this.refs, &this.root)?;
         ensure_directory(&this.bodies, &this.root)?;
@@ -446,11 +545,75 @@ impl BoxFiles {
         Ok((this, warnings))
     }
 
-    fn scan(&mut self, installed: Option<Transaction>) -> Result<ScanCleanup, StoreError> {
-        let mut cleanup = ScanCleanup::default();
+    fn check_records(
+        &mut self,
+        records: Vec<ScanRecord>,
+        cleanup: &mut ScanCleanup,
+        bodies: &mut OpenBodies<'_, '_>,
+    ) -> Result<(), StoreError> {
         let mut ordinals = BTreeSet::new();
-        if inspect_optional_directory(&self.refs)? {
-            self.scan_buckets(&mut cleanup, &mut ordinals, installed)?;
+        for record in records {
+            match record {
+                ScanRecord::Live(reference, width) => {
+                    self.observe_ordinal(&mut ordinals, reference.admission)?;
+                    self.require_outside_proof(reference.admission)?;
+                    let hash = reference.body;
+                    let len = if let Some(body) = self.bodies_live.get(&hash) {
+                        body.len
+                    } else if bodies.invalid.contains(&hash) {
+                        cleanup.broken.push((reference.key, reference.admission));
+                        continue;
+                    } else {
+                        match self.read_body(hash) {
+                            Ok(bytes) => {
+                                let len = bytes.len() as u64;
+                                bodies.verified(hash, bytes);
+                                len
+                            }
+                            Err(error) if error.kind() == ErrorKind::Corrupt => {
+                                bodies.invalid.insert(hash);
+                                cleanup.broken.push((reference.key, reference.admission));
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    };
+                    self.add_reference(
+                        BoxFile {
+                            key: reference.key,
+                            header: reference.header,
+                            body: hash,
+                            file_bytes: width as u64 + len,
+                            admission: reference.admission,
+                        },
+                        width,
+                    )?;
+                }
+                ScanRecord::Removed(reference) => {
+                    let removal = reference.removal.expect("removed reference");
+                    let covered = self.is_retired(reference.admission);
+                    self.observe_ordinal(&mut ordinals, reference.admission)?;
+                    self.observe_ordinal(&mut ordinals, removal)?;
+                    if covered != self.is_retired(removal) {
+                        return Err(corrupt("ordinal proof splits a removal"));
+                    }
+                    if covered {
+                        cleanup.superseded.push(reference.key);
+                    } else {
+                        self.removed.insert(removal, reference);
+                    }
+                }
+                ScanRecord::Watermark(key, sequence) => {
+                    self.require_outside_proof(sequence)?;
+                    self.observe_ordinal(&mut ordinals, sequence)?;
+                    self.watermarks.insert(sequence, key);
+                }
+                ScanRecord::Broken(key, admission) => {
+                    self.require_outside_proof(admission)?;
+                    self.observe_ordinal(&mut ordinals, admission)?;
+                    cleanup.broken.push((key, admission));
+                }
+            }
         }
         self.superseded_count = cleanup.superseded.len();
         // All authoritative physical ordinals were checked for uniqueness,
@@ -461,15 +624,18 @@ impl BoxFiles {
                 && self.watermarks.is_empty()
                 && proof.completes(outside_proof, self.high_water)
         });
-        Ok(cleanup)
+        Ok(())
     }
 
     fn scan_buckets(
-        &mut self,
+        &self,
         cleanup: &mut ScanCleanup,
-        ordinals: &mut BTreeSet<BoxSequence>,
+        records: &mut Vec<ScanRecord>,
         installed: Option<Transaction>,
     ) -> Result<(), StoreError> {
+        if !inspect_optional_directory(&self.refs)? {
+            return Ok(());
+        }
         for entry in read_directory(&self.refs)? {
             let entry = entry.map_err(|err| io_error("read box bucket", err))?;
             let path = entry.path();
@@ -513,38 +679,17 @@ impl BoxFiles {
                     Record::Grouped(..) => unreachable!("grouped authority resolved"),
                     Record::Reference(reference) => {
                         let reference = *reference;
-                        let covered = self.is_retired(reference.admission);
-                        self.observe_ordinal(ordinals, reference.admission)?;
-                        if let Some(removal) = reference.removal {
-                            self.observe_ordinal(ordinals, removal)?;
-                            if covered != self.is_retired(removal) {
-                                return Err(corrupt("ordinal proof splits a removal"));
-                            }
-                            if covered {
-                                cleanup.superseded.push(key);
-                            } else {
-                                self.removed.insert(removal, reference);
-                            }
+                        if reference.removal.is_some() {
+                            records.push(ScanRecord::Removed(reference));
                         } else {
-                            self.require_outside_proof(reference.admission)?;
-                            match self.live_file(reference, width) {
-                                Ok(file) => self.add_reference(file, width)?,
-                                Err(error) if error.kind() == ErrorKind::Corrupt => {
-                                    cleanup.broken.push((key, reference.admission));
-                                }
-                                Err(error) => return Err(error),
-                            }
+                            records.push(ScanRecord::Live(reference, width));
                         }
                     }
                     Record::Watermark(sequence) => {
-                        self.require_outside_proof(sequence)?;
-                        self.observe_ordinal(ordinals, sequence)?;
-                        self.watermarks.insert(sequence, key);
+                        records.push(ScanRecord::Watermark(key, sequence));
                     }
                     Record::BrokenLive(admission) => {
-                        self.require_outside_proof(admission)?;
-                        self.observe_ordinal(ordinals, admission)?;
-                        cleanup.broken.push((key, admission));
+                        records.push(ScanRecord::Broken(key, admission));
                     }
                 }
             }
@@ -675,7 +820,11 @@ impl BoxFiles {
     fn read_body(&self, hash: [u8; 32]) -> Result<Vec<u8>, StoreError> {
         let (directory, name) = self.body_location(hash);
         platform::open_directory(&directory).map_err(missing_box)?;
-        read_addressed(&directory.join(name), hash, "body hash")
+        let path = directory.join(name);
+        let checked = read_addressed(&path, hash, "body hash");
+        #[cfg(feature = "test-box-reads")]
+        test_box_reads::record(hash, checked.is_ok());
+        checked
     }
 
     fn add_reference(&mut self, meta: BoxFile, width: usize) -> Result<(), StoreError> {
@@ -894,20 +1043,6 @@ impl BoxFiles {
             return Err(corrupt("required body not held"));
         }
         self.read_body(hash)
-    }
-
-    fn live_file(&self, reference: BoxReference, width: usize) -> Result<BoxFile, StoreError> {
-        let len = match self.bodies_live.get(&reference.body) {
-            Some(tracked) => tracked.len,
-            None => self.read_body(reference.body)?.len() as u64,
-        };
-        Ok(BoxFile {
-            key: reference.key,
-            header: reference.header,
-            body: reference.body,
-            file_bytes: width as u64 + len,
-            admission: reference.admission,
-        })
     }
 
     pub(crate) fn expire(
