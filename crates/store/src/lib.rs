@@ -19,6 +19,8 @@ use std::{fmt, io};
 use zeroize::Zeroizing;
 
 #[doc(hidden)]
+pub use box_files::BoxReferenceDelta;
+#[doc(hidden)]
 pub use box_files::CommittedBoxReader;
 #[doc(hidden)]
 pub use box_files::ExpiryDecision;

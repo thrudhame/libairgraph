@@ -139,6 +139,28 @@ pub struct BoxReference {
     pub removal: Option<BoxSequence>,
 }
 
+/// Changes to the authoritative reference projection since a captured ordinal.
+#[doc(hidden)]
+pub struct BoxReferenceDelta {
+    pub from: BoxSequence,
+    pub to: BoxSequence,
+    pub added: Vec<BoxFile>,
+    pub removed: Vec<BoxReference>,
+    pub pruned: Vec<BoxReference>,
+}
+
+impl BoxReferenceDelta {
+    fn empty(sequence: BoxSequence) -> Self {
+        Self {
+            from: sequence,
+            to: sequence,
+            added: Vec::new(),
+            removed: Vec::new(),
+            pruned: Vec::new(),
+        }
+    }
+}
+
 impl From<BoxFile> for BoxReference {
     fn from(file: BoxFile) -> Self {
         Self {
@@ -469,6 +491,7 @@ pub(crate) struct BoxFiles {
     high_water: BoxSequence,
     proof: Option<OrdinalProof>,
     complete: bool,
+    reference_delta: Option<BoxReferenceDelta>,
     superseded_count: usize,
     bodies_live: BTreeMap<[u8; 32], BodyUse>,
     external_only_bodies: usize,
@@ -595,6 +618,7 @@ impl BoxFiles {
                 .map_or(BoxSequence::default(), OrdinalProof::high_water),
             proof,
             complete: false,
+            reference_delta: None,
             superseded_count: 0,
             bodies_live: BTreeMap::new(),
             external_only_bodies: 0,
@@ -1045,6 +1069,9 @@ impl BoxFiles {
         }
         self.external_only_bodies = self.external_only_bodies - previous + body.external_only();
         self.index.insert(meta.key, meta);
+        if let Some(delta) = &mut self.reference_delta {
+            delta.added.push(meta);
+        }
         Ok(())
     }
 
@@ -1111,6 +1138,28 @@ impl BoxFiles {
 
     pub(crate) fn complete_history(&self) -> Option<(BoxSequence, Vec<BoxReference>)> {
         self.complete.then(|| (self.high_water, self.history()))
+    }
+
+    pub(crate) fn track_reference_deltas(&mut self, enabled: bool) {
+        self.reference_delta =
+            (enabled && self.complete).then(|| BoxReferenceDelta::empty(self.high_water));
+    }
+
+    pub(crate) fn take_reference_delta(&mut self, from: BoxSequence) -> Option<BoxReferenceDelta> {
+        let mut delta = self.reference_delta.take()?;
+        delta.to = self.high_water;
+        if delta.from != from
+            || delta.to.0.checked_sub(from.0)
+                != Some((delta.added.len() + delta.removed.len()) as u64)
+        {
+            return None;
+        }
+        self.track_reference_deltas(true);
+        Some(delta)
+    }
+
+    pub(crate) fn removed_references(&self) -> impl Iterator<Item = &BoxReference> {
+        self.removed.values()
     }
 
     pub(crate) fn has_proof(&self) -> bool {
@@ -1351,6 +1400,9 @@ impl BoxFiles {
         let removal = removed.removal.expect("removal ordinal");
         self.high_water = removal;
         self.removed.insert(removal, removed);
+        if let Some(delta) = &mut self.reference_delta {
+            delta.removed.push(removed);
+        }
         self.index.remove(&file.key);
         self.semantic
             .remove(&box_body_hash(&file.header.encode(file.body)));
@@ -1483,6 +1535,9 @@ impl BoxFiles {
             self.obsolete_tombstones.insert(reference.key);
             self.removed
                 .remove(&reference.removal.expect("selected removal"));
+        }
+        if let Some(delta) = &mut self.reference_delta {
+            delta.pruned.extend_from_slice(selected);
         }
         Ok(())
     }

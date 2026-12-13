@@ -244,6 +244,40 @@ fn r1_proof_mode() -> OpenMode {
 }
 
 #[test]
+fn r3_reference_delta_carries_exact_admission_expiry_and_proof_prune() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = FileStore::open(temp.path().join("store"), r1_proof_mode()).unwrap();
+    for n in 0..80u8 {
+        store.write_box(header(100), &[n]).unwrap();
+    }
+    store.track_box_reference_deltas(true).unwrap();
+    let before = store.box_reference_high_water().unwrap();
+    let file = store
+        .write_box(header(10), b"one short-lived body")
+        .unwrap();
+    let delta = store.take_box_reference_delta(before).unwrap().unwrap();
+    assert_eq!((delta.from, delta.to), (before, file.admission));
+    assert_eq!(delta.added, [file]);
+    assert!(delta.removed.is_empty() && delta.pruned.is_empty());
+
+    store.expire_boxes(10).unwrap();
+    let retired = store
+        .take_box_reference_delta(file.admission)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retired.removed.len(), 1);
+    assert_eq!(retired.removed[0].admission, file.admission);
+    assert_eq!(retired.removed[0].removal, Some(retired.to));
+    assert!(retired.added.is_empty() && retired.pruned.is_empty());
+
+    store.compact_retired_box_references(&[retired.to]).unwrap();
+    let pruned = store.take_box_reference_delta(retired.to).unwrap().unwrap();
+    assert_eq!(pruned.from, pruned.to);
+    assert_eq!(pruned.pruned, retired.removed);
+    assert!(pruned.added.is_empty() && pruned.removed.is_empty());
+}
+
+#[test]
 fn r1_deliberate_interior_gap_differs_from_damage() {
     let temp = tempfile::tempdir().unwrap();
     let archives = [true, false].map(|authorized| {

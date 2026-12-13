@@ -22,7 +22,7 @@ use crate::receiver::{
     ReceiptMember, reopen_receipts,
 };
 use crate::recognition_history::{
-    ArchiveHistory, OrderedIds, RecentSets, ServingCut, ServingLifetime,
+    ArchiveHistory, OrderedIds, RecentSets, RecognitionDelta, ServingCut, ServingLifetime,
 };
 use crate::recovery::{
     ArchiveHandoff, AuthorIntent, ExaminedScope, ExaminedScopes, HeldBox, PersistAction,
@@ -2247,6 +2247,39 @@ impl Node {
                     .retain(|shelf| !self.archive_history.retired_since(ring, shelf, previous));
             }
         }
+    }
+
+    #[doc(hidden)]
+    pub fn set_archive_recognition_cut(
+        &mut self,
+        sequence: u64,
+        facts: Option<Vec<ServingLifetime>>,
+        removals_since: Option<u64>,
+    ) {
+        self.set_archive_recognition(facts, removals_since);
+        self.archive_history.set_sequence(sequence);
+    }
+
+    #[doc(hidden)]
+    pub fn apply_archive_recognition_delta(
+        &mut self,
+        delta: &RecognitionDelta,
+    ) -> Result<(), StepError> {
+        if !self.archive_history.apply_delta(delta) {
+            return Err(StepError::InvalidInput);
+        }
+        if !delta.removed.is_empty() {
+            for (&ring, work) in &mut self.rings {
+                work.histories.retain(|shelf| {
+                    !delta
+                        .removed
+                        .iter()
+                        .any(|fact| fact.projection.includes(ring, shelf))
+                        || !self.archive_history.retired_since(ring, shelf, delta.from)
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Only this policy owner can decide which serving lifetimes are older

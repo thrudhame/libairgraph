@@ -57,24 +57,92 @@ pub(super) struct StoreUpdate {
 }
 
 pub(super) struct RecognitionUpdate {
-    pub(super) history: Option<OrderedRecognition>,
-    pub(super) removals_since: Option<u64>,
-    pub(super) compact: bool,
+    pub(super) change: RecognitionChange,
+    pub(super) compact_nonserving: Option<Vec<u64>>,
+}
+
+pub(super) enum RecognitionChange {
+    Replace {
+        sequence: BoxSequence,
+        serving: Option<Vec<ServingLifetime>>,
+        removals_since: Option<u64>,
+    },
+    Delta(RecognitionDelta),
 }
 
 pub(super) fn collect_recognition(
-    store: &FileStore,
+    store: &mut FileStore,
     maintenance: bool,
     removals_since: Option<u64>,
 ) -> Result<RecognitionUpdate, DriverError> {
     let proof = store.requires_ordinal_proof()?;
     let compact = maintenance && proof && !store.has_expiry_cleanup();
-    let history = ordered_recognition(store, store.box_reference_high_water()?, proof, compact)?;
+    let sequence = store.box_reference_high_water()?;
+    let history = ordered_recognition(store, sequence, proof, compact)?;
+    store.track_box_reference_deltas(history.is_some())?;
+    let (serving, compact_nonserving) = match history {
+        Some(history) => (
+            Some(history.serving),
+            compact.then_some(history.nonserving_removals),
+        ),
+        None => (None, None),
+    };
     Ok(RecognitionUpdate {
-        history,
-        removals_since,
-        compact,
+        change: RecognitionChange::Replace {
+            sequence,
+            serving,
+            removals_since,
+        },
+        compact_nonserving,
     })
+}
+
+fn recognition_delta(delta: airgraph_store::BoxReferenceDelta) -> Result<RecognitionDelta, ()> {
+    fn project(facts: impl Iterator<Item = BoxReference>) -> Result<Vec<ServingLifetime>, ()> {
+        facts
+            .map(serving_lifetime)
+            .filter_map(Result::transpose)
+            .collect()
+    }
+
+    Ok(RecognitionDelta {
+        from: delta.from.0,
+        to: delta.to.0,
+        added: project(delta.added.into_iter().map(BoxReference::from))?,
+        removed: project(delta.removed.into_iter())?,
+        pruned: delta
+            .pruned
+            .into_iter()
+            .map(|fact| fact.removal.expect("pruned removal").0)
+            .collect(),
+    })
+}
+
+fn collect_live_recognition(
+    store: &mut FileStore,
+    from: BoxSequence,
+    maintenance: bool,
+    removals_since: Option<u64>,
+) -> Result<RecognitionUpdate, DriverError> {
+    if let Some(delta) = store.take_box_reference_delta(from)?
+        && let Ok(delta) = recognition_delta(delta)
+    {
+        let compact_nonserving = if maintenance && !store.has_expiry_cleanup() {
+            let removals = store
+                .retired_box_references()?
+                .filter(|fact| matches!(serving_lifetime(**fact), Ok(None)))
+                .map(|fact| fact.removal.expect("retired reference").0)
+                .collect();
+            Some(removals)
+        } else {
+            None
+        };
+        return Ok(RecognitionUpdate {
+            change: RecognitionChange::Delta(delta),
+            compact_nonserving,
+        });
+    }
+    collect_recognition(store, maintenance, removals_since)
 }
 
 impl StoreUpdate {
@@ -86,16 +154,20 @@ impl StoreUpdate {
         let cut = Arc::new(StoreCut::capture(&mut durable.store, Some(old))?);
         let removed = std::mem::take(&mut durable.removed_boxes);
         let recognition = if recognition_verified && cut.sequence != old.sequence {
-            Some(collect_recognition(
-                &durable.store,
+            Some(collect_live_recognition(
+                &mut durable.store,
+                old.sequence,
                 removed,
                 removed.then_some(old.sequence.0),
             )?)
         } else if !recognition_verified && removed {
             Some(RecognitionUpdate {
-                history: None,
-                removals_since: Some(0),
-                compact: false,
+                change: RecognitionChange::Replace {
+                    sequence: cut.sequence,
+                    serving: None,
+                    removals_since: Some(0),
+                },
+                compact_nonserving: None,
             })
         } else {
             None
@@ -152,6 +224,7 @@ pub(super) fn cleanup_slice(
     let store = &mut durable.store;
     let sequence = store.box_reference_high_water()?;
     let mut retired = Vec::new();
+    let mut pruned = false;
     if let Some(proof) = proof.filter(|proof| proof.sequence == sequence) {
         let ordinals: Vec<_> = proof
             .serving
@@ -161,12 +234,19 @@ pub(super) fn cleanup_slice(
             .map(BoxSequence)
             .collect();
         store.retire_proved_box_references(&ordinals)?;
+        pruned = !ordinals.is_empty();
         retired = proof.serving;
     }
     let finishing_expiry = store.has_expiry_cleanup();
     store.service_cleanup()?;
-    let update = if recognition_verified && finishing_expiry && !store.has_expiry_cleanup() {
-        Some(collect_recognition(store, true, None)?)
+    let finished_expiry = finishing_expiry && !store.has_expiry_cleanup();
+    let update = if recognition_verified && (pruned || finished_expiry) {
+        Some(collect_live_recognition(
+            store,
+            sequence,
+            finished_expiry,
+            None,
+        )?)
     } else {
         None
     };
