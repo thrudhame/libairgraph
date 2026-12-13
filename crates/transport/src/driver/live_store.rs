@@ -31,7 +31,7 @@ impl StoreCut {
             ),
             None => {
                 let journal = Arc::from(journal);
-                let held_for_others = count_external_holdings(store)?;
+                let held_for_others = store.external_holding_body_count()?;
                 let expiry = store.next_box_expiry()?;
                 let reader = Arc::new(store.committed_box_reader()?);
                 (reader, journal, held_for_others, expiry)
@@ -49,23 +49,6 @@ impl StoreCut {
             cleanup: store.has_cleanup(),
         })
     }
-}
-
-fn count_external_holdings(store: &FileStore) -> Result<usize, DriverError> {
-    let mut own = BTreeSet::new();
-    let mut others = BTreeSet::new();
-    for file in store.box_files()? {
-        match file.header.role {
-            BoxRole::Own | BoxRole::Census => {
-                own.insert(file.body);
-            }
-            BoxRole::Tenant | BoxRole::Indexer => {
-                others.insert(file.body);
-            }
-            BoxRole::Fork | BoxRole::Processing => (),
-        }
-    }
-    Ok(others.difference(&own).count())
 }
 
 pub(super) struct StoreUpdate {

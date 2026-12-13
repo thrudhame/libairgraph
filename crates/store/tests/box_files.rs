@@ -79,6 +79,106 @@ fn r1_admission_is_in_the_atomic_reference_file() {
 }
 
 #[test]
+fn r3_journal_only_cuts_isolate_admission_release_and_readmission() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let state = || DurableBytes::new(1, vec![]);
+    let (mut store, _) = open(&path, OpenMode::Create(state()), 0);
+    let archive_sequence = store.box_reference_high_water().unwrap();
+    let bytes = b"journal-only body at a stable reference ordinal";
+    let hash = box_body_hash(bytes);
+    let before = store.committed_box_reader().unwrap();
+    let reservation = store.reserve_intent(state()).unwrap();
+    store
+        .commit_exact(reservation, DurableBytes::new(1, bytes.to_vec()), state())
+        .unwrap();
+    let first = store.committed_box_reader().unwrap();
+    assert_eq!(store.box_reference_high_water().unwrap(), archive_sequence);
+    assert!(before.read(hash).is_err());
+    assert_eq!(first.read(hash).unwrap(), bytes);
+
+    store.erase_expired(state(), &[]).unwrap();
+    let gap = store.committed_box_reader().unwrap();
+    assert_eq!(store.box_reference_high_water().unwrap(), archive_sequence);
+    assert!(gap.read(hash).is_err());
+    store.service_cleanup().unwrap();
+    assert_eq!(first.read(hash).unwrap(), bytes);
+
+    let reservation = store.reserve_intent(state()).unwrap();
+    store
+        .commit_exact(reservation, DurableBytes::new(1, bytes.to_vec()), state())
+        .unwrap();
+    let second = store.committed_box_reader().unwrap();
+    assert_eq!(store.box_reference_high_water().unwrap(), archive_sequence);
+    assert_eq!(first.read(hash).unwrap(), bytes);
+    assert_eq!(second.read(hash).unwrap(), bytes);
+    assert!(gap.read(hash).is_err());
+
+    store.erase_expired(state(), &[]).unwrap();
+    drop(first);
+    store.service_cleanup().unwrap();
+    assert_eq!(second.read(hash).unwrap(), bytes);
+    drop(second);
+    store.service_cleanup().unwrap();
+    assert_eq!(store.box_reference_high_water().unwrap(), archive_sequence);
+    assert!(!body_path(&path, hash).exists());
+    assert!(before.read(hash).is_err());
+    assert!(gap.read(hash).is_err());
+}
+
+#[test]
+fn r3_external_only_count_matches_live_reference_roles() {
+    fn assert_count(store: &FileStore, expected: usize) {
+        let mut own = BTreeSet::new();
+        let mut external = BTreeSet::new();
+        for file in store.box_files().unwrap() {
+            match file.header.role {
+                BoxRole::Own | BoxRole::Census => own.insert(file.body),
+                BoxRole::Tenant | BoxRole::Indexer => external.insert(file.body),
+                BoxRole::Fork | BoxRole::Processing => false,
+            };
+        }
+        assert_eq!(external.difference(&own).count(), expected);
+        assert_eq!(store.external_holding_body_count().unwrap(), expected);
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let state = || DurableBytes::new(1, vec![]);
+    let (mut store, _) = open(&path, OpenMode::Create(state()), 0);
+    let first = store.write_box(header(30), b"shared body").unwrap();
+    let mut own = header(10);
+    own.role = BoxRole::Own;
+    store.write_box_reference(own, first.body).unwrap();
+    let mut processing = header(80);
+    processing.role = BoxRole::Processing;
+    store.write_box(processing, b"processing only").unwrap();
+    store.write_box(header(90), b"external only").unwrap();
+    assert_count(&store, 1);
+    store.decide_box_expiry(10).unwrap();
+    assert_count(&store, 2);
+    store.service_cleanup().unwrap();
+    drop(store);
+
+    let (mut store, _) = open(&path, OpenMode::Existing, 10);
+    assert_count(&store, 2);
+    store
+        .replace_checkpoint(airgraph_store::ArchiveCheckpoint {
+            state: state(),
+            facts: airgraph_store::FactUpdate::Unchanged,
+            writes: &[airgraph_store::BoxWrite {
+                header: processing,
+                body: airgraph_store::BoxBody::New(b"admitted with eviction"),
+            }],
+            removals: &[first.key],
+        })
+        .unwrap();
+    assert_count(&store, 1);
+    store.decide_box_expiry(90).unwrap();
+    assert_count(&store, 0);
+}
+
+#[test]
 fn r1_same_second_reopen_recovers_admission_order_not_digest_order() {
     let temp = tempfile::tempdir().unwrap();
     let initial = || OpenMode::Create(DurableBytes::new(1, vec![]));
