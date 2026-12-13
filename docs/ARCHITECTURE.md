@@ -409,6 +409,14 @@ only. That path can prove a fork but does not install a position or a receipt.
 One node-wide history compares verified piece identities across certificates
 and conversations. It retains available conflicting exact boxes by reference
 and records missing bodies without changing the tenant measuring line.
+The PROCESS body probe records each authenticated ordinary piece even when
+the inner entries cannot open. Its matching durable receipt emits the
+informational `PieceArrived` for the first sighting by signing key, fragment
+reference and index, independently of scanner progress and the batch marker.
+An already durable sighting is not signaled again on reopen while it remains
+in PieceHistory, even if the previous signal never reached the app. This is
+an at-most-once indicator, not an acknowledged receipt or PROCESS coverage.
+Own-history and original receipt replay do not produce arrival signals.
 
 The archive stores one exact body per BLAKE2b-256 digest under
 `boxes/bodies/<prefix>/`. Each holding has its own hashed file under

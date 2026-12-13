@@ -17,8 +17,8 @@ use crate::pull::{
 };
 use crate::receive_batch::{BodyWork, ReconnectInventory};
 use crate::receiver::{
-    EntryAdmission, EntryPosition, EntryScanner, Installation, OpenedPiece, ReceiptMember,
-    reopen_receipts,
+    BodyProbe, EntryAdmission, EntryPosition, EntryScanner, Installation, OpenedPiece,
+    ReceiptMember, reopen_receipts,
 };
 use crate::recognition_history::{
     ArchiveHistory, OrderedIds, RecentSets, ServingCut, ServingLifetime,
@@ -6652,25 +6652,31 @@ impl Node {
             // need not include that base.
             let archive_span = recovery.end() - recovery.start();
             let epochs: Vec<_> = eligible.clone().rev().collect();
-            let scanner = match EntryScanner::probe_placement(
+            let probe = EntryScanner::probe_placement(
                 knowledge,
                 &frame,
                 source.placement(),
                 &epochs,
                 self.config.max_derive_ahead_epochs.max(archive_span),
-            ) {
-                Ok(Some(scanner)) => scanner,
-                Ok(None) => {
+            );
+            let piece = match &probe {
+                BodyProbe::Authenticated(piece) => piece,
+                BodyProbe::Ready(scanner) => scanner.authenticated(),
+                BodyProbe::NoSeal => {
                     examined.insert(conv_id, ExaminedScope::examined(knowledge, &eligible));
                     continue;
                 }
-                Err(_) => continue,
+                BodyProbe::Rejected => continue,
             };
-            let (_, piece) = scanner.authenticated_piece();
-            let sighting =
-                PieceSighting::new(scanner.authenticated_signer(), scanner.epoch(), piece, body)
-                    .map_err(|_| StepError::InvalidInput)?;
-            staged.push((key, scanner, knowledge.generation, sighting));
+            let sighting = PieceSighting::new(piece.signer(), piece.epoch, &piece.piece, body)
+                .map_err(|_| StepError::InvalidInput)?;
+            let cert = piece.cert;
+            let frag = piece.piece.frag;
+            let scanner = match probe {
+                BodyProbe::Ready(scanner) => Some(scanner),
+                _ => None,
+            };
+            staged.push((key, scanner, knowledge.generation, sighting, cert, frag));
         }
 
         // Prepare every fallible observation before applying any facts for this
@@ -6678,9 +6684,8 @@ impl Node {
         let mut changed = false;
         let mut events = Vec::new();
         let examined = Arc::new(examined);
-        for (key, scanner, generation, sighting) in staged {
+        for (key, scanner, generation, sighting, cert, frag) in staged {
             let conv_id = key.conversation;
-            let (cert, piece) = scanner.authenticated_piece();
             let held = &self.state.held;
             let observation =
                 self.state
@@ -6689,11 +6694,19 @@ impl Node {
                         hash == body || held.iter().any(|(_, boxed, _)| boxed.body_hash() == hash)
                     });
             changed |= observation.changed;
+            if observation.first_sighting {
+                events.push(NodeEvent::PieceArrived {
+                    blob_ref: frag.blob_ref,
+                    index: frag.index,
+                    count: frag.count,
+                    kind: frag.kind,
+                });
+            }
             if observation.new_conflict {
                 self.state.process_coverage.dispute_piece(sighting.id);
                 events.push(NodeEvent::PayloadConflict {
-                    blob_ref: piece.frag.blob_ref,
-                    index: piece.frag.index,
+                    blob_ref: frag.blob_ref,
+                    index: frag.index,
                 });
                 events.push(NodeEvent::ContentFlagged {
                     conv_id,
@@ -6712,17 +6725,19 @@ impl Node {
                 self.state.fork_uploads.push(source.clone());
                 changed = true;
             }
-            self.pending_open.insert(
-                key,
-                PendingOpen {
-                    scanner,
-                    received,
-                    source: source.clone(),
-                    replay,
-                    generation,
-                    examined: Arc::clone(&examined),
-                },
-            );
+            if let Some(scanner) = scanner {
+                self.pending_open.insert(
+                    key,
+                    PendingOpen {
+                        scanner,
+                        received,
+                        source: source.clone(),
+                        replay,
+                        generation,
+                        examined: Arc::clone(&examined),
+                    },
+                );
+            }
         }
         changed |= self
             .state
@@ -6746,12 +6761,7 @@ impl Node {
             .conversations
             .get_mut(&conv_id)
             .ok_or(StepError::InvalidInput)?;
-        let mut events = vec![NodeEvent::PieceArrived {
-            blob_ref: opened.piece.frag.blob_ref,
-            index: opened.piece.frag.index,
-            count: opened.piece.frag.count,
-            kind: opened.piece.frag.kind,
-        }];
+        let mut events = Vec::new();
         let piece_conflict = self
             .state
             .piece_history

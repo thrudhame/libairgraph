@@ -54,6 +54,7 @@ pub(crate) struct PieceSighting {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct PieceObservation {
     pub changed: bool,
+    pub first_sighting: bool,
     pub new_conflict: bool,
 }
 
@@ -162,6 +163,7 @@ impl Record {
         sighting: &PieceSighting,
         mut available: impl FnMut(Digest) -> bool,
     ) -> PieceObservation {
+        let first_sighting = self.sightings.is_empty();
         let PieceSighting {
             version,
             epoch,
@@ -202,6 +204,7 @@ impl Record {
         }
         PieceObservation {
             changed,
+            first_sighting,
             new_conflict: conflict && new_version,
         }
     }
@@ -380,6 +383,7 @@ mod tests {
             history.record_sighting(conv, &first, |_| false),
             PieceObservation {
                 changed: true,
+                first_sighting: true,
                 new_conflict: false
             }
         );
@@ -392,6 +396,7 @@ mod tests {
             history.record_sighting(conv, &later, |_| false),
             PieceObservation {
                 changed: true,
+                first_sighting: false,
                 new_conflict: false
             }
         );
@@ -401,6 +406,7 @@ mod tests {
             history.record_sighting(conv, &conflict, |_| false),
             PieceObservation {
                 changed: true,
+                first_sighting: false,
                 new_conflict: true
             }
         );
@@ -408,6 +414,7 @@ mod tests {
             history.record_sighting(conv, &conflict, |hash| hash == [6; 32]),
             PieceObservation {
                 changed: true,
+                first_sighting: false,
                 new_conflict: false
             }
         );
