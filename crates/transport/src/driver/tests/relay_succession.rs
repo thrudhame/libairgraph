@@ -177,7 +177,7 @@ async fn r2_cleanup_expiry_serves_real_get_and_publishes_before_body_sweep_finis
         let name: String = file.key.digest.iter().map(|b| format!("{b:02x}")).collect();
         let reference = path
             .join("boxes/refs")
-            .join((now + 1).to_string())
+            .join(((now + 1) / 3_600).to_string())
             .join(name);
         reference_bytes.push((reference.clone(), std::fs::read(reference).unwrap()));
     }

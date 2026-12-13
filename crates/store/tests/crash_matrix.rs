@@ -42,9 +42,13 @@ const EVICT_PIN: &[u8] = b"exact body shared by serving and processing reference
 const EVICT_NEW: &[u8] = b"new replacement holding";
 const GROUP_LATER_STATE: &[u8] = b"tip:later ordinary checkpoint";
 const GROUP_DIGEST: [u8; 32] = [42; 32];
-// The v4 live record replaces the 16-byte legacy binding with its owner
-// transaction (8 bytes) and a full 32-byte checksum.
-const GROUP_REF_BYTES: usize = BOX_FILE_HEADER_BYTES - 16 + 8 + 32;
+// A grouped live record replaces the standalone expiry witness and order tag
+// with an 8-byte owner transaction and a 32-byte checksum.
+const GROUP_REF_BYTES: usize = BOX_FILE_HEADER_BYTES - (8 + 16) + 8 + 32;
+const GROUP_EARLY_EXPIRY: u64 = 3_700;
+const GROUP_MIDDLE_EXPIRY: u64 = 7_350;
+const GROUP_LATE_EXPIRY: u64 = 11_000;
+const GROUP_SEED_EXPIRY: u64 = 14_700;
 
 fn processing_header() -> BoxHeader {
     BoxHeader {
@@ -336,10 +340,22 @@ fn archive_group() -> [(BoxHeader, &'static [u8]); 4] {
         ]
     });
     [
-        (archive_header(BoxRole::Tenant, 1, 200), &exact[0]),
-        (archive_header(BoxRole::Processing, 2, 100), &exact[1]),
-        (archive_header(BoxRole::Fork, 3, 100), &exact[2]),
-        (archive_header(BoxRole::Census, 4, 150), BASE_EXACT),
+        (
+            archive_header(BoxRole::Tenant, 1, GROUP_LATE_EXPIRY),
+            &exact[0],
+        ),
+        (
+            archive_header(BoxRole::Processing, 2, GROUP_EARLY_EXPIRY),
+            &exact[1],
+        ),
+        (
+            archive_header(BoxRole::Fork, 3, GROUP_EARLY_EXPIRY),
+            &exact[2],
+        ),
+        (
+            archive_header(BoxRole::Census, 4, GROUP_MIDDLE_EXPIRY),
+            BASE_EXACT,
+        ),
     ]
 }
 
@@ -408,7 +424,10 @@ fn seed_archive_group(root: &Path) -> GroupSeed {
         .unwrap()
         .transaction;
     let prior = store
-        .write_box(archive_header(BoxRole::Own, 5, 300), BASE_EXACT)
+        .write_box(
+            archive_header(BoxRole::Own, 5, GROUP_SEED_EXPIRY),
+            BASE_EXACT,
+        )
         .unwrap();
     assert_eq!(prior.admission, BoxSequence(1));
     GroupSeed {
@@ -483,9 +502,14 @@ fn assert_group_journal(
 fn assert_group_expiry(store: &mut FileStore, live: &[BoxFile]) -> Vec<BoxReference> {
     let mut history: Vec<_> = live.iter().copied().map(BoxReference::from).collect();
     let mut removal = live.last().unwrap().admission.0;
-    for expiry in [99, 100, 150, 200] {
-        // Ordinary expiry walks the key order within each bucket, not the
-        // order in which the caller supplied the group.
+    for expiry in [
+        GROUP_EARLY_EXPIRY - 1,
+        GROUP_EARLY_EXPIRY,
+        GROUP_MIDDLE_EXPIRY,
+        GROUP_LATE_EXPIRY,
+    ] {
+        // Ordinary expiry walks the exact key order, not the order in which
+        // the caller supplied the group.
         let mut due: Vec<_> = history
             .iter_mut()
             .filter(|r| r.removal.is_none() && r.key.expires <= expiry)
@@ -741,7 +765,7 @@ fn assert_group_cut_disk(root: &Path, action: &str, cut: CutPoint, occurrence: u
             assert_eq!(files.len(), occurrence + 1);
             let stage = path
                 .join("boxes/refs")
-                .join(group[occurrence - 1].0.expires.to_string())
+                .join((group[occurrence - 1].0.expires / 3_600).to_string())
                 .join("box.next");
             assert_eq!(files.iter().find(|p| p.ends_with("box.next")), Some(&stage));
             assert_eq!(
@@ -794,7 +818,7 @@ fn group_action_points(action: &str) -> Vec<CutPoint> {
     for _ in 0..3 {
         points.extend([point(BoxBody, During), point(BoxBodyReplace, After)]);
     }
-    // Unix: two new body shards plus their parent, three new expiry buckets
+    // Unix: two new body shards plus their parent, three new hourly buckets
     // plus their parent. Exact commit touches one further body shard. On
     // Windows these counts are coincidentally the same (one flush per file).
     points.push(point(BoxBodyBarrier, Before));
@@ -903,7 +927,8 @@ fn assert_eviction_recovered(root: &Path, exact: bool, installed: bool, before: 
     );
     let reference_growth = if installed {
         // The ordinary R1 tombstone is the same width as a grouped live ref.
-        // Here the victim was a direct ref, so retaining its tombstone costs 24 bytes.
+        // Here the victim was a direct ref, so retaining its tombstone adds
+        // the difference between the grouped and standalone record widths.
         GROUP_REF_BYTES - BOX_FILE_HEADER_BYTES + if exact { 0 } else { GROUP_REF_BYTES }
     } else {
         0
@@ -1065,9 +1090,13 @@ fn group_commit_damaged_active_reference_is_not_inactive() {
                 },
             ),
         );
-        let [reference]: [PathBuf; 1] = support::files(&path.join("boxes/refs/200"))
-            .try_into()
-            .unwrap();
+        let [reference]: [PathBuf; 1] = support::files(
+            &path
+                .join("boxes/refs")
+                .join((GROUP_LATE_EXPIRY / 3_600).to_string()),
+        )
+        .try_into()
+        .unwrap();
         let mut data = fs::read(&reference).unwrap();
         // An apparent future owner cannot justify deleting a damaged record:
         // the owner bytes must verify against the trailing checksum first.

@@ -85,7 +85,7 @@ fn r1_receipt_replay_and_fold_preserve_the_ordinal_proof_format() {
     let mut store = seed_with_mode(&path, OpenMode::CreateWithOrdinalProof(state(1)));
     let installed = fs::read(path.join(CURRENT)).unwrap();
     let proof = fs::read(path.join("boxes/retired/ordinals")).unwrap();
-    assert_eq!(&installed[8..12], &6u32.to_be_bytes());
+    assert_eq!(&installed[8..12], &0x206u32.to_be_bytes());
     assert_eq!(consume(&mut store, 100, RECEIPT), Transaction(3));
     assert_eq!(fs::read(path.join(CURRENT)).unwrap(), installed);
     drop(store);
@@ -100,7 +100,7 @@ fn r1_receipt_replay_and_fold_preserve_the_ordinal_proof_format() {
     assert_eq!(store.receipt_core_high_water().unwrap(), Some(100));
     assert_eq!(
         &fs::read(path.join(CURRENT)).unwrap()[8..12],
-        &6u32.to_be_bytes()
+        &0x206u32.to_be_bytes()
     );
     assert_eq!(
         fs::read(path.join("boxes/retired/ordinals")).unwrap(),

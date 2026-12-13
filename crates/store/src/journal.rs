@@ -21,6 +21,8 @@ const ORDINAL_PROOF_FORMAT: u32 = 6;
 // Feature bit fences old openers without conflating proof support with
 // receipt/fact/ordinal format variants. Rows without this bit stay unchanged.
 const OWN_COMMIT_FORMAT: u32 = 0x100;
+// The reference layout is chosen before any archive is opened or repaired.
+const HOURLY_REFS_FORMAT: u32 = 0x200;
 const HEADER_LEN: usize = 52;
 // A definite array of four integers and two 32-byte strings.
 const MIN_RECORD_LEN: usize = 1 + 4 + 2 * (2 + 32);
@@ -219,7 +221,7 @@ pub(crate) fn encode(image: &Image) -> Result<(Zeroizing<Vec<u8>>, ImageLengths)
     } else {
         version
     };
-    frame.extend_from_slice(&version.to_be_bytes());
+    frame.extend_from_slice(&(version | HOURLY_REFS_FORMAT).to_be_bytes());
     frame.resize(HEADER_LEN, 0);
     let journal = encode_body(image, proofs, &mut frame).map_err(|_| corrupt())? as u64;
     let frame_len = frame.len() as u64;
@@ -379,8 +381,9 @@ pub(crate) fn decode(frame: &[u8]) -> Result<(Image, ImageLengths), StoreError> 
         return Err(corrupt());
     }
     let version = u32::from_be_bytes(frame[8..12].try_into().map_err(|_| corrupt())?);
+    let hourly = version & HOURLY_REFS_FORMAT != 0;
     let proofs = version & OWN_COMMIT_FORMAT != 0;
-    let version = version & !OWN_COMMIT_FORMAT;
+    let version = version & !(OWN_COMMIT_FORMAT | HOURLY_REFS_FORMAT);
     if !matches!(
         version,
         FORMAT | FACT_FORMAT | RECEIPT_FORMAT | ORDINAL_PROOF_FORMAT
@@ -388,6 +391,12 @@ pub(crate) fn decode(frame: &[u8]) -> Result<(Image, ImageLengths), StoreError> 
         return Err(StoreError::new(
             ErrorKind::UnsupportedVersion,
             "snapshot version",
+        ));
+    }
+    if !hourly {
+        return Err(StoreError::new(
+            ErrorKind::UnsupportedVersion,
+            "unsupported store schema, re-provision",
         ));
     }
     let length = u64::from_be_bytes(frame[12..20].try_into().map_err(|_| corrupt())?);
@@ -452,10 +461,13 @@ mod tests {
     fn c15_root_is_a_fixed_width_image_field_not_a_journal_record() {
         let mut image = sample();
         let (before, before_lengths) = encode(&image).unwrap();
-        assert_eq!(&before[8..12], &FORMAT.to_be_bytes());
+        assert_eq!(&before[8..12], &(FORMAT | HOURLY_REFS_FORMAT).to_be_bytes());
         image.fact_root = Some(FactRoot([13; 32]));
         let (after, after_lengths) = encode(&image).unwrap();
-        assert_eq!(&after[8..12], &FACT_FORMAT.to_be_bytes());
+        assert_eq!(
+            &after[8..12],
+            &(FACT_FORMAT | HOURLY_REFS_FORMAT).to_be_bytes()
+        );
         assert_eq!(after_lengths.frame, before_lengths.frame + 34);
         assert_eq!(after_lengths.journal, before_lengths.journal);
         assert_eq!(decode(&after).unwrap(), (image, after_lengths));

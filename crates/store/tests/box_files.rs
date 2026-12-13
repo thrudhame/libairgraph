@@ -40,7 +40,7 @@ fn header(expires: u64) -> BoxHeader {
 fn r1_reference_path(root: &Path, file: airgraph_store::BoxFile) -> std::path::PathBuf {
     let name = file.key.digest.map(|byte| format!("{byte:02x}")).concat();
     root.join("boxes/refs")
-        .join(file.key.expires.to_string())
+        .join((file.key.expires / 3_600).to_string())
         .join(name)
 }
 
@@ -275,6 +275,115 @@ fn r3_reference_delta_carries_exact_admission_expiry_and_proof_prune() {
     assert_eq!(pruned.from, pruned.to);
     assert_eq!(pruned.pruned, retired.removed);
     assert!(pruned.added.is_empty() && pruned.removed.is_empty());
+}
+
+#[test]
+fn r3_same_hour_references_share_one_directory_and_keep_exact_deadlines() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = FileStore::open(&path, r1_proof_mode()).unwrap();
+    let files: Vec<_> = (0..200u16)
+        .map(|n| {
+            store
+                .write_box(header(3_600 + u64::from(n)), &n.to_be_bytes())
+                .unwrap()
+        })
+        .collect();
+    let bucket = path.join("boxes/refs/1");
+    assert_eq!(
+        std::fs::read_dir(path.join("boxes/refs")).unwrap().count(),
+        1
+    );
+    assert_eq!(std::fs::read_dir(&bucket).unwrap().count(), 200);
+    drop(store);
+
+    let mut store = FileStore::open(&path, OpenMode::Existing).unwrap();
+    assert_eq!(store.next_box_expiry().unwrap(), Some(3_600));
+    store.expire_boxes(3_600).unwrap();
+    assert!(store.read_box(files[0].key).is_err());
+    assert_eq!(store.read_box(files[1].key).unwrap(), 1u16.to_be_bytes());
+    assert_eq!(store.next_box_expiry().unwrap(), Some(3_601));
+    assert_eq!(store.box_files().unwrap().count(), 199);
+    store.expire_boxes(3_799).unwrap();
+    assert!(store.box_files().unwrap().next().is_none());
+    let retired: Vec<_> = store
+        .box_reference_history()
+        .unwrap()
+        .into_iter()
+        .map(|fact| fact.removal.unwrap())
+        .collect();
+    store.compact_retired_box_references(&retired).unwrap();
+    assert!(!bucket.exists());
+}
+
+#[test]
+fn r3_a_reference_in_the_wrong_hour_is_refused_without_repair() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = FileStore::open(&path, r1_proof_mode()).unwrap();
+    let file = store.write_box(header(7_203), b"exact second").unwrap();
+    store.write_box(header(3_601), b"other hour").unwrap();
+    drop(store);
+    let from = r1_reference_path(&path, file);
+    let other = path.join("boxes/refs/1");
+    std::fs::rename(&from, other.join(from.file_name().unwrap())).unwrap();
+    let before = r1_store_snapshot(&path);
+    let error = FileStore::open(&path, OpenMode::Existing).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Corrupt);
+    assert_eq!(error.operation(), "box reference in wrong expiry bucket");
+    assert_eq!(r1_store_snapshot(&path), before);
+}
+
+#[test]
+fn r3_a_second_bucket_store_is_refused_before_repair() {
+    use sha2::{Digest, Sha256};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = FileStore::open(&path, r1_proof_mode()).unwrap();
+    let file = store
+        .write_box(header(7_203), b"legacy second directory")
+        .unwrap();
+    drop(store);
+    let from = r1_reference_path(&path, file);
+    let old_dir = path.join("boxes/refs/7203");
+    std::fs::rename(from.parent().unwrap(), old_dir).unwrap();
+    let current = path.join("current.agstore");
+    let mut image = std::fs::read(&current).unwrap();
+    image[8..12].copy_from_slice(&6u32.to_be_bytes());
+    let digest = Sha256::new()
+        .chain_update(&image[..20])
+        .chain_update(&image[52..])
+        .finalize();
+    image[20..52].copy_from_slice(&digest);
+    std::fs::write(&current, image).unwrap();
+    let before = r1_store_snapshot(&path);
+    let error = FileStore::open(&path, OpenMode::Existing).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::UnsupportedVersion);
+    assert_eq!(error.operation(), "unsupported store schema, re-provision");
+    assert_eq!(r1_store_snapshot(&path), before);
+}
+
+#[test]
+fn r3_a_damaged_expiry_field_does_not_reuse_the_reference_ordinal() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = FileStore::open(&path, r1_proof_mode()).unwrap();
+    let file = store
+        .write_box(header(7_203), b"original exact bytes")
+        .unwrap();
+    drop(store);
+    let reference = r1_reference_path(&path, file);
+    let mut bytes = std::fs::read(&reference).unwrap();
+    bytes[103..111].copy_from_slice(&12_345u64.to_be_bytes());
+    std::fs::write(&reference, bytes).unwrap();
+    let (store, warnings) = open(&path, OpenMode::Existing, 0);
+    assert_eq!(warnings, [BoxWarning::CorruptRemoved(file.key)]);
+    assert_eq!(store.box_reference_high_water().unwrap(), file.admission);
+    assert!(store.read_box(file.key).is_err());
+    drop(store);
+    let store = FileStore::open(&path, OpenMode::Existing).unwrap();
+    assert_eq!(store.box_reference_high_water().unwrap(), file.admission);
 }
 
 #[test]
@@ -765,7 +874,7 @@ fn r1_legacy_formats_never_gain_an_ordinal_proof() {
         );
         assert_eq!(
             &std::fs::read(root.join("current.agstore")).unwrap()[8..12],
-            &version.to_be_bytes()
+            &(version | 0x200).to_be_bytes()
         );
         assert!(!root.join(RETIRED_PROOF).exists());
     }
@@ -1078,12 +1187,7 @@ fn recovery_reports_and_removes_corrupt_box() {
     let (mut store, _) = open(&path, OpenMode::Create(DurableBytes::new(1, vec![])), 0);
     let meta = store.write_box(header(90), b"exact frame").unwrap();
     drop(store);
-    let name = std::fs::read_dir(path.join("boxes/refs/90"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let name = r1_reference_path(&path, meta);
     let mut bytes = std::fs::read(&name).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(&name, &bytes).unwrap();
@@ -1191,12 +1295,7 @@ fn processing_then_tenant_share_one_body_with_separate_usage() {
     assert_eq!(held.reference_count, 1);
     assert_eq!(held.reference_bytes, ref_bytes);
     assert_eq!(held.total_bytes, baseline + held.body_bytes + ref_bytes);
-    let reference = std::fs::read_dir(path.join("boxes/refs/90"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap();
-    let encoded = std::fs::read(reference.path()).unwrap();
+    let encoded = std::fs::read(r1_reference_path(&path, processing)).unwrap();
     assert_eq!(encoded.len(), BOX_FILE_HEADER_BYTES);
     assert_eq!(&encoded[..2], &[3, 6]);
     assert_eq!(&encoded[103..111], &90u64.to_be_bytes());
@@ -1360,7 +1459,7 @@ fn live_missing_or_corrupt_is_fatal_but_released_missing_is_a_warning() {
             assert_eq!(error.kind(), ErrorKind::Corrupt);
             assert_eq!(error.operation(), "live journal body missing or corrupt");
             assert_eq!(
-                std::fs::read_dir(path.join("boxes/refs/99"))
+                std::fs::read_dir(path.join("boxes/refs/0"))
                     .unwrap()
                     .count(),
                 1
@@ -1435,7 +1534,7 @@ fn journal_pins_shared_body_across_expiry_and_releases_by_hash_after_reopen() {
         (exact_bytes.schema(), exact_bytes.as_slice()),
         (7, exact.as_slice())
     );
-    store.write_box_reference(header(90), body).unwrap();
+    let retired = store.write_box_reference(header(90), body).unwrap();
     store.erase_expired(state(), &transactions[1..]).unwrap();
     store.expire_boxes(90).unwrap();
     assert_eq!(store.usage().unwrap().reference_count, 0);
@@ -1450,11 +1549,9 @@ fn journal_pins_shared_body_across_expiry_and_releases_by_hash_after_reopen() {
         std::fs::metadata(r1_reference_path(&path, holding))
             .unwrap()
             .len()
-            + r1_store_snapshot(&path)
-                .iter()
-                .filter(|(file, _)| file.starts_with("boxes/refs/90"))
-                .map(|(_, bytes)| bytes.len() as u64)
-                .sum::<u64>()
+            + std::fs::metadata(r1_reference_path(&path, retired))
+                .unwrap()
+                .len()
     );
     assert_eq!(placed.body_count, 1);
     assert_eq!(body_count(&path), 1);
