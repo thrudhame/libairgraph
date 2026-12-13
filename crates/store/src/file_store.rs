@@ -330,6 +330,11 @@ impl FileStore {
         Ok(self.boxes()?.files())
     }
 
+    /// Distinct bodies held only for external owners, without walking references.
+    pub fn external_holding_body_count(&self) -> Result<usize, StoreError> {
+        Ok(self.boxes()?.external_holding_body_count())
+    }
+
     /// Earliest live reference deadline, without inspecting bodies or disk.
     #[doc(hidden)]
     pub fn next_box_expiry(&self) -> Result<Option<u64>, StoreError> {

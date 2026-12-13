@@ -9,9 +9,10 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::{Arc, RwLock},
 };
 
+mod body_timeline;
 mod eviction;
 mod expiry;
 pub use expiry::ExpiryDecision;
@@ -422,23 +423,36 @@ pub mod test_box_reads {
     }
 }
 
-type BodySet = BTreeSet<[u8; 32]>;
-
 /// Receipt candidate's read-only catalog cut. It cannot see later bodies and
 /// keeps exactly these files available until the last reader releases the cut.
 #[doc(hidden)]
 pub struct CommittedBoxReader {
     directory: PathBuf,
-    bodies: Arc<BodySet>,
+    timeline: Arc<RwLock<body_timeline::BodyTimeline>>,
+    cut: u64,
     _lock: Arc<platform::StoreLock>,
 }
 
 impl CommittedBoxReader {
     pub fn read(&self, hash: [u8; 32]) -> Result<Vec<u8>, StoreError> {
-        if !self.bodies.contains(&hash) {
+        if !self
+            .timeline
+            .read()
+            .expect("body timeline")
+            .contains(hash, self.cut)
+        {
             return Err(corrupt("body not held by committed reader"));
         }
         read_body(&self.directory, hash)
+    }
+}
+
+impl Drop for CommittedBoxReader {
+    fn drop(&mut self) {
+        self.timeline
+            .write()
+            .expect("body timeline")
+            .unregister(self.cut);
     }
 }
 
@@ -457,7 +471,9 @@ pub(crate) struct BoxFiles {
     complete: bool,
     superseded_count: usize,
     bodies_live: BTreeMap<[u8; 32], BodyUse>,
-    readers: Vec<Weak<BodySet>>,
+    external_only_bodies: usize,
+    body_cut: u64,
+    body_timeline: Arc<RwLock<body_timeline::BodyTimeline>>,
     obsolete_bodies: BTreeMap<[u8; 32], bool>,
     obsolete_tombstones: BTreeSet<BoxKey>,
     expiry: expiry::Expiry,
@@ -502,7 +518,23 @@ impl OpenBodies<'_, '_> {
 struct BodyUse {
     len: u64,
     refs: usize,
+    own_refs: usize,
+    external_refs: usize,
     journal: bool,
+}
+
+impl BodyUse {
+    fn external_only(&self) -> usize {
+        usize::from(self.external_refs != 0 && self.own_refs == 0)
+    }
+
+    fn ownership_count(&mut self, role: BoxRole) -> Option<&mut usize> {
+        match role {
+            BoxRole::Own | BoxRole::Census => Some(&mut self.own_refs),
+            BoxRole::Tenant | BoxRole::Indexer => Some(&mut self.external_refs),
+            BoxRole::Fork | BoxRole::Processing => None,
+        }
+    }
 }
 
 impl BoxFiles {
@@ -565,7 +597,9 @@ impl BoxFiles {
             complete: false,
             superseded_count: 0,
             bodies_live: BTreeMap::new(),
-            readers: Vec::new(),
+            external_only_bodies: 0,
+            body_cut: 0,
+            body_timeline: Arc::default(),
             obsolete_bodies: BTreeMap::new(),
             obsolete_tombstones: BTreeSet::new(),
             expiry: expiry::Expiry::default(),
@@ -627,6 +661,10 @@ impl BoxFiles {
         ensure_directory(&this.bodies, &this.root)?;
         let warnings = this.repair(cleanup, installed.is_some())?;
         this.sweep_unused_bodies()?;
+        debug_assert_eq!(
+            this.external_only_bodies,
+            this.bodies_live.values().map(BodyUse::external_only).sum()
+        );
         Ok((this, warnings))
     }
 
@@ -972,12 +1010,14 @@ impl BoxFiles {
         &mut self,
         lock: Arc<platform::StoreLock>,
     ) -> CommittedBoxReader {
-        self.readers.retain(|reader| reader.strong_count() != 0);
-        let bodies = Arc::new(self.bodies_live.keys().copied().collect());
-        self.readers.push(Arc::downgrade(&bodies));
+        self.body_timeline
+            .write()
+            .expect("body timeline")
+            .register(self.body_cut);
         CommittedBoxReader {
             directory: self.bodies.clone(),
-            bodies,
+            timeline: Arc::clone(&self.body_timeline),
+            cut: self.body_cut,
             _lock: lock,
         }
     }
@@ -999,6 +1039,11 @@ impl BoxFiles {
             .refs
             .checked_add(1)
             .ok_or_else(|| corrupt("reference count"))?;
+        let previous = body.external_only();
+        if let Some(count) = body.ownership_count(meta.header.role) {
+            *count += 1;
+        }
+        self.external_only_bodies = self.external_only_bodies - previous + body.external_only();
         self.index.insert(meta.key, meta);
         Ok(())
     }
@@ -1044,6 +1089,10 @@ impl BoxFiles {
 
     pub(crate) fn files(&self) -> impl Iterator<Item = BoxFile> + '_ {
         self.index.values().copied()
+    }
+
+    pub(crate) fn external_holding_body_count(&self) -> usize {
+        self.external_only_bodies
     }
 
     pub(crate) fn history(&self) -> Vec<BoxReference> {
@@ -1104,13 +1153,25 @@ impl BoxFiles {
             BodyUse {
                 len,
                 refs: 0,
+                own_refs: 0,
+                external_refs: 0,
                 journal: false,
             },
         );
+        let cut = self.advance_body_cut();
+        self.body_timeline
+            .write()
+            .expect("body timeline")
+            .admit(hash, cut);
         // A later write can publish the same content address before its
         // queued unlink. It is live again only with this new ownership.
         self.obsolete_bodies.remove(&hash);
         Ok(())
+    }
+
+    fn advance_body_cut(&mut self) -> u64 {
+        self.body_cut = self.body_cut.checked_add(1).expect("body cut exhausted");
+        self.body_cut
     }
 
     pub(crate) fn pin_journal(&mut self, hash: [u8; 32]) {
@@ -1299,6 +1360,11 @@ impl BoxFiles {
             .expect("reference owns body");
         self.live_reference_bytes -= file.file_bytes - body.len;
         body.refs -= 1;
+        let previous = body.external_only();
+        if let Some(count) = body.ownership_count(file.header.role) {
+            *count -= 1;
+        }
+        self.external_only_bodies = self.external_only_bodies - previous + body.external_only();
     }
 
     pub(crate) fn compact(
@@ -1448,6 +1514,11 @@ impl BoxFiles {
         if !body.journal && body.refs == 0 {
             self.body_bytes -= body.len;
             self.bodies_live.remove(&hash);
+            let cut = self.advance_body_cut();
+            self.body_timeline
+                .write()
+                .expect("body timeline")
+                .remove(hash, cut);
             self.obsolete_bodies.insert(hash, eviction);
         }
     }
@@ -1500,14 +1571,15 @@ impl BoxFiles {
     ) -> Result<(), StoreError> {
         let mut batch = crate::cleanup::UnlinkBatch::default();
         let mut evicted = false;
-        let readers: Vec<_> = self.readers.iter().filter_map(Weak::upgrade).collect();
-        let sweep: Vec<_> = self
-            .obsolete_bodies
-            .keys()
-            .take(budget)
-            .copied()
-            .filter(|hash| !readers.iter().any(|reader| reader.contains(hash)))
-            .collect();
+        let sweep: Vec<_> = {
+            let timeline = self.body_timeline.read().expect("body timeline");
+            self.obsolete_bodies
+                .keys()
+                .take(budget)
+                .copied()
+                .filter(|&hash| !timeline.pinned(hash))
+                .collect()
+        };
         for hash in sweep {
             let eviction = self.obsolete_bodies.remove(&hash).expect("queued body");
             let (dir, name) = self.body_location(hash);
