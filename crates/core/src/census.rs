@@ -336,6 +336,14 @@ impl CensusState {
         self.previous.as_ref()
     }
 
+    pub(crate) fn read_depth(&self, network_epoch: u64) -> Option<u16> {
+        let cohort = network_epoch.checked_sub(1)?;
+        self.open
+            .as_ref()
+            .filter(|sample| sample.cohort == cohort)
+            .map(|sample| sample.read_depth)
+    }
+
     pub fn pressure(&self) -> Option<CensusPressure> {
         let latest = self.latest()?;
         let expected = self
@@ -597,6 +605,22 @@ impl CensusState {
         self.observe_page(network_epoch, read, gap_cap, std::slice::from_ref(boxed))
             .1
     }
+}
+
+#[cfg(test)]
+#[test]
+fn census_read_depth_is_pinned_only_until_the_next_cohort() {
+    let mut state = CensusState::default();
+    let old = Shelf::cut(2, [0; 32]).unwrap();
+    let new = Shelf::cut(3, [0; 32]).unwrap();
+    assert_eq!(state.read_depth(4), None);
+    assert!(state.observe_read(4, old, 2));
+    assert!(!state.observe_read(4, new, 2));
+    assert_eq!(state.read_depth(4), Some(2));
+    assert_eq!(state.finalize(5).unwrap().estimate(), (&[0][..], 1));
+    assert_eq!(state.read_depth(5), None);
+    assert!(state.observe_read(5, new, 2));
+    assert_eq!(state.read_depth(5), Some(3));
 }
 
 pub fn heartbeat_moment(

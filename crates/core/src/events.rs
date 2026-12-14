@@ -56,7 +56,10 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
+mod depth_work;
 mod emission_queue;
+pub use depth_work::DepthObservation;
+use depth_work::DepthWork;
 
 pub const COMMAND_SCHEMA: SchemaVersion = SchemaVersion(4);
 pub const EVENT_SCHEMA: SchemaVersion = SchemaVersion(4);
@@ -1786,6 +1789,8 @@ pub struct ExpiredTenantHolding {
 pub struct Node {
     config: NodeConfig,
     kcontrol: KControl,
+    depth_work: DepthWork,
+    depth_observations: Option<Vec<DepthObservation>>,
     state: Snapshot,
     holding_index: HoldingIndex,
     rings: HashMap<RingKey, RingWork>,
@@ -1878,6 +1883,8 @@ impl Node {
         }
         Ok(Self {
             kcontrol: KControl::new(config.read_depth, config.minimum_depth),
+            depth_work: DepthWork::default(),
+            depth_observations: None,
             config,
             state: Snapshot::default(),
             holding_index: HoldingIndex::default(),
@@ -3405,6 +3412,7 @@ impl Node {
         if let Some((&id, _)) = self.pulls.iter().find(|(_, discovery)| {
             discovery.pull.context == ring.context
                 && discovery.pull.shelf == shelf
+                && !discovery.pull.is_listing_only()
                 && discovery.pull.phase() != crate::pull::PullPhase::Complete
         }) {
             return Ok(id);
@@ -3415,11 +3423,7 @@ impl Node {
                 .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
                 .begin_pull();
         }
-        let id = PullId(self.next_pull);
-        self.next_pull = self
-            .next_pull
-            .checked_add(1)
-            .ok_or(StepError::InvalidInput)?;
+        let id = self.allocate_pull_id()?;
         let mut known = self
             .known_holders
             .get(&shelf_ring_key(ring.context.ring, shelf))
@@ -3445,6 +3449,15 @@ impl Node {
             id,
             Discovery::new(Lookup::new(shelf.key(), ring.candidates.clone()), pull),
         );
+        Ok(id)
+    }
+
+    fn allocate_pull_id(&mut self) -> Result<PullId, StepError> {
+        let id = PullId(self.next_pull);
+        self.next_pull = self
+            .next_pull
+            .checked_add(1)
+            .ok_or(StepError::InvalidInput)?;
         Ok(id)
     }
 
@@ -3733,6 +3746,7 @@ impl Node {
                     break;
                 }
             }
+            self.depth_work.finish_index(&self.pulls[&id].pull);
             let terminal = self
                 .pulls
                 .get_mut(&id)
@@ -3763,6 +3777,7 @@ impl Node {
                 });
             }
             if terminal
+                && !self.pulls[&id].pull.is_listing_only()
                 && self
                     .tenants
                     .get_mut(&target)
@@ -4221,7 +4236,7 @@ impl Node {
             if let Some(discovery) = self.pulls.get_mut(&waiter.consumer) {
                 if waiter.index {
                     discovery.pull.index_issued(target);
-                    discovery.pull.reconnect_index_result(target);
+                    discovery.pull.finish_index(target);
                 } else {
                     discovery.pull.holder_failed(target);
                 }
@@ -4854,7 +4869,11 @@ impl Node {
             .cloned()
             .collect();
         for entry in entries {
-            let shelf = Shelf::cut(self.kcontrol.read_depth(), entry.boxed.placement().key())
+            let placement = entry.boxed.placement();
+            let shelf = placement
+                .depth()
+                .checked_sub(1)
+                .and_then(|depth| Shelf::cut(depth, placement.key()))
                 .ok_or(StepError::InvalidInput)?;
             let holding = self.holding(&entry.boxed);
             let result = self.merge_tenant(shelf, vec![holding.clone()], entry.received);
@@ -6396,7 +6415,7 @@ impl Node {
                         for contact in self.rings[&key].ring.book().contacts() {
                             discovery.feed_listed_contact(contact.peer);
                         }
-                        discovery.pull.reconnect_index_result(ask.remote);
+                        discovery.pull.finish_index(ask.remote);
                         effects.push(Self::emit(
                             NodeEvent::RegistrantsPerShelf {
                                 ring: key,
@@ -6477,9 +6496,15 @@ impl Node {
                 });
                 // Census trials belong to fetched envelopes, irrespective of
                 // later admission or stream processing, not to retained holdings.
-                let census_changed = ask.shelf.depth() == self.kcontrol.read_depth()
+                let network_epoch = Self::network_epoch(self.last_clock);
+                let census_changed = ask.shelf.depth()
+                    == self
+                        .state
+                        .census
+                        .read_depth(network_epoch)
+                        .unwrap_or(self.kcontrol.read_depth())
                     && self.state.census.observe_data(
-                        Self::network_epoch(self.last_clock),
+                        network_epoch,
                         ask.shelf,
                         v0::CENSUS_GAP_CAP,
                         &verified,
@@ -6877,7 +6902,7 @@ impl Node {
                 if let Some(discovery) = self.pulls.get_mut(&consumer) {
                     match ask.kind {
                         AskKind::Get { .. } => discovery.pull.holder_failed(ask.remote),
-                        AskKind::Index { .. } => discovery.pull.reconnect_index_result(ask.remote),
+                        AskKind::Index { .. } => discovery.pull.finish_index(ask.remote),
                     }
                 }
             }
@@ -8183,6 +8208,7 @@ impl Node {
 
     fn cancel_network(&mut self) -> Effects {
         self.observe_retired_asks(None);
+        self.depth_work = DepthWork::default();
         self.attempts.clear();
         self.directory_flights.clear();
         self.pulls.clear();
@@ -8226,6 +8252,7 @@ impl Node {
     }
 
     fn retire_pull_context(&mut self, context: GenerationContext) {
+        self.depth_work.retire(context, &self.pulls);
         self.asks.retire(context);
         self.attempts.retain(|token, _| token.context != context);
         self.directory_flights
@@ -8310,6 +8337,7 @@ impl Node {
         clock: ClockSample,
         entropy: &mut dyn Entropy,
     ) -> Result<(), StepError> {
+        self.record_completed_epochs(previous_wall, clock.wall)?;
         let private_live = self.private_receive_is_live();
         for (id, writer) in &mut self.restored_writers {
             writer.expire_candidates(clock.wall);
@@ -10586,6 +10614,7 @@ impl Node {
             for key in completed {
                 effects.extend(self.advance_registrations(key, entropy)?);
             }
+            effects.extend(self.advance_depth_work(entropy)?);
         }
         effects = self.loopback_effects(effects);
         while self.pending.is_none() && !self.poisoned {
@@ -11062,7 +11091,7 @@ mod observation_tests {
             }],
             holder: Some(second.id),
         });
-        pull.reconnect_index_result(first.id);
+        pull.finish_index(first.id);
         let mut inventory = ReconnectInventory::new(node.rings.keys().copied());
         assert!(inventory.begin_ring(key));
         inventory.track(id);
@@ -11238,7 +11267,7 @@ mod observation_tests {
         assert!(node.private_receive_is_live());
     }
 
-    fn private_receive_fixture() -> crate::identity::Knowledge {
+    pub(super) fn private_receive_fixture() -> crate::identity::Knowledge {
         use crate::identity::{Knowledge, WriterRow, mint_device_cert};
         use airgraph_crypto::{Secret, sign::public_key};
         use airgraph_wire::schema::Card;
@@ -13041,7 +13070,7 @@ mod observation_tests {
         assert_eq!(node.last_clock, last_clock);
     }
 
-    struct Sequence(u8);
+    pub(super) struct Sequence(u8);
 
     impl Entropy for Sequence {
         fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
@@ -14114,7 +14143,7 @@ mod observation_tests {
         }
     }
 
-    fn wake_node(id: u8) -> (Node, Sequence, RingKey) {
+    pub(super) fn wake_node(id: u8) -> (Node, Sequence, RingKey) {
         let (mut node, _, _, _) = pull_input();
         node.config.rings[0].pointer = holder_peer(id).pointer;
         node.config.tenant_capacity = usize::MAX;
@@ -16164,7 +16193,7 @@ mod observation_tests {
         );
     }
 
-    fn receive_answer(
+    pub(super) fn receive_answer(
         node: &mut Node,
         sent: NetworkMetadata,
         answer: Response,
@@ -16419,6 +16448,20 @@ mod observation_tests {
             assert_eq!(result.cohort, COHORT);
             assert_eq!(result.estimate(), (&[0][..], 1));
             assert_eq!(work, expected_work(0));
+        }
+
+        #[test]
+        fn census_data_still_counts_at_the_open_cohorts_original_depth() {
+            let mut reader = Reader::new();
+            let shelf = reader.shelf;
+            assert!(reader.node.state.census.observe_read(COHORT + 1, shelf, 0));
+            reader.node.kcontrol = KControl::new(2, 1);
+            let heartbeat = reader.heartbeat(COHORT);
+            let (effects, _) = reader.data(shelf, &[heartbeat]);
+            let mut saved = reader.acknowledge_checkpoint(effects);
+            let estimate = saved.census.finalize(COHORT + 2).unwrap();
+            assert_eq!(estimate.read_depth, 1);
+            assert_eq!(estimate.estimate(), (&[2][..], 1));
         }
 
         fn expected_work(trials: usize) -> crate::census::page_work::Work {

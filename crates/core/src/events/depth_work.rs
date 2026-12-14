@@ -1,0 +1,491 @@
+//! Connect completed INDEX walks to the per-device depth controller.
+
+use super::*;
+use crate::kcontrol::{Decision, census_cap_from_estimate};
+
+/// Opt-in local diagnostics for sampling and one-rung transitions.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DepthObservation {
+    Round {
+        depth: u16,
+        measured: usize,
+        total: usize,
+        median: Option<usize>,
+    },
+    Changed {
+        from: u16,
+        to: u16,
+        census_cap: Option<usize>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    Waiting,
+    Walking(PullId),
+    Done(Option<usize>),
+}
+
+#[derive(Default)]
+pub(super) struct DepthWork {
+    rounds: BTreeMap<WallTime, BTreeMap<Shelf, Reading>>,
+    parent: Option<Reading>,
+}
+
+impl DepthWork {
+    fn readings(&mut self) -> impl Iterator<Item = &mut Reading> {
+        self.rounds
+            .values_mut()
+            .flat_map(|round| round.values_mut())
+            .chain(self.parent.iter_mut())
+    }
+
+    pub(super) fn finish_index(&mut self, pull: &Pull) {
+        let walking = Reading::Walking(pull.id);
+        let reading = if self.parent == Some(walking) {
+            self.parent.as_mut()
+        } else {
+            self.rounds
+                .first_entry()
+                .and_then(|round| round.into_mut().get_mut(&pull.shelf))
+                .filter(|reading| **reading == walking)
+        };
+        if let Some(reading) = reading
+            && let Some(count) = pull.finished_listing_count()
+        {
+            *reading = Reading::Done(count);
+        }
+    }
+
+    pub(super) fn retire(
+        &mut self,
+        context: GenerationContext,
+        pulls: &HashMap<PullId, Discovery>,
+    ) {
+        for reading in self.readings() {
+            if let Reading::Walking(id) = *reading
+                && pulls
+                    .get(&id)
+                    .is_some_and(|work| work.pull.context == context)
+            {
+                *reading = Reading::Done(None);
+            }
+        }
+    }
+}
+
+impl Node {
+    pub fn enable_depth_observations(&mut self) {
+        self.depth_observations.get_or_insert_with(Vec::new);
+    }
+
+    pub fn take_depth_observations(&mut self) -> Vec<DepthObservation> {
+        self.depth_observations
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    fn observe_depth(&mut self, observation: DepthObservation) {
+        if let Some(log) = &mut self.depth_observations {
+            log.push(observation);
+        }
+    }
+
+    pub(super) fn record_completed_epochs(
+        &mut self,
+        previous: WallTime,
+        now: WallTime,
+    ) -> Result<(), StepError> {
+        if !self.online || self.state.airplane || previous >= now {
+            return Ok(());
+        }
+        for conversation in self.state.conversations.values() {
+            let knowledge = &conversation.knowledge;
+            let current = knowledge.clock.epoch(now);
+            if knowledge.clock.epoch(previous) >= current {
+                continue;
+            }
+            let boundary = knowledge
+                .clock
+                .boundary(current)
+                .expect("elapsed family boundary");
+            for row in &knowledge.writers {
+                let shelf = stream_shelf(
+                    &knowledge.secret,
+                    &row.stream_index,
+                    current - 1,
+                    self.kcontrol.read_depth(),
+                )
+                .map_err(|_| StepError::InvalidInput)?;
+                self.depth_work
+                    .rounds
+                    .entry(boundary)
+                    .or_default()
+                    .entry(shelf)
+                    .or_insert(Reading::Waiting);
+            }
+        }
+        Ok(())
+    }
+
+    fn begin_parent_listing(
+        &mut self,
+        ring: ReaderPullRing,
+        shelf: Shelf,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let id = self.allocate_pull_id()?;
+        let pull = Pull::new(
+            id,
+            ring.context,
+            shelf,
+            ring.epoch,
+            self.config.levers,
+            vec![],
+        )
+        .listing_only();
+        self.pulls.insert(
+            id,
+            Discovery::new(Lookup::new(shelf.key(), ring.candidates), pull),
+        );
+        self.depth_work.parent = Some(Reading::Walking(id));
+        self.advance_pulls(entropy)
+    }
+
+    fn census_depth_cap(&self) -> Option<usize> {
+        self.state.census.latest().map(|estimate| {
+            census_cap_from_estimate(estimate.estimate(), self.kcontrol.minimum_depth())
+        })
+    }
+
+    pub(super) fn advance_depth_work(
+        &mut self,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let previous = self.kcontrol.read_depth();
+        let cap = self.census_depth_cap();
+        if cap.is_some_and(|cap| usize::from(previous) > cap) {
+            let decision = self.kcontrol.evaluate(cap, None);
+            if matches!(decision, Decision::CensusFall { .. }) {
+                return self.apply_depth_change(previous, decision, entropy);
+            }
+        }
+        match self.depth_work.parent {
+            Some(Reading::Done(count)) => {
+                self.depth_work.parent = None;
+                if let Some(count) = count {
+                    let decision = self.kcontrol.evaluate(cap, Some(count));
+                    if self.kcontrol.read_depth() != previous {
+                        return self.apply_depth_change(previous, decision, entropy);
+                    }
+                }
+            }
+            Some(Reading::Walking(_)) => return Ok(Vec::new()),
+            Some(Reading::Waiting) => unreachable!("parent listing starts immediately"),
+            None => {}
+        }
+
+        let Some(ring) = self
+            .rings
+            .keys()
+            .copied()
+            .filter(|key| self.rings[key].ring.phase() == RingPhase::Ready)
+            .min_by_key(|key| (key.connection.0, key.family == AddressFamily::Ipv6))
+            .and_then(|key| self.reader_pull_ring(key))
+        else {
+            return Ok(Vec::new());
+        };
+        while let Some((&boundary, round)) = self.depth_work.rounds.first_key_value() {
+            let waiting: Vec<_> = round
+                .iter()
+                .filter_map(|(&shelf, &reading)| (reading == Reading::Waiting).then_some(shelf))
+                .collect();
+            if !waiting.is_empty() {
+                for shelf in waiting {
+                    let id = self.ensure_reader_pull(&ring, shelf, true, false, entropy)?;
+                    self.depth_work
+                        .rounds
+                        .get_mut(&boundary)
+                        .expect("owned round")
+                        .insert(shelf, Reading::Walking(id));
+                }
+                return self.advance_pulls(entropy);
+            }
+            if round
+                .values()
+                .any(|state| matches!(state, Reading::Walking(_)))
+            {
+                return Ok(Vec::new());
+            }
+            let measures: BTreeMap<_, _> = self
+                .depth_work
+                .rounds
+                .pop_first()
+                .expect("owned round")
+                .1
+                .into_iter()
+                .map(|(shelf, reading)| {
+                    let Reading::Done(count) = reading else {
+                        unreachable!("round finished")
+                    };
+                    (shelf, count)
+                })
+                .collect();
+            let representative = self.kcontrol.record_round(&measures);
+            self.observe_depth(DepthObservation::Round {
+                depth: previous,
+                measured: measures.values().flatten().count(),
+                total: measures.len(),
+                median: representative.and_then(|shelf| measures[&shelf]),
+            });
+            let Some(shelf) = representative else {
+                continue;
+            };
+            let decision = self.kcontrol.evaluate(cap, None);
+            if self.kcontrol.read_depth() != previous {
+                return self.apply_depth_change(previous, decision, entropy);
+            }
+            if decision == Decision::MeasureParent {
+                let parent = Shelf::cut(previous - 1, shelf.key()).expect("shallower shelf");
+                return self.begin_parent_listing(ring, parent, entropy);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn apply_depth_change(
+        &mut self,
+        from: u16,
+        decision: Decision,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let to = self.kcontrol.read_depth();
+        self.depth_work = DepthWork::default();
+        self.observe_depth(DepthObservation::Changed {
+            from,
+            to,
+            census_cap: if let Decision::CensusFall { cap, .. } = decision {
+                Some(cap)
+            } else {
+                None
+            },
+        });
+        let mut keys: Vec<_> = self.rings.keys().copied().collect();
+        keys.sort_by_key(|key| (key.connection.0, key.family == AddressFamily::Ipv6));
+        let mut effects = Vec::new();
+        for key in keys {
+            effects.extend(self.begin_pulls(key, entropy)?);
+        }
+        Ok(effects)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::observation_tests::{private_receive_fixture, receive_answer, wake_node};
+
+    fn complete_round(node: &mut Node, context: GenerationContext, epoch: u64, count: u8) {
+        let clock = node
+            .state
+            .conversations
+            .values()
+            .next()
+            .unwrap()
+            .knowledge
+            .clock;
+        let boundary = clock.boundary(epoch).unwrap();
+        node.record_completed_epochs(clock.boundary(epoch - 1).unwrap(), boundary)
+            .unwrap();
+        let shelves: Vec<_> = node.depth_work.rounds[&boundary].keys().copied().collect();
+        for shelf in shelves {
+            complete_walk(node, context, boundary, shelf, count);
+        }
+    }
+
+    fn complete_walk(
+        node: &mut Node,
+        context: GenerationContext,
+        boundary: WallTime,
+        shelf: Shelf,
+        count: u8,
+    ) {
+        let own = node.peer_for(context.ring).unwrap().id;
+        let mut entries: Vec<_> = (1..=u8::MAX)
+            .map(|id| [id; 32])
+            .filter(|id| *id != own)
+            .take(usize::from(count - 1))
+            .map(|id| ListingEntry {
+                id,
+                write_depth: shelf.depth() + 1,
+            })
+            .collect();
+        entries.push(ListingEntry {
+            id: own,
+            write_depth: shelf.depth() + 1,
+        });
+        entries.push(ListingEntry {
+            id: own,
+            write_depth: shelf.depth() + 2,
+        });
+        let id = node.allocate_pull_id().unwrap();
+        node.depth_work
+            .rounds
+            .get_mut(&boundary)
+            .unwrap()
+            .insert(shelf, Reading::Walking(id));
+        let mut pull = Pull::new(id, context, shelf, 0, node.config.levers, vec![]);
+        let second = [99; 32];
+        pull.discover_members(&[own, second], true);
+        pull.index_issued(own);
+        pull.observe_listing(Listing {
+            entries,
+            holder: Some([255; 32]),
+        });
+        pull.finish_index(own);
+        assert!(pull.finished_listing_count().is_none());
+        node.depth_work.finish_index(&pull);
+        assert!(node.depth_work.rounds[&boundary][&shelf] == Reading::Walking(id));
+        pull.index_issued(second);
+        pull.finish_index(second);
+        assert_eq!(
+            pull.finished_listing_count(),
+            Some(Some(usize::from(count)))
+        );
+        node.depth_work.finish_index(&pull);
+        assert!(
+            node.depth_work.rounds[&boundary][&shelf] == Reading::Done(Some(usize::from(count)))
+        );
+    }
+
+    #[test]
+    fn forty_distinct_registrants_raise_one_rung_after_two_rounds() {
+        let (mut node, mut entropy, ring) = wake_node(1);
+        node.kcontrol = KControl::new(0, 0);
+        node.state = Snapshot::with_conversation(private_receive_fixture(), None);
+        let context = node.context_for(ring).unwrap();
+        node.enable_depth_observations();
+        for epoch in 1..=2 {
+            complete_round(&mut node, context, epoch, 40);
+            node.advance_depth_work(&mut entropy).unwrap();
+            assert_eq!(node.kcontrol.read_depth(), if epoch == 1 { 0 } else { 1 });
+        }
+        assert!(
+            node.registration_ladders()
+                .unwrap()
+                .iter()
+                .any(|(shelf, rung)| shelf.depth() == 2 && *rung == 2)
+        );
+        assert!(
+            node.registrations
+                .jobs()
+                .iter()
+                .any(|job| job.write_depth == 2)
+        );
+        let trace = node.take_depth_observations();
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|entry| matches!(
+                    entry,
+                    DepthObservation::Round {
+                        median: Some(40),
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn two_low_rounds_need_a_direct_parent_listing() {
+        let (mut node, mut entropy, ring) = wake_node(1);
+        node.kcontrol = KControl::new(1, 0);
+        node.state = Snapshot::with_conversation(private_receive_fixture(), None);
+        let context = node.context_for(ring).unwrap();
+        complete_round(&mut node, context, 1, 8);
+        assert!(node.advance_depth_work(&mut entropy).unwrap().is_empty());
+        complete_round(&mut node, context, 2, 8);
+        let effects = node.advance_depth_work(&mut entropy).unwrap();
+        let [Effect::Send(index)] = effects.as_slice() else {
+            panic!("expected direct parent INDEX")
+        };
+        assert_eq!(node.kcontrol.read_depth(), 1);
+        assert_eq!(
+            airgraph_wire::decode_verb(index.body.as_slice()).unwrap(),
+            Verb::Index {
+                shelf: Shelf::cut(0, [0; 32]).unwrap().placement(),
+                epoch: 0
+            }
+        );
+        let write_depth = 2;
+        let entries = (1..=16)
+            .map(|id| airgraph_wire::schema::ListingEntry {
+                id: [id; 32],
+                write_depth,
+            })
+            .collect();
+        let effects = receive_answer(
+            &mut node,
+            index.metadata,
+            Response::Listing {
+                entries,
+                holder: None,
+            },
+            &mut entropy,
+        );
+        assert_eq!(node.kcontrol.read_depth(), 0);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Send(send)
+            if matches!(airgraph_wire::decode_verb(send.body.as_slice()), Ok(Verb::Get { .. })) ))
+        );
+    }
+
+    #[test]
+    fn finalized_census_caps_rise_and_paces_descent() {
+        let (mut node, mut entropy, ring) = wake_node(1);
+        node.kcontrol = KControl::new(2, 0);
+        node.state = Snapshot::with_conversation(private_receive_fixture(), None);
+        node.enable_depth_observations();
+        let context = node.context_for(ring).unwrap();
+        let (shelf, heartbeat) = loop {
+            let heartbeat = make_heartbeat(1, 6, &mut entropy).unwrap();
+            let key = heartbeat.placement().key();
+            let shelf = Shelf::cut(4, key).unwrap();
+            if shelf.key() == key {
+                break (shelf, heartbeat);
+            }
+        };
+        assert!(node.state.census.observe_data(2, shelf, 2, &[heartbeat]));
+        assert!(node.state.census.finalize(3).is_some());
+        assert_eq!(node.census_depth_cap(), Some(2));
+        for epoch in 1..=2 {
+            complete_round(&mut node, context, epoch, 40);
+            node.advance_depth_work(&mut entropy).unwrap();
+            assert_eq!(node.kcontrol.read_depth(), 2);
+        }
+        node.kcontrol = KControl::new(4, 0);
+        for (epoch, expected) in [(3, 4), (4, 3), (5, 3), (6, 2)] {
+            complete_round(&mut node, context, epoch, 40);
+            node.advance_depth_work(&mut entropy).unwrap();
+            assert_eq!(node.kcontrol.read_depth(), expected);
+        }
+        assert_eq!(
+            node.take_depth_observations()
+                .into_iter()
+                .filter(|entry| matches!(
+                    entry,
+                    DepthObservation::Changed {
+                        census_cap: Some(2),
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+    }
+}
