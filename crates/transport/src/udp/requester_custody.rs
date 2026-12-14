@@ -91,6 +91,7 @@ impl Fixture {
                 relay: None,
                 endpoint_paths: Vec::new(),
                 born: BORN,
+                redialed: false,
             },
         );
         Self {

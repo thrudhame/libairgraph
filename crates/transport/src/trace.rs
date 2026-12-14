@@ -152,12 +152,19 @@ pub(crate) fn datagram_observation(
         FrameKind::Challenge => ("challenge", None, None),
         FrameKind::Confirm => ("confirm", None, None),
         FrameKind::Ready => ("ready", None, None),
-        FrameKind::RequestOpen | FrameKind::ReplyOpen => (
+        FrameKind::RequestOpen => (
             "open",
-            Some(frame.kind == FrameKind::ReplyOpen),
+            Some(false),
             MessageOpen::decode(&frame.payload)
                 .ok()
                 .map(|open| open.round),
+        ),
+        FrameKind::ReplyOpen => (
+            "open",
+            Some(true),
+            MessageOpen::decode_reply(&frame.payload)
+                .ok()
+                .map(|(open, _)| open.round),
         ),
         FrameKind::RequestPart | FrameKind::ReplyPart
             if frame.part_index == 0
@@ -236,4 +243,44 @@ pub(crate) fn state_trace(snapshot: &Snapshot) -> impl Iterator<Item = Trace> + 
             epoch: entry.position.epoch,
             counter: entry.position.counter,
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use airgraph_wire::mover_frame::CarriedResultProof;
+
+    #[test]
+    fn field_delivery_reply_open_trace_keeps_round_with_or_without_proof() {
+        let open = MessageOpen {
+            sender_id: [1; 32],
+            recipient_id: [2; 32],
+            forwarded_for: None,
+            carrier_id: None,
+            body_bytes: 3,
+            round: 19,
+        };
+        let proof = CarriedResultProof {
+            session: [3; 16],
+            tag: [4; 32],
+        };
+        for proof in [None, Some(proof)] {
+            let mut frame = crate::session::control(
+                FrameKind::ReplyOpen,
+                [5; 16],
+                [6; 32],
+                open.encode_reply(proof).unwrap(),
+            );
+            frame.mac = Some([7; 32]);
+            let observation = datagram_observation(
+                "udp_prepared",
+                None,
+                "127.0.0.1:19000".parse().unwrap(),
+                &frame.encode().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(observation.reply, Some(true));
+            assert_eq!(observation.round, Some(open.round));
+        }
+    }
 }

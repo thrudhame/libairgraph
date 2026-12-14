@@ -700,6 +700,7 @@ struct Outbound {
     relay: Option<RelayReturn>,
     endpoint_paths: Vec<ValidatedPath>,
     born: Duration,
+    redialed: bool,
 }
 
 #[derive(Debug)]
@@ -1582,6 +1583,37 @@ impl UdpMover {
         }
         Some(deadline)
     }
+    fn idle_draining_slot(&self) -> Option<[u8; 16]> {
+        self.sessions
+            .values()
+            .filter_map(|session| {
+                let id = session.id();
+                let deadline = session.drain_deadline()?;
+                let peer = session.peer();
+                let uses_path = |path: ValidatedPath| path.session() == id;
+                let uses_relay =
+                    |relay: RelayReturn| relay.ingress.session == id || uses_path(relay.upstream);
+                let busy =
+                    Self::is_session_anchor(
+                        self.peers.get(&peer).copied(),
+                        self.responder.get(&peer),
+                        id,
+                    ) || self.outgoing.iter().any(|(key, work)| {
+                        key.session == id
+                            || work.relay.is_some_and(uses_relay)
+                            || work.endpoint_paths.iter().copied().any(uses_path)
+                    }) || self.queued.iter().any(|work| {
+                        work.reply_path.is_some_and(uses_path)
+                            || work.reply_ingress.is_some_and(|key| key.session == id)
+                            || work.relay.is_some_and(uses_relay)
+                    }) || self.incoming.iter().any(|(key, incoming)| {
+                        key.session == id || uses_path(incoming.path.path())
+                    }) || self.pending_origins.keys().any(|key| key.session == id);
+                (!busy).then_some((deadline, id))
+            })
+            .min()
+            .map(|(_, id)| id)
+    }
     fn has_session_budget(&self, id: [u8; 16]) -> bool {
         self.session_active_sends(id) < MAX_SESSION_MESSAGES
     }
@@ -1775,15 +1807,24 @@ impl UdpMover {
         if has_route || self.handshakes.contains_key(&peer) {
             return Ok(true);
         }
-        if self.session_slots_occupied() >= MAX_SESSIONS {
-            self.trace_slot_refusal(now);
-            return Ok(false);
+        let reclaim = if self.session_slots_occupied() >= MAX_SESSIONS {
+            let Some(id) = self.idle_draining_slot() else {
+                self.trace_slot_refusal(now);
+                return Ok(false);
+            };
+            Some(id)
+        } else {
+            None
+        };
+        let initiator = Initiator::begin(peer, now)?;
+        if let Some(id) = reclaim {
+            self.retire_session(id, now);
         }
         self.reset_slot_refusal_if_room();
         self.handshakes.insert(
             peer,
             HandshakeAttempt {
-                initiator: Some(Initiator::begin(peer, now)?),
+                initiator: Some(initiator),
                 last: None,
                 attempts: 0,
                 confirm: None,
@@ -2787,7 +2828,10 @@ impl UdpMover {
                     output.packet(observed, ready)?;
                 } else {
                     let occupied = self.session_slots_occupied();
-                    if occupied >= MAX_SESSIONS {
+                    let reclaim = (occupied >= MAX_SESSIONS)
+                        .then(|| self.idle_draining_slot())
+                        .flatten();
+                    if occupied >= MAX_SESSIONS && reclaim.is_none() {
                         self.trace_slot_refusal(now);
                         if let Some(events) = &mut self.observations {
                             events.push(
@@ -2805,9 +2849,12 @@ impl UdpMover {
                         }
                         return Err(MoverError::Limit);
                     }
-                    self.reset_slot_refusal_if_room();
                     let id = candidate.id();
                     self.cookies.record_confirm(&candidate)?;
+                    if let Some(id) = reclaim {
+                        self.retire_session(id, now);
+                    }
+                    self.reset_slot_refusal_if_room();
                     self.install_responder_session(candidate, now);
                     if let Some(events) = &mut self.observations {
                         events.push(RequestObservation {
@@ -3022,7 +3069,9 @@ impl UdpMover {
                 let path = match validate_reverse_path(pending.probe, session, &authenticated, now)
                 {
                     Ok(path) => path,
-                    Err(_) => return self.refuse_origin(pending.key, pending.metadata, now),
+                    Err(_) => {
+                        return self.refuse_open(pending.key, pending.metadata.origin.id, now);
+                    }
                 };
                 self.admit_incoming(
                     pending.key,
@@ -3065,7 +3114,24 @@ impl UdpMover {
         };
         let (context, local) = self.owner.ok_or(MoverError::Unvalidated)?;
         if open.recipient_id != local && open.recipient_id != [0; 32] {
-            return Err(MoverError::WrongPeer);
+            if reply {
+                return Err(MoverError::WrongPeer);
+            }
+            if let Some(events) = &mut self.observations {
+                events.push(RequestObservation {
+                    token: Some(key.token),
+                    session: Some(key.session),
+                    reply: Some(false),
+                    round: Some(key.round),
+                    ..RequestObservation::new(
+                        "inbound_rejected",
+                        "wrong_peer",
+                        authenticated.path().peer(),
+                        Some(context),
+                    )
+                });
+            }
+            return self.refuse_open(key, open.sender_id, now);
         }
         if reply && open.recipient_id == [0; 32] {
             return Err(MoverError::WrongPeer);
@@ -3684,10 +3750,10 @@ impl UdpMover {
         output.packet(session.peer(), frame)?;
         Ok(output)
     }
-    fn refuse_origin(
+    fn refuse_open(
         &mut self,
         key: MessageKey,
-        metadata: NetworkMetadata,
+        origin: Digest,
         now: Duration,
     ) -> Result<MoverOutput, MoverError> {
         let (_, local) = self.owner.ok_or(MoverError::Unvalidated)?;
@@ -3697,7 +3763,7 @@ impl UdpMover {
             .ok_or(MoverError::Unvalidated)?;
         let payload = encode_canonical(&Value::Array(vec![
             b(&local),
-            b(&metadata.origin.id),
+            b(&origin),
             Value::Uint(key.round),
         ]));
         let frame = session.control(FrameKind::Refused, key.token, payload, now)?;
@@ -3738,14 +3804,22 @@ impl UdpMover {
                 && outgoing.metadata.recipient == by
                 && key.session == frame.session
         });
+        // A stale name can be refused by the authenticated socket on the
+        // exact transfer session. It cannot establish a replacement name.
+        let wrong_peer_refusal = frame.kind == FrameKind::Refused
+            && outgoing.metadata.path == NetworkPath::Direct
+            && key.session == frame.session
+            && by.pointer == outgoing.target
+            && by.id != outgoing.metadata.recipient.id;
         let checked_metadata = if downstream_helper {
             NetworkMetadata {
                 recipient: outgoing.relay.expect("downstream relay").final_peer,
                 path: NetworkPath::Carried { carrier: by },
                 ..outgoing.metadata
             }
-        } else if outgoing.metadata.recipient.id == [0; 32]
-            && outgoing.metadata.recipient.pointer == by.pointer
+        } else if wrong_peer_refusal
+            || (outgoing.metadata.recipient.id == [0; 32]
+                && outgoing.metadata.recipient.pointer == by.pointer)
         {
             NetworkMetadata {
                 recipient: by,
@@ -3852,73 +3926,75 @@ impl UdpMover {
             })
             .collect::<Vec<_>>();
         for id in expired {
-            let facts = self
-                .announced
-                .iter()
-                .filter_map(|((context, peer), session)| {
-                    (*session == id).then_some((*context, *peer))
-                })
-                .collect::<Vec<_>>();
-            for (context, peer) in facts {
-                self.announced.remove(&(context, peer));
-                self.invalidations.push((context, peer));
-            }
-            if let Some(session) = self.sessions.remove(&id) {
-                self.stale_request_paths.remove(&(id, session.peer()));
-            }
-            for outgoing in self.outgoing.values_mut() {
-                outgoing.endpoint_paths.retain(|path| path.session() != id);
-            }
-            self.peers.retain(|_, value| *value != id);
-            self.responder.retain(|_, responder| {
-                if responder.candidate == Some(id) {
-                    responder.candidate = None;
-                }
-                if responder.proven == Some(id) {
-                    responder.proven = None;
-                }
-                responder.candidate.is_some() || responder.proven.is_some()
-            });
-            self.assembly.retire_session(id);
-            let retired_ingress: Vec<_> = self
-                .incoming
-                .iter()
-                .filter_map(|(key, incoming)| {
-                    (key.session == id || incoming.path.path().session() == id).then_some(*key)
-                })
-                .collect();
-            for key in retired_ingress {
-                if !key.reply {
-                    self.assembly.cancel_request(key);
-                }
-                if let Some(completion) = self.remove_ingress(key) {
-                    self.retired_completions.push(completion);
-                }
-            }
-            self.pending_origins.retain(|key, _| key.session != id);
-            let keys = self
-                .outgoing
-                .keys()
-                .filter(|key| key.session == id)
-                .copied()
-                .collect::<Vec<_>>();
-            for key in keys {
-                if self.reply_owner_survives_send_retirement(key, now) {
-                    // The dead session ID remains only as the original owner
-                    // key. No frame or send slot can use it after reclamation.
-                    self.release_outgoing_body(key);
-                    continue;
-                }
-                if let Some(outgoing) = self.remove_outgoing(key) {
-                    if let Some(events) = &mut self.observations {
-                        events.push(outgoing.observe(key, "mover_retired", "session_expired"));
-                    }
-                    self.retired_completions
-                        .extend(abandoned_send(outgoing.metadata, outgoing.reply));
-                }
-            }
+            self.retire_session(id, now);
         }
         self.reset_slot_refusal_if_room();
+    }
+
+    fn retire_session(&mut self, id: [u8; 16], now: Duration) {
+        let facts = self
+            .announced
+            .iter()
+            .filter_map(|((context, peer), session)| (*session == id).then_some((*context, *peer)))
+            .collect::<Vec<_>>();
+        for (context, peer) in facts {
+            self.announced.remove(&(context, peer));
+            self.invalidations.push((context, peer));
+        }
+        if let Some(session) = self.sessions.remove(&id) {
+            self.stale_request_paths.remove(&(id, session.peer()));
+        }
+        for outgoing in self.outgoing.values_mut() {
+            outgoing.endpoint_paths.retain(|path| path.session() != id);
+        }
+        self.peers.retain(|_, value| *value != id);
+        self.responder.retain(|_, responder| {
+            if responder.candidate == Some(id) {
+                responder.candidate = None;
+            }
+            if responder.proven == Some(id) {
+                responder.proven = None;
+            }
+            responder.candidate.is_some() || responder.proven.is_some()
+        });
+        self.assembly.retire_session(id);
+        let retired_ingress: Vec<_> = self
+            .incoming
+            .iter()
+            .filter_map(|(key, incoming)| {
+                (key.session == id || incoming.path.path().session() == id).then_some(*key)
+            })
+            .collect();
+        for key in retired_ingress {
+            if !key.reply {
+                self.assembly.cancel_request(key);
+            }
+            if let Some(completion) = self.remove_ingress(key) {
+                self.retired_completions.push(completion);
+            }
+        }
+        self.pending_origins.retain(|key, _| key.session != id);
+        let keys = self
+            .outgoing
+            .keys()
+            .filter(|key| key.session == id)
+            .copied()
+            .collect::<Vec<_>>();
+        for key in keys {
+            if self.reply_owner_survives_send_retirement(key, now) {
+                // The dead session ID remains only as the original owner
+                // key. No frame or send slot can use it after reclamation.
+                self.release_outgoing_body(key);
+                continue;
+            }
+            if let Some(outgoing) = self.remove_outgoing(key) {
+                if let Some(events) = &mut self.observations {
+                    events.push(outgoing.observe(key, "mover_retired", "session_expired"));
+                }
+                self.retired_completions
+                    .extend(abandoned_send(outgoing.metadata, outgoing.reply));
+            }
+        }
     }
     fn reply_owner_survives_send_retirement(&self, key: MessageKey, now: Duration) -> bool {
         let outgoing = &self.outgoing[&key];
@@ -4023,7 +4099,8 @@ impl UdpMover {
     }
 
     fn requeue_unadmitted(&mut self, key: MessageKey, outgoing: &mut Outbound) -> bool {
-        if !outgoing.origin.initial_request
+        if outgoing.redialed
+            || !outgoing.origin.initial_request
             || outgoing.outcome.is_some()
             || !self.owns_initial_round(outgoing.metadata, key.round)
             || self
@@ -4271,7 +4348,7 @@ impl UdpMover {
                 .collect::<Vec<_>>();
             for key in refused {
                 if let Some(pending) = self.pending_origins.remove(&key) {
-                    output.append(self.refuse_origin(key, pending.metadata, now)?);
+                    output.append(self.refuse_open(key, pending.metadata.origin.id, now)?);
                 }
             }
         }
@@ -4416,6 +4493,7 @@ impl UdpMover {
                     relay: queued.relay,
                     endpoint_paths: Vec::new(),
                     born,
+                    redialed: queued.retry_born.is_some(),
                 },
             );
         }
@@ -4607,7 +4685,7 @@ impl UdpMover {
             if pending.attempts > MOVER_RETRIES {
                 let metadata = pending.metadata;
                 self.pending_origins.remove(&token);
-                output.append(self.refuse_origin(token, metadata, now)?);
+                output.append(self.refuse_open(token, metadata.origin.id, now)?);
                 continue;
             }
             let frame = self
@@ -5342,6 +5420,49 @@ pub(crate) mod tests {
         let slots = mover.session_slots(settled).slots;
         assert_eq!(slots.len(), baseline);
         assert_eq!(slots[0].id, candidate);
+    }
+
+    #[tokio::test]
+    async fn field_delivery_confirm_reclaims_oldest_idle_draining_session() {
+        let (mut mover, ask, pinned) = transfer_pair();
+        let local = mover.local_addr().unwrap();
+        let peer = ask.origin.pointer;
+        let incoming = "127.0.0.3:1700".parse().unwrap();
+        let now = NOW + Duration::from_secs(1);
+        let mut initiator = Initiator::begin(local, now).unwrap();
+        let challenge = mover
+            .ingest(&initiator.hello().encode().unwrap(), incoming, 300, now)
+            .unwrap()
+            .datagrams
+            .pop()
+            .unwrap();
+        let confirm = initiator
+            .accept_challenge(local, &decode_frame(&challenge.bytes).unwrap(), now)
+            .unwrap()
+            .encode()
+            .unwrap();
+
+        let same_peer = "127.0.0.2:1700".parse().unwrap();
+        assert_ne!(peer, same_peer);
+        for index in 1..MAX_SESSIONS {
+            let id = [index as u8; 16];
+            let born = NOW + Duration::from_millis(index as u64);
+            mover.install_responder_session(Session::slot_fixture(id, same_peer, born), born);
+        }
+        assert_eq!(mover.session_slots_occupied(), MAX_SESSIONS);
+        let ready = mover
+            .ingest(&confirm, incoming, 300, now)
+            .expect("valid CONFIRM can reuse an idle draining slot");
+        assert_eq!(
+            decode_frame(&ready.datagrams[0].bytes).unwrap().kind,
+            FrameKind::Ready
+        );
+        assert_eq!(mover.session_slots_occupied(), MAX_SESSIONS);
+        assert!(!mover.sessions.contains_key(&[1; 16]));
+        assert!(mover.sessions.contains_key(&[2; 16]));
+        assert!(mover.sessions.contains_key(&pinned));
+        assert!(mover.sessions.contains_key(&[(MAX_SESSIONS - 1) as u8; 16]));
+        assert!(mover.sessions.contains_key(&initiator.id()));
     }
 
     #[tokio::test]
