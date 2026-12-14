@@ -8,6 +8,8 @@ use crate::directory::{
     Admission, CopyCheck, Directory, Listing, ListingEntry, Mailbox, finish_copy_check,
     plan_ancestor_copies,
 };
+pub use crate::emission::EmissionPolicy;
+use crate::emission::QueuedEmission;
 use crate::helper::{Helper, RequesterSession, ScopeOffer, ScopeOwner};
 use crate::identity::{IdentityError, verify_import_bundle};
 use crate::inventory_selection::InventoryCursor;
@@ -52,6 +54,8 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
+
+mod emission_queue;
 
 pub const COMMAND_SCHEMA: SchemaVersion = SchemaVersion(4);
 pub const EVENT_SCHEMA: SchemaVersion = SchemaVersion(4);
@@ -162,6 +166,13 @@ pub enum Command {
     ForgetConversation {
         conv_id: [u8; 32],
     },
+    SetEmissionPolicy {
+        conv_id: [u8; 32],
+        policy: EmissionPolicy,
+    },
+    FlushEmissionQueue {
+        conv_id: [u8; 32],
+    },
 }
 
 impl Command {
@@ -195,6 +206,12 @@ impl Command {
             ]),
             Self::Acknowledge { entry_id } => Value::Array(vec![Value::Uint(6), b(&entry_id)]),
             Self::ForgetConversation { conv_id } => Value::Array(vec![Value::Uint(9), b(&conv_id)]),
+            Self::SetEmissionPolicy { conv_id, policy } => {
+                Value::Array(vec![Value::Uint(10), b(&conv_id), policy.value()])
+            }
+            Self::FlushEmissionQueue { conv_id } => {
+                Value::Array(vec![Value::Uint(11), b(&conv_id)])
+            }
         };
         let bytes = encode_canonical(&value);
         erase_value(&mut value);
@@ -259,6 +276,13 @@ fn decode_command_value(value: &Value) -> Result<Command, StepError> {
         (9, 2) => Ok(Command::ForgetConversation {
             conv_id: fields[1].fixed().map_err(bad)?,
         }),
+        (10, 3) => Ok(Command::SetEmissionPolicy {
+            conv_id: fields[1].fixed().map_err(bad)?,
+            policy: EmissionPolicy::parse(&fields[2]).map_err(bad)?,
+        }),
+        (11, 2) => Ok(Command::FlushEmissionQueue {
+            conv_id: fields[1].fixed().map_err(bad)?,
+        }),
         _ => Err(StepError::InvalidInput),
     }
 }
@@ -294,6 +318,9 @@ pub enum NodeEvent {
         position: Position,
     },
     PublishFull {
+        conv_id: [u8; 32],
+    },
+    EmissionBlocked {
         conv_id: [u8; 32],
     },
     /// Exact local durability, not placement. Replay returns the same result.
@@ -467,6 +494,7 @@ fn event_value(event: &NodeEvent) -> Value {
             Value::Array(vec![Value::Uint(17), b(conv_id)])
         }
         NodeEvent::PublishFull { conv_id } => Value::Array(vec![Value::Uint(11), b(conv_id)]),
+        NodeEvent::EmissionBlocked { conv_id } => Value::Array(vec![Value::Uint(18), b(conv_id)]),
         NodeEvent::PublishCommitted {
             conv_id,
             key,
@@ -667,6 +695,9 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
             blob_ref: fields[1].fixed().map_err(bad)?,
         }),
         (17, 2) => Ok(NodeEvent::ConversationForgotten {
+            conv_id: fields[1].fixed().map_err(bad)?,
+        }),
+        (18, 2) => Ok(NodeEvent::EmissionBlocked {
             conv_id: fields[1].fixed().map_err(bad)?,
         }),
         (13, 5) => Ok(NodeEvent::PublishCommitted {
@@ -1308,6 +1339,7 @@ enum Task {
     VerifyOwnHistory,
     RetryReceipt(WallTime),
     Census(u64),
+    Emission,
 }
 
 impl Task {
@@ -1336,6 +1368,9 @@ enum AfterDurable {
     },
     Intent(Publication),
     Commit(Publication),
+    EmissionEnqueue(Publication),
+    EmissionIntent(EmissionRelease),
+    EmissionExact(EmissionRelease),
     CensusCommitted,
     AppAck([u8; 32]),
     ReaderData(Box<ReaderDataPage>),
@@ -1351,6 +1386,17 @@ struct Publication {
     command: CommandId,
     key: Option<u64>,
     deferred: bool,
+}
+
+#[derive(Debug)]
+struct EmissionRelease {
+    conv_id: ConversationId,
+    count: usize,
+    target: usize,
+    epoch: u64,
+    wall: WallTime,
+    usage: u64,
+    blocked_at: Option<u64>,
 }
 
 impl Publication {
@@ -1765,6 +1811,12 @@ pub struct Node {
     own_pull_consumers: HashMap<PullId, BTreeSet<ConversationId>>,
     own_history_turn: Option<ConversationId>,
     waiting_publications: VecDeque<(Publication, Zeroizing<Vec<u8>>)>,
+    emission_waiters: BTreeMap<(ConversationId, u64), Vec<Publication>>,
+    emission_drained: VecDeque<QueuedEmission>,
+    emission_active: BTreeSet<ConversationId>,
+    emission_retry: BTreeSet<ConversationId>,
+    emission_deadline: Option<Deadline>,
+    emission_store_usage: u64,
     online: bool,
     poisoned: bool,
     next_deadline: u64,
@@ -1851,6 +1903,12 @@ impl Node {
             own_pull_consumers: HashMap::new(),
             own_history_turn: None,
             waiting_publications: VecDeque::new(),
+            emission_waiters: BTreeMap::new(),
+            emission_drained: VecDeque::new(),
+            emission_active: BTreeSet::new(),
+            emission_retry: BTreeSet::new(),
+            emission_deadline: None,
+            emission_store_usage: 0,
             online: false,
             poisoned: false,
             next_deadline: 0,
@@ -2053,6 +2111,7 @@ impl Node {
                 conv_id,
                 stream_index: author.identity.stream_index,
                 position,
+                count: author.pending_count().ok_or(StepError::InvalidInput)?,
                 digest,
             },
         ))
@@ -2081,21 +2140,23 @@ impl Node {
             None => self.state.encode(self.config.state_limit)?,
         };
         let action = match &after {
-            AfterDurable::Intent(publication) => {
-                let (intent, scope) = self.pending_author_intent(publication.conv_id)?;
+            AfterDurable::Intent(Publication { conv_id, .. })
+            | AfterDurable::EmissionIntent(EmissionRelease { conv_id, .. }) => {
+                let (intent, scope) = self.pending_author_intent(*conv_id)?;
                 if intent != transaction {
                     return Err(StepError::InvalidInput);
                 }
                 PersistAction::ReserveIntent(scope)
             }
-            AfterDurable::Commit(publication) => {
+            AfterDurable::Commit(Publication { conv_id, .. })
+            | AfterDurable::EmissionExact(EmissionRelease { conv_id, .. }) => {
                 let author = self
                     .state
                     .conversations
-                    .get(&publication.conv_id)
+                    .get(conv_id)
                     .and_then(|conv| conv.author.as_ref())
                     .ok_or(StepError::InvalidInput)?;
-                let (intent, scope) = self.pending_author_intent(publication.conv_id)?;
+                let (intent, scope) = self.pending_author_intent(*conv_id)?;
                 PersistAction::CommitExact {
                     scope,
                     intent,
@@ -2108,6 +2169,7 @@ impl Node {
                     )?,
                 }
             }
+            AfterDurable::EmissionEnqueue(_) => PersistAction::EnqueueEmission,
             AfterDurable::Start | AfterDurable::Scrub(_) | AfterDurable::Forgotten { .. } => {
                 PersistAction::Erase {
                     retain: self
@@ -2361,6 +2423,11 @@ impl Node {
     }
 
     fn install_restored(&mut self, mut state: Snapshot) {
+        self.emission_active = state
+            .conversations
+            .iter()
+            .filter_map(|(&id, conv)| (!conv.emission.items.is_empty()).then_some(id))
+            .collect();
         let mut proofs = BTreeMap::<_, BTreeMap<_, _>>::new();
         for (hash, proof) in std::mem::take(&mut state.own_commit_proofs) {
             proofs
@@ -2385,7 +2452,9 @@ impl Node {
                     .filter(|(_, proof)| {
                         proof.cert == cert
                             && proof.stream == stream
-                            && Some(proof.position) <= author.high_water()
+                            && proof
+                                .last()
+                                .is_some_and(|last| Some(last) <= author.high_water())
                     })
                     .collect();
                 let mut covered_by_position = BTreeMap::<_, Vec<_>>::new();
@@ -2395,10 +2464,9 @@ impl Node {
                         .entry(proof.blob_ref)
                         .or_default()
                         .push(hash);
-                    covered_by_position
-                        .entry(proof.position)
-                        .or_default()
-                        .push(hash);
+                    for position in proof.positions() {
+                        covered_by_position.entry(position).or_default().push(hash);
+                    }
                 }
                 Some((
                     id,
@@ -2482,6 +2550,10 @@ impl Node {
     pub fn set_store_room(&mut self, remaining_below_line: u64, box_cost: u64) {
         self.store_room = Some((remaining_below_line, box_cost));
         self.store_can_reclaim = false;
+    }
+
+    pub fn set_emission_store_usage(&mut self, logical_bytes: u64) {
+        self.emission_store_usage = logical_bytes;
     }
 
     pub fn allow_exact_prepare_under_pressure(&mut self, can_reclaim: bool) {
@@ -4785,15 +4857,17 @@ impl Node {
             if result.new_boxes > 0 {
                 self.place_held_box((shelf, entry.boxed.clone(), entry.received));
                 self.withhold_merge(shelf, &[entry.boxed.id()], entropy)?;
-                effects.push(Self::emit(
-                    NodeEvent::ContentPlaced {
-                        conv_id: entry.conv_id,
-                        entry_id: entry.entry_id,
-                        blob_id: entry.boxed.id(),
-                        position: entry.position,
-                    },
-                    None,
-                ));
+                effects.extend(entry.members().map(|(position, entry_id)| {
+                    Self::emit(
+                        NodeEvent::ContentPlaced {
+                            conv_id: entry.conv_id,
+                            entry_id,
+                            blob_id: entry.boxed.id(),
+                            position,
+                        },
+                        None,
+                    )
+                }));
                 effects.extend(self.cascade_merge(shelf, result.new_boxes, true, entropy)?);
             }
             if self.tenants[&shelf].primary_is(&holding) {
@@ -8138,7 +8212,7 @@ impl Node {
         let network: Vec<_> = self
             .deadlines
             .iter()
-            .filter(|(_, task)| !task.is_open_entries())
+            .filter(|(_, task)| !task.is_open_entries() && !matches!(task, Task::Emission))
             .map(|(token, _)| *token)
             .collect();
         for token in &network {
@@ -8462,6 +8536,7 @@ impl Node {
                     deferred,
                 },
                 Zeroizing::new(payload),
+                true,
             ),
             Command::PublishKeyed {
                 conv_id,
@@ -8475,6 +8550,7 @@ impl Node {
                     deferred,
                 },
                 Zeroizing::new(payload),
+                true,
             ),
             Command::Acknowledge { entry_id } => {
                 if self
@@ -8489,6 +8565,10 @@ impl Node {
             Command::ForgetConversation { conv_id } => {
                 self.forget_conversation(conv_id, envelope.id)
             }
+            Command::SetEmissionPolicy { conv_id, policy } => {
+                self.set_emission_policy(conv_id, policy)
+            }
+            Command::FlushEmissionQueue { conv_id } => self.flush_emission(conv_id),
         }
     }
 
@@ -8629,9 +8709,12 @@ impl Node {
         let mut ready = self
             .waiting_publications
             .iter()
-            .filter_map(|(publication, _)| {
-                let writer = self.restored_writers.get(&publication.conv_id)?;
-                writer.pulls_terminal().then_some(publication.conv_id)
+            .map(|(publication, _)| publication.conv_id)
+            .chain(self.emission_active.iter().copied())
+            .filter(|id| {
+                self.restored_writers
+                    .get(id)
+                    .is_some_and(RestoredWriter::pulls_terminal)
             });
         // A scanner can take many existing work slices. Round-robin by
         // writer, not by command, so another ready stream can finish first.
@@ -8825,7 +8908,8 @@ impl Node {
         read: &mut ReadBoxBody<'_>,
     ) -> Result<(), StepError> {
         for hash in hashes {
-            let position = writer.covered[&hash].position;
+            let proof = writer.covered[&hash];
+            let position = proof.position;
             if !epochs.contains(&position.epoch) || writer.opened_covered.contains(&hash) {
                 continue;
             }
@@ -8845,7 +8929,7 @@ impl Node {
             ) else {
                 continue;
             };
-            let Ok(opened) = scanner.open_own_commit_at(position.counter) else {
+            let Ok(opened) = scanner.open_own_commit_at(position.counter, proof.count) else {
                 continue;
             };
             let piece = PieceId::of(opened.signer, &opened.piece);
@@ -9017,6 +9101,7 @@ impl Node {
         &mut self,
         mut publication: Publication,
         mut payload: Zeroizing<Vec<u8>>,
+        use_emission_policy: bool,
     ) -> Result<Effects, StepError> {
         let conv_id = publication.conv_id;
         if let Some(key) = publication.key
@@ -9028,7 +9113,14 @@ impl Node {
         {
             return Ok(vec![publication.committed(key, result)]);
         }
-        if !self.store_can_reclaim && self.store_room.is_some_and(|(remaining, _)| remaining == 0) {
+        let delayed = use_emission_policy
+            && self.state.conversations.get(&conv_id).is_some_and(|conv| {
+                conv.emission.policy != EmissionPolicy::Now || !conv.emission.items.is_empty()
+            });
+        if !delayed
+            && !self.store_can_reclaim
+            && self.store_room.is_some_and(|(remaining, _)| remaining == 0)
+        {
             return Ok(vec![Self::emit(
                 NodeEvent::PublishFull { conv_id },
                 Some(publication.command),
@@ -9036,6 +9128,18 @@ impl Node {
         }
         if let Err(rejection) = self.validate_publication(conv_id) {
             return publication.rejected(rejection);
+        }
+        if delayed {
+            if publication.key.is_some()
+                && self.waiting_publications.iter().any(|(waiting, _)| {
+                    waiting.conv_id == conv_id && waiting.key == publication.key
+                })
+            {
+                publication.deferred = true;
+                self.waiting_publications.push_back((publication, payload));
+                return Ok(Vec::new());
+            }
+            return self.enqueue_emission(publication, payload);
         }
         if self.publication_waits(&conv_id) {
             publication.deferred = true;
@@ -9280,12 +9384,12 @@ impl Node {
                         .collect();
                     writer.opened_covered.clear();
                     for (&hash, proof) in &writer.covered {
-                        let by_position = writer
-                            .covered_by_position
-                            .entry(proof.position)
-                            .or_default();
-                        if !by_position.contains(&hash) {
-                            by_position.push(hash);
+                        for position in proof.positions() {
+                            let by_position =
+                                writer.covered_by_position.entry(position).or_default();
+                            if !by_position.contains(&hash) {
+                                by_position.push(hash);
+                            }
                         }
                         let by_piece = writer.covered_by_piece.entry(proof.blob_ref).or_default();
                         if !by_piece.contains(&hash) {
@@ -9378,6 +9482,17 @@ impl Node {
                     effects.extend(self.begin_pulls(key, entropy)?);
                 }
                 effects
+            }
+            AfterDurable::EmissionEnqueue(publication) => {
+                self.emission_active.insert(publication.conv_id);
+                self.wait_for_emission_key(publication);
+                Vec::new()
+            }
+            AfterDurable::EmissionIntent(release) => {
+                self.commit_emission(release, transaction, entropy)?
+            }
+            AfterDurable::EmissionExact(release) => {
+                self.finish_emission(release, transaction, entropy)?
             }
             AfterDurable::CensusCommitted => {
                 if self.new_archive_boxes.is_some() {
@@ -9479,6 +9594,14 @@ impl Node {
     /// An exact prepare refusal is neither a durability receipt nor an IO
     /// failure. Cancel the pending reservation durably before reporting Full.
     pub fn refuse_exact_publication(&mut self, id: TransactionId) -> Result<Effects, StepError> {
+        if self.pending.as_ref().is_some_and(|(_, after)| {
+            matches!(
+                after,
+                AfterDurable::EmissionEnqueue(_) | AfterDurable::EmissionExact(_)
+            )
+        }) {
+            return self.refuse_emission(id);
+        }
         let Some((token, AfterDurable::Commit(publication))) = self.pending.take() else {
             return Err(StepError::InvalidInput);
         };
@@ -10105,6 +10228,10 @@ impl Node {
             Task::OpenEntries => return self.resume_open_entries(read),
             Task::ReportOpenFailure(error) => return Err(error),
             Task::RetryReceipt(_) => return self.resume_receipt_retry(read),
+            Task::Emission => {
+                self.emission_deadline = None;
+                return Ok(Vec::new());
+            }
             _ => {}
         }
         if !self.online || self.state.airplane {
@@ -10113,7 +10240,10 @@ impl Node {
         match task {
             Task::Join(key) => self.begin_join(key, entropy),
             Task::VerifyOwnHistory => self.verify_own_history(read),
-            Task::OpenEntries | Task::ReportOpenFailure(_) | Task::RetryReceipt(_) => {
+            Task::OpenEntries
+            | Task::ReportOpenFailure(_)
+            | Task::RetryReceipt(_)
+            | Task::Emission => {
                 unreachable!("local processing was dispatched before the online gate")
             }
             Task::Registrations(key) => self.send_registration_jobs(key, Some(token), entropy),
@@ -10404,7 +10534,7 @@ impl Node {
                 let mut state = Snapshot::decode(state)?;
                 state.erase_expired(clock.wall, Self::ttl());
                 self.install_restored(state);
-                Vec::new()
+                return Ok(Vec::new());
             }
             Input::Command(envelope) => self.handle_command(envelope, clock, entropy, deferred)?,
             Input::Network(envelope) => {
@@ -10478,8 +10608,15 @@ impl Node {
                     .waiting_publications
                     .remove(index)
                     .expect("ready publication");
-                effects.extend(self.submit_publication(publication, payload)?);
+                // These arrived on the immediate path before C19 finished.
+                // A policy change while that fence was open cannot reorder
+                // a later durable batch ahead of them.
+                effects.extend(self.submit_publication(publication, payload, false)?);
                 continue;
+            }
+            if let Some(release) = self.ready_emission()? {
+                effects.extend(self.reserve_emission(release)?);
+                break;
             }
             let Some((queued, round)) = self.queued.pop_front() else {
                 if immediate {
@@ -10488,6 +10625,9 @@ impl Node {
                 break;
             };
             effects.extend(self.step_owned(queued, round, clock, entropy, read, true)?);
+        }
+        if self.pending.is_none() && !self.poisoned {
+            effects.extend(self.schedule_emission()?);
         }
         Ok(self.filter_current_effects(effects))
     }
@@ -10978,6 +11118,7 @@ mod observation_tests {
             .expect("expected checkpoint");
         let state = match decode_persist(persist).unwrap() {
             PersistOperation::Replace { state }
+            | PersistOperation::EnqueueEmission { state }
             | PersistOperation::Erase { state, .. }
             | PersistOperation::ProcessMarker { state, .. } => state,
             _ => panic!("not a batch or lifecycle checkpoint"),
@@ -11614,30 +11755,7 @@ mod observation_tests {
         count: u64,
         entropy: &mut Sequence,
     ) -> Vec<crate::author::CommittedEntry> {
-        use crate::author::{Author, CommitContext, LocalIdentity, WriterIdentity};
-        use airgraph_crypto::Secret;
-
-        let row = knowledge
-            .writers
-            .iter()
-            .find(|row| row.stream_index == [seed; 16])
-            .unwrap();
-        let mut author = Author::new(
-            WriterIdentity {
-                local: Arc::new(LocalIdentity {
-                    persona_seed: Secret::new([seed; 32]),
-                    device_seed: Secret::new([seed + 1; 32]),
-                    cert: row.cert,
-                }),
-                stream_index: row.stream_index,
-            },
-            crate::stream::Tip {
-                epoch: row.tip.as_ref().unwrap().epoch,
-                chain: Secret::new([seed; 32]),
-            },
-            None,
-            vec![],
-        );
+        let mut author = fixture_stream_author(knowledge, seed);
         (0..count)
             .map(|counter| {
                 let reserve = TransactionId(2 * counter + 1);
@@ -11667,6 +11785,201 @@ mod observation_tests {
                 author.place_committed(commit).unwrap()
             })
             .collect()
+    }
+
+    fn fixture_stream_author(
+        knowledge: &crate::identity::Knowledge,
+        seed: u8,
+    ) -> crate::author::Author {
+        use crate::author::{Author, LocalIdentity, WriterIdentity};
+        use airgraph_crypto::Secret;
+        let row = knowledge
+            .writers
+            .iter()
+            .find(|row| row.stream_index == [seed; 16])
+            .unwrap();
+        Author::new(
+            WriterIdentity {
+                local: Arc::new(LocalIdentity {
+                    persona_seed: Secret::new([seed; 32]),
+                    device_seed: Secret::new([seed + 1; 32]),
+                    cert: row.cert,
+                }),
+                stream_index: row.stream_index,
+            },
+            crate::stream::Tip {
+                epoch: row.tip.as_ref().unwrap().epoch,
+                chain: Secret::new([seed; 32]),
+            },
+            None,
+            vec![],
+        )
+    }
+
+    #[test]
+    fn ea4_c19_skips_covered_batch_until_middle_member_conflicts() {
+        for conflict in [false, true] {
+            let (mut node, mut entropy, _, _) = pull_input();
+            let knowledge = private_receive_fixture();
+            let conv_id = knowledge.conv_id;
+            let now = knowledge.clock.boundary(0).unwrap();
+            let mut author = fixture_stream_author(&knowledge, 10);
+            let cert = crate::identity::cert_digest(&author.identity.local.cert).unwrap();
+            author
+                .reserve_batch(
+                    [b"a", b"b", b"c"]
+                        .map(|p| Zeroizing::new(p.to_vec()))
+                        .into(),
+                    0,
+                    TransactionId(1),
+                )
+                .unwrap();
+            let context = || CommitContext {
+                read_depth: 4,
+                timestamp: 0,
+                now,
+                ttl: Node::ttl(),
+                maximum_derive: 2,
+            };
+            author
+                .commit_entry(
+                    TransactionId(1),
+                    TransactionId(2),
+                    &knowledge,
+                    context(),
+                    &mut entropy,
+                )
+                .unwrap();
+            let batch = author.place_committed(TransactionId(2)).unwrap();
+            let hash = batch.boxed.body_hash();
+            let offered = conflict.then(|| {
+                let mut fork = fixture_stream_author(&knowledge, 10);
+                fork.reserve_position(Vec::new(), 0, TransactionId(1))
+                    .unwrap();
+                fork.abandon_uncommitted();
+                fork.reserve_position(b"conflicting middle".to_vec(), 0, TransactionId(2))
+                    .unwrap();
+                fork.commit_entry(
+                    TransactionId(2),
+                    TransactionId(3),
+                    &knowledge,
+                    context(),
+                    &mut entropy,
+                )
+                .unwrap();
+                fork.place_committed(TransactionId(3)).unwrap()
+            });
+            let mut state = Snapshot::with_conversation(knowledge, Some(author));
+            let conv = state.conversations.get_mut(&conv_id).unwrap();
+            conv.emission.items.push_back(QueuedEmission {
+                key: None,
+                wall: now,
+                payload: Zeroizing::new(vec![4]),
+            });
+            state.own_commit_proofs.insert(
+                hash,
+                crate::recovery::OwnCommitProof {
+                    conversation: conv_id,
+                    cert,
+                    stream: batch.stream_index,
+                    position: Position {
+                        epoch: 0,
+                        counter: 0,
+                    },
+                    count: batch.count(),
+                    blob_ref: batch.own_blob_ref().unwrap(),
+                },
+            );
+            node.last_clock.wall = now;
+            node.install_restored(state);
+            node.online = true;
+            let writer = node.restored_writers.get_mut(&conv_id).unwrap();
+            for (key, pass) in &mut writer.rings {
+                pass.context = Some(node.rings[key].ring.context());
+            }
+            writer.observe_body(&batch.boxed.clone().into_archive(), now);
+            assert!(writer.pending_bodies.is_empty());
+            if let Some(offered) = &offered {
+                writer.observe_body(&offered.boxed, now);
+            }
+            let mut opens = 0;
+            node.verify_own_history(&mut |requested| {
+                if requested == hash {
+                    opens += 1;
+                    Some(batch.boxed.bytes().to_vec())
+                } else {
+                    offered
+                        .as_ref()
+                        .filter(|entry| requested == entry.boxed.body_hash())
+                        .map(|entry| entry.boxed.bytes().to_vec())
+                }
+            })
+            .unwrap();
+            assert_eq!(opens > 0, conflict);
+            assert_eq!(node.state.certificate_burns.is_burned(&cert), conflict);
+            assert_eq!(
+                node.state.conversations[&conv_id].reader.entry_forks(),
+                usize::from(conflict)
+            );
+        }
+    }
+
+    #[test]
+    fn ea4_queue_admission_accounts_for_future_envelope_width() {
+        let (mut node, _, _, _) = pull_input();
+        let knowledge = private_receive_fixture();
+        let conv_id = knowledge.conv_id;
+        let author = fixture_stream_author(&knowledge, 10);
+        let now = knowledge.clock.boundary(0).unwrap();
+        let capacity = airgraph_wire::derive_box_geometry().unwrap().piece_bytes;
+        let content = vec![9; capacity];
+        let actual = (0..=capacity)
+            .rev()
+            .find(|&len| {
+                author
+                    .fitting_prefix(conv_id, 0, now, 4, [&content[..len]])
+                    .unwrap()
+                    == 1
+            })
+            .unwrap();
+        let worst = (0..=actual)
+            .rev()
+            .find(|&len| author.can_queue(&content[..len]).unwrap())
+            .unwrap();
+        assert!(worst < actual);
+        assert!(author.can_queue(&content[..worst]).unwrap());
+        assert!(!author.can_queue(&content[..worst + 1]).unwrap());
+        node.state = Snapshot::with_conversation(knowledge, Some(author));
+        node.state
+            .conversations
+            .get_mut(&conv_id)
+            .unwrap()
+            .emission
+            .policy = EmissionPolicy::Quiet { window_secs: 10 };
+        assert!(matches!(
+            node.submit_publication(
+                Publication {
+                    conv_id,
+                    command: CommandId(1),
+                    key: None,
+                    deferred: false,
+                },
+                Zeroizing::new(content[..actual].to_vec()),
+                true
+            ),
+            Err(StepError::CommandRejected(
+                CommandRejection::CommitPublication(AuthorError::Size)
+            ))
+        ));
+        assert!(node.state.conversations[&conv_id].emission.items.is_empty());
+        assert!(
+            node.state.conversations[&conv_id]
+                .author
+                .as_ref()
+                .unwrap()
+                .high_water()
+                .is_none()
+        );
     }
 
     fn r1_payload(seed: u8, counter: u64) -> Vec<u8> {
@@ -12309,6 +12622,7 @@ mod observation_tests {
                 epoch: 0,
                 counter: 0,
             },
+            preceding_ids: Vec::new(),
             entry_id: [0; 32],
             boxed: boxed.archive_descriptor(),
             received,

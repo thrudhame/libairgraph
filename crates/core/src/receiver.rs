@@ -1601,14 +1601,19 @@ impl EntryScanner {
             finished: false,
         }
     }
-    /// A locally committed body has exactly one inner member; only an
-    /// image-owned counter can select its verified fork witness directly.
-    pub(crate) fn open_own_commit_at(mut self, counter: u64) -> Result<OpenedPiece, ReceiveError> {
-        if self.trials.next.len() != 1 {
+    /// Only an image-owned range can select each verified witness directly.
+    pub(crate) fn open_own_commit_at(
+        mut self,
+        first: u64,
+        count: u64,
+    ) -> Result<OpenedPiece, ReceiveError> {
+        if count == 0 || self.trials.next.len() as u64 != count {
             return Err(ReceiveError::Shape);
         }
-        self.trials.next[0] = Some(counter);
-        self.advance(1)?.ok_or(ReceiveError::Unopenable)
+        for (i, next) in self.trials.next.iter_mut().enumerate() {
+            *next = Some(first.checked_add(i as u64).ok_or(ReceiveError::Position)?);
+        }
+        self.advance(count)?.ok_or(ReceiveError::Unopenable)
     }
 
     /// At most budget actual message-key trials, across the whole piece. All

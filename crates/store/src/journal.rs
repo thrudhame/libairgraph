@@ -20,7 +20,7 @@ const RECEIPT_FORMAT: u32 = 5;
 const ORDINAL_PROOF_FORMAT: u32 = 6;
 // Feature bit fences old openers without conflating proof support with
 // receipt/fact/ordinal format variants. Rows without this bit stay unchanged.
-const OWN_COMMIT_FORMAT: u32 = 0x100;
+const OWN_COMMIT_FORMAT: u32 = 0x400;
 // The reference layout is chosen before any archive is opened or repaired.
 const HOURLY_REFS_FORMAT: u32 = 0x200;
 const HEADER_LEN: usize = 52;
@@ -85,6 +85,9 @@ pub(crate) fn validate(image: &Image) -> Result<(), StoreError> {
             || entry.reservation.position.0 <= last_position
             || entry.reservation.position.0 >= entry.reservation.transaction.0
             || entry.reservation.position > state.position_high_water
+            || entry
+                .own_commit
+                .is_some_and(|proof| proof.last_counter().is_none())
         {
             return Err(corrupt());
         }

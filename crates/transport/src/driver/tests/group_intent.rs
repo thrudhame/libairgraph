@@ -44,6 +44,161 @@ fn author_node(path: PathBuf) -> (Node, [u8; 32]) {
     (open(path), conv_id)
 }
 
+fn ea4_pin_non_evictable_body(node: &mut Node) -> u64 {
+    let expires = airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600;
+    let boxed = airgraph_core::census::make_heartbeat(0, 1, &mut OsEntropy).unwrap();
+    let placement = airgraph_wire::schema::encode_placement(&boxed.placement().placement());
+    node.edit_store_fixture(move |durable| {
+        durable
+            .store
+            .write_box(
+                BoxHeader {
+                    role: BoxRole::Indexer,
+                    protocol_id: boxed.id(),
+                    shelf: placement,
+                    placement,
+                    expires,
+                    conversation: None,
+                    ring: [0, 0, 0, 0, 0, 0, 0, 0, 4],
+                    own_commit: None,
+                },
+                boxed.bytes(),
+            )
+            .unwrap();
+    });
+    expires
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ea4_admission_refusal_does_not_queue_or_reserve() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut node, conv_id) = author_node(root.path().join("node"));
+    node.set_emission_policy(conv_id, EmissionPolicy::Quiet { window_secs: 10 })
+        .await
+        .unwrap();
+    ea4_pin_non_evictable_body(&mut node);
+    node.measuring_line_fixture(node.cut.status.usage.total_bytes);
+    let before = node.store_fixture(|durable| durable.store.recover_metadata().unwrap());
+    let id = node.publish(conv_id, vec![1; 200]).await.unwrap();
+    assert!(node.publish_was_rejected(id));
+    node.flush_emission_queue(conv_id).await.unwrap();
+    let after = node.store_fixture(|durable| durable.store.recover_metadata().unwrap());
+    assert_eq!(before.position_high_water, after.position_high_water);
+    assert_eq!(before.state.as_slice(), after.state.as_slice());
+    assert!(after.outbox.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ea4_exact_refusal_keeps_keys_and_fifo_until_capacity_frees() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("node");
+    let (mut node, conv_id) = author_node(path.clone());
+    let expires = ea4_pin_non_evictable_body(&mut node);
+    let line = node.cut.status.usage.total_bytes + 1000;
+    node.measuring_line_fixture(line);
+    node.set_emission_policy(
+        conv_id,
+        EmissionPolicy::Batch {
+            max_entries: 3,
+            max_wait_secs: 10,
+        },
+    )
+    .await
+    .unwrap();
+
+    for key in 1..=3 {
+        node.publish_keyed(conv_id, key, vec![key as u8])
+            .await
+            .unwrap();
+        node.wait_fixture().unwrap();
+    }
+    assert!(
+        matches!(node.events.pop_front(), Some(Output::Event(OwnedEvent {
+        command: None, event: NodeEvent::EmissionBlocked { conv_id: id },
+    })) if id == conv_id)
+    );
+    assert!(node.events.is_empty());
+    let blocked = node.store_fixture(|durable| durable.store.recover_metadata().unwrap());
+    assert_eq!(blocked.position_high_water.0, 1);
+    assert!(blocked.outbox.is_empty());
+    for _ in 0..3 {
+        node.input_fixture(Input::ClockAdvanced).unwrap();
+    }
+    assert!(node.events.is_empty());
+    assert_eq!(
+        node.store_fixture(|durable| durable
+            .store
+            .recover_metadata()
+            .unwrap()
+            .position_high_water),
+        blocked.position_high_water
+    );
+    drop(node);
+
+    let mut node = open(path);
+    node.measuring_line_fixture(line);
+    node.input_fixture(Input::ClockAdvanced).unwrap();
+    assert_eq!(
+        node.store_fixture(|durable| durable
+            .store
+            .recover_metadata()
+            .unwrap()
+            .position_high_water),
+        blocked.position_high_water
+    );
+    for key in 1..=3 {
+        node.publish_keyed(conv_id, key, b"substitute".to_vec())
+            .await
+            .unwrap();
+    }
+    node.wait_fixture().unwrap();
+    node.edit_store_fixture(move |durable| durable.store.expire_boxes(expires).unwrap());
+    node.input_fixture(Input::ClockAdvanced).unwrap();
+    let mut events = std::mem::take(&mut node.events);
+    for key in 1..=3 {
+        assert!(matches!(events.pop_front(), Some(Output::Event(OwnedEvent {
+            event: NodeEvent::PublishCommitted { key: committed, position, .. }, ..
+        })) if committed == key && position.counter == key + 2));
+    }
+    assert!(events.is_empty());
+    let (snapshot, bytes, proof) = node.store_fixture(|durable| {
+        let recovery = durable.store.recover_metadata().unwrap();
+        let [row] = recovery.outbox.as_slice() else {
+            panic!("one exact batch")
+        };
+        let snapshot = recover_reference_snapshot(&durable.store, LIMIT).unwrap();
+        (
+            snapshot,
+            durable.store.read_box_body(row.body).unwrap(),
+            row.own_commit.unwrap(),
+        )
+    });
+    let [entry] = snapshot.outbox.as_slice() else {
+        panic!("one exact batch")
+    };
+    assert_eq!(
+        (proof.first_counter, proof.count, proof.last_counter()),
+        (3, 3, Some(5))
+    );
+    let boxed = VerifiedBox::verify(bytes, entry.boxed.placement()).unwrap();
+    let opened = airgraph_core::receiver::verify_open_entry(
+        &snapshot.conversations[&conv_id].knowledge,
+        &boxed,
+        &[proof.epoch],
+        3..6,
+        128,
+    )
+    .unwrap();
+    assert_eq!(
+        opened
+            .entries
+            .iter()
+            .map(|entry| entry.payload[0])
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+}
+
 fn publish(conv_id: [u8; 32], id: u64, payload: &[u8]) -> Input {
     Command::PublishKeyed {
         conv_id,

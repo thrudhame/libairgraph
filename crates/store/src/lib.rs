@@ -111,12 +111,17 @@ pub struct OwnCommit {
     pub cert: [u8; 32],
     pub stream: [u8; 16],
     pub epoch: u64,
-    pub counter: u64,
+    pub first_counter: u64,
+    pub count: u64,
     pub blob_ref: [u8; 32],
 }
 
 impl OwnCommit {
-    const WIDTH: usize = 128;
+    const WIDTH: usize = 136;
+
+    pub fn last_counter(self) -> Option<u64> {
+        self.first_counter.checked_add(self.count.checked_sub(1)?)
+    }
 
     fn encode(self) -> [u8; Self::WIDTH] {
         let mut bytes = [0; Self::WIDTH];
@@ -124,21 +129,25 @@ impl OwnCommit {
         bytes[32..64].copy_from_slice(&self.cert);
         bytes[64..80].copy_from_slice(&self.stream);
         bytes[80..88].copy_from_slice(&self.epoch.to_be_bytes());
-        bytes[88..96].copy_from_slice(&self.counter.to_be_bytes());
-        bytes[96..].copy_from_slice(&self.blob_ref);
+        bytes[88..96].copy_from_slice(&self.first_counter.to_be_bytes());
+        bytes[96..104].copy_from_slice(&self.count.to_be_bytes());
+        bytes[104..].copy_from_slice(&self.blob_ref);
         bytes
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let bytes: &[u8; Self::WIDTH] = bytes.try_into().ok()?;
-        Some(Self {
+        let proof = Self {
             conversation: bytes[..32].try_into().ok()?,
             cert: bytes[32..64].try_into().ok()?,
             stream: bytes[64..80].try_into().ok()?,
             epoch: u64::from_be_bytes(bytes[80..88].try_into().ok()?),
-            counter: u64::from_be_bytes(bytes[88..96].try_into().ok()?),
-            blob_ref: bytes[96..].try_into().ok()?,
-        })
+            first_counter: u64::from_be_bytes(bytes[88..96].try_into().ok()?),
+            count: u64::from_be_bytes(bytes[96..104].try_into().ok()?),
+            blob_ref: bytes[104..].try_into().ok()?,
+        };
+        proof.last_counter()?;
+        Some(proof)
     }
 }
 

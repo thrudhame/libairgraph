@@ -29,6 +29,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use support::*;
 
+#[path = "support/emission_harness.rs"]
+mod emission_harness;
+
 fn installed_entry_ids(state: &Snapshot) -> BTreeSet<[u8; 32]> {
     state
         .conversations
@@ -1360,11 +1363,23 @@ fn c19_held_history() -> (
     NetworkEnvelope,
     airgraph_core::author::CommittedEntry,
 ) {
+    let (_, previous) = commit(b"written after the backup", 72000);
+    c19_held_history_for(previous)
+}
+
+fn c19_held_history_for(
+    previous: airgraph_core::author::CommittedEntry,
+) -> (
+    tempfile::TempDir,
+    kernel::Kernel,
+    NodeConfig,
+    NetworkEnvelope,
+    airgraph_core::author::CommittedEntry,
+) {
     use airgraph_wire::schema::{Response, Verb};
     use kernel::Kernel;
 
     let now = wall(72000);
-    let (_, previous) = commit(b"written after the backup", now.0.as_secs());
     let shelf = airgraph_core::tenant::Shelf::cut(0, [0; 32]).unwrap();
     let mut holder = Snapshot::default();
     holder.held.push((shelf, previous.boxed.clone(), now));
@@ -4084,6 +4099,43 @@ fn c10_missing_parent_is_durable_without_blocking_delivery() {
 }
 
 #[test]
+fn ea4_batch_policy_defers_the_first_durable_publish() {
+    let state = snapshot(7);
+    let conv = knowledge(&state).conv_id;
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = kernel::Kernel::new(root.path(), vec![config()], vec![state], wall(72000));
+    let bytes = encode_canonical(&Value::Array(vec![
+        Value::Uint(10),
+        b(&conv),
+        Value::Array(vec![Value::Uint(2), Value::Uint(3), Value::Uint(60)]),
+    ]));
+    let limit = ByteLimit(bytes.len());
+    kernel.input(
+        0,
+        Input::Command(CommandEnvelope {
+            id: CommandId(100),
+            body: VersionedBytes {
+                version: COMMAND_SCHEMA,
+                bytes: BoundedBytes::new(bytes, limit).unwrap(),
+            },
+        }),
+    );
+    kernel.drain_current();
+    kernel.command(
+        0,
+        Command::PublishTo {
+            conv_id: conv,
+            payload: b"first".to_vec(),
+        },
+    );
+    kernel.drain_current();
+    let state = kernel.recovered(0);
+    assert!(author(&state).high_water().is_none());
+    assert!(state.outbox.is_empty());
+    assert!(state.held.is_empty());
+}
+
+#[test]
 fn c22_forget_erases_only_the_named_listener() {
     let known = snapshot(7);
     let other = snapshot_for(8, [8; 32]);
@@ -5748,7 +5800,8 @@ fn r2_proof(
         cert: cert_digest(&author(state).identity.local.cert).unwrap(),
         stream: entry.stream_index,
         epoch: entry.position.epoch,
-        counter: entry.position.counter,
+        first_counter: entry.first_counter(),
+        count: entry.count(),
         blob_ref: entry.own_blob_ref().unwrap(),
     }
 }

@@ -18,7 +18,8 @@ const PROOF: OwnCommit = OwnCommit {
     cert: [5; 32],
     stream: [6; 16],
     epoch: 11,
-    counter: 2250,
+    first_counter: 2250,
+    count: 3,
     blob_ref: [8; 32],
 };
 
@@ -54,7 +55,7 @@ fn reference(body: BoxBody<'static>, proof: Option<OwnCommit>) -> BoxWrite<'stat
 fn seed(path: &Path) {
     let mut store = FileStore::open(path, OpenMode::Create(state(0))).unwrap();
     let reservation = store.reserve_intent(state(1)).unwrap();
-    assert_ne!(reservation.position.0, PROOF.counter);
+    assert_ne!(reservation.position.0, PROOF.first_counter);
     store
         .commit_own_exact_checkpoint(
             reservation,
@@ -81,7 +82,7 @@ fn own_commit_proof_requires_exact_matching_journal_and_role() {
     let wrong_counter = reference(
         BoxBody::Existing(exact),
         Some(OwnCommit {
-            counter: 0,
+            first_counter: 0,
             ..PROOF
         }),
     );

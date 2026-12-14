@@ -44,6 +44,7 @@ pub const AG_PAYLOAD_CONFLICT: u32 = 29;
 pub const AG_REGISTRANTS_PER_SHELF: u32 = 30;
 pub const AG_PAYLOAD_COMPLETE: u32 = 31;
 pub const AG_CONVERSATION_FORGOTTEN: u32 = 32;
+pub const AG_EMISSION_BLOCKED: u32 = 33;
 
 pub const AG_REQUEST_CONTEXT: u64 = 1;
 pub const AG_REQUEST_TOKEN: u64 = 2;
@@ -109,6 +110,10 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> Result<(AgEvent, Vec<u8>)
     };
     let mut data = Vec::new();
     match event.event {
+        NodeEvent::EmissionBlocked { conv_id } => {
+            view.kind = AG_EMISSION_BLOCKED;
+            view.conv_id = conv_id;
+        }
         NodeEvent::Conversations(_) => unreachable!("the driver owns list command replies"),
         NodeEvent::LocalReady { ring, id, epoch } => {
             view.kind = AG_LOCAL_READY;

@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 
+use airgraph::{AG_EMIT_BATCH, AG_EMIT_NOW, AG_EMIT_QUIET};
 use clap::{Arg, ArgAction, value_parser};
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -31,6 +32,8 @@ pub enum Line<'a> {
     Airplane(bool),
     List,
     Forget([u8; 32]),
+    Policy([u8; 32], u32, u64, u64),
+    Flush([u8; 32]),
     Publish([u8; 32], &'a str),
     PublishOnce([u8; 32], u64, String),
     Show,
@@ -51,6 +54,10 @@ pub fn parse_line(line: &str) -> Result<Option<Line<'_>>, &'static str> {
         _ if trimmed.starts_with("forget ") => {
             Line::Forget(conversation_id(&trimmed["forget ".len()..])?)
         }
+        _ if trimmed.starts_with("flush ") => {
+            Line::Flush(conversation_id(&trimmed["flush ".len()..])?)
+        }
+        _ if trimmed.starts_with("policy ") => parse_emission_policy(&trimmed["policy ".len()..])?,
         _ if trimmed.starts_with("publish-once ") => {
             let (conv_id, rest) = addressed(&trimmed["publish-once ".len()..])?;
             let (id, text) = rest
@@ -75,11 +82,36 @@ pub fn parse_line(line: &str) -> Result<Option<Line<'_>>, &'static str> {
             }
             _ => {
                 return Err(
-                    "expected status, airplane on|off, list, publish CONV_ID TEXT, forget CONV_ID, show, or quit",
+                    "expected status, airplane on|off, list, publish, forget, policy, flush, show, or quit",
                 );
             }
         },
     }))
+}
+
+fn parse_emission_policy(text: &str) -> Result<Line<'_>, &'static str> {
+    let mut words = text.split_ascii_whitespace();
+    let usage = "expected policy CONV_ID now|quiet SECONDS|batch COUNT SECONDS";
+    let id = conversation_id(words.next().ok_or(usage)?)?;
+    let positive = |word: Option<&str>| {
+        word.and_then(|n| n.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .ok_or(usage)
+    };
+    let (mode, count, seconds) = match words.next() {
+        Some("now") => (AG_EMIT_NOW, 0, 0),
+        Some("quiet") => (AG_EMIT_QUIET, 0, positive(words.next())?),
+        Some("batch") => (
+            AG_EMIT_BATCH,
+            positive(words.next())?,
+            positive(words.next())?,
+        ),
+        _ => return Err(usage),
+    };
+    if words.next().is_some() {
+        return Err(usage);
+    }
+    Ok(Line::Policy(id, mode, count, seconds))
 }
 
 fn addressed(text: &str) -> Result<([u8; 32], &str), &'static str> {
@@ -188,6 +220,31 @@ mod tests {
     use clap::error::ErrorKind;
 
     use super::{Command, parse_command};
+
+    #[test]
+    fn ea4_parses_explicit_emission_policies_and_flush() {
+        use super::{Line, parse_line};
+        let id = "ba".repeat(32);
+        assert_eq!(
+            parse_line(&format!("policy {id} now")),
+            Ok(Some(Line::Policy([0xba; 32], 0, 0, 0)))
+        );
+        assert_eq!(
+            parse_line(&format!("policy {id} quiet 4")),
+            Ok(Some(Line::Policy([0xba; 32], 1, 0, 4)))
+        );
+        assert_eq!(
+            parse_line(&format!("policy {id} batch 3 60")),
+            Ok(Some(Line::Policy([0xba; 32], 2, 3, 60)))
+        );
+        assert_eq!(
+            parse_line(&format!("flush {id}")),
+            Ok(Some(Line::Flush([0xba; 32])))
+        );
+        assert!(parse_line(&format!("policy {id} quiet 0")).is_err());
+        assert!(parse_line(&format!("policy {id} batch 0 60")).is_err());
+        assert!(parse_line(&format!("flush {id} extra")).is_err());
+    }
 
     #[test]
     fn c22_forget_requires_one_conversation_id() {

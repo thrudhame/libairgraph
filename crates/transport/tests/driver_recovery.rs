@@ -473,7 +473,8 @@ fn assert_old_store_schema_requires_reprovision(version: u32) {
         let [Value::Array(writer)] = conversations.as_mut_slice() else {
             panic!("one writer conversation");
         };
-        assert_eq!(writer.len(), 4);
+        assert_eq!(writer.len(), 5);
+        writer.pop(); // Schema 22 adds the unsigned emission queue.
         writer.pop(); // Schema 11 conversation has no keyed publish results.
     }
     fields[0] = Value::Uint(u64::from(version));
@@ -777,7 +778,7 @@ async fn actual_author_reserve_commit_and_restart_preserve_exact_ciphertext() {
     assert_eq!(before.outbox.len(), 1);
     let exact = before.outbox[0].exact.as_slice().to_vec();
     let image = std::fs::read(path.join("current.agstore")).unwrap();
-    assert_eq!(&image[8..12], &0x303u32.to_be_bytes());
+    assert_eq!(&image[8..12], &0x603u32.to_be_bytes());
     let journal = FileStore::open_for_schema(&path, OpenMode::Existing, STATE_SCHEMA.0)
         .unwrap()
         .recover_metadata()
@@ -811,6 +812,10 @@ async fn actual_author_reserve_commit_and_restart_preserve_exact_ciphertext() {
     assert_eq!(state.outbox.len(), 1);
     assert_eq!(state.outbox[0].boxed.bytes(), exact);
     let first_position = state.outbox[0].position;
+    let proof = reference.own_commit.expect("exact author range proof");
+    assert_eq!(proof.epoch, first_position.epoch);
+    assert_eq!(proof.first_counter, first_position.counter);
+    assert_eq!(proof.count, 1);
     assert_ne!(state.outbox[0].transaction.0, store_transaction.0);
     let mut node = restart_node(options(&path, pointer, false)).unwrap();
     node.start().await.unwrap();

@@ -20,6 +20,7 @@ header = """
  * OFFLINE: airplane. STATUS: airplane, online, held_boxes, open_foreground.
  * PIECE_ARRIVED: blob_id (reference), piece_kind, index, count.
  * PAYLOAD_COMPLETE: blob_id (reference). Normal poll signal without trace or ACK.
+ * EMISSION_BLOCKED: conv_id. Accepted items remain queued; no command ID.
  * CONTENT_FLAGGED: id (author cert digest).
  * CENSUS_PRESSURE: cohort, read_depth, observed_heartbeats, observed_shelves.
  * When has_expected is set, payload is the big-endian expected numerator

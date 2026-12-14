@@ -131,6 +131,17 @@ consecutive finalized results at the same read depth. This replaces the
 old census-pressure event's displayed estimate operands. It does not
 change the census estimate used by core.
 
+Scheduled send defaults to `now`. The CLI accepts `policy CONV_ID now`,
+`policy CONV_ID quiet SECONDS`, `policy CONV_ID batch COUNT SECONDS`, and
+`flush CONV_ID`. C callers use `ag_set_emission_policy` and
+`ag_flush_emission_queue`. A delayed publish must fit on its own even if
+the eventual position, timestamp, depth and parent list grow. A durable
+queue may report `emission_blocked` at release under store pressure;
+the uncommitted range is never reused and accepted entries stay queued.
+The blocking keyed publish still waits for an exact result; use ordinary
+`publish` to build a batch interactively in one CLI process. The private
+state and exact-commit proof formats changed; re-provision older stores.
+
 ## API and operator references
 
 Provider/feature metadata was read from `https://crates.io/api/v1/crates/`

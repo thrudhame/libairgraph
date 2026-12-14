@@ -6,6 +6,7 @@ pub mod census;
 pub mod clock;
 pub mod contract;
 pub mod directory;
+mod emission;
 pub mod events;
 pub mod helper;
 pub mod identity;
