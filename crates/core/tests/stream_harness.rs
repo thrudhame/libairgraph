@@ -5,7 +5,7 @@ use airgraph_core::author::{Author, CommitContext, LocalIdentity, WriterIdentity
 use airgraph_core::clock::FamilyClock;
 use airgraph_core::contract::*;
 use airgraph_core::events::{
-    Command, Node, NodeConfig, NodeEvent, RingConfig, observed_pointer_input,
+    COMMAND_SCHEMA, Command, Node, NodeConfig, NodeEvent, RingConfig, observed_pointer_input,
     validated_session_input,
 };
 use airgraph_core::identity::*;
@@ -4081,6 +4081,74 @@ fn c10_missing_parent_is_durable_without_blocking_delivery() {
     assert!(later.nodes[0].core.missing_parents(conv).is_empty());
     later.restart(0, c06_config());
     assert!(later.nodes[0].core.missing_parents(conv).is_empty());
+}
+
+#[test]
+fn c22_forget_erases_only_the_named_listener() {
+    let known = snapshot(7);
+    let other = snapshot_for(8, [8; 32]);
+    let forgotten = knowledge(&known).conv_id;
+    let retained = knowledge(&other).conv_id;
+    let now = wall(72000);
+    let boxed = authenticated_batch(
+        &known,
+        &[inner_case(0, 1), inner_case(1, 2), inner_case(2, 3)],
+    );
+    let body = boxed.id();
+    let mut state = listener(&known);
+    state
+        .conversations
+        .append(&mut listener(&other).conversations);
+    state.batch.number = 1;
+    state.batch.remaining = Some([body].into());
+    state.batch.processing.insert(body, (boxed.clone(), now));
+    state.held.push((boxed.placement(), boxed, now));
+    let config = || NodeConfig {
+        max_counter_trials: 1,
+        ..c06_config()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = kernel::Kernel::new(root.path(), vec![config()], vec![state], now);
+    kernel.command(0, Command::Start);
+    kernel.until(|k| c08_message_counters(k) == [0]);
+    let cut = kernel.events.len();
+    assert!(kernel.recovered(0).batch.processing.contains_key(&body));
+    assert!(kernel.recovered(0).acknowledged.is_empty());
+
+    let bytes = encode_canonical(&Value::Array(vec![
+        Value::Uint(9),
+        Value::Bytes(forgotten.to_vec()),
+    ]));
+    kernel.input_next(
+        0,
+        Input::Command(CommandEnvelope {
+            id: CommandId(44),
+            body: VersionedBytes {
+                version: COMMAND_SCHEMA,
+                bytes: BoundedBytes::new(bytes, ByteLimit(64)).unwrap(),
+            },
+        }),
+    );
+    kernel.until(|k| !k.recovered(0).conversations.contains_key(&forgotten));
+    assert!(kernel.events[cut..].is_empty());
+    kernel.drain_current();
+    assert!(kernel.events[cut..].iter().any(|(_, event)| {
+        matches!(event, NodeEvent::ConversationForgotten { conv_id } if *conv_id == forgotten)
+    }));
+    assert_eq!(c08_message_counters(&kernel), [0]);
+    let mut state = kernel.recovered(0);
+    assert!(state.conversations.contains_key(&retained));
+    assert!(!state.batch.processing.contains_key(&body));
+    assert!(state.held.iter().any(|(_, boxed, _)| boxed.id() == body));
+    let next = authenticated_batch_variant(&other, &[inner_case(0, 4)], 85, [81; 32]);
+    state.held.push((next.placement(), next, now));
+    let reopened = tempfile::tempdir().unwrap();
+    let mut later = kernel::Kernel::new(reopened.path(), vec![config()], vec![state], now);
+    later.command(0, Command::Start);
+    later.until(|k| c08_message_counters(k) == [0]);
+    assert!(later.events.iter().all(|(_, event)| {
+        !matches!(event, NodeEvent::Message { conv_id, .. } if *conv_id != retained)
+    }));
 }
 
 #[test]

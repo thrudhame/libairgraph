@@ -404,6 +404,11 @@ Reader progress belongs to core. It records positions, signed-content digests,
 and original ciphertext receipt IDs within the recovery window, not another
 copy of the signed piece or encrypted entry. An ordinary observation does not
 keep an archive body alive.
+Explicit listener forget removes an imported conversation and its receive
+state with one Erase checkpoint, including tombstones for its Reader and
+PROCESS facts. A matching receipt releases `ConversationForgotten` and
+discards that conversation's unread driver Messages. Shared serving holdings
+and app inboxes have separate owners and lifetimes.
 A proved entry fork retains its independently verifiable signed inner records
 in the reader, with the public device certificate. The reader captures these
 only when authenticated entries from one cert and stream disagree at one

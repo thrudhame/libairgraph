@@ -5,7 +5,7 @@
  * AgEvent codes and their meaningful fields (in addition to kind/command_id):
  * LOCAL_READY: id (local ring id), network_epoch, ring_family, connection_id.
  * REMOTE_JOINED: id (remote peer id), pointer, ring_family, connection_id.
- * IMPORTED: id (conversation id).
+ * IMPORTED, CONVERSATION_FORGOTTEN: id and conv_id (conversation ID).
  * CONTENT_PLACED: id (entry), blob_id, position_epoch, position_counter.
  * MESSAGE: id (entry), position_epoch, position_counter, verified payload.
  * OFFLINE: airplane. STATUS: airplane, online, held_boxes, open_foreground.
@@ -121,6 +121,8 @@
 #define AG_REGISTRANTS_PER_SHELF 30
 
 #define AG_PAYLOAD_COMPLETE 31
+
+#define AG_CONVERSATION_FORGOTTEN 32
 
 #define AG_REQUEST_CONTEXT 1
 
@@ -407,6 +409,14 @@ const char *ag_last_error(const struct AgNode *handle);
 AgResult ag_import_bundle(struct AgNode *handle,
                           struct AgBytes bundle,
                           struct AgBytes author_fingerprint);
+
+/*
+ Forget an imported listener conversation by its 32-byte ID.
+
+ # Safety
+ The handle must be valid for a call, and the ID slice must be readable.
+ */
+AgResult ag_forget_conversation(struct AgNode *handle, struct AgBytes conv_id);
 
 /*
  Write an ordered list into caller storage. Use null rows and zero capacity

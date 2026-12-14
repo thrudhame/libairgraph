@@ -1747,6 +1747,93 @@ fn fact_rows(node: &Node) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn c22_forget_removes_reference_facts_and_unread_driver_messages() {
+    use airgraph_core::identity::{
+        author_fingerprint, sign_knowledge_bundle, verify_import_bundle,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("node");
+    let (knowledge, mut author) = receipt_author();
+    let conv_id = knowledge.conv_id;
+    let bundle = sign_knowledge_bundle(
+        conv_id,
+        1,
+        &knowledge.secret,
+        knowledge.clock,
+        &knowledge.writers,
+        &author.identity.local.device_seed,
+        RECEIVED,
+    )
+    .unwrap();
+    let listener = verify_import_bundle(
+        &bundle,
+        author_fingerprint(&author.identity.local.cert.persona_pub).unwrap(),
+        None,
+    )
+    .unwrap();
+    let exact = author_receipt(&knowledge, &mut author, 1, b"unread", &mut OsEntropy);
+    let mut snapshot = sealed_snapshot(exact.boxed);
+    snapshot.conversations.insert(
+        conv_id,
+        airgraph_core::recovery::Conversation::new(listener, None),
+    );
+    let mut node = open(path.clone(), true, RECEIVED + 10).unwrap();
+    install_test_batch(&mut node, snapshot);
+    drop(node);
+    let mut node = open(path.clone(), false, RECEIVED + 10).unwrap();
+    node.start().await.unwrap();
+    while !node.events.iter().any(|output| {
+        matches!(output,
+        Output::Event(OwnedEvent { event: NodeEvent::Message { conv_id: observed, .. }, .. })
+        if *observed == conv_id)
+    }) {
+        let next = next_processing_input(&mut node);
+        node.input_fixture(next).unwrap();
+    }
+    assert!(!fact_rows(&node).is_empty());
+    node.forget_conversation(conv_id).await.unwrap();
+    let rows = fact_rows(&node);
+    assert!(rows.is_empty());
+    assert!(!node.events.iter().any(|output| matches!(
+        output,
+        Output::Event(OwnedEvent {
+            event: NodeEvent::Message { .. },
+            ..
+        })
+    )));
+    let before = recovered(&node).transaction;
+    node.forget_conversation(conv_id).await.unwrap();
+    assert_eq!(recovered(&node).transaction, before);
+    drop(node);
+    let mut reopened = open(path, false, RECEIVED + 10).unwrap();
+    assert!(reopened.list_conversations().await.unwrap().is_empty());
+    assert!(fact_rows(&reopened).is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn c22_forget_refuses_local_writer_without_persisting() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("node");
+    let (knowledge, author) = receipt_author();
+    let conv_id = knowledge.conv_id;
+    let mut snapshot = Snapshot::with_conversation(knowledge, Some(author));
+    snapshot.transaction = TransactionId(1024);
+    let mut node = open(path.clone(), true, RECEIVED + 10).unwrap();
+    install_test_batch(&mut node, snapshot);
+    drop(node);
+    let mut node = open(path.clone(), false, RECEIVED + 10).unwrap();
+    let before = std::fs::read(path.join("current.agstore")).unwrap();
+    assert!(matches!(
+        node.forget_conversation(conv_id).await,
+        Err(DriverError::Core(StepError::CommandRejected(
+            airgraph_core::contract::CommandRejection::ForgetRequiresListener
+        )))
+    ));
+    assert_eq!(std::fs::read(path.join("current.agstore")).unwrap(), before);
+    assert!(recovered(&node).conversations[&conv_id].author.is_some());
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn c15_quiescent_filestore_size_is_flat_after_real_messages_and_acks() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("node");

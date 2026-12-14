@@ -506,6 +506,7 @@ fn event_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
         AG_PIECE_ARRIVED => {
             json!({"event":"piece_arrived", "blob_ref":hex(&v.blob_id), "index":v.index, "count":v.count, "kind":v.piece_kind})
         }
+        AG_CONVERSATION_FORGOTTEN => json!({"event":"conversation_forgotten", "conv_id":id()}),
         AG_PAYLOAD_COMPLETE => {
             json!({"event":"payload_complete", "blob_ref":hex(&v.blob_id)})
         }
@@ -587,7 +588,9 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
     node.checked("start", unsafe { ag_node_start(node.0) })?;
     output.emit(json!({"event":"started", "profile":args.profile, "ask_while_discovering":recipe.ask_while_discovering,
         "withhold":recipe.withhold, "bind":args.bind.to_string(), "trace":args.trace}))?;
-    eprintln!("airgraph> status | airplane on|off | list | publish CONV_ID TEXT | show | quit");
+    eprintln!(
+        "airgraph> status | airplane on|off | list | publish CONV_ID TEXT | forget CONV_ID | show | quit"
+    );
     let (send, receive) = mpsc::sync_channel(1);
     // Only stdin is on this thread. The ABI handle and stdout have one owner.
     let _reader = thread::Builder::new()
@@ -631,6 +634,13 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
             }
             Ok(Some(Line::List)) => {
                 output.emit(list_conversations(&node)?)?;
+            }
+            Ok(Some(Line::Forget(conv_id))) => {
+                if let Err(error) = node.checked("forget", unsafe {
+                    ag_forget_conversation(node.0, bytes(&conv_id)?)
+                }) {
+                    output.emit(json!({"event":"forget_error", "conv_id":hex(&conv_id), "detail":error.to_string()}))?;
+                }
             }
             Ok(Some(Line::Publish(conv_id, text))) => match node.publish(conv_id, text) {
                 Ok(()) => {

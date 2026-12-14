@@ -998,6 +998,17 @@ impl ProcessCoverage {
         self.retain(|_, proof| proof.piece != piece);
     }
 
+    fn forget_conversation(&mut self, conv_id: [u8; 32]) {
+        self.retain(|conv, _| *conv != conv_id);
+        for (&body, proofs) in &mut self.0 {
+            for (&owner, proof) in proofs {
+                if proof.examined.remove(&conv_id).is_some() {
+                    self.1.insert((body, owner));
+                }
+            }
+        }
+    }
+
     pub(crate) fn dispute_position(
         &mut self,
         conv: [u8; 32],
@@ -1243,6 +1254,20 @@ fn piece_fact_key(piece: crate::piece_history::PieceId) -> Value {
 }
 
 impl ReferenceFactDelta {
+    pub(crate) fn forget_reader(
+        &mut self,
+        conv_id: [u8; 32],
+        positions: &[crate::receiver::EntryPosition],
+    ) {
+        for &position in positions {
+            self.rows.insert(
+                encode_canonical(&reader_fact_key(conv_id, position)),
+                (ReferenceFactKind::Reader, None),
+            );
+        }
+        self.compact = true;
+    }
+
     fn reader(
         &mut self,
         conv: [u8; 32],
@@ -1303,6 +1328,31 @@ impl ReferenceFactDelta {
 }
 
 impl Snapshot {
+    pub(crate) fn forget_listener(
+        &mut self,
+        conv_id: [u8; 32],
+    ) -> Result<Option<Reader>, crate::contract::CommandRejection> {
+        let Some(conv) = self.conversations.get(&conv_id) else {
+            return Ok(None);
+        };
+        if conv.author.is_some() || conv.knowledge.is_established() {
+            return Err(crate::contract::CommandRejection::ForgetRequiresListener);
+        }
+        let conv = self
+            .conversations
+            .remove(&conv_id)
+            .expect("checked listener");
+        for (id, installed) in conv.reader.audit_entry_ids() {
+            if installed {
+                self.batch.completed.remove(&id);
+                self.acknowledged.remove(&id);
+            }
+        }
+        self.process_coverage.forget_conversation(conv_id);
+        self.piece_history.expire(|conv, _| conv != conv_id);
+        Ok(Some(conv.reader))
+    }
+
     pub(crate) fn take_reference_delta(&mut self, receipt: Option<[u8; 32]>) -> ReferenceFactDelta {
         let mut delta = ReferenceFactDelta::default();
         delta.compact = std::mem::take(&mut self.compact_reference_facts);

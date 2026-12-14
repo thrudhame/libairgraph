@@ -2235,9 +2235,29 @@ impl Node {
                 }
                 Effect::CancelDeadline(token) => self.deadlines.cancel(token),
                 Effect::Emit(event) => {
+                    let decoded = decode_event(&event)?;
+                    if let NodeEvent::ConversationForgotten { conv_id } = decoded {
+                        self.events.retain_mut(|output| {
+                            if let Output::Event(OwnedEvent {
+                                event:
+                                    NodeEvent::Message {
+                                        conv_id: owner,
+                                        payload,
+                                        ..
+                                    },
+                                ..
+                            }) = output
+                                && *owner == conv_id
+                            {
+                                zeroize::Zeroize::zeroize(payload);
+                                return false;
+                            }
+                            true
+                        });
+                    }
                     self.events.push_back(Output::Event(OwnedEvent {
                         command: event.command,
-                        event: decode_event(&event)?,
+                        event: decoded,
                     }));
                 }
                 Effect::Persist(persist) => {
@@ -3086,6 +3106,14 @@ impl Node {
     }
     pub async fn acknowledge(&mut self, entry_id: [u8; 32]) -> Result<CommandId, DriverError> {
         self.command_boundary(Command::Acknowledge { entry_id }, true)
+            .await
+    }
+
+    pub async fn forget_conversation(
+        &mut self,
+        conv_id: [u8; 32],
+    ) -> Result<CommandId, DriverError> {
+        self.command_boundary(Command::ForgetConversation { conv_id }, true)
             .await
     }
     pub async fn status(&mut self) -> Result<NodeStatus, DriverError> {

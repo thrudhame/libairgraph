@@ -8,6 +8,7 @@ _Static_assert(sizeof(AgAddress) == 20, "address layout");
 _Static_assert(sizeof(((AgEvent *)0)->position_counter) == 8, "position width");
 _Static_assert(AG_POLL_WARNING == 24, "warning event kind");
 _Static_assert(AG_PAYLOAD_COMPLETE == 31, "payload completion event kind");
+_Static_assert(AG_CONVERSATION_FORGOTTEN == 32, "listener forget event kind");
 
 static void assert_state(const char *path) {
     AgNodeOptions opts = {0};
@@ -28,6 +29,11 @@ static void assert_state(const char *path) {
     assert(ag_list_conversations(node, NULL, 0, &conversations) == AG_OK);
     assert(conversations == 0);
     assert(!ag_last_error(node));
+    const uint8_t unknown[32] = {0};
+    assert(ag_forget_conversation(node, (AgBytes){unknown, 31}) == AG_INVALID_INPUT);
+    assert(ag_forget_conversation(node, (AgBytes){unknown, sizeof(unknown)}) == AG_OK);
+    assert(ag_forget_conversation(node, (AgBytes){unknown, sizeof(unknown)}) == AG_OK);
+    assert(ag_poll_event(node, 0, &event) == AG_NO_EVENT && !event);
     assert(ag_node_session_slots(node, &slots) == AG_OK && slots);
     assert(ag_node_start(node) == AG_OK);
     assert(ag_node_status(node, &status) == AG_OK && status.online);

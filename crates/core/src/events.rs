@@ -159,6 +159,9 @@ pub enum Command {
     Acknowledge {
         entry_id: [u8; 32],
     },
+    ForgetConversation {
+        conv_id: [u8; 32],
+    },
 }
 
 impl Command {
@@ -191,6 +194,7 @@ impl Command {
                 Value::Bytes(payload),
             ]),
             Self::Acknowledge { entry_id } => Value::Array(vec![Value::Uint(6), b(&entry_id)]),
+            Self::ForgetConversation { conv_id } => Value::Array(vec![Value::Uint(9), b(&conv_id)]),
         };
         let bytes = encode_canonical(&value);
         erase_value(&mut value);
@@ -252,6 +256,9 @@ fn decode_command_value(value: &Value) -> Result<Command, StepError> {
         (6, 2) => Ok(Command::Acknowledge {
             entry_id: fields[1].fixed().map_err(bad)?,
         }),
+        (9, 2) => Ok(Command::ForgetConversation {
+            conv_id: fields[1].fixed().map_err(bad)?,
+        }),
         _ => Err(StepError::InvalidInput),
     }
 }
@@ -275,6 +282,9 @@ pub enum NodeEvent {
         peer: Peer,
     },
     Imported {
+        conv_id: [u8; 32],
+    },
+    ConversationForgotten {
         conv_id: [u8; 32],
     },
     ContentPlaced {
@@ -450,6 +460,9 @@ fn event_value(event: &NodeEvent) -> Value {
             airgraph_wire::schema::pointer_value(peer.pointer),
         ]),
         NodeEvent::Imported { conv_id } => Value::Array(vec![Value::Uint(2), b(conv_id)]),
+        NodeEvent::ConversationForgotten { conv_id } => {
+            Value::Array(vec![Value::Uint(17), b(conv_id)])
+        }
         NodeEvent::PublishFull { conv_id } => Value::Array(vec![Value::Uint(11), b(conv_id)]),
         NodeEvent::PublishCommitted {
             conv_id,
@@ -644,6 +657,9 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
         (16, 2) => Ok(NodeEvent::PayloadComplete {
             blob_ref: fields[1].fixed().map_err(bad)?,
         }),
+        (17, 2) => Ok(NodeEvent::ConversationForgotten {
+            conv_id: fields[1].fixed().map_err(bad)?,
+        }),
         (13, 5) => Ok(NodeEvent::PublishCommitted {
             conv_id: fields[1].fixed().map_err(bad)?,
             key: fields[2].uint().map_err(bad)?,
@@ -712,7 +728,9 @@ fn publish_rejection_value(rejection: CommandRejection) -> Value {
         CommandRejection::WriterIdentity(error) => (3, Some(error)),
         CommandRejection::ReservePosition(error) => (4, Some(error)),
         CommandRejection::CommitPublication(error) => (5, Some(error)),
-        CommandRejection::Import(_) => unreachable!("publish does not import"),
+        CommandRejection::Import(_) | CommandRejection::ForgetRequiresListener => {
+            unreachable!("not a publication rejection")
+        }
     };
     Value::Array(vec![
         Value::Uint(code),
@@ -1286,8 +1304,15 @@ impl Task {
 #[derive(Debug)]
 enum AfterDurable {
     Start,
-    Offline { sealed: bool },
+    Offline {
+        sealed: bool,
+    },
     Imported([u8; 32]),
+    Forgotten {
+        conv_id: [u8; 32],
+        command: CommandId,
+        positions: Vec<EntryPosition>,
+    },
     Intent(Publication),
     Commit(Publication),
     CensusCommitted,
@@ -2062,14 +2087,16 @@ impl Node {
                     )?,
                 }
             }
-            AfterDurable::Start | AfterDurable::Scrub(_) => PersistAction::Erase {
-                retain: self
-                    .state
-                    .outbox
-                    .iter()
-                    .map(|entry| entry.transaction)
-                    .collect(),
-            },
+            AfterDurable::Start | AfterDurable::Scrub(_) | AfterDurable::Forgotten { .. } => {
+                PersistAction::Erase {
+                    retain: self
+                        .state
+                        .outbox
+                        .iter()
+                        .map(|entry| entry.transaction)
+                        .collect(),
+                }
+            }
             AfterDurable::BatchMarker => PersistAction::ProcessMarker {
                 marker: self.state.batch.number,
             },
@@ -2100,21 +2127,30 @@ impl Node {
                 .state
                 .reference_image(inner_limit)
                 .and_then(|reference| action.operation(transaction, reference, &self.state))
-                .map(|operation| PreparedArchive {
-                    transaction,
-                    operation,
-                    airplane: self.state.airplane,
-                    facts: self.state.take_reference_delta(receipt),
-                    uploads: self.state.take_archive_uploads(held.expect("archive mode")),
-                    data_offers: match &after {
-                        AfterDurable::ReaderData(page) => page
-                            .offers
-                            .iter()
-                            .cloned()
-                            .map(|boxed| (page.ask.shelf, boxed, page.received))
-                            .collect(),
-                        _ => Vec::new(),
-                    },
+                .map(|operation| {
+                    let mut facts = self.state.take_reference_delta(receipt);
+                    if let AfterDurable::Forgotten {
+                        conv_id, positions, ..
+                    } = &after
+                    {
+                        facts.forget_reader(*conv_id, positions);
+                    }
+                    PreparedArchive {
+                        transaction,
+                        operation,
+                        airplane: self.state.airplane,
+                        facts,
+                        uploads: self.state.take_archive_uploads(held.expect("archive mode")),
+                        data_offers: match &after {
+                            AfterDurable::ReaderData(page) => page
+                                .offers
+                                .iter()
+                                .cloned()
+                                .map(|boxed| (page.ask.shelf, boxed, page.received))
+                                .collect(),
+                            _ => Vec::new(),
+                        },
+                    }
                 });
             archive_prepared = prepared.is_ok();
             self.archive_checkpoint = Some(PendingArchive {
@@ -8424,8 +8460,54 @@ impl Node {
                     Ok(Vec::new())
                 }
             }
+            Command::ForgetConversation { conv_id } => {
+                self.forget_conversation(conv_id, envelope.id)
+            }
         }
     }
+
+    fn forget_conversation(
+        &mut self,
+        conv_id: [u8; 32],
+        command: CommandId,
+    ) -> Result<Effects, StepError> {
+        let Some(reader) = self
+            .state
+            .forget_listener(conv_id)
+            .map_err(StepError::CommandRejected)?
+        else {
+            return Ok(Vec::new());
+        };
+        for (entry_id, _) in reader.audit_entry_ids() {
+            self.message_validity.remove(&entry_id);
+        }
+        let mut affected_bodies = BTreeSet::new();
+        self.pending_open.retain(|key, _| {
+            if key.conversation == conv_id {
+                affected_bodies.insert(key.blob);
+                false
+            } else {
+                true
+            }
+        });
+        if self
+            .open_slice
+            .is_some_and(|(key, _)| key.conversation == conv_id)
+        {
+            self.open_slice = None;
+        }
+        for body in affected_bodies {
+            self.complete_body_when_idle(body);
+        }
+        self.receipt_retries.clear();
+        self.stage_receipt_retries();
+        self.persist(AfterDurable::Forgotten {
+            conv_id,
+            command,
+            positions: reader.fact_positions().collect(),
+        })
+    }
+
     fn conversation_output(&self, id: CommandId) -> Result<Effects, StepError> {
         let rows = self
             .state
@@ -9283,6 +9365,17 @@ impl Node {
                 effects
             }
             AfterDurable::AppAck(_) => Vec::new(),
+            AfterDurable::Forgotten {
+                conv_id, command, ..
+            } => {
+                let mut effects = vec![Self::emit(
+                    NodeEvent::ConversationForgotten { conv_id },
+                    Some(command),
+                )];
+                effects.extend(self.schedule_open_entries()?);
+                effects.extend(self.schedule_receipt_retry()?);
+                effects
+            }
             AfterDurable::ReaderData(page) => self.finish_admitted_data(*page, entropy, read)?,
             AfterDurable::Effects(effects) | AfterDurable::BatchSealed(effects) => effects,
             AfterDurable::BatchMarker => {
