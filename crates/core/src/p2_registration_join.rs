@@ -225,7 +225,7 @@ fn b13_first_ready_waits_for_local_schedule_not_register_acceptance() {
     let member = remote(3, 3);
     node.pulls.clear();
     node.online = true;
-    node.config.minimum_depth = 5;
+    node.kcontrol = KControl::new(5, 5);
     let received = node.current_wall();
     let shelf = held_heartbeat(&mut node, &mut entropy, 5, received);
     wake_contact(&mut node, key, member);
@@ -278,7 +278,7 @@ fn registration_fixture_at(
     received: WallTime,
 ) -> (Node, Sequence, RingKey, Shelf, Peer, Effects) {
     let (mut node, mut entropy, key) = wake_node(1);
-    node.config.minimum_depth = 4;
+    node.kcontrol = KControl::new(4, 4);
     if !at.is_zero() {
         node.last_clock.wall = WallTime(at);
         node.initialize_rings(node.last_clock, &mut entropy)

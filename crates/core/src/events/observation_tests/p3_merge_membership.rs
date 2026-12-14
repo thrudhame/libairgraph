@@ -12,7 +12,7 @@ fn fixture(rows: u8) -> (Node, Sequence, PullId, Shelf, CommittedEntry) {
     let entry = r1_authored_entries(&knowledge, node.current_wall(), 10, 1, &mut entropy)
         .pop()
         .unwrap();
-    let shelf = Shelf::cut(node.config.read_depth, entry.boxed.placement().key()).unwrap();
+    let shelf = Shelf::cut(node.kcontrol.read_depth(), entry.boxed.placement().key()).unwrap();
     node.state = Snapshot::with_conversation(knowledge, None);
     let ring = &mut node.rings.values_mut().next().unwrap().ring;
     assert!(ring.joined(ring.context()));

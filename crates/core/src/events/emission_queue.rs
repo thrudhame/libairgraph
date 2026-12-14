@@ -136,7 +136,7 @@ impl Node {
                 conv_id,
                 epoch,
                 now,
-                self.config.read_depth,
+                self.kcontrol.read_depth(),
                 queue
                     .items
                     .iter()
@@ -281,7 +281,7 @@ impl Node {
                 transaction,
                 &conv.knowledge,
                 CommitContext {
-                    read_depth: self.config.read_depth,
+                    read_depth: self.kcontrol.read_depth(),
                     timestamp: release.wall.0.as_secs(),
                     now,
                     ttl: Self::ttl(),

@@ -13,6 +13,7 @@ use crate::emission::QueuedEmission;
 use crate::helper::{Helper, RequesterSession, ScopeOffer, ScopeOwner};
 use crate::identity::{IdentityError, verify_import_bundle};
 use crate::inventory_selection::InventoryCursor;
+use crate::kcontrol::{KControl, MAX_READ_DEPTH};
 use crate::piece_history::{PieceId, PieceSighting};
 use crate::pull::{
     Ask, AskKind, AskPool, Pull, PullId, ReachProgress, ReaderLevers, Reservation, WaitingAsk,
@@ -129,6 +130,7 @@ pub struct RingConfig {
 pub struct NodeConfig {
     pub rings: Vec<RingConfig>,
     pub levers: ReaderLevers,
+    /// Initial conversation read depth; live depth belongs to k-control.
     pub read_depth: u16,
     pub minimum_depth: u16,
     pub tenant_capacity: usize,
@@ -1783,6 +1785,7 @@ pub struct ExpiredTenantHolding {
 
 pub struct Node {
     config: NodeConfig,
+    kcontrol: KControl,
     state: Snapshot,
     holding_index: HoldingIndex,
     rings: HashMap<RingKey, RingWork>,
@@ -1860,7 +1863,7 @@ pub struct Node {
 impl Node {
     pub fn new(config: NodeConfig) -> Result<Self, StepError> {
         if config.minimum_depth > config.read_depth
-            || config.read_depth >= 256
+            || config.read_depth > MAX_READ_DEPTH
             || config.max_counter_trials == 0
             || config
                 .rings
@@ -1874,6 +1877,7 @@ impl Node {
             return Err(StepError::InvalidInput);
         }
         Ok(Self {
+            kcontrol: KControl::new(config.read_depth, config.minimum_depth),
             config,
             state: Snapshot::default(),
             holding_index: HoldingIndex::default(),
@@ -3316,7 +3320,7 @@ impl Node {
                         &knowledge.secret,
                         &row.stream_index,
                         epoch,
-                        self.config.read_depth,
+                        self.kcontrol.read_depth(),
                     )
                     .map_err(|_| StepError::InvalidInput)?;
                     if !shelves.contains(&shelf) {
@@ -3340,7 +3344,7 @@ impl Node {
                                 &knowledge.secret,
                                 &row.stream_index,
                                 epoch,
-                                self.config.read_depth,
+                                self.kcontrol.read_depth(),
                             )
                             .map_err(|_| StepError::InvalidInput)?;
                             if !historical.contains(&shelf) {
@@ -4282,7 +4286,7 @@ impl Node {
             .map(|contact| contact.peer)
             .collect();
         let lookups = destination
-            .ancestors(self.config.minimum_depth)
+            .ancestors(self.kcontrol.minimum_depth())
             .into_iter()
             .skip(1)
             .map(|shelf| (shelf, Lookup::new(shelf.key(), book.clone())))
@@ -4342,7 +4346,7 @@ impl Node {
                 work.checks = plan_ancestor_copies(
                     work.original,
                     work.boxed.placement(),
-                    self.config.minimum_depth,
+                    self.kcontrol.minimum_depth(),
                     copy.blob,
                     |shelf| {
                         let mut peers = work
@@ -4538,7 +4542,7 @@ impl Node {
         let mut hold = |write: Shelf| {
             ladders.extend(
                 write
-                    .ancestors(self.config.minimum_depth)
+                    .ancestors(self.kcontrol.minimum_depth())
                     .into_iter()
                     .map(|shelf| (shelf, write.depth())),
             );
@@ -4552,7 +4556,7 @@ impl Node {
                             &knowledge.secret,
                             &row.stream_index,
                             epoch,
-                            self.config.read_depth + 1,
+                            self.kcontrol.read_depth() + 1,
                         )
                         .map_err(|_| StepError::InvalidInput)?,
                     );
@@ -4850,7 +4854,7 @@ impl Node {
             .cloned()
             .collect();
         for entry in entries {
-            let shelf = Shelf::cut(self.config.read_depth, entry.boxed.placement().key())
+            let shelf = Shelf::cut(self.kcontrol.read_depth(), entry.boxed.placement().key())
                 .ok_or(StepError::InvalidInput)?;
             let holding = self.holding(&entry.boxed);
             let result = self.merge_tenant(shelf, vec![holding.clone()], entry.received);
@@ -4952,9 +4956,9 @@ impl Node {
             return self.schedule_census(entropy);
         }
         let read_depth = if self.state.census.latest().is_some() {
-            self.config.read_depth
+            self.kcontrol.read_depth()
         } else {
-            self.config.minimum_depth
+            self.kcontrol.minimum_depth()
         };
         let boxed =
             make_heartbeat(cohort, read_depth + 1, entropy).map_err(|_| StepError::InvalidInput)?;
@@ -6473,7 +6477,7 @@ impl Node {
                 });
                 // Census trials belong to fetched envelopes, irrespective of
                 // later admission or stream processing, not to retained holdings.
-                let census_changed = ask.shelf.depth() == self.config.read_depth
+                let census_changed = ask.shelf.depth() == self.kcontrol.read_depth()
                     && self.state.census.observe_data(
                         Self::network_epoch(self.last_clock),
                         ask.shelf,
@@ -9437,7 +9441,7 @@ impl Node {
                     commit,
                     &conv.knowledge,
                     CommitContext {
-                        read_depth: self.config.read_depth,
+                        read_depth: self.kcontrol.read_depth(),
                         timestamp: clock.wall.0.as_secs(),
                         now: clock.wall,
                         ttl: Self::ttl(),
@@ -11029,8 +11033,7 @@ mod observation_tests {
             node.new_archive_boxes = Some(Vec::new());
         }
         node.online = true;
-        node.config.read_depth = 0;
-        node.config.minimum_depth = 0;
+        node.kcontrol = KControl::new(0, 0);
         node.set_store_room(0, 1);
         node.enable_observations();
         let shelf = Shelf::cut(0, [0; 32]).unwrap();
@@ -13255,8 +13258,7 @@ mod observation_tests {
         fn node() -> (Node, Sequence, RingKey) {
             let (mut node, entropy, key) = wake_node(1);
             node.last_clock.wall = WallTime(Duration::from_secs(3 * 7200));
-            node.config.read_depth = 16;
-            node.config.minimum_depth = 16;
+            node.kcontrol = KControl::new(16, 16);
             wake_contact(&mut node, key, holder_peer(REMOTE));
             assert_eq!(
                 node.rings[&key].ring.book().nearest(&[0; 32], 1),
@@ -14116,7 +14118,7 @@ mod observation_tests {
         let (mut node, _, _, _) = pull_input();
         node.config.rings[0].pointer = holder_peer(id).pointer;
         node.config.tenant_capacity = usize::MAX;
-        node.config.minimum_depth = 0;
+        node.kcontrol = KControl::new(4, 0);
         node.pulls.clear();
         let mut entropy = Sequence(id);
         node.initialize_rings(node.last_clock, &mut entropy)
@@ -14540,7 +14542,7 @@ mod observation_tests {
             None,
         )
         .unwrap();
-        node.config.read_depth = shelf.depth();
+        node.kcontrol = KControl::new(shelf.depth(), node.kcontrol.minimum_depth());
         node.state.conversations.insert(
             knowledge.conv_id,
             crate::recovery::Conversation::new(knowledge, None),
@@ -16215,8 +16217,7 @@ mod observation_tests {
 
             fn on_shelf(shelf: Shelf) -> Self {
                 let (mut node, mut entropy, _, _) = pull_input();
-                node.config.read_depth = 1;
-                node.config.minimum_depth = 1;
+                node.kcontrol = KControl::new(1, 1);
                 node.config.tenant_capacity = 1024 * 1024;
                 node.last_clock.wall = WallTime(Duration::from_secs(
                     (COHORT + 1) * v0::NETWORK_EPOCH_HOURS * 3600 + 1,
@@ -16567,6 +16568,35 @@ mod observation_tests {
         }
 
         #[test]
+        fn census_and_registration_use_the_depth_owner() {
+            for (has_estimate, write_depth) in [(false, 3), (true, 4)] {
+                let (mut node, mut entropy, _) = wake_node(1);
+                node.kcontrol = KControl::new(3, 2);
+                let epoch = COHORT + 2;
+                census_ready_at(&mut node, &mut entropy, census_clock(epoch));
+                if has_estimate {
+                    let shelf = Shelf::cut(3, [0; 32]).unwrap();
+                    assert!(node.state.census.observe_read(epoch - 1, shelf, 0));
+                    assert!(node.state.census.finalize(epoch).is_some());
+                }
+
+                node.commit_census(epoch, &mut entropy).unwrap();
+                let placement = node.state.census.records[0].boxed.placement();
+                assert_eq!(
+                    placement.depth(),
+                    write_depth,
+                    "finalized census estimate: {has_estimate}"
+                );
+                assert_eq!(
+                    node.registration_ladders().unwrap(),
+                    (2..=write_depth)
+                        .map(|depth| (Shelf::cut(depth, placement.key()).unwrap(), write_depth))
+                        .collect()
+                );
+            }
+        }
+
+        #[test]
         fn census_retirement_rollback_skips_seen_and_unposted_epochs_then_recovers() {
             let mut reader = Reader::new();
             let node = &mut reader.node;
@@ -16576,7 +16606,7 @@ mod observation_tests {
             // This witness reopens the inline checkpoint. Archive body
             // resolution and admission have separate custody controls.
             node.new_archive_boxes = None;
-            node.config.read_depth = 3;
+            node.kcontrol = KControl::new(3, 1);
             let mut first_clock = census_clock(earlier);
             first_clock.wall.0 += Duration::from_secs(30);
             census_ready_at(node, entropy, first_clock);
