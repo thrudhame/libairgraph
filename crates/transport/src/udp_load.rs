@@ -405,6 +405,142 @@ async fn reply_preserves_validated_reverse_session() {
 }
 
 #[tokio::test]
+async fn field_delivery_wrong_peer_refuses_on_the_existing_session() {
+    let mut chat = Chat::new();
+    chat.get(1).unwrap();
+    chat.scripted_pump(VecDeque::new(), &mut vec![], |_, _, _| false);
+    let [requester, responder, ..] = chat.peers;
+    let [a, b, ..] = &mut chat.movers;
+    let session = a.peers[&responder.pointer];
+    let metadata = NetworkMetadata {
+        request: RequestToken {
+            context: chat.context,
+            id: RequestId([0x71; 32]),
+        },
+        origin: requester,
+        recipient: Peer {
+            id: [0x72; 32],
+            ..responder
+        },
+        path: NetworkPath::Direct,
+        origin_validation: OriginValidation::Unvalidated,
+        reverse_path: None,
+    };
+    a.queue(
+        NetworkEnvelope {
+            metadata,
+            body: BoundedBytes::new(chat.bodies[0].clone(), ByteLimit(chat.bodies[0].len()))
+                .unwrap(),
+        },
+        chat.now,
+    )
+    .unwrap();
+    b.enable_observations();
+    let open = a.tick(chat.now).unwrap().datagrams.pop().unwrap();
+    let mut refusal = b
+        .ingest(&open.bytes, requester.pointer, 300, chat.now)
+        .expect("authenticated wrong recipient must get a refusal");
+    assert!(refusal.events.is_empty());
+    assert_eq!(refusal.datagrams.len(), 1);
+    let refusal = refusal.datagrams.pop().unwrap();
+    let frame = decode_frame(&refusal.bytes).unwrap();
+    assert_eq!((frame.kind, frame.session), (FrameKind::Refused, session));
+    assert!(
+        b.take_observations().iter().any(|fact| {
+            fact.reason == "wrong_peer" && fact.token == Some(metadata.request.id.0)
+        })
+    );
+    assert!(!b.incoming.iter().any(|(key, _)| key.token == frame.token));
+    let completed = a
+        .ingest(&refusal.bytes, responder.pointer, 300, chat.now)
+        .unwrap();
+    assert!(matches!(
+        completed.events.as_slice(),
+        [MoverEvent::Completion(done)] if done.metadata == metadata
+            && done.outcome == NetworkOutcome::Refused
+    ));
+    assert!(a.outgoing.is_empty());
+    let later = chat.now + retransmission_timeout(Duration::ZERO);
+    assert!(a.tick(later).unwrap().datagrams.is_empty());
+    assert!(a.handshakes.is_empty());
+    assert!(a.stale_request_paths.is_empty());
+    assert_eq!(a.peers[&responder.pointer], session);
+    assert_eq!(a.sessions.len(), 1);
+}
+
+#[tokio::test]
+async fn field_delivery_unadmitted_open_redials_only_once() {
+    let mut chat = Chat::new();
+    chat.get(1).unwrap();
+    chat.scripted_pump(VecDeque::new(), &mut vec![], |_, _, _| false);
+    let first_session = chat.movers[0].peers[&chat.peers[1].pointer];
+    chat.get(1).unwrap();
+    let [a, b, ..] = &mut chat.movers;
+    let [requester, responder, ..] = chat.peers;
+    let mut completed = Vec::new();
+    let mut opens = Vec::new();
+    let mut hellos = 0;
+    let mut now = chat.now;
+    for _ in 0..3 * (usize::from(MOVER_RETRIES) + 3) {
+        let mut output = a.tick(now).unwrap();
+        loop {
+            completed.extend(output.events.into_iter().filter_map(|event| match event {
+                MoverEvent::Completion(done) => Some(done),
+                _ => None,
+            }));
+            let Some(packet) = output.datagrams.pop() else {
+                break;
+            };
+            assert!(output.datagrams.is_empty());
+            let frame = decode_frame(&packet.bytes).unwrap();
+            if frame.kind == FrameKind::RequestOpen {
+                opens.push((
+                    frame.session,
+                    frame.token,
+                    MessageOpen::decode(&frame.payload).unwrap().round,
+                ));
+                break;
+            }
+            hellos += usize::from(frame.kind == FrameKind::Hello);
+            let mut reply = b
+                .ingest(&packet.bytes, requester.pointer, 300, now)
+                .unwrap();
+            assert_eq!(reply.datagrams.len(), 1);
+            output = a
+                .ingest(
+                    &reply.datagrams.pop().unwrap().bytes,
+                    responder.pointer,
+                    300,
+                    now,
+                )
+                .unwrap();
+        }
+        if !completed.is_empty() || hellos > 1 {
+            break;
+        }
+        now = a.next_deadline(now).unwrap();
+    }
+    assert_eq!(hellos, 1, "OPEN exhaustion must trigger only one redial");
+    let [done] = completed.as_slice() else {
+        panic!("expected exactly one terminal completion: {completed:?}; OPENs {opens:?}");
+    };
+    assert_eq!(done.outcome, NetworkOutcome::GaveUp);
+    let second_session = a.peers[&responder.pointer];
+    assert_ne!(first_session, second_session);
+    assert_eq!(opens.len(), 2 * (usize::from(MOVER_RETRIES) + 1));
+    assert!(opens.iter().all(|(session, token, round)| {
+        [first_session, second_session].contains(session)
+            && *token == done.metadata.request.id.0
+            && *round == opens[0].2
+    }));
+    assert!(a.outgoing.is_empty() && a.queued.is_empty() && a.handshakes.is_empty());
+    assert!(
+        !a.stale_request_paths
+            .contains(&(second_session, responder.pointer))
+    );
+}
+
+#[tokio::test]
 async fn request_reresolves_after_peer_restart() {
     let mut chat = Chat::new();
     let requester = chat.peers[0];

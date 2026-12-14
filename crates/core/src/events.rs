@@ -9992,6 +9992,10 @@ impl Node {
             else {
                 unreachable!();
             };
+            if outcome == NetworkOutcome::Refused && completion.metadata.path == NetworkPath::Direct
+            {
+                self.forget_reader_route(token.context, attempt.metadata.recipient);
+            }
             if path_failed && attempt.via.is_none() {
                 if flight
                     .active
@@ -10079,7 +10083,12 @@ impl Node {
         let recover =
             reach && !attempt.delivered && fallback.is_none() && (path_failed || carrier_refused);
         let retire_path = path_failed && (reach || matches!(purpose, Pending::ResolveContact(_)));
+        let refused_direct =
+            outcome == NetworkOutcome::Refused && completion.metadata.path == NetworkPath::Direct;
         let mut effects = Vec::new();
+        if refused_direct {
+            self.forget_reader_route(token.context, recipient);
+        }
         if retire_path {
             self.forget_reader_route(token.context, hop);
             if reach {
@@ -14266,6 +14275,34 @@ mod observation_tests {
                 first_hand: true,
             },
         );
+    }
+
+    #[test]
+    fn field_delivery_direct_refusal_forgets_only_the_failed_pair() {
+        let (mut node, mut entropy, ring) = wake_node(2);
+        let stale = holder_peer(44);
+        let other = holder_peer(45);
+        wake_contact(&mut node, ring, stale);
+        wake_contact(&mut node, ring, other);
+        let send = node
+            .send_request(ring, stale, Verb::Ping, Pending::Carry, None, &mut entropy)
+            .unwrap();
+        let Effect::Send(send) = send else {
+            panic!("expected a direct request");
+        };
+        let metadata = send.metadata;
+        step_completion(
+            &mut node,
+            &mut entropy,
+            NetworkCompletion {
+                metadata,
+                outcome: NetworkOutcome::Refused,
+            },
+        );
+        let contacts = node.rings[&ring].ring.book().contacts();
+        assert!(!contacts.iter().any(|contact| contact.peer == stale));
+        assert!(contacts.iter().any(|contact| contact.peer == other));
+        assert!(!node.attempts.contains_key(&metadata.request));
     }
 
     fn wake_deliver(node: &mut Node, entropy: &mut Sequence, send: &NetworkEnvelope) -> Effects {
