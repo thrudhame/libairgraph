@@ -54,7 +54,9 @@ use airgraph_store::{
     FileStore, OpenMode, RecoveryMetadata, Reservation, StoreError, StoreLimits, Transaction,
 };
 
-pub use airgraph_core::events::{ConversationInfo, NodeConfig, NodeEvent, RingConfig};
+pub use airgraph_core::events::{
+    ConversationInfo, EmissionPolicy, NodeConfig, NodeEvent, RingConfig,
+};
 pub use airgraph_core::pull::ReaderLevers;
 
 type ReadyDatagram = (RingKey, Result<DatagramRead, MoverError>);
@@ -352,7 +354,9 @@ impl ArchiveWork {
             .collect();
         let retention = archive.processing_custody.is_some()
             && match &prepared.operation {
-                PersistOperation::CommitExact { .. } => true,
+                PersistOperation::CommitExact { .. } | PersistOperation::EnqueueEmission { .. } => {
+                    true
+                }
                 PersistOperation::Replace { .. } => {
                     !prepared.data_offers.is_empty() || !prepared.uploads.processing.is_empty()
                 }
@@ -1037,11 +1041,17 @@ fn recover_snapshot(
             entry.conv_id,
             entry.stream_index,
             entry.position.epoch,
-            entry.position.counter,
-        ) != (proof.conversation, proof.stream, proof.epoch, proof.counter)
-            || airgraph_core::identity::cert_digest(&author.identity.local.cert)
-                .map_err(|_| DriverError::PersistenceProtocol)?
-                != proof.cert
+            entry.first_counter(),
+            entry.count(),
+        ) != (
+            proof.conversation,
+            proof.stream,
+            proof.epoch,
+            proof.first_counter,
+            proof.count,
+        ) || airgraph_core::identity::cert_digest(&author.identity.local.cert)
+            .map_err(|_| DriverError::PersistenceProtocol)?
+            != proof.cert
         {
             return Err(DriverError::PersistenceProtocol);
         }
@@ -1058,6 +1068,12 @@ fn lend_own_commit(
     body: [u8; 32],
     proof: airgraph_store::OwnCommit,
 ) -> Result<(), DriverError> {
+    let capacity = airgraph_wire::schema::derive_box_geometry()
+        .map_err(|_| DriverError::PersistenceProtocol)?
+        .box_bytes as u64;
+    if proof.last_counter().is_none() || proof.count > capacity {
+        return Err(DriverError::PersistenceProtocol);
+    }
     let proof = airgraph_core::recovery::OwnCommitProof {
         conversation: proof.conversation,
         cert: proof.cert,
@@ -1065,8 +1081,9 @@ fn lend_own_commit(
         blob_ref: proof.blob_ref,
         position: airgraph_core::stream::Position {
             epoch: proof.epoch,
-            counter: proof.counter,
+            counter: proof.first_counter,
         },
+        count: proof.count,
     };
     if snapshot
         .own_commit_proofs
@@ -1226,6 +1243,7 @@ impl Durability {
             PersistOperation::ReserveIntent { state, .. }
             | PersistOperation::CommitExact { state, .. }
             | PersistOperation::Replace { state }
+            | PersistOperation::EnqueueEmission { state }
             | PersistOperation::Erase { state, .. }
             | PersistOperation::ProcessMarker { state, .. } => state,
         };
@@ -1321,6 +1339,7 @@ impl Durability {
             PersistOperation::ReserveIntent { state, .. }
             | PersistOperation::CommitExact { state, .. }
             | PersistOperation::Replace { state }
+            | PersistOperation::EnqueueEmission { state }
             | PersistOperation::Erase { state, .. }
             | PersistOperation::ProcessMarker { state, .. } => state,
         };
@@ -1446,7 +1465,8 @@ impl Durability {
                         cert,
                         stream: scope.stream_index,
                         epoch: scope.position.epoch,
-                        counter: scope.position.counter,
+                        first_counter: scope.position.counter,
+                        count: scope.count,
                     })
                 } else {
                     // The generic opaque-operation harness bypasses the
@@ -1516,6 +1536,30 @@ impl Durability {
                         if has_data {
                             data_admitted = Some(checkpoint.writes.len() - required);
                         }
+                    }
+                }
+                let removals: Vec<_> = evicted.iter().map(|file| file.key).collect();
+                checkpoint.removals = &removals;
+                self.store.replace_checkpoint(checkpoint)?
+            }
+            PersistOperation::EnqueueEmission { .. } => {
+                if let Some(protected) = protected {
+                    let line = self.measuring_line.0;
+                    if self
+                        .store
+                        .fit_replace_checkpoint(&checkpoint, &[], line)?
+                        .is_none()
+                    {
+                        let candidates =
+                            self.retention_candidates(&holdings, protected, &writes, None)?;
+                        let keys: Vec<_> = candidates.iter().map(|file| file.key).collect();
+                        let Some(prefix) =
+                            self.store
+                                .fit_replace_checkpoint(&checkpoint, &keys, line)?
+                        else {
+                            return Ok(ArchiveExecution::PublishRefused);
+                        };
+                        evicted.extend(candidates.into_iter().take(prefix.len()));
                     }
                 }
                 let removals: Vec<_> = evicted.iter().map(|file| file.key).collect();
@@ -2086,6 +2130,8 @@ impl Node {
         let (line, cost) = self.measuring_line;
         self.core
             .set_store_room(line.saturating_sub(self.cut.status.usage.total_bytes), cost);
+        self.core
+            .set_emission_store_usage(self.cut.status.usage.total_bytes);
         if matches!(&input, Input::Command(_))
             && let Some(can_reclaim) = self.command_reclaim.take()
         {
@@ -2996,6 +3042,23 @@ impl Node {
         payload: Vec<u8>,
     ) -> Result<CommandId, DriverError> {
         self.command_boundary(Command::PublishTo { conv_id, payload }, true)
+            .await
+    }
+
+    pub async fn set_emission_policy(
+        &mut self,
+        conv_id: [u8; 32],
+        policy: EmissionPolicy,
+    ) -> Result<CommandId, DriverError> {
+        self.command_boundary(Command::SetEmissionPolicy { conv_id, policy }, true)
+            .await
+    }
+
+    pub async fn flush_emission_queue(
+        &mut self,
+        conv_id: [u8; 32],
+    ) -> Result<CommandId, DriverError> {
+        self.command_boundary(Command::FlushEmissionQueue { conv_id }, true)
             .await
     }
 
@@ -3967,6 +4030,7 @@ mod tests {
                 counter: 0,
             },
             digest: [6; 32],
+            count: 1,
         }
     }
     fn storage(path: &std::path::Path) -> Durability {

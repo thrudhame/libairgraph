@@ -53,6 +53,18 @@ A completed service turn in that wait also pays any ordinary poll debt.
 The Rust-only FFI helper gives the CLI this exact result without a separate
 publication journal. No keyed operation or result is added to the C ABI.
 
+Scheduled send is a per-writer policy. `now` takes the existing immediate
+publication path. `quiet` and `batch` admit unsigned content into a durable
+FIFO under the same store measuring line as exact commits. The queue owns
+payload, enqueue time and optional publication key. Flush and due releases
+reserve a consecutive prefix only after the C19 restore fence, using the
+actual current conversation epoch and full envelope widths. Every member
+after the first links to the previous encrypted entry ID. The one exact
+journal box owns the whole range, and placement uses its original bytes.
+On refusal the erase checkpoint abandons the range and keeps the FIFO
+intact. `EmissionBlocked` signals entry to that state; a lower store usage
+or explicit flush gives the stream another release attempt.
+
 The driver reports recoverable UDP send and receive faults on `poll_output`
 as owned poll warnings, independent of opt-in trace. They do not complete
 requests or replace fatal IO errors. A send warning applies only to that

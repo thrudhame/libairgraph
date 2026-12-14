@@ -83,6 +83,7 @@ pub struct CommittedEntry {
     pub stream_index: [u8; 16],
     pub transaction: TransactionId,
     pub position: Position,
+    pub(crate) preceding_ids: Vec<[u8; 32]>,
     pub entry_id: [u8; 32],
     pub boxed: VerifiedBox,
     pub received: WallTime,
@@ -95,6 +96,33 @@ impl CommittedEntry {
     pub fn own_blob_ref(&self) -> Option<[u8; 32]> {
         self.blob_ref
     }
+
+    pub fn first_counter(&self) -> u64 {
+        self.position.counter - self.preceding_ids.len() as u64
+    }
+
+    pub fn count(&self) -> u64 {
+        self.preceding_ids.len() as u64 + 1
+    }
+
+    /// Consecutive entry positions and IDs carried by this exact box.
+    pub fn members(&self) -> impl Iterator<Item = (Position, [u8; 32])> + '_ {
+        let first = self.first_counter();
+        self.preceding_ids
+            .iter()
+            .copied()
+            .chain([self.entry_id])
+            .enumerate()
+            .map(move |(i, entry_id)| {
+                (
+                    Position {
+                        epoch: self.position.epoch,
+                        counter: first + i as u64,
+                    },
+                    entry_id,
+                )
+            })
+    }
 }
 
 #[derive(Debug)]
@@ -102,7 +130,7 @@ struct Intent {
     transaction: TransactionId,
     position: Position,
     digest: [u8; 32],
-    payload: Zeroizing<Vec<u8>>,
+    payloads: Vec<Zeroizing<Vec<u8>>>,
     commit: Option<(TransactionId, CommittedEntry)>,
 }
 
@@ -176,6 +204,10 @@ impl Author {
             .as_ref()
             .map(|intent| (intent.transaction, intent.position, intent.digest))
     }
+    pub(crate) fn pending_count(&self) -> Option<u64> {
+        let intent = self.pending.as_ref()?;
+        Some(intent.payloads.len() as u64)
+    }
     pub fn pending_committed(&self) -> Option<&CommittedEntry> {
         self.pending
             .as_ref()?
@@ -189,20 +221,76 @@ impl Author {
         epoch: u64,
         transaction: TransactionId,
     ) -> Result<Position, AuthorError> {
-        let payload = Zeroizing::new(payload);
+        self.reserve_batch(vec![Zeroizing::new(payload)], epoch, transaction)
+    }
+
+    pub(crate) fn reserve_batch(
+        &mut self,
+        payloads: Vec<Zeroizing<Vec<u8>>>,
+        epoch: u64,
+        transaction: TransactionId,
+    ) -> Result<Position, AuthorError> {
         if self.pending.is_some() {
             return Err(AuthorError::Busy);
         }
         let position = reserve_position(self.high_water, epoch).ok_or(AuthorError::Position)?;
-        self.high_water = Some(position);
+        let last = batch_position(
+            position,
+            payloads.len().checked_sub(1).ok_or(AuthorError::Position)?,
+        )?;
+        let digest = if let [payload] = payloads.as_slice() {
+            hash_local(LocalHashPurpose::PublishIntent, payload)
+        } else {
+            let mut value = Value::Array(payloads.iter().map(|payload| b(payload)).collect());
+            let bytes = Zeroizing::new(encode_canonical(&value));
+            crate::stream::erase_value(&mut value);
+            hash_local(LocalHashPurpose::PublishBatchIntent, &bytes)
+        };
+        self.high_water = Some(last);
         self.pending = Some(Intent {
             transaction,
             position,
-            digest: hash_local(LocalHashPurpose::PublishIntent, &payload),
-            payload,
+            digest,
+            payloads,
             commit: None,
         });
         Ok(position)
+    }
+
+    pub(crate) fn fitting_prefix<'a>(
+        &self,
+        conv_id: [u8; 32],
+        epoch: u64,
+        now: WallTime,
+        depth: u16,
+        payloads: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<usize, AuthorError> {
+        let first = reserve_position(self.high_water, epoch).ok_or(AuthorError::Position)?;
+        entries_batch_fits(
+            conv_id,
+            first,
+            &self.parents,
+            now.0.as_secs(),
+            depth,
+            payloads,
+        )
+    }
+
+    pub(crate) fn can_queue(&self, payload: &[u8]) -> Result<bool, AuthorError> {
+        // Restore may supply the initial parent list. Thereafter the author
+        // only changes parents to a single verified or committed head.
+        let parents = vec![[0; 32]; self.parents.len().max(1)];
+        Ok(entries_batch_fits(
+            [0; 32],
+            Position {
+                epoch: u64::MAX,
+                counter: u64::MAX,
+            },
+            &parents,
+            u64::MAX,
+            u16::from(u8::MAX),
+            [payload],
+        )? == 1)
     }
     pub fn commit_entry(
         &mut self,
@@ -220,7 +308,7 @@ impl Author {
         let tip = self
             .tip
             .advance(intent.position.epoch, context.maximum_derive)?;
-        let boxed = build_entry(
+        let (mut ids, boxed, blob_ref) = author_entries_batch(
             &self.identity,
             knowledge,
             &tip,
@@ -230,15 +318,20 @@ impl Author {
             entropy,
         )?;
         self.tip = tip;
-        intent.payload.zeroize();
+        for payload in &mut intent.payloads {
+            payload.zeroize();
+        }
+        let entry_id = ids.pop().ok_or(AuthorError::Position)?;
+        let position = batch_position(intent.position, ids.len())?;
         let entry = CommittedEntry {
             conv_id: knowledge.conv_id,
             stream_index: self.identity.stream_index,
             transaction: commit_transaction,
-            position: intent.position,
-            entry_id: boxed.0,
-            boxed: boxed.1,
-            blob_ref: Some(boxed.2),
+            position,
+            preceding_ids: ids,
+            entry_id,
+            boxed,
+            blob_ref: Some(blob_ref),
             received: context.now,
             expires: WallTime(context.now.0.saturating_add(context.ttl)),
         };
@@ -279,40 +372,164 @@ fn random_bytes<const N: usize>(entropy: &mut dyn Entropy) -> Result<[u8; N], Au
     Ok(bytes)
 }
 
-fn entries_piece(frag: FragHeader, encrypted: Vec<u8>, signature: [u8; 64]) -> Piece {
+fn entries_piece(frag: FragHeader, encrypted: &[Vec<u8>]) -> Piece {
     Piece {
         frag,
         payload: encode_canonical(&Value::Array(vec![
             u(TYPE_ENTRIES),
-            Value::Array(vec![b(&encrypted)]),
+            Value::Array(encrypted.iter().map(|blob| b(blob)).collect()),
         ])),
-        piece_sig: signature,
+        piece_sig: [0; 64],
     }
 }
 
-/// Find the exact innermost padded length from actual codec widths. Dummy bytes
-/// measure shape only; every production padding byte is filled by entropy.
-fn inner_capacity(frag: FragHeader, wire_piece_bytes: usize) -> Result<usize, AuthorError> {
-    let sealed_piece = wire_piece_bytes
-        .checked_sub(NONCE_BYTES + AEAD_TAG_BYTES)
-        .ok_or(AuthorError::Size)?;
-    let mut inner = sealed_piece;
-    loop {
-        let encrypted = vec![0; inner + NONCE_BYTES + AEAD_TAG_BYTES];
-        let length = encode_canonical(&entries_piece(frag, encrypted, [0; 64]).value()).len();
-        if length == sealed_piece {
-            return Ok(inner);
-        }
-        if length < sealed_piece {
-            return Err(AuthorError::Size);
-        }
-        inner = inner
-            .checked_sub(length - sealed_piece)
-            .ok_or(AuthorError::Size)?;
+fn batch_position(first: Position, index: usize) -> Result<Position, AuthorError> {
+    Ok(Position {
+        epoch: first.epoch,
+        counter: first
+            .counter
+            .checked_add(index as u64)
+            .ok_or(AuthorError::Position)?,
+    })
+}
+
+fn entries_fragment(blob_ref: [u8; 32]) -> FragHeader {
+    FragHeader {
+        blob_ref,
+        index: 0,
+        count: 1,
+        kind: 0,
     }
 }
 
-fn build_entry(
+/// The enclosing piece has one variable-width byte string (its payload).
+/// Derive its exact available length using the wire codec.
+fn entries_capacity() -> Result<usize, AuthorError> {
+    static CAPACITY: std::sync::OnceLock<Result<usize, AuthorError>> = std::sync::OnceLock::new();
+    *CAPACITY.get_or_init(|| {
+        let target = airgraph_wire::schema::derive_box_geometry()
+            .map_err(|_| AuthorError::Size)?
+            .piece_bytes;
+        let mut piece = entries_piece(entries_fragment([0; 32]), &[]);
+        piece.payload.resize(target, 0);
+        loop {
+            let size = encode_canonical(&piece.value()).len();
+            if size == target {
+                return Ok(piece.payload.len());
+            }
+            let overhead = size.checked_sub(target).ok_or(AuthorError::Size)?;
+            let length = piece
+                .payload
+                .len()
+                .checked_sub(overhead)
+                .ok_or(AuthorError::Size)?;
+            piece.payload.truncate(length);
+        }
+    })
+}
+
+fn cbor_header(n: usize) -> usize {
+    minicbor::len(n as u64)
+}
+
+fn encrypted_footprint(length: usize) -> usize {
+    let length = length + NONCE_BYTES + AEAD_TAG_BYTES;
+    length + cbor_header(length)
+}
+
+fn inner_envelope(
+    conv_id: [u8; 32],
+    position: Position,
+    parents: &[[u8; 32]],
+    ts: u64,
+    depth: u16,
+    payload: Vec<u8>,
+) -> InnerEnvelope {
+    InnerEnvelope {
+        conv_id,
+        position,
+        parents: parents.to_vec(),
+        ts,
+        payload,
+        k_attested: depth,
+        sender_sig: [0; 64],
+    }
+}
+
+fn entries_batch_fits<'a>(
+    conv_id: [u8; 32],
+    first: Position,
+    parents: &[[u8; 32]],
+    ts: u64,
+    depth: u16,
+    payloads: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<usize, AuthorError> {
+    let capacity = entries_capacity()?;
+    let mut used = cbor_header(2) + cbor_header(TYPE_ENTRIES as usize);
+    let mut lengths = Vec::new();
+    let mut fitting = 0;
+    for (i, payload) in payloads.into_iter().enumerate() {
+        if payload.len() > capacity {
+            break;
+        }
+        let Ok(position) = batch_position(first, i) else {
+            break;
+        };
+        let parents = if i == 0 { parents } else { &[[0; 32]] };
+        let inner = inner_envelope(
+            conv_id,
+            position,
+            parents,
+            ts,
+            depth,
+            vec![0; payload.len()],
+        );
+        let length = encode_inner_secret(&inner, true)
+            .map_err(|_| AuthorError::Size)?
+            .len();
+        used += encrypted_footprint(length);
+        let Some(slack) = capacity.checked_sub(used + cbor_header(i + 1)) else {
+            break;
+        };
+        lengths.push(length);
+        if padding(&lengths, slack).is_some() {
+            fitting = i + 1;
+        }
+    }
+    Ok(fitting)
+}
+
+/// Each padding byte occupies one byte except when its encrypted blob
+/// crosses a CBOR length boundary. If the last member lands in that gap,
+/// try leaving the boundary byte in a different member.
+fn padding(lengths: &[usize], slack: usize) -> Option<(usize, usize, usize)> {
+    let (&last, rest) = lengths.split_last()?;
+    let base = encrypted_footprint(last);
+    let amount = (0..=slack)
+        .rev()
+        .find(|&n| encrypted_footprint(last + n) - base <= slack)?;
+    let remainder = slack - (encrypted_footprint(last + amount) - base);
+    if remainder == 0 {
+        return Some((0, 0, amount));
+    }
+    for amount in (0..=amount).rev() {
+        let remainder = slack - (encrypted_footprint(last + amount) - base);
+        for (i, &len) in rest.iter().enumerate() {
+            let base = encrypted_footprint(len);
+            let pad = (0..=remainder)
+                .rev()
+                .find(|&n| encrypted_footprint(len + n) - base <= remainder)?;
+            if encrypted_footprint(len + pad) - base == remainder {
+                return Some((i, pad, amount));
+            }
+        }
+    }
+    None
+}
+
+type BatchMembers = Vec<[u8; 32]>;
+
+fn author_entries_batch(
     identity: &WriterIdentity,
     knowledge: &Knowledge,
     tip: &Tip,
@@ -320,51 +537,75 @@ fn build_entry(
     parents: &[[u8; 32]],
     context: &CommitContext,
     entropy: &mut dyn Entropy,
-) -> Result<([u8; 32], VerifiedBox, [u8; 32]), AuthorError> {
-    let position = intent.position;
+) -> Result<(BatchMembers, VerifiedBox, [u8; 32]), AuthorError> {
+    let first = intent.position;
+    let payloads = &intent.payloads;
     let read_depth = context.read_depth;
-    let geometry = airgraph_wire::schema::derive_box_geometry().map_err(|_| AuthorError::Size)?;
-    let frag = FragHeader {
-        blob_ref: random_bytes(entropy)?,
-        index: 0,
-        count: 1,
-        kind: 0,
-    };
-    let mut inner = InnerEnvelope {
-        conv_id: knowledge.conv_id,
-        position,
-        parents: parents.to_vec(),
-        ts: context.timestamp,
-        payload: intent.payload.to_vec(),
-        k_attested: read_depth,
-        sender_sig: [0; 64],
-    };
-    let preimage = encode_inner_secret(&inner, false).map_err(|_| AuthorError::Crypto)?;
-    inner.sender_sig = sign(&identity.local.device_seed, &preimage);
-    let mut plaintext = encode_inner_secret(&inner, true).map_err(|_| AuthorError::Crypto)?;
-    inner.payload.zeroize();
-    let capacity = inner_capacity(frag, geometry.wire_piece_bytes)?;
-    if plaintext.len() > capacity {
+    let dummy_parent = [[0; 32]];
+    let mut inners = Vec::new();
+    let mut lengths = Vec::new();
+    let capacity = entries_capacity()?;
+    let mut used =
+        cbor_header(2) + cbor_header(TYPE_ENTRIES as usize) + cbor_header(payloads.len());
+    for (i, payload) in payloads.iter().enumerate() {
+        if payload.len() > capacity {
+            return Err(AuthorError::Size);
+        }
+        let position = batch_position(first, i)?;
+        let inner = inner_envelope(
+            knowledge.conv_id,
+            position,
+            if i == 0 { parents } else { &dummy_parent },
+            context.timestamp,
+            read_depth,
+            vec![0; payload.len()],
+        );
+        let length = encode_inner_secret(&inner, true)
+            .map_err(|_| AuthorError::Size)?
+            .len();
+        used += encrypted_footprint(length);
+        lengths.push(length);
+        inners.push(inner);
+    }
+    let slack = capacity.checked_sub(used).ok_or(AuthorError::Size)?;
+    let (other, other_pad, last_pad) = padding(&lengths, slack).ok_or(AuthorError::Size)?;
+    let frag = entries_fragment(random_bytes(entropy)?);
+    let mut encrypted = Vec::new();
+    let mut members = BatchMembers::new();
+    for (i, (mut inner, payload)) in inners.into_iter().zip(payloads).enumerate() {
+        if let Some(id) = members.last() {
+            inner.parents[0] = *id;
+        }
+        inner.payload.copy_from_slice(payload);
+        let preimage = encode_inner_secret(&inner, false).map_err(|_| AuthorError::Crypto)?;
+        inner.sender_sig = sign(&identity.local.device_seed, &preimage);
+        let mut plaintext = encode_inner_secret(&inner, true).map_err(|_| AuthorError::Crypto)?;
+        inner.payload.zeroize();
+        let pad =
+            usize::from(i == other) * other_pad + usize::from(i + 1 == payloads.len()) * last_pad;
+        let used = plaintext.len();
+        plaintext.resize(used + pad, 0);
+        if entropy.fill(&mut plaintext[used..]).is_err() {
+            return Err(AuthorError::Entropy);
+        }
+        let blob = aead_seal(
+            &tip.message_key(inner.position.counter)?,
+            &random_bytes(entropy)?,
+            &[],
+            &plaintext,
+        )?;
+        members.push(hash_raw(&blob));
+        encrypted.push(blob);
+    }
+    let mut piece = entries_piece(frag, &encrypted);
+    if piece.payload.len() != capacity {
         return Err(AuthorError::Size);
     }
-    let used = plaintext.len();
-    plaintext.resize(capacity, 0);
-    if entropy.fill(&mut plaintext[used..]).is_err() {
-        return Err(AuthorError::Entropy);
-    }
-    let encrypted = aead_seal(
-        &tip.message_key(position.counter)?,
-        &random_bytes(entropy)?,
-        &[],
-        &plaintext,
-    )?;
-    let entry_id = hash_raw(&encrypted);
-    let mut piece = entries_piece(frag, encrypted, [0; 64]);
     piece.piece_sig = sign(
         &identity.local.device_seed,
         &piece.signed_preimage().map_err(|_| AuthorError::Crypto)?,
     );
-    let seal = stream_seal(&knowledge.secret, &identity.stream_index, position.epoch)?;
+    let seal = stream_seal(&knowledge.secret, &identity.stream_index, first.epoch)?;
     let wire_piece = aead_seal(
         &seal,
         &random_bytes(entropy)?,
@@ -375,7 +616,7 @@ fn build_entry(
     let placement = stream_shelf(
         &knowledge.secret,
         &identity.stream_index,
-        position.epoch,
+        first.epoch,
         read_depth.checked_add(1).ok_or(AuthorError::Size)?,
     )?;
     let mut frame = BoxFrame {
@@ -388,5 +629,5 @@ fn build_entry(
     frame.proof = mine_outer_postage(&frame)?;
     let bytes = frame.encode();
     let boxed = VerifiedBox::verify(bytes, placement)?;
-    Ok((entry_id, boxed, frag.blob_ref))
+    Ok((members, boxed, frag.blob_ref))
 }

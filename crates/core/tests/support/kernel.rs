@@ -281,6 +281,7 @@ impl Kernel {
             PersistOperation::ReserveIntent { .. } => "reserve",
             PersistOperation::CommitExact { .. } => "commit",
             PersistOperation::Replace { .. } => "replace",
+            PersistOperation::EnqueueEmission { .. } => "enqueue",
             PersistOperation::Erase { .. } => "erase",
             PersistOperation::ProcessMarker { .. } => "marker",
         };
@@ -312,7 +313,7 @@ impl Kernel {
                 assert_ne!(receipt.transaction, reservation.transaction);
                 owned.commits.insert(transaction, receipt.transaction);
             }
-            PersistOperation::Replace { state } => {
+            PersistOperation::Replace { state } | PersistOperation::EnqueueEmission { state } => {
                 if owned.archive_proof_fixture {
                     let prepared = owned
                         .core
@@ -391,7 +392,9 @@ impl Kernel {
                         } else {
                             assert_eq!(held.bytes(), committed.as_slice());
                         }
-                        owned.placements.insert(entry.entry_id, held.id());
+                        for (_, entry_id) in entry.members() {
+                            owned.placements.insert(entry_id, held.id());
+                        }
                     }
                 }
                 let retain: Vec<_> = retain
@@ -477,7 +480,12 @@ impl Kernel {
                     } = &event
                     {
                         let recovered = self.recovered(from);
-                        assert!(recovered.outbox.iter().all(|e| e.entry_id != *entry_id));
+                        assert!(
+                            recovered
+                                .outbox
+                                .iter()
+                                .all(|e| { e.members().all(|(_, member)| member != *entry_id) })
+                        );
                         assert!(
                             recovered
                                 .held
@@ -890,8 +898,9 @@ impl Kernel {
                             stream: proof.stream,
                             position: airgraph_core::stream::Position {
                                 epoch: proof.epoch,
-                                counter: proof.counter,
+                                counter: proof.first_counter,
                             },
+                            count: proof.count,
                         },
                     );
                 }

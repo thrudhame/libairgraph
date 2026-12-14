@@ -9,6 +9,7 @@ _Static_assert(sizeof(((AgEvent *)0)->position_counter) == 8, "position width");
 _Static_assert(AG_POLL_WARNING == 24, "warning event kind");
 _Static_assert(AG_PAYLOAD_COMPLETE == 31, "payload completion event kind");
 _Static_assert(AG_CONVERSATION_FORGOTTEN == 32, "listener forget event kind");
+_Static_assert(AG_EMISSION_BLOCKED == 33, "blocked emission event kind");
 
 static void assert_state(const char *path) {
     AgNodeOptions opts = {0};
@@ -32,6 +33,8 @@ static void assert_state(const char *path) {
     const uint8_t unknown[32] = {0};
     assert(ag_forget_conversation(node, (AgBytes){unknown, 31}) == AG_INVALID_INPUT);
     assert(ag_forget_conversation(node, (AgBytes){unknown, sizeof(unknown)}) == AG_OK);
+    assert(ag_set_emission_policy(node, (AgBytes){unknown, sizeof(unknown)}, AG_EMIT_BATCH, 2, 0) == AG_INVALID_INPUT);
+    assert(ag_flush_emission_queue(node, (AgBytes){unknown, 31}) == AG_INVALID_INPUT);
     assert(ag_forget_conversation(node, (AgBytes){unknown, sizeof(unknown)}) == AG_OK);
     assert(ag_poll_event(node, 0, &event) == AG_NO_EVENT && !event);
     assert(ag_node_session_slots(node, &slots) == AG_OK && slots);
@@ -119,8 +122,30 @@ static void assert_census_pressure(const char *path) {
     puts("CENSUS PRESSURE ABI PASS");
 }
 
+static void assert_emission_policy(const char *path) {
+    AgNodeOptions opts = {0};
+    opts.state_path = (AgBytes){(const uint8_t *)path, (uint32_t)strlen(path)};
+    opts.read_depth = 4;
+    opts.minimum_depth = 4;
+    AgNode *node = NULL;
+    assert(ag_node_open(&opts, &node) == AG_OK && node);
+    AgConversation row = {0};
+    uint64_t count = 0;
+    assert(ag_list_conversations(node, &row, 1, &count) == AG_OK && count == 1);
+    AgBytes conv = {row.conv_id, sizeof(row.conv_id)};
+    assert(ag_set_emission_policy(node, conv, AG_EMIT_QUIET, 0, 60) == AG_OK);
+    const AgBytes content = {(const uint8_t *)"queued through C", 16};
+    assert(ag_publish(node, conv, content) == AG_OK);
+    ag_node_free(node);
+    assert(ag_node_open(&opts, &node) == AG_OK && node);
+    assert(ag_flush_emission_queue(node, conv) == AG_OK);
+    assert(ag_set_emission_policy(node, conv, AG_EMIT_NOW, 0, 0) == AG_OK);
+    ag_node_free(node);
+    puts("EMISSION POLICY ABI PASS");
+}
+
 int main(int argc, char **argv) {
-    assert(argc >= 2 && argc <= 4);
+    assert(argc >= 2 && argc <= 5);
     assert(ag_node_start(NULL) == AG_INVALID_INPUT);
     assert(strstr(ag_last_error(NULL), "ag_node_start"));
     ag_event_free(NULL);
@@ -129,7 +154,8 @@ int main(int argc, char **argv) {
     assert(strstr(ag_last_error(NULL), "ag_node_start"));
     assert_state(argv[1]);
     if (argc == 3) assert_census_pressure(argv[2]);
-    if (argc == 4) assert_payload_complete(argv[2], argv[3]);
+    if (argc >= 4) assert_payload_complete(argv[2], argv[3]);
+    if (argc == 5) assert_emission_policy(argv[4]);
     puts("ABI PASS");
     return 0;
 }

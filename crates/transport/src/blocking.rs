@@ -16,8 +16,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
 
-pub use crate::driver::PublishOutcome;
 pub use crate::driver::ReaderLevers;
+pub use crate::driver::{EmissionPolicy, PublishOutcome};
 
 #[derive(Debug)]
 pub struct BlockingRing {
@@ -262,6 +262,24 @@ impl BlockingNode {
 
     pub fn publish(&mut self, conv_id: [u8; 32], bytes: Vec<u8>) -> Result<u64, BlockingError> {
         self.call(move |rt, node| rt.block_on(node.publish(conv_id, bytes)).map(|id| id.0))
+    }
+
+    pub fn set_emission_policy(
+        &mut self,
+        conv_id: [u8; 32],
+        policy: EmissionPolicy,
+    ) -> Result<u64, BlockingError> {
+        self.call(move |rt, node| {
+            rt.block_on(node.set_emission_policy(conv_id, policy))
+                .map(|id| id.0)
+        })
+    }
+
+    pub fn flush_emission_queue(&mut self, conv_id: [u8; 32]) -> Result<u64, BlockingError> {
+        self.call(move |rt, node| {
+            rt.block_on(node.flush_emission_queue(conv_id))
+                .map(|id| id.0)
+        })
     }
 
     /// Wait for this command's exact durable result, not network placement.

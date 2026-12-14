@@ -36,7 +36,7 @@ const GROUP_VERSION: u8 = 4;
 // Only image-owned Own references may carry an exact-commit proof. The
 // full record checksum binds its suffix to the body and image owner. Legacy
 // records and non-live (tombstone) records never lend a proof.
-const OWN_GROUP_VERSION: u8 = 5;
+const OWN_GROUP_VERSION: u8 = 6;
 const OWN_GROUP_BYTES: usize = GROUP_BYTES + crate::OwnCommit::WIDTH;
 const GROUP_BYTES: usize = ADMISSION_BYTES + 8 + 32;
 

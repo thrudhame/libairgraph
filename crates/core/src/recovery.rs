@@ -1,6 +1,7 @@
 //! Versioned owned state, finite durable processing markers and exact recovery.
 use crate::author::{Author, CommittedEntry, LocalIdentity, WriterIdentity};
 use crate::contract::*;
+use crate::emission::EmissionQueue;
 use crate::identity::Knowledge;
 use crate::piece_history::PieceHistory;
 use crate::receiver::Reader;
@@ -23,7 +24,30 @@ pub struct OwnCommitProof {
     pub cert: [u8; 32],
     pub stream: [u8; 16],
     pub position: Position,
+    pub count: u64,
     pub blob_ref: [u8; 32],
+}
+
+impl OwnCommitProof {
+    pub(crate) fn last(self) -> Option<Position> {
+        range_end(self.position, self.count)
+    }
+
+    pub(crate) fn positions(self) -> impl Iterator<Item = Position> {
+        self.last().into_iter().flat_map(move |last| {
+            (self.position.counter..=last.counter).map(move |counter| Position {
+                epoch: last.epoch,
+                counter,
+            })
+        })
+    }
+}
+
+fn range_end(first: Position, count: u64) -> Option<Position> {
+    Some(Position {
+        epoch: first.epoch,
+        counter: first.counter.checked_add(count.checked_sub(1)?)?,
+    })
 }
 
 /// Archive write dependencies captured before in-core descriptor conversion.
@@ -124,14 +148,15 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(21);
-pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(4);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(22);
+pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthorIntent {
     pub conv_id: [u8; 32],
     pub stream_index: [u8; 16],
     pub position: Position,
+    pub count: u64,
     pub digest: [u8; 32],
 }
 
@@ -142,23 +167,28 @@ impl AuthorIntent {
             b(&self.stream_index),
             self.position.value(),
             b(&self.digest),
+            Value::Uint(self.count),
         ])
     }
 
     fn parse(value: &Value) -> Result<Self, WireError> {
-        let fields = tuple(value, 4)?;
-        Ok(Self {
+        let fields = tuple(value, 5)?;
+        let scope = Self {
             conv_id: fields[0].fixed()?,
             stream_index: fields[1].fixed()?,
             position: Position::from_value(&fields[2])?,
             digest: fields[3].fixed()?,
-        })
+            count: fields[4].uint()?,
+        };
+        range_end(scope.position, scope.count).ok_or(WireError::Schema("intent range"))?;
+        Ok(scope)
     }
 
     fn matches_entry(self, entry: &CommittedEntry) -> bool {
         entry.conv_id == self.conv_id
             && entry.stream_index == self.stream_index
-            && entry.position == self.position
+            && entry.count() == self.count
+            && Some(entry.position) == range_end(self.position, self.count)
     }
 }
 
@@ -179,6 +209,9 @@ pub enum PersistOperation<S = VersionedBytes> {
         state: S,
     },
     Replace {
+        state: S,
+    },
+    EnqueueEmission {
         state: S,
     },
     Erase {
@@ -215,6 +248,9 @@ impl<S> PersistOperation<S> {
                 state: map(state),
             },
             Self::Replace { state } => PersistOperation::Replace { state: map(state) },
+            Self::EnqueueEmission { state } => {
+                PersistOperation::EnqueueEmission { state: map(state) }
+            }
             Self::Erase { state, retain } => PersistOperation::Erase {
                 state: map(state),
                 retain,
@@ -235,6 +271,7 @@ pub(crate) enum PersistAction {
         exact: VersionedBytes,
     },
     Replace,
+    EnqueueEmission,
     Erase {
         retain: Vec<TransactionId>,
     },
@@ -261,14 +298,15 @@ impl PersistAction {
                     .and_then(|conv| conv.author.as_ref())
                     .filter(|author| author.identity.stream_index == scope.stream_index)
                     .and_then(Author::high_water)
-                    != Some(scope.position)
+                    != range_end(scope.position, scope.count)
+                    || scope.count == 0
                 {
                     return Err(StepError::InvalidInput);
                 }
                 PersistOperation::ReserveIntent {
                     scope,
                     state,
-                    intent: opaque_operation_bytes(2, encode_canonical(&scope.value()))?,
+                    intent: opaque_operation_bytes(3, encode_canonical(&scope.value()))?,
                 }
             }
             Self::CommitExact {
@@ -294,6 +332,7 @@ impl PersistAction {
                 }
             }
             Self::Replace => PersistOperation::Replace { state },
+            Self::EnqueueEmission => PersistOperation::EnqueueEmission { state },
             Self::Erase { retain } => PersistOperation::Erase { state, retain },
             Self::ProcessMarker { marker } => {
                 if !snapshot.batch.marker_durable || snapshot.batch.number != marker {
@@ -338,6 +377,7 @@ pub(crate) fn encode_persist(
             ],
         ),
         PersistAction::Replace => (2, vec![]),
+        PersistAction::EnqueueEmission => (5, vec![]),
         PersistAction::Erase { retain } => (
             3,
             vec![Value::Array(
@@ -408,6 +448,7 @@ fn parse_persist_value(
             exact: exact_operation_bytes(fields[5].bytes().map_err(bad)?)?,
         },
         (2, 3) => PersistAction::Replace,
+        (5, 3) => PersistAction::EnqueueEmission,
         (3, 4) => PersistAction::Erase {
             retain: fields[3]
                 .array()
@@ -592,6 +633,7 @@ pub struct Conversation {
     pub author: Option<Author>,
     pub reader: Reader,
     publications: BTreeMap<u64, PublicationResult>,
+    pub(crate) emission: EmissionQueue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -607,6 +649,7 @@ impl Conversation {
             author,
             reader: Reader::default(),
             publications: BTreeMap::new(),
+            emission: EmissionQueue::default(),
         }
     }
 
@@ -642,11 +685,12 @@ impl Conversation {
                     })
                     .collect(),
             ),
+            self.emission.value(),
         ])
     }
 
     fn restore(value: &Value, local: Option<&Arc<LocalIdentity>>) -> Result<Self, WireError> {
-        let fields = tuple(value, 4)?;
+        let fields = tuple(value, 5)?;
         let knowledge =
             Knowledge::restore_runtime(&fields[0]).map_err(|_| WireError::Schema("knowledge"))?;
         let author = if fields[1] == Value::Null {
@@ -676,11 +720,17 @@ impl Conversation {
                 return Err(WireError::Schema("keyed publication"));
             }
         }
+        let emission = EmissionQueue::restore(&fields[4], |key| publications.contains_key(&key))?;
+        if author.is_none() && (!emission.items.is_empty() || emission.policy != Default::default())
+        {
+            return Err(WireError::Schema("listener emission"));
+        }
         Ok(Self {
             knowledge,
             author,
             reader,
             publications,
+            emission,
         })
     }
 }
@@ -2111,6 +2161,7 @@ fn committed_value(entry: &CommittedEntry, journal_reference: bool) -> Value {
         Value::Uint(entry.transaction.0),
         b(&entry.conv_id),
         b(&entry.stream_index),
+        Value::Array(entry.preceding_ids.iter().map(|id| b(id)).collect()),
     ])
 }
 
@@ -2214,7 +2265,7 @@ fn parse_snapshot(
     let mut outbox = Vec::new();
     let mut committed_transactions = BTreeSet::new();
     for item in fields[6].array()? {
-        let item = tuple(item, 8)?;
+        let item = tuple(item, 9)?;
         let boxed = if let Value::Bytes(bytes) = &item[2] {
             let frame = airgraph_wire::schema::BoxFrame::decode(bytes)?;
             let placement = Shelf::from_placement(frame.placement);
@@ -2242,6 +2293,11 @@ fn parse_snapshot(
             stream_index: item[7].fixed()?,
             transaction: TransactionId(item[5].uint()?),
             position: Position::from_value(&item[0])?,
+            preceding_ids: item[8]
+                .array()?
+                .iter()
+                .map(Value::fixed)
+                .collect::<Result<_, _>>()?,
             entry_id: item[1].fixed()?,
             boxed,
             received: WallTime(Duration::from_secs(item[3].uint()?)),
@@ -2250,12 +2306,14 @@ fn parse_snapshot(
         let owner = conversations
             .get(&entry.conv_id)
             .and_then(|conv| conv.author.as_ref());
-        if owner.is_none_or(|author| {
-            author.identity.stream_index != entry.stream_index
-                || author
-                    .high_water()
-                    .is_none_or(|position| position < entry.position)
-        }) || entry.transaction.0 > fields[1].uint()?
+        if entry.preceding_ids.len() as u64 > entry.position.counter
+            || owner.is_none_or(|author| {
+                author.identity.stream_index != entry.stream_index
+                    || author
+                        .high_water()
+                        .is_none_or(|position| position < entry.position)
+            })
+            || entry.transaction.0 > fields[1].uint()?
             || !committed_transactions.insert(entry.transaction)
         {
             return Err(WireError::Schema("committed stream"));
@@ -2348,6 +2406,7 @@ mod tests {
                 counter: 1,
             },
             digest: [3; 32],
+            count: 1,
         };
         let commit = || PersistAction::CommitExact {
             scope,
@@ -2362,6 +2421,7 @@ mod tests {
                 stream_index: scope.stream_index,
                 transaction: tx,
                 position: scope.position,
+                preceding_ids: Vec::new(),
                 entry_id: [4; 32],
                 boxed: boxed.clone().into_archive(),
                 received: WallTime(Duration::ZERO),

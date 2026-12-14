@@ -10,7 +10,7 @@ use crate::{
 };
 pub use airgraph_transport::blocking::PublishOutcome;
 use airgraph_transport::blocking::{
-    BlockingError, BlockingNode, BlockingOptions, BlockingRing, ReaderLevers,
+    BlockingError, BlockingNode, BlockingOptions, BlockingRing, EmissionPolicy, ReaderLevers,
 };
 use airgraph_transport::driver::Output;
 use airgraph_transport::{DriverError, NodeStatus};
@@ -24,6 +24,70 @@ pub struct AgNode {
     node: BlockingNode,
     ring_family: u8,
     diagnostic: Diagnostic,
+}
+
+pub const AG_EMIT_NOW: u32 = 0;
+pub const AG_EMIT_QUIET: u32 = 1;
+pub const AG_EMIT_BATCH: u32 = 2;
+
+/// Set a writer's durable emission policy. For NOW both arguments must be
+/// zero; for QUIET pass zero entries and positive seconds; for BATCH both
+/// arguments must be positive.
+///
+/// # Safety
+/// Pass a live exclusively used handle and an initialized conversation ID.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ag_set_emission_policy(
+    handle: *mut AgNode,
+    conv_id: AgBytes,
+    mode: u32,
+    max_entries: u64,
+    wait_secs: u64,
+) -> AgResult {
+    unsafe {
+        node_boundary("ag_set_emission_policy", handle, |live| {
+            let (node, _) = require_node(live)?;
+            let conv_id = digest("conversation ID", conv_id)?;
+            let policy = match (mode, max_entries, wait_secs) {
+                (AG_EMIT_NOW, 0, 0) => EmissionPolicy::Now,
+                (AG_EMIT_QUIET, 0, window_secs) if window_secs > 0 => {
+                    EmissionPolicy::Quiet { window_secs }
+                }
+                (AG_EMIT_BATCH, entries, max_wait_secs) if entries > 0 && max_wait_secs > 0 => {
+                    let max_entries = usize::try_from(entries).map_err(|_| {
+                        Failure::new(AG_INVALID_INPUT, "emission count out of range")
+                    })?;
+                    EmissionPolicy::Batch {
+                        max_entries,
+                        max_wait_secs,
+                    }
+                }
+                _ => return Err(Failure::new(AG_INVALID_INPUT, "invalid emission policy")),
+            };
+            node.set_emission_policy(conv_id, policy)?;
+            Ok(())
+        })
+    }
+}
+
+/// Release a writer's queued entries through the usual exact commit path.
+/// Placement remains asynchronous; AG_EMISSION_BLOCKED signals a retryable
+/// store refusal without dropping any accepted items.
+///
+/// # Safety
+/// Pass a live exclusively used handle and an initialized conversation ID.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ag_flush_emission_queue(
+    handle: *mut AgNode,
+    conv_id: AgBytes,
+) -> AgResult {
+    unsafe {
+        node_boundary("ag_flush_emission_queue", handle, |live| {
+            let (node, _) = require_node(live)?;
+            node.flush_emission_queue(digest("conversation ID", conv_id)?)?;
+            Ok(())
+        })
+    }
 }
 
 /// `family` is 4 or 6, or 0 for absence (all fields zero).

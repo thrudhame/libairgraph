@@ -34,6 +34,7 @@ pub fn hash_raw(bytes: &[u8]) -> [u8; 32] {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalHashPurpose {
     PublishIntent,
+    PublishBatchIntent,
     ExactCommit,
     TransferBody,
     TraceFrame,
@@ -43,6 +44,7 @@ pub enum LocalHashPurpose {
 pub fn hash_local(purpose: LocalHashPurpose, bytes: &[u8]) -> [u8; 32] {
     let label = match purpose {
         LocalHashPurpose::PublishIntent => "airgraph:local:publish-intent:v0",
+        LocalHashPurpose::PublishBatchIntent => "airgraph:local:publish-batch-intent:v0",
         LocalHashPurpose::ExactCommit => "airgraph:local:exact-commit:v0",
         LocalHashPurpose::TransferBody => "airgraph:local:transfer-body:v0",
         LocalHashPurpose::TraceFrame => "airgraph:local:trace-frame:v0",

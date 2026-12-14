@@ -459,6 +459,7 @@ fn event_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
         AG_PUBLISH_FULL => {
             json!({"event":"publish_error", "reason":"store_full", "conv_id":hex(&v.conv_id)})
         }
+        AG_EMISSION_BLOCKED => json!({"event":"emission_blocked", "conv_id":hex(&v.conv_id)}),
         AG_POLL_WARNING => {
             json!({"event":"poll_warning", "detail":std::str::from_utf8(data).map_err(io::Error::other)?})
         }
@@ -646,6 +647,18 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
                     output.emit(json!({"event":"forget_error", "conv_id":hex(&conv_id), "detail":error.to_string()}))?;
                 }
             }
+            Ok(Some(Line::Policy(conv_id, mode, count, seconds))) => {
+                let result = node.checked("set emission policy", unsafe {
+                    ag_set_emission_policy(node.0, bytes(&conv_id)?, mode, count, seconds)
+                });
+                emission_command_row(output, "policy", conv_id, result)?;
+            }
+            Ok(Some(Line::Flush(conv_id))) => {
+                let result = node.checked("flush emission queue", unsafe {
+                    ag_flush_emission_queue(node.0, bytes(&conv_id)?)
+                });
+                emission_command_row(output, "flush", conv_id, result)?;
+            }
             Ok(Some(Line::Publish(conv_id, text))) => match node.publish(conv_id, text) {
                 Ok(()) => {
                     output.emit(json!({"event":"publish_submitted", "conv_id":hex(&conv_id)}))?
@@ -671,6 +684,18 @@ fn run_node(args: &NodeArgs, output: &mut Rows<impl Write>) -> io::Result<()> {
     node.checked("stop", unsafe { ag_node_stop(node.0) })?;
     while drain_events(&mut node, &mut inbox, output, 0)? {}
     output.emit(json!({"event":"stopped"}))
+}
+
+fn emission_command_row(
+    output: &mut Rows<impl Write>,
+    command: &str,
+    conv_id: [u8; 32],
+    result: io::Result<()>,
+) -> io::Result<()> {
+    match result {
+        Ok(()) => output.emit(json!({"event":"emission_command", "command":command, "conv_id":hex(&conv_id)})),
+        Err(error) => output.emit(json!({"event":"emission_command_error", "command":command, "conv_id":hex(&conv_id), "detail":error.to_string()})),
+    }
 }
 
 /// Render local package metadata without implying a protocol or product release.

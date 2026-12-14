@@ -11,6 +11,7 @@
  * OFFLINE: airplane. STATUS: airplane, online, held_boxes, open_foreground.
  * PIECE_ARRIVED: blob_id (reference), piece_kind, index, count.
  * PAYLOAD_COMPLETE: blob_id (reference). Normal poll signal without trace or ACK.
+ * EMISSION_BLOCKED: conv_id. Accepted items remain queued; no command ID.
  * CONTENT_FLAGGED: id (author cert digest).
  * CENSUS_PRESSURE: cohort, read_depth, observed_heartbeats, observed_shelves.
  * When has_expected is set, payload is the big-endian expected numerator
@@ -126,6 +127,8 @@
 
 #define AG_CONVERSATION_FORGOTTEN 32
 
+#define AG_EMISSION_BLOCKED 33
+
 #define AG_REQUEST_CONTEXT 1
 
 #define AG_REQUEST_TOKEN 2
@@ -141,6 +144,12 @@
 #define AG_REQUEST_OCCUPANCY 64
 
 #define AG_REQUEST_OS_ERROR 128
+
+#define AG_EMIT_NOW 0
+
+#define AG_EMIT_QUIET 1
+
+#define AG_EMIT_BATCH 2
 
 #define AG_SLOT_HELLO 1
 
@@ -338,6 +347,30 @@ const struct AgSessionSlots *ag_event_session_slots(const struct AgEvent *event)
  retain or access this event or any payload view after releasing it.
  */
 void ag_event_free(const struct AgEvent *event);
+
+/*
+ Set a writer's durable emission policy. For NOW both arguments must be
+ zero; for QUIET pass zero entries and positive seconds; for BATCH both
+ arguments must be positive.
+
+ # Safety
+ Pass a live exclusively used handle and an initialized conversation ID.
+ */
+AgResult ag_set_emission_policy(struct AgNode *handle,
+                                struct AgBytes conv_id,
+                                uint32_t mode,
+                                uint64_t max_entries,
+                                uint64_t wait_secs);
+
+/*
+ Release a writer's queued entries through the usual exact commit path.
+ Placement remains asynchronous; AG_EMISSION_BLOCKED signals a retryable
+ store refusal without dropping any accepted items.
+
+ # Safety
+ Pass a live exclusively used handle and an initialized conversation ID.
+ */
+AgResult ag_flush_emission_queue(struct AgNode *handle, struct AgBytes conv_id);
 
 /*
  Opens UTF-8 path bytes (no NUL). Creates only when requested; no fallback
