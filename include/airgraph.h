@@ -12,7 +12,9 @@
  * PIECE_ARRIVED: blob_id (reference), piece_kind, index, count.
  * PAYLOAD_COMPLETE: blob_id (reference). Normal poll signal without trace or ACK.
  * CONTENT_FLAGGED: id (author cert digest).
- * CENSUS_PRESSURE: cohort, count (shelf keys), payload (weighted sum).
+ * CENSUS_PRESSURE: cohort, read_depth, observed_heartbeats, observed_shelves.
+ * When has_expected is set, payload is the big-endian expected numerator
+ * and expected_denominator is its exact denominator.
  * REGISTRANTS_PER_SHELF: connection_id, ring_family, network_epoch,
  * shelf, shelf_depth, count (observed distinct tenant registrations).
  * Normal signal with no command id or payload; does not require trace.
@@ -251,6 +253,11 @@ typedef struct AgEvent {
   uint8_t exact_digest[32];
   uint8_t conv_id[32];
   uint8_t author_cert[32];
+  uint16_t read_depth;
+  uint8_t has_expected;
+  uint64_t observed_heartbeats;
+  uint64_t observed_shelves;
+  uint64_t expected_denominator;
 } AgEvent;
 
 typedef uint32_t AgResult;

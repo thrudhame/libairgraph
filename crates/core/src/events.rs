@@ -54,7 +54,7 @@ use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
 pub const COMMAND_SCHEMA: SchemaVersion = SchemaVersion(4);
-pub const EVENT_SCHEMA: SchemaVersion = SchemaVersion(3);
+pub const EVENT_SCHEMA: SchemaVersion = SchemaVersion(4);
 pub const LOCAL_ADAPTER_SCHEMA: SchemaVersion = SchemaVersion(2);
 
 /// Trusted LOCAL adapter fact, not an app command or a peer-supplied address.
@@ -344,8 +344,11 @@ pub enum NodeEvent {
     },
     CensusPressure {
         cohort: u64,
-        weighted_sum: Vec<u8>,
-        shelf_keys: usize,
+        read_depth: u16,
+        observed_heartbeats: u64,
+        observed_shelves: u64,
+        expected_numerator: Option<Vec<u8>>,
+        expected_denominator: Option<u64>,
     },
     /// Tenant registrations observed by the current pull, not a global census.
     RegistrantsPerShelf {
@@ -544,13 +547,19 @@ fn event_value(event: &NodeEvent) -> Value {
         NodeEvent::PayloadComplete { blob_ref } => Value::Array(vec![Value::Uint(16), b(blob_ref)]),
         NodeEvent::CensusPressure {
             cohort,
-            weighted_sum,
-            shelf_keys,
+            read_depth,
+            observed_heartbeats,
+            observed_shelves,
+            expected_numerator,
+            expected_denominator,
         } => Value::Array(vec![
             Value::Uint(9),
             Value::Uint(*cohort),
-            b(weighted_sum),
-            Value::Uint(*shelf_keys as u64),
+            Value::Uint(u64::from(*read_depth)),
+            Value::Uint(*observed_heartbeats),
+            Value::Uint(*observed_shelves),
+            expected_numerator.as_ref().map_or(Value::Null, |n| b(n)),
+            expected_denominator.map_or(Value::Null, Value::Uint),
         ]),
         NodeEvent::RegistrantsPerShelf {
             ring,
@@ -688,12 +697,24 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
                 })
                 .collect::<Result<_, StepError>>()?,
         )),
-        (9, 4) => Ok(NodeEvent::CensusPressure {
-            cohort: fields[1].uint().map_err(bad)?,
-            weighted_sum: fields[2].bytes().map_err(bad)?.to_vec(),
-            shelf_keys: usize::try_from(fields[3].uint().map_err(bad)?)
-                .map_err(|_| StepError::InvalidInput)?,
-        }),
+        (9, 7) => {
+            let (expected_numerator, expected_denominator) = match (&fields[5], &fields[6]) {
+                (Value::Null, Value::Null) => (None, None),
+                (Value::Bytes(numerator), Value::Uint(denominator)) if *denominator != 0 => {
+                    (Some(numerator.clone()), Some(*denominator))
+                }
+                _ => return Err(StepError::InvalidInput),
+            };
+            Ok(NodeEvent::CensusPressure {
+                cohort: fields[1].uint().map_err(bad)?,
+                read_depth: u16::try_from(fields[2].uint().map_err(bad)?)
+                    .map_err(|_| StepError::InvalidInput)?,
+                observed_heartbeats: fields[3].uint().map_err(bad)?,
+                observed_shelves: fields[4].uint().map_err(bad)?,
+                expected_numerator,
+                expected_denominator,
+            })
+        }
         (15, 6) => Ok(NodeEvent::RegistrantsPerShelf {
             ring: parse_ring(&fields[1])?,
             epoch: fields[2].uint().map_err(bad)?,
@@ -8305,12 +8326,17 @@ impl Node {
             self.retire_pending_plaintext(clock.wall);
         }
         let epoch = Self::network_epoch(clock);
-        if let Some(result) = self.state.census.finalize(epoch) {
-            let (weighted_sum, shelf_keys) = result.estimate();
+        if self.state.census.finalize(epoch).is_some()
+            && let Some(pressure) = self.state.census.pressure()
+        {
+            let (expected_numerator, expected_denominator) = pressure.expected.unzip();
             self.calendar_events.push(NodeEvent::CensusPressure {
-                cohort: result.cohort,
-                weighted_sum: weighted_sum.to_vec(),
-                shelf_keys,
+                cohort: pressure.cohort,
+                read_depth: pressure.read_depth,
+                observed_heartbeats: pressure.observed_heartbeats,
+                observed_shelves: pressure.observed_shelves,
+                expected_numerator,
+                expected_denominator,
             });
             self.scrub_pending = true;
         }
@@ -16133,6 +16159,7 @@ mod observation_tests {
                                     Value::Uint(1),
                                     b(&[2]),
                                     Value::Uint(2),
+                                    Value::Uint(1),
                                 ]
                             );
                         }
@@ -16175,8 +16202,12 @@ mod observation_tests {
                 };
                 assert!(matches!(
                     decode_event(&event).unwrap(),
-                    NodeEvent::CensusPressure { cohort, weighted_sum, shelf_keys: 2 }
-                        if cohort == epoch - 1 && weighted_sum == [2]
+                    NodeEvent::CensusPressure {
+                        cohort, read_depth: 1, observed_heartbeats: 1, observed_shelves: 2,
+                        expected_numerator, expected_denominator
+                    } if cohort == epoch - 1
+                        && expected_numerator == (epoch != base).then(|| vec![1])
+                        && expected_denominator == (epoch != base).then_some(2)
                 ));
                 assert!(node.calendar_events.is_empty());
                 assert!(!node.state.census.observe_read(epoch, shelf, 0));

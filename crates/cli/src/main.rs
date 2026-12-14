@@ -511,7 +511,11 @@ fn event_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
             json!({"event":"payload_complete", "blob_ref":hex(&v.blob_id)})
         }
         AG_CENSUS_PRESSURE => {
-            json!({"event":"census_pressure", "cohort":v.cohort, "shelf_keys":v.count, "weighted_sum":hex(data)})
+            let expected = (v.has_expected != 0)
+                .then(|| json!({"numerator":hex(data), "denominator":v.expected_denominator}));
+            json!({"event":"census_pressure", "cohort":v.cohort, "read_depth":v.read_depth,
+                "observed_heartbeats":v.observed_heartbeats, "observed_shelves":v.observed_shelves,
+                "expected":expected})
         }
         AG_REGISTRANTS_PER_SHELF => json!({
             "event":"registrants_per_shelf", "connection_id":v.connection_id,
@@ -829,6 +833,29 @@ mod tests {
         assert!(deliver_once(&mut inbox, &item, |_| panic!("failed save ACKed")).is_err());
         assert!(inbox.items().is_empty());
         assert!(Inbox::open(&state).unwrap().items().is_empty());
+    }
+
+    #[test]
+    fn census_pressure_json_preserves_exact_operands_and_absence() {
+        let mut view = AgEvent {
+            kind: AG_CENSUS_PRESSURE,
+            cohort: 42,
+            read_depth: 205,
+            observed_heartbeats: 2,
+            observed_shelves: 7,
+            ..AgEvent::default()
+        };
+        assert_eq!(
+            event_row(&view, &[]).unwrap().unwrap(),
+            json!({"event":"census_pressure", "cohort":42, "read_depth":205,
+                "observed_heartbeats":2, "observed_shelves":7, "expected":null})
+        );
+        view.has_expected = 1;
+        view.expected_denominator = 3;
+        assert_eq!(
+            event_row(&view, &[1, 0]).unwrap().unwrap()["expected"],
+            json!({"numerator":"0100", "denominator":3})
+        );
     }
 
     #[test]

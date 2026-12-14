@@ -99,8 +99,28 @@ static void assert_payload_complete(const char *path, const char *reference) {
     puts("PAYLOAD COMPLETE ABI PASS");
 }
 
+static void assert_census_pressure(const char *path) {
+    AgNodeOptions opts = {0};
+    opts.state_path = (AgBytes){(const uint8_t *)path, (uint32_t)strlen(path)};
+    opts.read_depth = 4;
+    opts.minimum_depth = 4;
+    AgNode *node = NULL;
+    assert(ag_node_open(&opts, &node) == AG_OK && node);
+    assert(ag_node_start(node) == AG_OK);
+    const AgEvent *event = NULL;
+    assert(ag_poll_event(node, 0, &event) == AG_OK && event);
+    assert(event->kind == AG_CENSUS_PRESSURE && event->read_depth == 1);
+    assert(event->observed_heartbeats == 0 && event->observed_shelves == 1);
+    assert(event->has_expected && event->expected_denominator == 1);
+    assert(event->payload.len == 1 && event->payload.data[0] == 1);
+    ag_event_free(event);
+    assert(ag_node_stop(node) == AG_OK);
+    ag_node_free(node);
+    puts("CENSUS PRESSURE ABI PASS");
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 2 || argc == 4);
+    assert(argc >= 2 && argc <= 4);
     assert(ag_node_start(NULL) == AG_INVALID_INPUT);
     assert(strstr(ag_last_error(NULL), "ag_node_start"));
     ag_event_free(NULL);
@@ -108,6 +128,7 @@ int main(int argc, char **argv) {
     assert(!ag_event_session_slots(NULL));
     assert(strstr(ag_last_error(NULL), "ag_node_start"));
     assert_state(argv[1]);
+    if (argc == 3) assert_census_pressure(argv[2]);
     if (argc == 4) assert_payload_complete(argv[2], argv[3]);
     puts("ABI PASS");
     return 0;
