@@ -523,6 +523,10 @@ fn event_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
             "ring_family":v.ring_family, "edition":v.network_epoch,
             "shelf":hex(&v.shelf), "depth":v.shelf_depth, "count":v.count,
         }),
+        AG_K_BAND => json!({
+            "event":"k-band", "conv_id":hex(&v.conv_id), "author_cert":hex(&v.author_cert),
+            "local_depth":v.index, "peer_depth":v.count,
+        }),
         _ => return Ok(None),
     };
     let mut row = row;
@@ -978,6 +982,28 @@ mod tests {
             event_row(&event, &[]).unwrap(),
             Some(json!({
                 "event": "payload_complete", "blob_ref": "71".repeat(32),
+            }))
+        );
+    }
+
+    #[test]
+    fn k_band_row_uses_the_depths_and_verified_peer_identity() {
+        let view = AgEvent {
+            kind: AG_K_BAND,
+            index: 1,
+            count: 3,
+            conv_id: [1; 32],
+            author_cert: [2; 32],
+            ..AgEvent::default()
+        };
+        assert_eq!(
+            event_row(&view, &[]).unwrap(),
+            Some(json!({
+                "event": "k-band",
+                "conv_id": hex(&[1; 32]),
+                "author_cert": hex(&[2; 32]),
+                "local_depth": 1,
+                "peer_depth": 3,
             }))
         );
     }

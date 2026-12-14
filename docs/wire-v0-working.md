@@ -103,6 +103,12 @@ outbound part is pending, so helper-session invalidation is not traffic-driven.
 `CENSUS_GAP_CAP=2` is the reader-only GAP_CAP working slot in SPEC 5.4
 (uncalibrated draft-9 value). It is not a new wire field or a depth controller.
 
+`REGISTRANT_DENSITY_TARGET=16` is the working `D*` for SPEC 2.5, measured in
+distinct registered devices per read shelf. The working census coefficient
+is 1: `k_census = max(k_min, floor(log2(N-hat / D*)))`, or `k_min` when the
+estimate is below `D*`. Core evaluates the exact estimate; these choices
+are local policy and are not serialized or negotiated.
+
 M1 mover request retention uses the SPEC 5.4 working 75-second overall give-up,
 not a reader fast-fail timer. Final delivery releases foreground ownership but
 does not fabricate a semantic answer; the pending reply retains its original
@@ -131,6 +137,8 @@ The exact signature preimage is the canonical first seven fields, including
 position. This array is untyped; no new object tag is allocated. It is entirely
 inside content encryption. The M1 decoder accepts only TYPE_CONTENT as the body;
 protocol bodies are not ordinary content or a fallback parsing route.
+`k_attested` reports the device's live read depth at signing time. `k-band`
+is a local receive signal and adds no field to this envelope.
 
 Source: SPEC 2.2 lines 861-867 distinguishes encrypted entry position from
 fragment index; 2.2.1 lines 873-874 signs every inner field except the signature;

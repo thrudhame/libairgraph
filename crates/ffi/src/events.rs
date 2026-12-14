@@ -45,6 +45,7 @@ pub const AG_REGISTRANTS_PER_SHELF: u32 = 30;
 pub const AG_PAYLOAD_COMPLETE: u32 = 31;
 pub const AG_CONVERSATION_FORGOTTEN: u32 = 32;
 pub const AG_EMISSION_BLOCKED: u32 = 33;
+pub const AG_K_BAND: u32 = 34;
 
 pub const AG_REQUEST_CONTEXT: u64 = 1;
 pub const AG_REQUEST_TOKEN: u64 = 2;
@@ -110,6 +111,18 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> Result<(AgEvent, Vec<u8>)
     };
     let mut data = Vec::new();
     match event.event {
+        NodeEvent::KBand {
+            conv_id,
+            author_cert,
+            local_depth,
+            peer_depth,
+        } => {
+            view.kind = AG_K_BAND;
+            view.conv_id = conv_id;
+            view.author_cert = author_cert;
+            view.index = u64::from(local_depth);
+            view.count = u64::from(peer_depth);
+        }
         NodeEvent::EmissionBlocked { conv_id } => {
             view.kind = AG_EMISSION_BLOCKED;
             view.conv_id = conv_id;
@@ -734,6 +747,31 @@ mod tests {
             );
             ag_event_free(event);
         }
+    }
+
+    #[test]
+    fn k_band_c_event_has_both_depths_and_no_command_or_payload() {
+        let raw = own_event(
+            OwnedEvent {
+                command: None,
+                event: NodeEvent::KBand {
+                    conv_id: [1; 32],
+                    author_cert: [2; 32],
+                    local_depth: 1,
+                    peer_depth: 3,
+                },
+            },
+            4,
+        )
+        .unwrap();
+        let view = unsafe { &*raw };
+        assert_eq!((view.kind, view.index, view.count), (AG_K_BAND, 1, 3));
+        assert_eq!(view.conv_id, [1; 32]);
+        assert_eq!(view.author_cert, [2; 32]);
+        assert_eq!(view.command_id, u64::MAX);
+        assert!(view.payload.data.is_null());
+        assert_eq!(view.payload.len, 0);
+        unsafe { ag_event_free(raw) };
     }
 
     #[test]

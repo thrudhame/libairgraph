@@ -389,6 +389,12 @@ pub enum NodeEvent {
         shelf: Shelf,
         count: usize,
     },
+    KBand {
+        conv_id: [u8; 32],
+        author_cert: [u8; 32],
+        local_depth: u16,
+        peer_depth: u16,
+    },
 }
 
 /// Optional nonsecret evidence read by the driver, never a core input or a
@@ -607,6 +613,18 @@ fn event_value(event: &NodeEvent) -> Value {
             b(&shelf.key()),
             Value::Uint(*count as u64),
         ]),
+        NodeEvent::KBand {
+            conv_id,
+            author_cert,
+            local_depth,
+            peer_depth,
+        } => Value::Array(vec![
+            Value::Uint(19),
+            b(conv_id),
+            b(author_cert),
+            Value::Uint(u64::from(*local_depth)),
+            Value::Uint(u64::from(*peer_depth)),
+        ]),
     }
 }
 
@@ -761,6 +779,14 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
             )
             .ok_or(StepError::InvalidInput)?,
             count: usize::try_from(fields[5].uint().map_err(bad)?)
+                .map_err(|_| StepError::InvalidInput)?,
+        }),
+        (19, 5) => Ok(NodeEvent::KBand {
+            conv_id: fields[1].fixed().map_err(bad)?,
+            author_cert: fields[2].fixed().map_err(bad)?,
+            local_depth: u16::try_from(fields[3].uint().map_err(bad)?)
+                .map_err(|_| StepError::InvalidInput)?,
+            peer_depth: u16::try_from(fields[4].uint().map_err(bad)?)
                 .map_err(|_| StepError::InvalidInput)?,
         }),
         _ => Err(StepError::InvalidInput),
@@ -7335,10 +7361,28 @@ impl Node {
         } else {
             EntryAdmission::Install
         };
+        let local_depth = self.kcontrol.read_depth();
+        let peer = conv
+            .author
+            .as_ref()
+            .is_none_or(|author| author.identity.local.cert.device_pub != authenticated.signer());
         for entry in entries {
             let installation = conv
                 .reader
                 .record_received(&entry, hash, admission, expires);
+            if peer {
+                conv.reader.record_attestation(&entry);
+                if installation != Installation::Duplicate
+                    && local_depth.abs_diff(entry.k_attested) > 1
+                {
+                    events.push(NodeEvent::KBand {
+                        conv_id,
+                        author_cert: entry.author_cert,
+                        local_depth,
+                        peer_depth: entry.k_attested,
+                    });
+                }
+            }
             match installation {
                 Installation::Fork => {
                     self.state
@@ -11856,6 +11900,47 @@ mod observation_tests {
             None,
             vec![],
         )
+    }
+
+    #[test]
+    fn author_signs_live_depth_even_when_it_differs_from_initial_depth() {
+        let (mut node, mut entropy, _) = wake_node(1);
+        let knowledge = private_receive_fixture();
+        let conv_id = knowledge.conv_id;
+        let author = fixture_stream_author(&knowledge, 10);
+        node.state = Snapshot::with_conversation(knowledge, Some(author));
+        node.kcontrol = KControl::new(2, 0);
+        let request = Command::PublishTo {
+            conv_id,
+            payload: b"live depth".to_vec(),
+        }
+        .encode(CommandId(1))
+        .unwrap();
+        let clock = node.last_clock;
+        let intent = node.step(request, clock, &mut entropy).unwrap();
+        let commit = node
+            .step(persistence_receipt(intent), clock, &mut entropy)
+            .unwrap();
+        assert!(matches!(
+            checkpoint(&commit),
+            PersistOperation::CommitExact { .. }
+        ));
+        let pending = node.state.conversations[&conv_id]
+            .author
+            .as_ref()
+            .unwrap()
+            .pending_committed()
+            .unwrap();
+        let opened = crate::receiver::verify_open_entry(
+            &private_receive_fixture(),
+            &pending.boxed,
+            &[0],
+            0..1,
+            2,
+        )
+        .unwrap();
+        assert_eq!(opened.entries[0].k_attested, 2);
+        assert_eq!(pending.boxed.placement().depth(), 3);
     }
 
     #[test]

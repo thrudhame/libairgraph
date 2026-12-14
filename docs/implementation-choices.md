@@ -111,9 +111,9 @@ one of those values.
 
 Preserve sourced BATCH=32, six helpers, 16 seats, 32 bucket/reply entries,
 64 h Network Epoch, 2..8192 h doubling family ladder, and seat-only IPv4
-/26 and IPv6 /48 masks with exactly the three SPEC exclusions. M1 fixes
-initial/read floor depth at 4 and conversation epoch length at 2 h; these
-are fixture choices, not calibrated depth-control defaults. Working ALPHA,
+/26 and IPv6 /48 masks with exactly the three SPEC exclusions. The shipped
+profiles set `initial_read_depth` and `k_min` to 4 and the conversation
+epoch length to 2 h. These are working values. Working ALPHA,
 device budget, maintenance/jitter, mover bounds and helper cap/lifetime
 retain their documented measurement status. No T_IDLE value, held-line
 keepalive, reader fast-fail or registration-retry timer is invented.
@@ -130,6 +130,16 @@ numerator in the event payload and a separate denominator, and only compares
 consecutive finalized results at the same read depth. This replaces the
 old census-pressure event's displayed estimate operands. It does not
 change the census estimate used by core.
+
+Runtime schema 23 stores the device's live read depth and sample window.
+Earlier schemas are refused before repair with `unsupported store schema,
+re-provision`. The working density target is 16 registered devices per shelf.
+Two consecutive round medians of at least 32 permit one rise within the
+census ceiling. Medians of at most 8 permit one density fall if a direct
+parent listing measures at most 16. A lower census cap also permits one
+step down per two fresh samples. `AG_K_BAND` carries both depths and the
+verified conversation and author certificate IDs. The CLI prints it as
+`k-band`; it does not block delivery or change local policy.
 
 Scheduled send defaults to `now`. The CLI accepts `policy CONV_ID now`,
 `policy CONV_ID quiet SECONDS`, `policy CONV_ID batch COUNT SECONDS`, and

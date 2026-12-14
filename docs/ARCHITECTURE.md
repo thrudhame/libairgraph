@@ -610,6 +610,29 @@ and consumer-visible recovery belong to C04/C06/C09/C11.
 
 ## Retained protocol boundaries
 
+K-control owns one conversation read depth per device. The profile supplies
+the initial depth and floor. At a family epoch turn, core uses the completed
+INDEX walks for the previous-epoch shelves. It counts distinct registered
+device IDs, including the local ID if listed, and excludes orphan holders.
+More than half of a round's distinct shelves must have a listing; a missing
+listing is unmeasured. The lower median is one device sample. A density fall
+also uses a direct INDEX walk of the median shelf's parent, breaking ties by
+shelf key.
+
+Each step changes depth by one rung after two fresh samples. The latest
+finalized census estimate supplies a rise ceiling and can pace descent
+without a parent probe. An open estimate keeps its original read depth;
+the next cohort samples at the then-current depth. The depth checkpoint
+saves the current depth and the two-sample hysteresis window. On a depth
+change, the normal reader and registration paths schedule the new shelves,
+write rung, and its ancestors after the checkpoint receipt. Earlier
+holdings keep their original placement.
+
+Authors sign their live read depth as `k_attested` in each entry. The reader
+keeps the latest peer claim per certificate and stream by signed position.
+A newly verified peer entry more than one rung away emits the informational
+`k-band` signal alongside normal receive processing.
+
 The current ring owns one own-ID walk. Bootstrap uses the retained pointers
 without assigning old IDs to them, and those probes share lookup width with
 learned hops. Self-refresh starts from current contacts and leaves Ready
