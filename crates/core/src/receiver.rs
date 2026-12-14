@@ -39,6 +39,7 @@ pub struct VerifiedEntry {
     pub position: Position,
     pub parents: Vec<[u8; 32]>,
     pub display_timestamp: u64,
+    pub k_attested: u16,
     pub payload: Zeroizing<Vec<u8>>,
     pub encrypted: Vec<u8>,
     signed: SignedBranch,
@@ -196,6 +197,7 @@ pub struct Reader {
     missing_parents: BTreeMap<[u8; 32], MissingParent>,
     dirty: BTreeSet<EntryPosition>,
     installed: BTreeMap<[u8; 32], BTreeSet<EntryPosition>>,
+    last_attestations: BTreeMap<([u8; 32], [u8; 16]), (Position, u16)>,
 }
 
 /// Authenticated positions seen by the first-write verifier. Only the actual
@@ -278,6 +280,16 @@ pub enum ReferenceOnlyEvidenceError {
 }
 
 impl Reader {
+    pub(crate) fn record_attestation(&mut self, entry: &VerifiedEntry) {
+        let last = self
+            .last_attestations
+            .entry((entry.author_cert, entry.stream_index))
+            .or_insert((entry.position, entry.k_attested));
+        if entry.position > last.0 {
+            *last = (entry.position, entry.k_attested);
+        }
+    }
+
     /// Exact unresolved parent IDs in this conversation, in byte order.
     pub fn missing_parents(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
         self.missing_parents.keys().copied()
@@ -987,7 +999,7 @@ fn sign_fixture_branch(entry: &mut VerifiedEntry) {
         parents: entry.parents.clone(),
         ts: entry.display_timestamp,
         payload: entry.payload.to_vec(),
-        k_attested: 4,
+        k_attested: entry.k_attested,
         sender_sig: [0; 64],
     };
     let preimage = encode_inner_secret(&inner, false).unwrap();
@@ -1013,10 +1025,28 @@ fn reference_audit_entry() -> VerifiedEntry {
         },
         parents: vec![],
         display_timestamp: 0,
+        k_attested: 4,
         payload: Zeroizing::new(vec![42]),
         encrypted: vec![],
         signed: unsigned_fixture_branch(),
     }
+}
+
+#[test]
+fn latest_attestation_follows_the_signed_position() {
+    let mut reader = Reader::default();
+    let mut entry = reference_audit_entry();
+    entry.position.counter = 2;
+    entry.k_attested = 9;
+    reader.record_attestation(&entry);
+    let latest = entry.position;
+    entry.position.counter = 1;
+    entry.k_attested = 2;
+    reader.record_attestation(&entry);
+    assert_eq!(
+        reader.last_attestations[&(entry.author_cert, entry.stream_index)],
+        (latest, 9)
+    );
 }
 
 #[test]
@@ -1257,6 +1287,7 @@ fn reader_evidence_levels_off_and_never_persists_entry_bodies() {
                 position: Position { epoch, counter },
                 parents: vec![],
                 display_timestamp: 0,
+                k_attested: 4,
                 payload: Zeroizing::new(vec![]),
                 encrypted: body.clone(),
                 signed: unsigned_fixture_branch(),
@@ -1290,6 +1321,7 @@ fn fork_bodies_are_referenced_beyond_the_ordinary_evidence_window() {
         },
         parents: Vec::new(),
         display_timestamp: 0,
+        k_attested: 4,
         payload: Zeroizing::new(Vec::new()),
         encrypted: Vec::new(),
         signed: unsigned_fixture_branch(),
@@ -1336,6 +1368,7 @@ fn receipt_flag_survives_restore_without_relabeling_earlier_receipts() {
         },
         parents: vec![],
         display_timestamp: 0,
+        k_attested: 4,
         payload: Zeroizing::new(vec![]),
         encrypted: vec![],
         signed: unsigned_fixture_branch(),
@@ -1365,6 +1398,7 @@ fn evidence_only_can_prove_a_fork_but_cannot_install_or_be_reoffered() {
         },
         parents: vec![],
         display_timestamp: 0,
+        k_attested: 4,
         payload: Zeroizing::new(vec![]),
         encrypted: vec![],
         signed: unsigned_fixture_branch(),
@@ -2139,6 +2173,7 @@ fn open_inner(
         position: inner.position,
         parents: inner.parents,
         display_timestamp: inner.ts,
+        k_attested: inner.k_attested,
         payload,
         encrypted: encrypted.to_vec(),
         signed: SignedBranch {

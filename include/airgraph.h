@@ -19,6 +19,8 @@
  * REGISTRANTS_PER_SHELF: connection_id, ring_family, network_epoch,
  * shelf, shelf_depth, count (observed distinct tenant registrations).
  * Normal signal with no command id or payload; does not require trace.
+ * K_BAND: conv_id, author_cert, index (local depth), count (peer depth).
+ * Informational signal with no command id or payload; does not require trace.
  * POLL_WARNING: payload (length-delimited UTF-8 detail), no command id;
  * returned independently of trace, with AG_OK. Release like other events.
  * TRANSFER_ADMISSION: request (wire token), index (round), count (0 duplicate,
@@ -128,6 +130,8 @@
 #define AG_CONVERSATION_FORGOTTEN 32
 
 #define AG_EMISSION_BLOCKED 33
+
+#define AG_K_BAND 34
 
 #define AG_REQUEST_CONTEXT 1
 

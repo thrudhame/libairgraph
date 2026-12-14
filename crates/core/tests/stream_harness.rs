@@ -597,6 +597,43 @@ fn import_rejects_wrong_fingerprint_tampered_cert_and_immutable_epoch_length() {
 }
 
 #[test]
+fn verified_depth_band_signal_does_not_block_delivery() {
+    let now = wall(72_000);
+    let writer = snapshot(7);
+    let cert = cert_digest(&author(&writer).identity.local.cert).unwrap();
+    let (_, committed) = commit_snapshot(writer, b"peer message", now.0.as_secs());
+    let shelf = airgraph_core::tenant::Shelf::cut(0, [0; 32]).unwrap();
+    for (local_depth, expect_signal) in [(0, true), (3, false), (5, false), (6, true)] {
+        let mut reader = listener(&snapshot(7));
+        reader.held.push((shelf, committed.boxed.clone(), now));
+        let root = tempfile::tempdir().unwrap();
+        let mut config = network_config(1, vec![]);
+        config.read_depth = local_depth;
+        let mut kernel = kernel::Kernel::new(root.path(), vec![config], vec![reader], now);
+        kernel.command(0, Command::Start);
+        kernel.until(|kernel| {
+            kernel.events.iter().any(|(_, event)|
+            matches!(event, NodeEvent::Message { payload, .. } if payload == b"peer message"))
+        });
+        let signals: Vec<_> = kernel
+            .events
+            .iter()
+            .filter_map(|(_, event)| match event {
+                NodeEvent::KBand {
+                    conv_id,
+                    author_cert,
+                    local_depth,
+                    peer_depth,
+                } => Some((*conv_id, *author_cert, *local_depth, *peer_depth)),
+                _ => None,
+            })
+            .collect();
+        let expected = expect_signal.then_some((committed.conv_id, cert, local_depth, 4));
+        assert_eq!(signals, expected.into_iter().collect::<Vec<_>>());
+    }
+}
+
+#[test]
 fn wrong_seal_tampered_outer_and_piece_signature_never_emit_content() {
     let (state, entry) = commit(b"checked", 100);
     let wrong = snapshot(8);
