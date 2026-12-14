@@ -1,4 +1,6 @@
 use super::*;
+
+mod field_scope;
 use airgraph_core::{census::make_heartbeat, tenant::Shelf};
 use airgraph_crypto::digest::hash_canonical;
 use airgraph_wire::{

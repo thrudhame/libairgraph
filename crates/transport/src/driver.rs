@@ -39,7 +39,8 @@ use crate::{
 use airgraph_core::census::ArchivedHeartbeat;
 use airgraph_core::contract::*;
 use airgraph_core::events::{
-    Command, Node as CoreNode, decode_event, observed_pointer_input, validated_session_input,
+    Command, HelperRelayRetirement, Node as CoreNode, decode_event, observed_pointer_input,
+    validated_session_input,
 };
 use airgraph_core::recognition_history::{RecognitionDelta, ServingLifetime, ServingProjection};
 use airgraph_core::recovery::{
@@ -2127,6 +2128,7 @@ impl Node {
         origin: CoreInput,
         clock: ClockSample,
     ) -> Result<ProducedEffects, DriverError> {
+        self.sync_helper_scopes(clock)?;
         let (line, cost) = self.measuring_line;
         self.core
             .set_store_room(line.saturating_sub(self.cut.status.usage.total_bytes), cost);
@@ -2908,24 +2910,40 @@ impl Node {
         )
     }
 
-    fn sync_helper_scopes(&mut self) {
+    fn sync_helper_scopes(&mut self, clock: ClockSample) -> Result<(), DriverError> {
+        let now = clock.monotonic.0;
         for mover in self.movers.values_mut() {
             if let Some(context) = mover.active_context() {
-                for ingress in self
-                    .core
-                    .retire_helper_owners(context, |session| mover.names_live_session(session))
+                for retirement in
+                    self.core
+                        .retire_helper_owners(context, clock.wall, |session| {
+                            mover.names_live_session(session, now)
+                        })?
                 {
-                    if !skip_retired_request(
+                    let metadata = match &retirement {
+                        HelperRelayRetirement::Refuse(reply) => reply.metadata,
+                        HelperRelayRetirement::Discard(metadata) => **metadata,
+                    };
+                    if skip_retired_request(
                         Some(mover),
                         &mut self.retired_request_ops,
-                        ingress,
+                        metadata,
                         "scope retirement",
                     ) {
-                        mover.retire_scope_ingress(ingress);
+                        continue;
+                    }
+                    match retirement {
+                        HelperRelayRetirement::Refuse(reply) => {
+                            mover.queue_scope_refusal(*reply, now)?
+                        }
+                        HelperRelayRetirement::Discard(ingress) => {
+                            mover.retire_scope_ingress(*ingress)
+                        }
                     }
                 }
             }
         }
+        Ok(())
     }
     fn sync_network(&mut self) -> Result<(), DriverError> {
         let permitted = self.network_permitted();
@@ -2955,7 +2973,7 @@ impl Node {
                 collect_mover_observations(&mut self.events, *ring, mover);
             }
         }
-        self.sync_helper_scopes();
+        self.sync_helper_scopes(self.clock.sample()?)?;
         for fact in facts {
             if let MoverEvent::ValidatedSession {
                 context,
@@ -3348,7 +3366,7 @@ impl Node {
                 );
             }
             for event in events {
-                self.sync_helper_scopes();
+                self.sync_helper_scopes(ingress_clock.unwrap_or(self.clock.sample()?))?;
                 match event {
                     MoverEvent::ObservedPointer { context, pointer } => {
                         // Preserve the event's ORIGINAL generation; core alone
@@ -3475,7 +3493,9 @@ impl Node {
         if !self.network_permitted() {
             return Ok(());
         }
-        let now = self.clock.sample()?.monotonic.0;
+        let clock = self.clock.sample()?;
+        self.sync_helper_scopes(clock)?;
+        let now = clock.monotonic.0;
         let rings = self.movers.keys().copied().collect::<Vec<_>>();
         for ring in rings {
             let mover = self

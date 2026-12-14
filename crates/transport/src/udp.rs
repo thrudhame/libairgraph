@@ -1869,6 +1869,18 @@ impl UdpMover {
         predecessor: Option<ReversePathToken>,
         final_peer: Option<Peer>,
     ) -> Result<QueueAdmission, MoverError> {
+        self.queue_transfer(envelope, now, producer, predecessor, final_peer, false)
+    }
+
+    fn queue_transfer(
+        &mut self,
+        envelope: NetworkEnvelope,
+        now: Duration,
+        producer: Producer,
+        predecessor: Option<ReversePathToken>,
+        final_peer: Option<Peer>,
+        scope_refusal: bool,
+    ) -> Result<QueueAdmission, MoverError> {
         if self.socket.is_none() {
             return Err(MoverError::Offline);
         }
@@ -1977,9 +1989,14 @@ impl UdpMover {
             };
             if incoming.forward {
                 close_ingress = Some(*ingress);
-                let digest = hash_carried_result(envelope.body.as_slice());
-                if let Some((peer, proof)) =
-                    self.relay_result(metadata.request, incoming.path.token(), digest)
+                // A scope refusal is this helper's own verdict, even if a
+                // buffered target result happens to have identical bytes.
+                if !scope_refusal
+                    && let Some((peer, proof)) = self.relay_result(
+                        metadata.request,
+                        incoming.path.token(),
+                        hash_carried_result(envelope.body.as_slice()),
+                    )
                 {
                     result_sender = peer.id;
                     result_proof = Some(proof);
@@ -2444,8 +2461,10 @@ impl UdpMover {
         }
     }
 
-    pub(crate) fn names_live_session(&self, session: [u8; 16]) -> bool {
-        self.sessions.contains_key(&session)
+    pub(crate) fn names_live_session(&self, session: [u8; 16], now: Duration) -> bool {
+        self.sessions
+            .get(&session)
+            .is_some_and(|session| session.is_current(now))
     }
 
     pub(crate) fn relay_ingress_present(&self, metadata: NetworkMetadata) -> bool {
@@ -2516,6 +2535,26 @@ impl UdpMover {
         if let Some(key) = key {
             self.assembly.cancel_request(key);
             self.remove_ingress(key);
+        }
+    }
+
+    pub(crate) fn queue_scope_refusal(
+        &mut self,
+        reply: NetworkEnvelope,
+        now: Duration,
+    ) -> Result<(), MoverError> {
+        let metadata = reply.metadata;
+        if !self.relay_ingress_present(metadata) {
+            return Ok(());
+        }
+        // Normal reply admission spends the retained refusal credit and
+        // closes the exact downstream relay without dropping the reply path.
+        match self.queue_transfer(reply, now, Producer::MoverApi, None, None, true)? {
+            QueueAdmission::Queued => Ok(()),
+            QueueAdmission::Reused(fact) if fact.outcome == AdmissionOutcome::Duplicate => Ok(()),
+            QueueAdmission::Reused(_) => Err(MoverError::Conflict),
+            QueueAdmission::AtCapacity(_) if !self.relay_ingress_present(metadata) => Ok(()),
+            QueueAdmission::AtCapacity(_) => Err(MoverError::Limit),
         }
     }
 
