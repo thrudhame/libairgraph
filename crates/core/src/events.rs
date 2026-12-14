@@ -2209,6 +2209,16 @@ impl Node {
         })
     }
 
+    /// Exact unresolved parent IDs for an imported conversation, in byte order.
+    pub fn missing_parents(&self, conv_id: [u8; 32]) -> Vec<[u8; 32]> {
+        self.state
+            .conversations
+            .get(&conv_id)
+            .into_iter()
+            .flat_map(|conv| conv.reader.missing_parents())
+            .collect()
+    }
+
     pub fn archive_holdings(&self) -> &[HeldBox] {
         &self.state.held
     }
@@ -7164,7 +7174,7 @@ impl Node {
         for entry in entries {
             let installation = conv
                 .reader
-                .record_verified_body(&entry, Some(hash), admission);
+                .record_received(&entry, hash, admission, expires);
             match installation {
                 Installation::Fork => {
                     self.state
@@ -13159,7 +13169,7 @@ mod observation_tests {
             assert_eq!(node.state.census.records.len(), 1);
             assert_eq!(node.state.batch.processing.len(), 1);
             assert_eq!(
-                node.state.conversations[&conv].reader.next_receipt_expiry(),
+                node.state.conversations[&conv].reader.next_expiry(),
                 Some(expiry)
             );
             assert!(

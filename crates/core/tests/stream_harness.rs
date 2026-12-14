@@ -2651,6 +2651,16 @@ fn authenticated_batch_variant(
     nonce_base: u8,
     blob_ref: [u8; 32],
 ) -> VerifiedBox {
+    authenticated_batch_with_parents(state, cases, nonce_base, blob_ref, &[])
+}
+
+fn authenticated_batch_with_parents(
+    state: &Snapshot,
+    cases: &[InnerCase],
+    nonce_base: u8,
+    blob_ref: [u8; 32],
+    parents: &[[u8; 32]],
+) -> VerifiedBox {
     let author = author(state);
     let knowledge = knowledge(state);
     let tip = &author.tip;
@@ -2665,7 +2675,7 @@ fn authenticated_batch_variant(
         let mut inner = InnerEnvelope {
             conv_id: knowledge.conv_id,
             position: case.position,
-            parents: Vec::new(),
+            parents: parents.to_vec(),
             ts: case.timestamp,
             payload: case.payload.to_vec(),
             k_attested: 4,
@@ -4032,6 +4042,45 @@ fn c08_message_counters(kernel: &kernel::Kernel) -> Vec<u64> {
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn c10_missing_parent_is_durable_without_blocking_delivery() {
+    let writer = snapshot(7);
+    let conv = knowledge(&writer).conv_id;
+    let parent_box = authenticated_batch_variant(&writer, &[inner_case(0, 99)], 81, [72; 32]);
+    let parent = verify_open_entry(knowledge(&writer), &parent_box, &[10], 0..1, 8)
+        .unwrap()
+        .entries[0]
+        .entry_id;
+    let boxed =
+        authenticated_batch_with_parents(&writer, &[inner_case(3, 100)], 80, [71; 32], &[parent]);
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = c06_body_probe(root.path(), listener(&writer), (boxed.placement(), boxed));
+    c06_assert_probe_receipt(&mut kernel, &writer);
+    kernel.until_process_marker(0, 0);
+    kernel.drain();
+    assert_eq!(c08_message_counters(&kernel), [3]);
+    kernel.restart(0, c06_config());
+    assert_eq!(kernel.nodes[0].core.missing_parents(conv), [parent]);
+
+    let mut recovered = kernel.recovered(0);
+    recovered
+        .held
+        .push((parent_box.placement(), parent_box, wall(72000)));
+    let later_root = tempfile::tempdir().unwrap();
+    let mut later = kernel::Kernel::new(
+        later_root.path(),
+        vec![c06_config()],
+        vec![recovered],
+        wall(72000),
+    );
+    later.command(0, Command::Start);
+    later.until(|k| c08_message_counters(k).contains(&0));
+    later.drain();
+    assert!(later.nodes[0].core.missing_parents(conv).is_empty());
+    later.restart(0, c06_config());
+    assert!(later.nodes[0].core.missing_parents(conv).is_empty());
 }
 
 #[test]
