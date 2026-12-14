@@ -148,7 +148,7 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(23);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(24);
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

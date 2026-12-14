@@ -1,10 +1,12 @@
 //! Per-device conversation read depth (SPEC 2.5).
 
+use crate::contract::WallTime;
 use crate::tenant::Shelf;
 use airgraph_wire::codec::{Value, WireError};
 use airgraph_wire::schema::tuple;
 use airgraph_wire::v0::REGISTRANT_DENSITY_TARGET;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 // Placement keys are 256 bits; one bit is needed for the write rung.
 pub(crate) const MAX_READ_DEPTH: u16 = 255;
@@ -87,12 +89,14 @@ pub struct KControl {
     depth: u16,
     minimum_depth: u16,
     samples: [Option<usize>; 2],
+    sampled_through: Option<WallTime>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DepthCheckpoint {
     depth: u16,
     samples: [Option<usize>; 2],
+    sampled_through: Option<WallTime>,
 }
 
 impl DepthCheckpoint {
@@ -100,11 +104,20 @@ impl DepthCheckpoint {
         let [older, latest] = self
             .samples
             .map(|count| count.map_or(Value::Null, |count| Value::Uint(count as u64)));
-        Value::Array(vec![Value::Uint(u64::from(self.depth)), older, latest])
+        // Family boundaries are on whole Unix seconds.
+        let sampled_through = self
+            .sampled_through
+            .map_or(Value::Null, |wall| Value::Uint(wall.0.as_secs()));
+        Value::Array(vec![
+            Value::Uint(u64::from(self.depth)),
+            older,
+            latest,
+            sampled_through,
+        ])
     }
 
     pub(crate) fn restore(value: &Value) -> Result<Self, WireError> {
-        let fields = tuple(value, 3)?;
+        let fields = tuple(value, 4)?;
         let depth = u16::try_from(fields[0].uint()?)
             .ok()
             .filter(|&depth| depth <= MAX_READ_DEPTH)
@@ -119,7 +132,15 @@ impl DepthCheckpoint {
         if samples[0].is_some() && samples[1].is_none() {
             return Err(WireError::Schema("depth sample order"));
         }
-        Ok(Self { depth, samples })
+        let sampled_through = match &fields[3] {
+            Value::Null => None,
+            value => Some(WallTime(Duration::from_secs(value.uint()?))),
+        };
+        Ok(Self {
+            depth,
+            samples,
+            sampled_through,
+        })
     }
 }
 
@@ -129,6 +150,7 @@ impl KControl {
             depth,
             minimum_depth,
             samples: [None; 2],
+            sampled_through: None,
         }
     }
 
@@ -140,15 +162,28 @@ impl KControl {
         self.minimum_depth
     }
 
+    pub(crate) fn has_sampled_boundary(&self, boundary: WallTime) -> bool {
+        self.sampled_through.is_some_and(|seen| boundary <= seen)
+    }
+
+    pub(crate) fn finish_sampling(&mut self, boundary: WallTime) {
+        self.sampled_through = Some(
+            self.sampled_through
+                .map_or(boundary, |seen| seen.max(boundary)),
+        );
+    }
+
     pub(crate) fn checkpoint(&self) -> DepthCheckpoint {
         DepthCheckpoint {
             depth: self.depth,
             samples: self.samples,
+            sampled_through: self.sampled_through,
         }
     }
 
     pub(crate) fn restore_checkpoint(&mut self, saved: DepthCheckpoint) {
         self.depth = saved.depth.max(self.minimum_depth);
+        self.sampled_through = saved.sampled_through;
         self.samples = if self.depth == saved.depth {
             saved.samples
         } else {
@@ -406,8 +441,9 @@ mod tests {
     #[test]
     fn checkpoint_rejects_invalid_depth_and_sample_order() {
         for fields in [
-            [Value::Uint(256), Value::Null, Value::Null],
-            [Value::Uint(4), Value::Uint(8), Value::Null],
+            [Value::Uint(256), Value::Null, Value::Null, Value::Null],
+            [Value::Uint(4), Value::Uint(8), Value::Null, Value::Null],
+            [Value::Uint(4), Value::Null, Value::Null, Value::Bool(false)],
         ] {
             assert!(DepthCheckpoint::restore(&Value::Array(fields.to_vec())).is_err());
         }
@@ -418,11 +454,15 @@ mod tests {
         let mut previous = KControl::new(3, 0);
         sample(&mut previous, 40);
         sample(&mut previous, 40);
+        let boundary = WallTime(Duration::from_secs(7200));
+        previous.finish_sampling(boundary);
+        previous.finish_sampling(WallTime(Duration::from_secs(3600)));
         let saved = previous.checkpoint();
         assert_eq!(DepthCheckpoint::restore(&saved.value()).unwrap(), saved);
         let mut restored = KControl::new(4, 4);
         restored.restore_checkpoint(saved);
         assert_eq!(restored.read_depth(), 4);
+        assert!(restored.has_sampled_boundary(boundary));
         assert_eq!(restored.evaluate(None, None), Decision::Hold);
     }
 }

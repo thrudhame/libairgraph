@@ -623,8 +623,10 @@ Each step changes depth by one rung after two fresh samples. The latest
 finalized census estimate supplies a rise ceiling and can pace descent
 without a parent probe. An open estimate keeps its original read depth;
 the next cohort samples at the then-current depth. The depth checkpoint
-saves the current depth and the two-sample hysteresis window. On a depth
-change, the normal reader and registration paths schedule the new shelves,
+saves the current depth, the two-sample hysteresis window, and the latest
+evaluated round's boundary. Rolling the wall clock back cannot sample the
+same boundary again, even if its round was discarded or the store reopens.
+On a depth change, the normal reader and registration paths schedule the new shelves,
 write rung, and its ancestors after the checkpoint receipt. Earlier
 holdings keep their original placement.
 
