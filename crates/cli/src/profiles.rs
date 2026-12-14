@@ -1,5 +1,9 @@
 //! App recipes stay outside the C API and kernel.
+use airgraph_core::clock::FamilyClock;
+use airgraph_wire::v0::{MAX_EPOCH_HOURS, MIN_EPOCH_HOURS, NETWORK_EPOCH_HOURS};
 use serde::Deserialize;
+
+pub const PROFILE_NAMES: [&str; 2] = ["relaxed", "paranoid"];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,16 +24,20 @@ pub fn load_recipe(name: &str) -> Result<Recipe, String> {
         "paranoid" => include_str!("../../../profiles/paranoid.toml"),
         _ => return Err(format!("unknown profile {name}")),
     };
+    parse_recipe(name, text)
+}
+
+fn parse_recipe(name: &str, text: &str) -> Result<Recipe, String> {
     let recipe: Recipe =
         toml::from_str(text).map_err(|error| format!("profile {name}: {error}"))?;
     if recipe.name != name
         || recipe.version != 0
         || recipe.k_min > recipe.initial_read_depth
-        || recipe.epoch_hours != 2
-        || recipe.tenant_ttl_hours != 128
+        || FamilyClock::new(recipe.epoch_hours, MIN_EPOCH_HOURS, MAX_EPOCH_HOURS).is_none()
+        || recipe.tenant_ttl_hours < 2 * NETWORK_EPOCH_HOURS
     {
         return Err(format!(
-            "profile {name} does not match the M1 clock and depth contract"
+            "profile {name} does not match the clock and depth contract"
         ));
     }
     Ok(recipe)
@@ -47,5 +55,27 @@ mod tests {
         assert!(!paranoid.ask_while_discovering);
         assert!(!relaxed.withhold && !paranoid.withhold);
         assert!(load_recipe("other").is_err());
+    }
+
+    #[test]
+    fn ea3_recipes_validate_the_epoch_ladder_and_ttl_floor() {
+        let recipe = |hours, ttl| {
+            format!(
+                "name = \"relaxed\"\nversion = 0\nask_while_discovering = true\nwithhold = false\n\
+             k_min = 4\ninitial_read_depth = 4\nepoch_hours = {hours}\ntenant_ttl_hours = {ttl}\n"
+            )
+        };
+        for hours in (1..=13).map(|power| 1_u64 << power) {
+            assert!(parse_recipe("relaxed", &recipe(hours, 128)).is_ok());
+        }
+        for hours in [0, 1, 3, 6, 16384] {
+            assert!(parse_recipe("relaxed", &recipe(hours, 128)).is_err());
+        }
+        for ttl in [128, 129, 256] {
+            assert!(parse_recipe("relaxed", &recipe(4, ttl)).is_ok());
+        }
+        for ttl in [0, 64, 127] {
+            assert!(parse_recipe("relaxed", &recipe(4, ttl)).is_err());
+        }
     }
 }

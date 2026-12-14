@@ -176,7 +176,7 @@ where
                 .arg(
                     Arg::new("profile")
                         .long("profile")
-                        .value_parser(["relaxed", "paranoid"])
+                        .value_parser(crate::profiles::PROFILE_NAMES)
                         .required(true),
                 )
                 .arg(Arg::new("trace").long("trace").action(ArgAction::SetTrue)),
