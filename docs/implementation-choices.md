@@ -124,6 +124,13 @@ profile name. Current-only directory/orphan epochs never replace
 conversation current/previous reads. Tenant-blind admission and both owned
 SPEC 2.1 risks remain unchanged.
 
+The working v0 C ABI reports census pressure as observed heartbeat and shelf
+counts plus the read depth. Its optional expectation uses a big-endian
+numerator in the event payload and a separate denominator, and only compares
+consecutive finalized results at the same read depth. This replaces the
+old census-pressure event's displayed estimate operands. It does not
+change the census estimate used by core.
+
 ## API and operator references
 
 Provider/feature metadata was read from `https://crates.io/api/v1/crates/`

@@ -87,6 +87,11 @@ pub struct AgEvent {
     pub exact_digest: [u8; 32],
     pub conv_id: [u8; 32],
     pub author_cert: [u8; 32],
+    pub read_depth: u16,
+    pub has_expected: u8,
+    pub observed_heartbeats: u64,
+    pub observed_shelves: u64,
+    pub expected_denominator: u64,
 }
 
 #[repr(C)]
@@ -222,13 +227,22 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> Result<(AgEvent, Vec<u8>)
         }
         NodeEvent::CensusPressure {
             cohort,
-            weighted_sum,
-            shelf_keys,
+            read_depth,
+            observed_heartbeats,
+            observed_shelves,
+            expected_numerator,
+            expected_denominator,
         } => {
             view.kind = AG_CENSUS_PRESSURE;
             view.cohort = cohort;
-            view.count = shelf_keys as u64;
-            data = weighted_sum;
+            view.read_depth = read_depth;
+            view.observed_heartbeats = observed_heartbeats;
+            view.observed_shelves = observed_shelves;
+            if let Some((numerator, denominator)) = expected_numerator.zip(expected_denominator) {
+                view.has_expected = 1;
+                view.expected_denominator = denominator;
+                data = numerator;
+            }
         }
         NodeEvent::RegistrantsPerShelf {
             ring,

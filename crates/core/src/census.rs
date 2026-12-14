@@ -157,6 +157,7 @@ impl Census {
             read_depth: self.read_depth,
             weighted_sum: self.weight.bytes(),
             shelf_keys: self.keys.len(),
+            heartbeats: self.seen.len(),
         }
     }
 }
@@ -174,6 +175,36 @@ pub struct CensusResult {
     pub read_depth: u16,
     weighted_sum: Vec<u8>,
     shelf_keys: usize,
+    heartbeats: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CensusPressure {
+    pub cohort: u64,
+    pub read_depth: u16,
+    pub observed_heartbeats: u64,
+    pub observed_shelves: u64,
+    pub expected: Option<(Vec<u8>, u64)>,
+}
+
+fn divide_depth(weight: &[u8], depth: u16) -> Vec<u8> {
+    // Every term is a multiple of 2^depth for this result's read depth.
+    let whole_bytes = usize::from(depth / 8);
+    let bits = u32::from(depth % 8);
+    let mut carry = 0;
+    let mut quotient = Vec::new();
+    for &byte in &weight[..weight.len().saturating_sub(whole_bytes)] {
+        let pair = (u16::from(carry) << 8) | u16::from(byte);
+        let next = (pair >> bits) as u8;
+        if next != 0 || !quotient.is_empty() {
+            quotient.push(next);
+        }
+        carry = byte;
+    }
+    if quotient.is_empty() {
+        quotient.push(0);
+    }
+    quotient
 }
 
 impl CensusResult {
@@ -189,22 +220,26 @@ impl CensusResult {
             Value::Uint(u64::from(self.read_depth)),
             b(&self.weighted_sum),
             Value::Uint(self.shelf_keys as u64),
+            Value::Uint(self.heartbeats as u64),
         ])
     }
 
     fn restore(value: &Value) -> Result<Self, WireError> {
-        let fields = tuple(value, 4)?;
+        let fields = tuple(value, 5)?;
         let weighted_sum = fields[2].bytes()?;
         Weight::restore(weighted_sum)?;
         let shelf_keys = usize::try_from(fields[3].uint()?)
             .ok()
             .filter(|&keys| keys != 0)
             .ok_or(WireError::Schema("census distinct shelf keys"))?;
+        let heartbeats = usize::try_from(fields[4].uint()?)
+            .map_err(|_| WireError::Schema("census heartbeat count"))?;
         Ok(Self {
             cohort: fields[0].uint()?,
             read_depth: read_depth(&fields[1])?,
             weighted_sum: weighted_sum.to_vec(),
             shelf_keys,
+            heartbeats,
         })
     }
 }
@@ -299,6 +334,26 @@ impl CensusState {
 
     pub fn previous(&self) -> Option<&CensusResult> {
         self.previous.as_ref()
+    }
+
+    pub fn pressure(&self) -> Option<CensusPressure> {
+        let latest = self.latest()?;
+        let expected = self
+            .previous()
+            .filter(|prior| prior.read_depth == latest.read_depth)
+            .map(|prior| {
+                (
+                    divide_depth(&prior.weighted_sum, latest.read_depth),
+                    prior.shelf_keys as u64,
+                )
+            });
+        Some(CensusPressure {
+            cohort: latest.cohort,
+            read_depth: latest.read_depth,
+            observed_heartbeats: latest.heartbeats as u64,
+            observed_shelves: latest.shelf_keys as u64,
+            expected,
+        })
     }
 
     pub fn finalize(&mut self, network_epoch: u64) -> Option<&CensusResult> {
@@ -737,6 +792,48 @@ fn open_heartbeat_with_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pressure_summary_keeps_exact_unweighted_count() {
+        let mut census = CensusState::default();
+        let shelf = Shelf::cut(205, [0; 32]).unwrap();
+        assert!(census.observe_read(4, shelf, 2));
+        let sample = census.open.as_mut().unwrap();
+        assert!(sample.count(shelf.key(), [2; 32], 205));
+        assert!(sample.count(shelf.key(), [3; 32], 211));
+        let result = census.finalize(5).unwrap();
+        let durable = result.value();
+        assert_eq!(
+            durable.array().unwrap().get(4),
+            Some(&Value::Uint(2)),
+            "finalized pressure needs the actual count, not the weighted estimate"
+        );
+        assert_eq!(census.pressure().unwrap().expected, None);
+        let mut census = CensusState::restore(&census.value()).unwrap();
+        assert!(census.observe_read(5, shelf, 2));
+        let sample = census.open.as_mut().unwrap();
+        assert!(sample.count(shelf.key(), [4; 32], 205));
+        census.finalize(6).unwrap();
+        assert_eq!(
+            census.pressure(),
+            Some(CensusPressure {
+                cohort: 4,
+                read_depth: 205,
+                observed_heartbeats: 1,
+                observed_shelves: 1,
+                expected: Some((vec![5], 1)),
+            })
+        );
+        let other_depth = Shelf::cut(206, [0; 32]).unwrap();
+        assert!(census.observe_read(6, other_depth, 2));
+        census.finalize(7).unwrap();
+        let pressure = census.pressure().unwrap();
+        assert_eq!(
+            (pressure.observed_heartbeats, pressure.observed_shelves),
+            (0, 1)
+        );
+        assert_eq!(pressure.expected, None);
+    }
+
     #[test]
     fn never_combines_depths_and_remembers_heartbeat_across_ring_turns() {
         let mut census = CensusState::default();
