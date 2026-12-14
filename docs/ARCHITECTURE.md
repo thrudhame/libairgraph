@@ -15,9 +15,9 @@ its internals. Application recipes and rendering do not enter core.
 | 4 | store | None | Opaque versioned bytes and store-local high-water marks; no network or reader policy |
 | 5 | transport | core, store, wire, crypto | Validated IP mover and single-owner driver executing ordered effects |
 | 6 | ffi | transport | Owned C handles, copy-on-entry, polling and explicit event release |
-| 7 | cli | ffi | Consumer of the exported C API, app inbox, profiles and rendering |
+| 7 | cli | ffi; core and wire for profile validation | Consumer of the exported C API, app inbox, profiles and rendering |
 | 8 | m1-fixture | core, store | Developer-only post-genesis fixture, not a product authoring API |
-| 9 | chat | transport, chat-contacts | Terminal rendering and explicit conversation selection |
+| 9 | chat | transport, chat-contacts; core and wire for profile validation | Terminal rendering and explicit conversation selection |
 | 10 | chat-contacts | None (internal app format) | Local nickname mapping, also used by developer-only pair kit generation |
 
 The sole `core -> store` edge is a **dev-dependency** for P6's real-file
@@ -26,6 +26,10 @@ dependency on core; the driver translates store-local results to core
 transaction tokens. The CLI's `airgraph-ffi` dependency exposes the Rust
 crate name `airgraph`, matching the FFI library target, not `airgraph_ffi`.
 The C static library is `libairgraph.a` on the Linux acceptance target.
+CLI and chat share the app profile recipes and validate their clock fields
+against the library's existing protocol bounds. Chat defaults to `relaxed`.
+Neither app profile overrides an imported conversation's authenticated clock
+or the library's tenant-expiry policy.
 
 The synchronous consumer seam is `transport::blocking::BlockingNode`.
 It translates explicit local options to the already-owned core/store

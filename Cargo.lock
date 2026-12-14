@@ -44,9 +44,12 @@ dependencies = [
  "airgraph-chat-contacts",
  "airgraph-core",
  "airgraph-transport",
+ "airgraph-wire",
  "clap",
  "ctrlc",
+ "serde",
  "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -61,7 +64,9 @@ dependencies = [
 name = "airgraph-cli"
 version = "0.0.0"
 dependencies = [
+ "airgraph-core",
  "airgraph-ffi",
+ "airgraph-wire",
  "clap",
  "libc",
  "serde",

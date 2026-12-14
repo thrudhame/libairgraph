@@ -17,6 +17,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod probe;
+#[path = "../../cli/src/profiles.rs"]
+mod profiles;
 
 const POLL: Duration = Duration::from_millis(25);
 const HELP: &str =
@@ -35,6 +37,9 @@ struct Args {
     /// Local UDP port.
     #[arg(long, default_value_t = 1701)]
     port: u16,
+    /// Reader profile; established conversations use their authenticated clocks.
+    #[arg(long, default_value = "relaxed", value_parser = profiles::PROFILE_NAMES)]
+    profile: String,
     /// Emit timestamped diagnostic observations to stderr (no message text).
     #[arg(long)]
     trace: bool,
@@ -117,18 +122,23 @@ fn node_address(ip: Option<IpAddr>, port: u16, seeds: &[SocketAddr]) -> Result<S
     Ok(SocketAddr::new(ip, port))
 }
 
-fn open_node(data: &Path, bind: SocketAddr, seeds: Vec<SocketAddr>) -> Result<BlockingNode> {
-    Ok(BlockingNode::open(BlockingOptions {
+fn chat_node_options(
+    data: &Path,
+    bind: SocketAddr,
+    seeds: Vec<SocketAddr>,
+    recipe: &profiles::Recipe,
+) -> BlockingOptions {
+    BlockingOptions {
         path: data.join("state"),
         create: false,
         ring: Some(BlockingRing { bind, seeds }),
         levers: ReaderLevers {
-            ask_while_discovering: true,
-            withhold: false,
+            ask_while_discovering: recipe.ask_while_discovering,
+            withhold: recipe.withhold,
         },
-        read_depth: 4,
-        minimum_depth: 4,
-    })?)
+        read_depth: recipe.initial_read_depth,
+        minimum_depth: recipe.k_min,
+    }
 }
 
 fn printable(payload: &[u8]) -> Option<String> {
@@ -569,7 +579,8 @@ fn run(args: Args) -> Result<()> {
     };
     let seeds = seed_addrs(&fs::read_to_string(data.join("seeds.txt"))?)?;
     let bind = node_address(args.ip, args.port, &seeds)?;
-    let mut node = open_node(&data, bind, seeds)?;
+    let recipe = profiles::load_recipe(&args.profile)?;
+    let mut node = BlockingNode::open(chat_node_options(&data, bind, seeds, &recipe))?;
     if args.trace {
         node.enable_observations()?;
     }
@@ -605,6 +616,24 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ea3_chat_accepts_both_offered_profiles() {
+        for (profile, discover) in [("relaxed", true), ("paranoid", false)] {
+            let args = Args::try_parse_from(["airgraph-chat", "--profile", profile])
+                .unwrap_or_else(|_| panic!("chat rejected an offered profile: {profile}"));
+            let recipe = profiles::load_recipe(&args.profile).unwrap();
+            let addr = "127.0.0.1:1701".parse().unwrap();
+            let options = chat_node_options(Path::new("kit"), addr, vec![addr], &recipe);
+            assert_eq!(options.levers.ask_while_discovering, discover);
+            assert_eq!(options.levers.withhold, recipe.withhold);
+            assert_eq!(options.read_depth, recipe.initial_read_depth);
+            assert_eq!(options.minimum_depth, recipe.k_min);
+        }
+        let args = Args::try_parse_from(["airgraph-chat"]).unwrap();
+        assert_eq!(args.profile, "relaxed");
+        assert!(Args::try_parse_from(["airgraph-chat", "--profile", "other"]).is_err());
+    }
 
     #[test]
     fn ea1_chat_displays_flags_but_keeps_piece_progress_quiet() {

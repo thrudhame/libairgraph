@@ -8,12 +8,15 @@ publish.workspace = true
 
 [dependencies]
 airgraph-chat-contacts.workspace = true
+airgraph-core.workspace = true
 airgraph-transport.workspace = true
+airgraph-wire.workspace = true
 clap.workspace = true
 ctrlc = "3.5"
+serde.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
-airgraph-core.workspace = true
 tempfile.workspace = true
 
 [lints]
