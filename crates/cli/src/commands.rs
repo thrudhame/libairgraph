@@ -30,6 +30,7 @@ pub enum Line<'a> {
     Status,
     Airplane(bool),
     List,
+    Forget([u8; 32]),
     Publish([u8; 32], &'a str),
     PublishOnce([u8; 32], u64, String),
     Show,
@@ -47,6 +48,9 @@ pub fn parse_line(line: &str) -> Result<Option<Line<'_>>, &'static str> {
         "show" => Line::Show,
         "list" => Line::List,
         "quit" => Line::Quit,
+        _ if trimmed.starts_with("forget ") => {
+            Line::Forget(conversation_id(&trimmed["forget ".len()..])?)
+        }
         _ if trimmed.starts_with("publish-once ") => {
             let (conv_id, rest) = addressed(&trimmed["publish-once ".len()..])?;
             let (id, text) = rest
@@ -71,7 +75,7 @@ pub fn parse_line(line: &str) -> Result<Option<Line<'_>>, &'static str> {
             }
             _ => {
                 return Err(
-                    "expected status, airplane on|off, list, publish CONV_ID TEXT, show, or quit",
+                    "expected status, airplane on|off, list, publish CONV_ID TEXT, forget CONV_ID, show, or quit",
                 );
             }
         },
@@ -80,18 +84,23 @@ pub fn parse_line(line: &str) -> Result<Option<Line<'_>>, &'static str> {
 
 fn addressed(text: &str) -> Result<([u8; 32], &str), &'static str> {
     let (selector, payload) = text.split_once(' ').ok_or("expected CONV_ID and text")?;
-    if selector.len() != 64 || !selector.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("expected a 64-hex-character conversation ID");
-    }
+    let id = conversation_id(selector)?;
     if payload.is_empty() {
         return Err("empty publication text");
+    }
+    Ok((id, payload))
+}
+
+fn conversation_id(selector: &str) -> Result<[u8; 32], &'static str> {
+    if selector.len() != 64 || !selector.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected a 64-hex-character conversation ID");
     }
     let mut id = [0; 32];
     for (i, byte) in id.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&selector[i * 2..i * 2 + 2], 16)
             .map_err(|_| "invalid conversation ID")?;
     }
-    Ok((id, payload))
+    Ok(id)
 }
 
 fn path_arg(name: &'static str) -> Arg {
@@ -179,6 +188,18 @@ mod tests {
     use clap::error::ErrorKind;
 
     use super::{Command, parse_command};
+
+    #[test]
+    fn c22_forget_requires_one_conversation_id() {
+        use super::{Line, parse_line};
+        let id = "ab".repeat(32);
+        assert_eq!(
+            parse_line(&format!("forget {id}")),
+            Ok(Some(Line::Forget([0xab; 32])))
+        );
+        assert!(parse_line(&format!("forget {id} extra")).is_err());
+        assert!(parse_line("forget ab").is_err());
+    }
 
     #[test]
     fn line_commands_do_not_rewrite_payload() {

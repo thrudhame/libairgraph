@@ -370,6 +370,7 @@ pub type Effects = Vec<Effect>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandRejection {
     Import(crate::identity::IdentityError),
+    ForgetRequiresListener,
     MissingKnowledge,
     MissingAuthor,
     WriterIdentity(crate::author::AuthorError),
@@ -382,6 +383,9 @@ impl fmt::Display for CommandRejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Import(error) => write!(f, "knowledge bundle rejected: {error:?}"),
+            Self::ForgetRequiresListener => {
+                write!(f, "only an imported listener conversation can be forgotten")
+            }
             Self::MissingKnowledge => {
                 f.write_str("publication requires conversation knowledge; no writer is configured")
             }

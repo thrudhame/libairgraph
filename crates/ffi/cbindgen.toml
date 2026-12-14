@@ -14,7 +14,7 @@ header = """
  * AgEvent codes and their meaningful fields (in addition to kind/command_id):
  * LOCAL_READY: id (local ring id), network_epoch, ring_family, connection_id.
  * REMOTE_JOINED: id (remote peer id), pointer, ring_family, connection_id.
- * IMPORTED: id (conversation id).
+ * IMPORTED, CONVERSATION_FORGOTTEN: id and conv_id (conversation ID).
  * CONTENT_PLACED: id (entry), blob_id, position_epoch, position_counter.
  * MESSAGE: id (entry), position_epoch, position_counter, verified payload.
  * OFFLINE: airplane. STATUS: airplane, online, held_boxes, open_foreground.

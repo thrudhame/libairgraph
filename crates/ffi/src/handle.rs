@@ -410,6 +410,21 @@ pub unsafe extern "C" fn ag_import_bundle(
     }
 }
 
+/// Forget an imported listener conversation by its 32-byte ID.
+///
+/// # Safety
+/// The handle must be valid for a call, and the ID slice must be readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ag_forget_conversation(handle: *mut AgNode, conv_id: AgBytes) -> AgResult {
+    unsafe {
+        node_boundary("ag_forget_conversation", handle, |live| {
+            let (node, _) = require_node(live)?;
+            node.forget_conversation(digest("conversation ID", conv_id)?)?;
+            Ok(())
+        })
+    }
+}
+
 /// Fixed-width conversation metadata. `has_writer == 0` means read-only;
 /// in that case `local_author` is zero. Author identifiers are cert digests.
 #[repr(C)]

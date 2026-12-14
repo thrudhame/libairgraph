@@ -288,6 +288,13 @@ impl BlockingNode {
         self.call(move |rt, node| rt.block_on(node.acknowledge(entry_id)).map(|id| id.0))
     }
 
+    pub fn forget_conversation(&mut self, conv_id: [u8; 32]) -> Result<u64, BlockingError> {
+        self.call(move |rt, node| {
+            rt.block_on(node.forget_conversation(conv_id))
+                .map(|id| id.0)
+        })
+    }
+
     pub fn poll_event(&mut self, wait: Duration) -> Result<Option<OwnedEvent>, BlockingError> {
         self.call(move |rt, node| rt.block_on(node.poll_event(wait)))
     }
