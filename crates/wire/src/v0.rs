@@ -68,6 +68,8 @@ pub const HELPER_PAIRS: usize = 4 * K_REPLY;
 pub const HELPER_ABSOLUTE_SECS: u64 = 3600;
 // SPEC 5.4 GAP_CAP: uncalibrated draft-9 working value, not depth control.
 pub const CENSUS_GAP_CAP: u16 = 2;
+// SPEC 2.5 D*: working target in distinct registered devices per read shelf.
+pub const REGISTRANT_DENSITY_TARGET: usize = 16;
 pub const MIN_EPOCH_HOURS: u64 = 2;
 pub const MAX_EPOCH_HOURS: u64 = 8192;
 
