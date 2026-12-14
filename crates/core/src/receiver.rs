@@ -177,10 +177,23 @@ pub(crate) struct ReceiptMember {
     flagged: bool,
 }
 
+#[derive(Debug)]
+struct StreamTip {
+    position: Position,
+    last_installed_entry_id: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MissingParent {
+    claimed_at: Position,
+    expires: WallTime,
+}
+
 #[derive(Debug, Default)]
 pub struct Reader {
     entries: BTreeMap<EntryPosition, EntryBranches>,
-    tips: BTreeMap<[u8; 32], Position>,
+    tips: BTreeMap<([u8; 32], [u8; 16]), StreamTip>,
+    missing_parents: BTreeMap<[u8; 32], MissingParent>,
     dirty: BTreeSet<EntryPosition>,
     installed: BTreeMap<[u8; 32], BTreeSet<EntryPosition>>,
 }
@@ -265,6 +278,11 @@ pub enum ReferenceOnlyEvidenceError {
 }
 
 impl Reader {
+    /// Exact unresolved parent IDs in this conversation, in byte order.
+    pub fn missing_parents(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.missing_parents.keys().copied()
+    }
+
     /// Compare authenticated inner records wherever they were observed. A
     /// C19 observation never installs an ordinary branch. Only the same
     /// position/content disagreement as PROCESS enters durable fork custody.
@@ -343,7 +361,12 @@ impl Reader {
                         epoch: 0,
                         counter: 0,
                     },
-                )..=(cert, stream_index, *self.tips.get(&cert)?),
+                )
+                    ..=(
+                        cert,
+                        stream_index,
+                        self.tips.get(&(cert, stream_index))?.position,
+                    ),
             )
             .rev()
             .find_map(|(&(_, _, position), branches)| {
@@ -416,15 +439,62 @@ impl Reader {
             .entry(entry.entry_id)
             .or_default()
             .insert(position);
+        self.missing_parents.remove(&entry.entry_id);
+        let stream = (entry.author_cert, entry.stream_index);
         if self
             .tips
-            .get(&entry.author_cert)
-            .is_some_and(|tip| *tip > entry.position)
+            .get(&stream)
+            .is_some_and(|tip| tip.position > entry.position)
         {
             return Installation::Older;
         }
-        self.tips.insert(entry.author_cert, entry.position);
+        self.tips.insert(
+            stream,
+            StreamTip {
+                position: entry.position,
+                last_installed_entry_id: entry.entry_id,
+            },
+        );
         Installation::New
+    }
+
+    pub(crate) fn record_received(
+        &mut self,
+        entry: &VerifiedEntry,
+        body: [u8; 32],
+        admission: EntryAdmission,
+        expires: WallTime,
+    ) -> Installation {
+        // Check parents before installing the child. In particular the
+        // child itself is not proof of an earlier receipt of its parent.
+        let missing: Vec<_> = entry
+            .parents
+            .iter()
+            .copied()
+            .filter(|parent| !self.has_seen_parent(parent))
+            .collect();
+        let installation = self.record_verified_body(entry, Some(body), admission);
+        if matches!(installation, Installation::New | Installation::Older) {
+            for parent in missing {
+                let claim = MissingParent {
+                    claimed_at: entry.position,
+                    expires,
+                };
+                let retained = self.missing_parents.entry(parent).or_insert(claim);
+                if (claim.expires, claim.claimed_at) > (retained.expires, retained.claimed_at) {
+                    *retained = claim;
+                }
+            }
+        }
+        installation
+    }
+
+    fn has_seen_parent(&self, parent: &[u8; 32]) -> bool {
+        self.installed.contains_key(parent)
+            || self
+                .tips
+                .values()
+                .any(|tip| &tip.last_installed_entry_id == parent)
     }
 
     /// Called only for a newly proved fork; never processes a piece as ingress.
@@ -510,7 +580,7 @@ impl Reader {
         self.dirty.insert(key);
     }
 
-    pub(crate) fn next_receipt_expiry(&self) -> Option<WallTime> {
+    pub(crate) fn next_expiry(&self) -> Option<WallTime> {
         self.entries
             .values()
             .flat_map(BTreeMap::values)
@@ -519,7 +589,21 @@ impl Reader {
                 crate::expiry_work::visit(|w| &mut w.receipt);
                 branch.receipt_until
             })
+            .chain(self.missing_parents.values().map(|claim| claim.expires))
             .min()
+    }
+
+    pub(crate) fn expire_missing_parents(
+        &mut self,
+        now: Option<WallTime>,
+        first_epoch: Option<u64>,
+    ) -> bool {
+        let before = self.missing_parents.len();
+        self.missing_parents.retain(|_, claim| {
+            now.is_none_or(|now| now < claim.expires)
+                && first_epoch.is_none_or(|first| claim.claimed_at.epoch >= first)
+        });
+        self.missing_parents.len() != before
     }
 
     pub(crate) fn expire_receipts(
@@ -641,10 +725,29 @@ impl Reader {
         let tips = Value::Array(
             self.tips
                 .iter()
-                .map(|(cert, tip)| Value::Array(vec![Value::Bytes(cert.to_vec()), tip.value()]))
+                .map(|((cert, stream), tip)| {
+                    Value::Array(vec![
+                        b(cert),
+                        b(stream),
+                        tip.position.value(),
+                        b(&tip.last_installed_entry_id),
+                    ])
+                })
                 .collect(),
         );
-        Value::Array(vec![entries, tips])
+        let missing_parents = Value::Array(
+            self.missing_parents
+                .iter()
+                .map(|(id, claim)| {
+                    Value::Array(vec![
+                        b(id),
+                        claim.claimed_at.value(),
+                        Value::Uint(claim.expires.0.as_secs()),
+                    ])
+                })
+                .collect(),
+        );
+        Value::Array(vec![entries, tips, missing_parents])
     }
 
     fn position_value((cert, stream, position): EntryPosition, branches: &EntryBranches) -> Value {
@@ -728,12 +831,39 @@ impl Reader {
         conversation: Option<[u8; 32]>,
     ) -> Result<Self, ReceiveError> {
         let mut reader = Self::default();
-        let sections = tuple(value, 2).map_err(|_| ReceiveError::Shape)?;
+        let sections = tuple(value, 3).map_err(|_| ReceiveError::Shape)?;
         for tip in sections[1].array().map_err(|_| ReceiveError::Shape)? {
-            let fields = tuple(tip, 2).map_err(|_| ReceiveError::Shape)?;
+            let fields = tuple(tip, 4).map_err(|_| ReceiveError::Shape)?;
             let cert = fields[0].fixed().map_err(|_| ReceiveError::Shape)?;
-            let tip = Position::from_value(&fields[1]).map_err(|_| ReceiveError::Shape)?;
-            if reader.tips.insert(cert, tip).is_some() {
+            let stream = fields[1].fixed().map_err(|_| ReceiveError::Shape)?;
+            let position = Position::from_value(&fields[2]).map_err(|_| ReceiveError::Shape)?;
+            let last_installed_entry_id = fields[3].fixed().map_err(|_| ReceiveError::Shape)?;
+            let tip = StreamTip {
+                position,
+                last_installed_entry_id,
+            };
+            if reader.tips.insert((cert, stream), tip).is_some() {
+                return Err(ReceiveError::Shape);
+            }
+        }
+        for claim in sections[2].array().map_err(|_| ReceiveError::Shape)? {
+            let fields = tuple(claim, 3).map_err(|_| ReceiveError::Shape)?;
+            let id = fields[0].fixed().map_err(|_| ReceiveError::Shape)?;
+            let claimed_at = Position::from_value(&fields[1]).map_err(|_| ReceiveError::Shape)?;
+            let expires = WallTime(std::time::Duration::from_secs(
+                fields[2].uint().map_err(|_| ReceiveError::Shape)?,
+            ));
+            if reader
+                .missing_parents
+                .insert(
+                    id,
+                    MissingParent {
+                        claimed_at,
+                        expires,
+                    },
+                )
+                .is_some()
+            {
                 return Err(ReceiveError::Shape);
             }
         }
@@ -801,7 +931,13 @@ impl Reader {
             }
             let stream_index = stream_index.ok_or(ReceiveError::Shape)?;
             if branches.values().any(|branch| branch.installed)
-                && reader.tips.get(&cert).is_none_or(|tip| *tip < position)
+                && reader.tips.get(&(cert, stream_index)).is_none_or(|tip| {
+                    tip.position < position
+                        || tip.position == position
+                            && !branches.values().any(|branch| {
+                                branch.installed && branch.entry_id == tip.last_installed_entry_id
+                            })
+                })
             {
                 return Err(ReceiveError::Shape);
             }
@@ -881,6 +1017,110 @@ fn reference_audit_entry() -> VerifiedEntry {
         encrypted: vec![],
         signed: unsigned_fixture_branch(),
     }
+}
+
+#[test]
+fn c10_exact_gaps_ignore_duplicates_and_forks_without_regressing_tip() {
+    let mut reader = Reader::default();
+    let expires = WallTime(std::time::Duration::from_secs(100));
+    let body = [9; 32];
+    let mut child = reference_audit_entry();
+    child.position.counter = 5;
+    child.parents = vec![[6; 32], [5; 32]];
+    assert_eq!(
+        reader.record_received(&child, body, EntryAdmission::Install, expires),
+        Installation::New
+    );
+    assert_eq!(
+        reader.missing_parents().collect::<Vec<_>>(),
+        [[5; 32], [6; 32]]
+    );
+    let mut parent = reference_audit_entry();
+    parent.entry_id = [5; 32];
+    parent.signed_content = [4; 32];
+    assert_eq!(
+        reader.record_received(&parent, body, EntryAdmission::Install, expires),
+        Installation::Older
+    );
+    let tip = &reader.tips[&(child.author_cert, child.stream_index)];
+    assert_eq!(tip.position, child.position);
+    assert_eq!(tip.last_installed_entry_id, child.entry_id);
+    let mut reader = Reader::restore(&reader.value()).unwrap();
+    parent.entry_id = [6; 32];
+    assert_eq!(
+        reader.record_received(&parent, body, EntryAdmission::Install, expires),
+        Installation::Duplicate
+    );
+    parent.parents = vec![[7; 32]];
+    parent.signed_content = [8; 32];
+    assert_eq!(
+        reader.record_received(&parent, body, EntryAdmission::Install, expires),
+        Installation::Fork
+    );
+    parent.position.counter = 1;
+    assert_eq!(
+        reader.record_received(&parent, body, EntryAdmission::EvidenceOnly, expires),
+        Installation::EvidenceOnly
+    );
+    assert_eq!(reader.missing_parents().collect::<Vec<_>>(), [[6; 32]]);
+}
+
+#[test]
+fn c10_tip_links_across_counter_burn_epoch_reset_and_parent_retirement() {
+    let mut reader = Reader::default();
+    let expires = WallTime(std::time::Duration::from_secs(100));
+    let body = [9; 32];
+    let mut writer = reference_audit_entry();
+    assert_eq!(
+        reader.record_received(&writer, body, EntryAdmission::Install, expires),
+        Installation::New
+    );
+    writer.parents = vec![writer.entry_id];
+    writer.entry_id = [5; 32];
+    writer.position.counter = 3;
+    assert_eq!(
+        reader.record_received(&writer, body, EntryAdmission::Install, expires),
+        Installation::New
+    );
+    assert!(reader.missing_parents().next().is_none());
+
+    reader.erase_before(writer.position.epoch + 1);
+    let mut reader = Reader::restore(&reader.value()).unwrap();
+    writer.parents = vec![writer.entry_id];
+    writer.entry_id = [6; 32];
+    writer.position.epoch += 1;
+    writer.position.counter = 0;
+    assert_eq!(
+        reader.record_received(&writer, body, EntryAdmission::Install, expires),
+        Installation::New
+    );
+    assert!(reader.missing_parents().next().is_none());
+}
+
+#[test]
+fn c10_parent_claims_retire_at_wall_or_recovery_cut() {
+    let mut reader = Reader::default();
+    let at = |seconds| WallTime(std::time::Duration::from_secs(seconds));
+    let body = [9; 32];
+    let mut child = reference_audit_entry();
+    child.parents = vec![[5; 32]];
+    reader.record_received(&child, body, EntryAdmission::Install, at(100));
+    child.position.counter = 1;
+    child.entry_id = [6; 32];
+    reader.record_received(&child, body, EntryAdmission::Install, at(120));
+    child.position.epoch += 1;
+    child.position.counter = 0;
+    child.entry_id = [7; 32];
+    child.parents = vec![[8; 32]];
+    reader.record_received(&child, body, EntryAdmission::Install, at(110));
+    let mut reader = Reader::restore(&reader.value()).unwrap();
+    assert_eq!(reader.next_expiry(), Some(at(110)));
+    assert!(!reader.expire_missing_parents(Some(at(109)), None));
+    assert!(reader.expire_missing_parents(Some(at(110)), None));
+    assert_eq!(reader.next_expiry(), Some(at(120)));
+    assert!(reader.expire_missing_parents(None, Some(child.position.epoch)));
+    assert_eq!(reader.next_expiry(), None);
+    assert!(reader.missing_parents().next().is_none());
 }
 
 #[cfg(test)]
@@ -1167,7 +1407,12 @@ fn evidence_only_can_prove_a_fork_but_cannot_install_or_be_reoffered() {
         Installation::Fork
     );
     let reader = Reader::restore(&reader.value()).unwrap();
-    assert_eq!(reader.tips[&entry.author_cert].counter, 3);
+    assert_eq!(
+        reader.tips[&(entry.author_cert, entry.stream_index)]
+            .position
+            .counter,
+        3
+    );
     assert_eq!(reader.entry_forks(), 1);
 }
 

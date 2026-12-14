@@ -412,7 +412,12 @@ body with live receive material; failure leaves an explicit missing marker
 under the signed-content digest. This evidence path does not deliver content
 or keep old receive keys. Available ciphertext bodies still get their existing
 pins. SPEC names `CAND_MAX` without a value, so no fork-branch limit is installed.
-Expiry prunes ordinary evidence and never advances or wipes the tip merely because entries age out.
+Expiry prunes ordinary evidence and never advances or wipes the tip merely
+because entries age out. Each writer stream's tip keeps the exact last
+installed ciphertext ID. Ordinary installs match authenticated parents by
+exact ID against retained receipts and those tips. Unknown parents are
+checkpointed until the claiming entry's ordinary recovery cutoff or until
+that exact parent installs. They neither block delivery nor start fetches.
 
 A verified fork publishes a local durable cert-wide burn with a cut for the
 forking stream. The node checks that fact for signing authority in all

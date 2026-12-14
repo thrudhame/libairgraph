@@ -367,6 +367,27 @@ fn actual_schema_18_census_store_requires_reprovision_before_repair() {
     assert_eq!(store_tree_files(&root), expected);
 }
 
+#[test]
+fn c10_actual_schema_19_reader_store_requires_reprovision_without_repair() {
+    // Created and opened with the unmodified 404b0e2 encoder and FileStore.
+    let fixture = include_str!("fixtures/schema-19-conversation-store.hex");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("node");
+    let expected = copy_stopped_store_fixture(&path, fixture);
+    let error = Node::open(options(&path, pointer(), false))
+        .err()
+        .expect("schema 19 must require re-provisioning");
+    assert!(
+        matches!(
+            error,
+            airgraph_transport::DriverError::UnsupportedStoreSchema
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.to_string(), "unsupported store schema, re-provision");
+    assert_eq!(store_tree_files(&path), expected);
+}
+
 fn copy_stopped_store_fixture(
     root: &Path,
     fixture: &str,

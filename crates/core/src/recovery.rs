@@ -124,7 +124,7 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(19);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(20);
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1808,7 +1808,7 @@ impl Snapshot {
             .chain(
                 self.conversations
                     .values()
-                    .filter_map(|conv| conv.reader.next_receipt_expiry()),
+                    .filter_map(|conv| conv.reader.next_expiry()),
             )
             .chain(self.process_coverage.next_expiry(ttl))
             .min()
@@ -1869,6 +1869,9 @@ impl Snapshot {
                 .reader
                 .expire_receipts(wall_due.then_some(now), epoch_due.then_some(first));
             evidence_changed |= !expired.is_empty();
+            evidence_changed |= conv
+                .reader
+                .expire_missing_parents(wall_due.then_some(now), epoch_due.then_some(first));
             expired_receipts.extend(expired);
             if epoch_due {
                 let (changed, erased) = conv.reader.erase_before(first);
