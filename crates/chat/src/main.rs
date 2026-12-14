@@ -354,6 +354,16 @@ impl Chat {
             NodeEvent::LocalReady { .. } => writeln!(out, "Network ready.")?,
             NodeEvent::PublishFull { .. } => writeln!(out, "Message not sent: store full.")?,
             NodeEvent::RemoteJoined { .. } => writeln!(out, "Remote peer joined.")?,
+            NodeEvent::ContentFlagged { conv_id, .. } => {
+                writeln!(out, "[flag] content flagged in {}", &hex(&conv_id)[..8])?;
+            }
+            NodeEvent::PayloadConflict { blob_ref, index } => {
+                writeln!(
+                    out,
+                    "[flag] payload conflict: {} piece {index}",
+                    &hex(&blob_ref)[..8]
+                )?;
+            }
             NodeEvent::ContentPlaced { conv_id, .. } => {
                 if let Some(row) = self.conversations.get_mut(&conv_id) {
                     row.last_message = Some(now);
@@ -412,37 +422,64 @@ impl Chat {
     }
 }
 
-fn poll_chat_event(node: &mut BlockingNode, trace: bool) -> Result<Option<NodeEvent>> {
-    if !trace {
-        return Ok(node.poll_event(POLL)?.map(|row| row.event));
-    }
-    let Some(row) = node.poll_output(POLL)? else {
-        return Ok(None);
-    };
+fn chat_output(
+    row: Output,
+    trace: bool,
+    out: &mut impl Write,
+    diagnostics: &mut impl Write,
+) -> io::Result<Option<NodeEvent>> {
     match row {
         Output::Event(row) => {
-            if let NodeEvent::ContentPlaced {
-                conv_id,
-                entry_id,
-                blob_id,
-                ..
-            } = &row.event
-            {
-                eprintln!(
-                    "{} ContentPlaced conv={} entry={} blob={}",
-                    probe::unix_ms(),
-                    hex(conv_id),
-                    hex(entry_id),
-                    hex(blob_id)
-                );
+            if trace {
+                trace_chat_event(&row.event, diagnostics)?;
             }
             Ok(Some(row.event))
         }
-        Output::Observation(row) => {
-            eprintln!("{} {row:?}", probe::unix_ms());
+        Output::Observation(row) if trace => {
+            writeln!(diagnostics, "{} {row:?}", probe::unix_ms())?;
             Ok(None)
         }
-        Output::PollWarning(_) | Output::TransferAdmission(_) => Ok(None),
+        Output::PollWarning(warning) => {
+            writeln!(out, "[warning] {warning}")?;
+            Ok(None)
+        }
+        Output::Observation(_) | Output::TransferAdmission(_) => Ok(None),
+    }
+}
+
+fn trace_chat_event(event: &NodeEvent, out: &mut impl Write) -> io::Result<()> {
+    match event {
+        NodeEvent::ContentPlaced {
+            conv_id,
+            entry_id,
+            blob_id,
+            ..
+        } => writeln!(
+            out,
+            "{} ContentPlaced conv={} entry={} blob={}",
+            probe::unix_ms(),
+            hex(conv_id),
+            hex(entry_id),
+            hex(blob_id),
+        ),
+        NodeEvent::PieceArrived {
+            blob_ref,
+            index,
+            count,
+            kind,
+        } => writeln!(
+            out,
+            "{} PieceArrived blob={} index={index} count={count} kind={kind}",
+            probe::unix_ms(),
+            hex(blob_ref),
+        ),
+        NodeEvent::PayloadComplete { blob_ref } => writeln!(
+            out,
+            "{} PayloadComplete blob={}",
+            probe::unix_ms(),
+            hex(blob_ref),
+        ),
+        _ => Ok(()),
     }
 }
 
@@ -508,8 +545,12 @@ fn run_chat(
         }
         chat.advance_probes(node, &mut out)?;
         out.flush()?;
-        if let Some(event) = poll_chat_event(node, trace)? {
-            if let Some(entry) = chat.event(event, Instant::now(), &mut out)? {
+        if let Some(row) = node.poll_output(POLL)? {
+            if let Some(event) = chat_output(row, trace, &mut out, &mut io::stderr().lock())?
+                && let Some(entry) = chat.event(event, Instant::now(), &mut out)?
+            {
+                // Chat is session-local. A handled message is consumed;
+                // the CLI's separate inbox owns durable app history.
                 node.acknowledge(entry)?;
             }
             out.flush()?;
@@ -564,6 +605,92 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ea1_chat_displays_flags_but_keeps_piece_progress_quiet() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = Chat::new(vec![], root.path().join(FILE_NAME)).unwrap();
+        let now = Instant::now();
+        let mut out = Vec::new();
+        let blob_ref = [0xab; 32];
+        for event in [
+            NodeEvent::PieceArrived {
+                blob_ref,
+                index: 0,
+                count: 1,
+                kind: 0,
+            },
+            NodeEvent::PayloadComplete { blob_ref },
+        ] {
+            assert_eq!(chat.event(event, now, &mut out).unwrap(), None);
+        }
+        assert!(out.is_empty());
+        for event in [
+            NodeEvent::ContentFlagged {
+                conv_id: [0x12; 32],
+                author_cert: [0x34; 32],
+            },
+            NodeEvent::PayloadConflict { blob_ref, index: 0 },
+        ] {
+            assert_eq!(chat.event(event, now, &mut out).unwrap(), None);
+        }
+        let output = String::from_utf8(out).unwrap();
+        assert!(
+            output.contains("content flagged in 12121212"),
+            "chat hid authenticated content flags"
+        );
+        assert!(
+            output.contains("payload conflict"),
+            "chat hid payload conflicts"
+        );
+    }
+
+    #[test]
+    fn ea1_poll_output_shows_warnings_and_traces_piece_progress_only_on_request() {
+        use airgraph_transport::OwnedEvent;
+        use airgraph_transport::udp::{SocketError, SocketOperation};
+
+        for trace in [false, true] {
+            let mut out = Vec::new();
+            let mut diagnostics = Vec::new();
+            let warning = Output::PollWarning(SocketError {
+                operation: SocketOperation::Receive,
+                error: io::Error::other("recoverable test warning"),
+            });
+            assert!(
+                chat_output(warning, trace, &mut out, &mut diagnostics)
+                    .unwrap()
+                    .is_none()
+            );
+            let output = String::from_utf8(out.clone()).unwrap();
+            assert_eq!(output.lines().count(), 1);
+            assert!(output.contains("[warning] UDP recv_from"));
+            assert!(output.contains("recoverable test warning"));
+            let blob_ref = [0x12; 32];
+            for event in [
+                NodeEvent::PieceArrived {
+                    blob_ref,
+                    index: 0,
+                    count: 1,
+                    kind: 0,
+                },
+                NodeEvent::PayloadComplete { blob_ref },
+            ] {
+                let row = Output::Event(OwnedEvent {
+                    command: None,
+                    event: event.clone(),
+                });
+                assert_eq!(
+                    chat_output(row, trace, &mut out, &mut diagnostics).unwrap(),
+                    Some(event)
+                );
+            }
+            assert_eq!(out, output.as_bytes());
+            let diagnostics = String::from_utf8(diagnostics).unwrap();
+            assert_eq!(diagnostics.contains("PieceArrived"), trace);
+            assert_eq!(diagnostics.contains("PayloadComplete"), trace);
+        }
+    }
 
     #[test]
     fn commands_do_not_reinterpret_plain_text() {
