@@ -1237,6 +1237,13 @@ pub struct ForwardRound {
     pub session: [u8; 16],
 }
 
+/// Scope policy supplies the exact upstream owner; the mover owns its path.
+#[doc(hidden)]
+pub enum HelperRelayRetirement {
+    Refuse(Box<NetworkEnvelope>),
+    Discard(Box<NetworkMetadata>),
+}
+
 impl Attempt {
     fn owns_relay_handoff(&self, metadata: NetworkMetadata) -> bool {
         matches!(self.purpose, Pending::Forward { .. })
@@ -2904,9 +2911,18 @@ impl Node {
         Self::make_reply(metadata, response)
     }
     fn make_reply(metadata: NetworkMetadata, response: Response) -> Result<Effect, StepError> {
+        Ok(Effect::Send(Box::new(Self::reply_envelope(
+            metadata, response,
+        )?)))
+    }
+
+    fn reply_envelope(
+        metadata: NetworkMetadata,
+        response: Response,
+    ) -> Result<NetworkEnvelope, StepError> {
         let bytes = response.encode().map_err(|_| StepError::InvalidInput)?;
         let length = bytes.len();
-        Ok(Effect::Send(Box::new(NetworkEnvelope {
+        Ok(NetworkEnvelope {
             metadata: NetworkMetadata {
                 origin: metadata.recipient,
                 recipient: metadata.origin,
@@ -2914,7 +2930,7 @@ impl Node {
             },
             body: BoundedBytes::new(bytes, ByteLimit(length))
                 .map_err(|_| StepError::InvalidInput)?,
-        })))
+        })
     }
     fn loopback_effects(&mut self, effects: Effects) -> Effects {
         let mut external = Vec::new();
@@ -6071,12 +6087,7 @@ impl Node {
             unreachable!()
         };
         if self.driver_settles_scopes {
-            let helper = &mut self
-                .rings
-                .get_mut(&token.context.ring)
-                .expect("live relay ring")
-                .helper;
-            helper.expire(self.last_clock.wall);
+            let helper = &self.rings[&token.context.ring].helper;
             if !scope.is_some_and(|owner| helper.owns(owner)) {
                 return Ok(Vec::new());
             }
@@ -6138,11 +6149,15 @@ impl Node {
                     self.offered_scopes
                         .insert((ingress.request, reverse), offer);
                 } else {
-                    self.rings
+                    let replaced = self
+                        .rings
                         .get_mut(&ring)
                         .expect("ring")
                         .helper
                         .settle_offer(offer);
+                    if replaced {
+                        effects.extend(self.refuse_unowned_relays(ingress.request.context)?);
+                    }
                 }
                 Ok(true)
             }
@@ -10494,22 +10509,61 @@ impl Node {
     pub fn retire_helper_owners(
         &mut self,
         context: GenerationContext,
+        now: WallTime,
         live: impl Fn([u8; 16]) -> bool,
-    ) -> Vec<NetworkMetadata> {
-        let now = self.last_clock.wall;
+    ) -> Result<Vec<HelperRelayRetirement>, StepError> {
         let Some(work) = self
             .rings
             .get_mut(&context.ring)
             .filter(|work| work.ring.accepts(context))
         else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         work.helper.expire(now);
-        work.helper.retain_live_sessions(live);
+        work.helper.retain_live_sessions(&live);
         self.retire_unowned_relays(context)
+            .into_iter()
+            .map(|(scope, upstream)| {
+                if live(scope.session_id()) {
+                    Ok(HelperRelayRetirement::Refuse(Box::new(
+                        Self::reply_envelope(upstream, Response::Refused { closer: vec![] })?,
+                    )))
+                } else {
+                    Ok(HelperRelayRetirement::Discard(Box::new(upstream)))
+                }
+            })
+            .collect()
     }
 
-    fn retire_unowned_relays(&mut self, context: GenerationContext) -> Vec<NetworkMetadata> {
+    fn expire_inline_helper_scopes(&mut self) -> Result<Effects, StepError> {
+        let now = self.last_clock.wall;
+        let expired: Vec<_> = self
+            .rings
+            .values_mut()
+            .filter_map(|work| {
+                work.helper
+                    .expire_roots(now)
+                    .then_some(work.helper.context())
+            })
+            .collect();
+        let mut effects = Vec::new();
+        for context in expired {
+            effects.extend(self.refuse_unowned_relays(context)?);
+        }
+        Ok(effects)
+    }
+
+    fn refuse_unowned_relays(&mut self, context: GenerationContext) -> Result<Effects, StepError> {
+        self.retire_unowned_relays(context)
+            .into_iter()
+            .map(|(_, upstream)| self.reply(upstream, Response::Refused { closer: vec![] }))
+            .collect()
+    }
+
+    fn retire_unowned_relays(
+        &mut self,
+        context: GenerationContext,
+    ) -> Vec<(ScopeOwner, NetworkMetadata)> {
         let helper = &self.rings[&context.ring].helper;
         let mut retired = Vec::new();
         self.attempts.retain(|request, attempt| {
@@ -10521,9 +10575,15 @@ impl Node {
                 } = &attempt.purpose
                 && !helper.owns(*scope)
             {
-                retired.push(**upstream);
-                if let Some(previous) = &attempt.relay_predecessor {
-                    retired.push(previous.metadata);
+                retired.push((*scope, **upstream));
+                if let Some(previous) = &attempt.relay_predecessor
+                    && let Pending::Forward {
+                        scope: Some(owner),
+                        upstream,
+                        ..
+                    } = &previous.purpose
+                {
+                    retired.push((*owner, **upstream));
                 }
                 false
             } else {
@@ -10615,7 +10675,19 @@ impl Node {
             self.queued.push_back((input, forward_round));
             return self.persist_scrub(Vec::new());
         }
-        let mut effects = match input {
+        let mut effects = if !self.driver_settles_scopes
+            && matches!(
+                input,
+                Input::Network(_)
+                    | Input::NetworkCompletion(_)
+                    | Input::ClockAdvanced
+                    | Input::Deadline(_)
+            ) {
+            self.expire_inline_helper_scopes()?
+        } else {
+            Vec::new()
+        };
+        effects.extend(match input {
             Input::Restore(state) => {
                 if self.online || self.pending.is_some() {
                     return Err(StepError::InvalidInput);
@@ -10651,7 +10723,7 @@ impl Node {
                     Vec::new()
                 }
             }
-        };
+        });
         if self.pending.is_none() && !self.placed_outbox.is_empty() && !self.poisoned {
             effects = self.checkpoint_placement(effects)?;
         }
@@ -10734,6 +10806,7 @@ mod observation_tests {
     use super::*;
     use crate::recovery::{PersistOperation, decode_persist};
 
+    mod field_scope_requester;
     mod p3_bundle_generation;
     mod p3_directory_discovery_reuse;
     mod p3_seal_candidates;
@@ -19877,6 +19950,7 @@ mod observation_tests {
 
     mod scope_admission {
         use super::*;
+        mod field_scope_expiry;
         include!("events_scope_tests.rs");
     }
 
@@ -19962,12 +20036,35 @@ mod observation_tests {
                 Verb::FindNode { target: target.id },
             );
             if replaced_root {
-                ingress(
+                let replacement = ingress(
                     &mut relay,
                     &mut entropy,
                     original,
                     4,
                     Verb::FindNode { target: [245; 32] },
+                );
+                let refusals: Vec<_> = replacement
+                    .iter()
+                    .filter_map(|effect| match effect {
+                        Effect::Send(send) if send.metadata.request.id == RequestId([2; 32]) => {
+                            Some(send)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let [refusal] = refusals.as_slice() else {
+                    panic!(
+                        "root replacement must immediately refuse the old relay: {replacement:?}"
+                    );
+                };
+                assert_eq!(refusal.metadata.recipient, requester);
+                assert_eq!(
+                    refusal.metadata.reverse_path,
+                    Some(ReversePathToken([2; 32]))
+                );
+                assert_eq!(
+                    Response::decode(refusal.body.as_slice()).unwrap(),
+                    Response::Refused { closer: vec![] }
                 );
             }
             let answer = Response::Nodes(vec![NodeInfo {
@@ -19980,15 +20077,14 @@ mod observation_tests {
                 answer.clone(),
                 &mut entropy,
             );
-            let expected = if replaced_root {
-                Response::Refused { closer: vec![] }
+            if replaced_root {
+                assert!(returned.is_empty(), "retired relay sent a second reply");
             } else {
-                answer
-            };
-            assert_eq!(
-                Response::decode(only_send(&returned).body.as_slice()).unwrap(),
-                expected
-            );
+                assert_eq!(
+                    Response::decode(only_send(&returned).body.as_slice()).unwrap(),
+                    answer
+                );
+            }
             let admitted = |relay: &mut Node, session| {
                 relay
                     .rings

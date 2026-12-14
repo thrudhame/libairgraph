@@ -21,8 +21,12 @@ pub(crate) struct ScopeOwner {
 }
 
 impl ScopeOwner {
+    pub(crate) fn session_id(self) -> [u8; 16] {
+        self.session.session
+    }
+
     pub(crate) fn matches_session(self, session: [u8; 16]) -> bool {
-        self.session.session == session
+        self.session_id() == session
     }
 }
 
@@ -93,12 +97,18 @@ impl Helper {
         self.context
     }
     pub fn expire(&mut self, now: WallTime) {
+        self.expire_roots(now);
+    }
+
+    pub(crate) fn expire_roots(&mut self, now: WallTime) -> bool {
+        let before = self.scopes.len();
         let absolute = self.absolute;
         let idle = self.idle;
         self.scopes.retain(|_, scope| {
             now.0 < scope.born.0.saturating_add(absolute)
                 && idle.is_none_or(|idle| now.0 < scope.last.0.saturating_add(idle))
         });
+        self.scopes.len() != before
     }
     /// Only FIND_NODE addressed to this carrier can replace the root.
     pub fn observe_find_node(
@@ -223,10 +233,11 @@ impl Helper {
         })
     }
 
-    pub(crate) fn settle_offer(&mut self, offer: ScopeOffer) {
+    pub(crate) fn settle_offer(&mut self, offer: ScopeOffer) -> bool {
         if !self.can_settle_offer(&offer) {
-            return;
+            return false;
         }
+        let replaced = offer.replace && offer.owner.is_some();
         if offer.replace {
             let root = self.next_root;
             self.next_root = root.checked_add(1).expect("scope roots exhausted");
@@ -246,6 +257,7 @@ impl Helper {
             let busy = extend_named(scope, &offer.named, self.cap);
             debug_assert!(!busy, "multiple concurrent scope proposals for one session");
         }
+        replaced
     }
 
     pub(crate) fn can_settle_offer(&self, offer: &ScopeOffer) -> bool {
