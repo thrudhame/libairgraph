@@ -231,7 +231,7 @@ mod tests {
         pull.index_issued(MEMBER);
         pull.index_issued(OTHER_MEMBER);
         pull.observe_listing(listing(HOLDER, None));
-        pull.reconnect_index_result(MEMBER);
+        pull.finish_index(MEMBER);
         assert!(!progress(&mut inventory, &mut pull));
 
         let mut pool = AskPool::new(2);
@@ -256,7 +256,7 @@ mod tests {
             entries: Vec::new(),
             holder: Some(ORPHAN),
         });
-        pull.reconnect_index_result(OTHER_MEMBER);
+        pull.finish_index(OTHER_MEMBER);
         assert!(!progress(&mut inventory, &mut pull));
         assert!(!inventory.ready(|_| true));
         let continuation = ask_holder(&mut pool, &mut pull, HOLDER, 2);
@@ -300,7 +300,7 @@ mod tests {
         assert!(answer(&mut inventory, &initial_pull, LATE, 1).is_none());
         assert!(!initial_pull.observe_data(LATE, true, false, true));
         initial_pull.observe_listing(listing(HOLDER, None));
-        initial_pull.reconnect_index_result(MEMBER);
+        initial_pull.finish_index(MEMBER);
         assert!(!progress(&mut inventory, &mut initial_pull));
         assert!(!initial_pull.reconnect_may_include(LATE));
 
@@ -338,7 +338,7 @@ mod tests {
             pull.discover_members(&[MEMBER], true);
             pull.index_issued(MEMBER);
             pull.observe_listing(listing(HOLDER, None));
-            pull.reconnect_index_result(MEMBER);
+            pull.finish_index(MEMBER);
             assert!(!progress(&mut inventory, &mut pull));
             let mut pool = AskPool::new(1);
             let first = ask_holder(&mut pool, &mut pull, HOLDER, 1);

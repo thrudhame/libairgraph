@@ -927,6 +927,112 @@ fn two_pairs_exchange_and_resume_with_verified_author_and_conversation() {
     );
 }
 #[test]
+fn three_node_network_counts_registrants_and_stays_at_the_floor() {
+    use airgraph_core::events::DepthObservation;
+    use kernel::Kernel;
+
+    let root = tempfile::tempdir().unwrap();
+    let now = wall(72000);
+    let a = fixture_identity(10);
+    let b = fixture_identity(20);
+    let c = fixture_identity(30);
+    let (mut node_a, node_b) = established_pair(12, 2, &a, &b, now);
+    let (mut second, node_c) = established_pair(32, 2, &a, &c, now);
+    node_a.conversations.append(&mut second.conversations);
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![
+            network_config(1, vec![]),
+            network_config(2, vec![peer(1).pointer]),
+            network_config(3, vec![peer(1).pointer]),
+        ],
+        vec![node_a, node_b, node_c],
+        now,
+    );
+    kernel.set_entropy(RestartEntropy::default());
+    for index in 0..3 {
+        kernel.nodes[index].core.enable_depth_observations();
+        kernel.command(index, Command::Start);
+        kernel.until(|kernel| ready(kernel, index));
+    }
+    for epoch in 11..=12 {
+        kernel.clock.wall = wall(epoch * 7200);
+        for index in 0..3 {
+            kernel.input(index, Input::ClockAdvanced);
+        }
+        kernel.drain_current();
+        kernel.drain_index_bursts();
+        for node in &mut kernel.nodes {
+            let trace = node.core.take_depth_observations();
+            assert!(
+                matches!(
+                    trace.as_slice(),
+                    [DepthObservation::Round {
+                        depth: 0,
+                        measured: 1,
+                        total: 1,
+                        median: Some(1..=3),
+                    }]
+                ),
+                "{trace:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn peers_one_rung_apart_deliver_in_both_directions_in_current_and_previous_epochs() {
+    use kernel::Kernel;
+
+    for (from, to) in [(0, 1), (1, 0)] {
+        let root = tempfile::tempdir().unwrap();
+        let now = wall(72000);
+        let (a, b) = established_pair(12, 2, &fixture_identity(10), &fixture_identity(20), now);
+        let mut configs = vec![network_config(1, vec![]), network_config(2, vec![])];
+        configs[1].read_depth = 1;
+        configs[to].rings[0].seeds = vec![peer(from as u8 + 1).pointer];
+        let mut kernel = Kernel::new(root.path(), configs, vec![a, b], now);
+        kernel.set_entropy(RestartEntropy::default());
+        kernel.command(from, Command::Start);
+        kernel.until(|kernel| ready(kernel, from));
+        kernel.command(
+            from,
+            Command::PublishTo {
+                conv_id: [12; 32],
+                payload: b"previous epoch".to_vec(),
+            },
+        );
+        kernel.until(|kernel| {
+            kernel.events.iter().any(|(owner, event)| *owner == from
+            && matches!(event, NodeEvent::ContentPlaced { position, .. } if position.epoch == 10))
+        });
+        kernel.clock.wall = wall(79200);
+        kernel.command(to, Command::Start);
+        kernel.until(|kernel| {
+            kernel.events.iter().any(|(owner, event)| {
+                *owner == to
+                    && matches!(event, NodeEvent::Message { payload, position, .. }
+                if payload == b"previous epoch" && position.epoch == 10)
+            })
+        });
+        kernel.command(
+            from,
+            Command::PublishTo {
+                conv_id: [12; 32],
+                payload: b"current epoch".to_vec(),
+            },
+        );
+        kernel.until(|kernel| {
+            kernel.events.iter().any(|(owner, event)| {
+                *owner == to
+                    && matches!(event, NodeEvent::Message { payload, position, .. }
+                if payload == b"current epoch" && position.epoch == 11)
+            })
+        });
+    }
+}
+
+#[test]
 fn full_tenant_reads_verified_content_without_merging_it() {
     use kernel::Kernel;
     let root = tempfile::tempdir().unwrap();

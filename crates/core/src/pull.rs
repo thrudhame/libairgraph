@@ -330,6 +330,9 @@ pub struct Pull {
     phase: PullPhase,
     members: Vec<NodeId>,
     issued: HashSet<NodeId>,
+    index_results: HashSet<NodeId>,
+    listing_received: bool,
+    index_only: bool,
     index_burst: usize,
     index_pause: Option<Deadline>,
     holders: VecDeque<NodeId>,
@@ -347,7 +350,6 @@ pub struct Pull {
 
 #[derive(Debug, Default)]
 struct ReconnectDiscovery {
-    index_results: HashSet<NodeId>,
     initial_holders: HashSet<NodeId>,
     terminal_holders: HashSet<NodeId>,
     sealed: bool,
@@ -380,6 +382,9 @@ impl Pull {
             phase: PullPhase::Discovering,
             members: Vec::new(),
             issued: HashSet::new(),
+            index_results: HashSet::new(),
+            listing_received: false,
+            index_only: false,
             index_burst: 0,
             index_pause: None,
             holders,
@@ -409,8 +414,31 @@ impl Pull {
     pub fn listing(&self) -> &[ListingEntry] {
         &self.listing
     }
+    pub(crate) fn listing_only(mut self) -> Self {
+        self.index_only = true;
+        self
+    }
+
+    pub(crate) fn is_listing_only(&self) -> bool {
+        self.index_only
+    }
+
+    /// An exhausted walk with no listing is unmeasured. An actual empty
+    /// listing measures zero; the optional orphan holder is not a registrant.
+    pub(crate) fn finished_listing_count(&self) -> Option<Option<usize>> {
+        self.index_walk_finished().then(|| {
+            self.listing_received.then(|| {
+                self.listing
+                    .iter()
+                    .map(|entry| entry.id)
+                    .collect::<HashSet<_>>()
+                    .len()
+            })
+        })
+    }
+
     pub fn writes_released(&self) -> bool {
-        self.own_writes_released
+        !self.index_only && self.own_writes_released
     }
     pub fn discover_members(&mut self, members: &[NodeId], settled: bool) {
         let new = self.new_members(members);
@@ -483,6 +511,7 @@ impl Pull {
         self.update_phase();
     }
     pub fn observe_listing(&mut self, listing: Listing) {
+        self.listing_received = true;
         if let Some(pass) = &mut self.reconnect
             && !pass.sealed
         {
@@ -498,10 +527,14 @@ impl Pull {
             if !self.listing.contains(&entry) {
                 self.listing.push(entry);
             }
-            self.listed_holders.insert(entry.id);
-            self.add_holder(entry.id);
+            if !self.index_only {
+                self.listed_holders.insert(entry.id);
+                self.add_holder(entry.id);
+            }
         }
-        if let Some(holder) = listing.holder {
+        if !self.index_only
+            && let Some(holder) = listing.holder
+        {
             self.listed_holders.insert(holder);
             self.add_holder(holder);
         }
@@ -515,6 +548,10 @@ impl Pull {
         blocked: impl Fn(NodeId) -> bool,
         entropy: &mut dyn Entropy,
     ) -> Result<(), StepError> {
+        if self.index_only {
+            self.observe_listing(listing);
+            return Ok(());
+        }
         let mut unique = HashSet::new();
         let new: Vec<_> = listing
             .entries
@@ -541,19 +578,22 @@ impl Pull {
         self.reconnect = Some(ReconnectDiscovery::default());
     }
 
-    pub(crate) fn reconnect_index_result(&mut self, member: NodeId) {
-        if let Some(pass) = &mut self.reconnect {
-            pass.index_results.insert(member);
-        }
+    pub(crate) fn finish_index(&mut self, member: NodeId) {
+        self.index_results.insert(member);
     }
 
-    pub(crate) fn reconnect_progress(&mut self) -> Option<(&HashSet<NodeId>, bool)> {
-        let pass = self.reconnect.as_mut()?;
-        pass.sealed |= self.settled
+    fn index_walk_finished(&self) -> bool {
+        self.settled
             && self
                 .members
                 .iter()
-                .all(|member| pass.index_results.contains(member));
+                .all(|member| self.index_results.contains(member))
+    }
+
+    pub(crate) fn reconnect_progress(&mut self) -> Option<(&HashSet<NodeId>, bool)> {
+        let index_finished = self.index_walk_finished();
+        let pass = self.reconnect.as_mut()?;
+        pass.sealed |= index_finished;
         Some((
             &pass.initial_holders,
             pass.sealed && pass.initial_holders.is_subset(&pass.terminal_holders),
@@ -749,6 +789,34 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_index_without_a_listing_does_not_measure_zero() {
+        let index = ask(0);
+        let mut pull = Pull::new(
+            PullId(1),
+            index.context,
+            index.shelf,
+            0,
+            ReaderLevers {
+                ask_while_discovering: true,
+                withhold: false,
+            },
+            vec![],
+        )
+        .listing_only();
+        pull.discover_members(&[index.remote], true);
+        pull.index_issued(index.remote);
+        assert_eq!(pull.finished_listing_count(), None);
+        pull.finish_index(index.remote);
+        assert_eq!(pull.finished_listing_count(), Some(None));
+        pull.observe_listing(Listing {
+            entries: vec![],
+            holder: Some(index.remote),
+        });
+        assert_eq!(pull.finished_listing_count(), Some(Some(0)));
+        assert!(pull.resume_pull([0; 16]).is_empty());
+    }
+
+    #[test]
     fn p3_ask_token_wrong_context_and_failed_preparation_do_not_admit() {
         let mut pool = AskPool::new(1);
         let consumer = PullId(1);
@@ -877,7 +945,7 @@ mod tests {
             entries: Vec::new(),
             holder: Some(get.remote),
         });
-        pull.reconnect_index_result(member);
+        pull.finish_index(member);
         assert!(!pull.reconnect_progress().unwrap().1);
         assert!(pull.needs_ask(get));
 
