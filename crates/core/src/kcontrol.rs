@@ -1,6 +1,8 @@
 //! Per-device conversation read depth (SPEC 2.5).
 
 use crate::tenant::Shelf;
+use airgraph_wire::codec::{Value, WireError};
+use airgraph_wire::schema::tuple;
 use airgraph_wire::v0::REGISTRANT_DENSITY_TARGET;
 use std::collections::BTreeMap;
 
@@ -87,6 +89,40 @@ pub struct KControl {
     samples: [Option<usize>; 2],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DepthCheckpoint {
+    depth: u16,
+    samples: [Option<usize>; 2],
+}
+
+impl DepthCheckpoint {
+    pub(crate) fn value(self) -> Value {
+        let [older, latest] = self
+            .samples
+            .map(|count| count.map_or(Value::Null, |count| Value::Uint(count as u64)));
+        Value::Array(vec![Value::Uint(u64::from(self.depth)), older, latest])
+    }
+
+    pub(crate) fn restore(value: &Value) -> Result<Self, WireError> {
+        let fields = tuple(value, 3)?;
+        let depth = u16::try_from(fields[0].uint()?)
+            .ok()
+            .filter(|&depth| depth <= MAX_READ_DEPTH)
+            .ok_or(WireError::Schema("read depth"))?;
+        let count = |value: &Value| match value {
+            Value::Null => Ok(None),
+            value => usize::try_from(value.uint()?)
+                .map(Some)
+                .map_err(|_| WireError::Schema("registrant count")),
+        };
+        let samples = [count(&fields[1])?, count(&fields[2])?];
+        if samples[0].is_some() && samples[1].is_none() {
+            return Err(WireError::Schema("depth sample order"));
+        }
+        Ok(Self { depth, samples })
+    }
+}
+
 impl KControl {
     pub fn new(depth: u16, minimum_depth: u16) -> Self {
         Self {
@@ -102,6 +138,22 @@ impl KControl {
 
     pub fn minimum_depth(&self) -> u16 {
         self.minimum_depth
+    }
+
+    pub(crate) fn checkpoint(&self) -> DepthCheckpoint {
+        DepthCheckpoint {
+            depth: self.depth,
+            samples: self.samples,
+        }
+    }
+
+    pub(crate) fn restore_checkpoint(&mut self, saved: DepthCheckpoint) {
+        self.depth = saved.depth.max(self.minimum_depth);
+        self.samples = if self.depth == saved.depth {
+            saved.samples
+        } else {
+            [None; 2]
+        };
     }
 
     /// Record a round only if a strict majority of current-depth shelves has
@@ -349,5 +401,28 @@ mod tests {
         let shelves = shelves(3, &[Some(8), Some(8), Some(8)]);
         let middle = *shelves.keys().nth(1).unwrap();
         assert_eq!(control.record_round(&shelves), Some(middle));
+    }
+
+    #[test]
+    fn checkpoint_rejects_invalid_depth_and_sample_order() {
+        for fields in [
+            [Value::Uint(256), Value::Null, Value::Null],
+            [Value::Uint(4), Value::Uint(8), Value::Null],
+        ] {
+            assert!(DepthCheckpoint::restore(&Value::Array(fields.to_vec())).is_err());
+        }
+    }
+
+    #[test]
+    fn a_higher_configured_floor_drops_samples_from_the_old_depth() {
+        let mut previous = KControl::new(3, 0);
+        sample(&mut previous, 40);
+        sample(&mut previous, 40);
+        let saved = previous.checkpoint();
+        assert_eq!(DepthCheckpoint::restore(&saved.value()).unwrap(), saved);
+        let mut restored = KControl::new(4, 4);
+        restored.restore_checkpoint(saved);
+        assert_eq!(restored.read_depth(), 4);
+        assert_eq!(restored.evaluate(None, None), Decision::Hold);
     }
 }
