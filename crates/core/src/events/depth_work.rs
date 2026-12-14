@@ -110,6 +110,9 @@ impl Node {
                 .clock
                 .boundary(current)
                 .expect("elapsed family boundary");
+            if self.kcontrol.has_sampled_boundary(boundary) {
+                continue;
+            }
             for row in &knowledge.writers {
                 let shelf = stream_shelf(
                     &knowledge.secret,
@@ -233,6 +236,7 @@ impl Node {
                 })
                 .collect();
             let representative = self.kcontrol.record_round(&measures);
+            self.kcontrol.finish_sampling(boundary);
             self.observe_depth(DepthObservation::Round {
                 depth: previous,
                 measured: measures.values().flatten().count(),
@@ -401,9 +405,6 @@ mod tests {
 
     #[test]
     fn reopened_store_keeps_read_depth_and_hysteresis() {
-        use crate::recovery::{PersistOperation, decode_persist};
-        use airgraph_store::{DurableBytes, FileStore, OpenMode, StoreLimits};
-
         let (mut node, mut entropy, ring) = wake_node(1);
         node.kcontrol = KControl::new(0, 0);
         node.state = Snapshot::with_conversation(private_receive_fixture(), None);
@@ -414,6 +415,30 @@ mod tests {
         }
         assert_eq!(node.kcontrol.read_depth(), 1);
         let effects = node.persist(AfterDurable::Effects(Vec::new())).unwrap();
+
+        let (mut restarted, _, _) = wake_node(1);
+        restarted.online = false;
+        restarted.kcontrol = KControl::new(0, 0);
+        restarted
+            .step(
+                Input::Restore(reopen_checkpoint(&effects)),
+                node.last_clock,
+                &mut entropy,
+            )
+            .unwrap();
+        assert_eq!(restarted.kcontrol.read_depth(), 1);
+        assert_eq!(restarted.kcontrol.evaluate(None, None), Decision::Hold);
+        let shelf = Shelf::cut(1, [0; 32]).unwrap();
+        restarted
+            .kcontrol
+            .record_round(&BTreeMap::from([(shelf, Some(40))]));
+        assert_eq!(restarted.kcontrol.evaluate(None, None), Decision::Rise(2));
+    }
+
+    fn reopen_checkpoint(effects: &Effects) -> VersionedBytes {
+        use crate::recovery::{PersistOperation, decode_persist};
+        use airgraph_store::{DurableBytes, FileStore, OpenMode, StoreLimits};
+
         let [Effect::Persist(write)] = effects.as_slice() else {
             panic!("expected checkpoint")
         };
@@ -443,30 +468,91 @@ mod tests {
         drop(store);
         let store = FileStore::open_exclusive(&path, OpenMode::Existing, limits).unwrap();
         let recovered = store.recover_current().unwrap().state;
-        let (mut restarted, _, _) = wake_node(1);
-        restarted.online = false;
-        restarted.kcontrol = KControl::new(0, 0);
-        restarted
-            .step(
-                Input::Restore(VersionedBytes {
-                    version: SchemaVersion(recovered.schema()),
-                    bytes: BoundedBytes::new(
-                        recovered.as_slice().to_vec(),
-                        ByteLimit(limits.max_state_bytes),
-                    )
-                    .unwrap(),
-                }),
-                node.last_clock,
-                &mut entropy,
+        VersionedBytes {
+            version: SchemaVersion(recovered.schema()),
+            bytes: BoundedBytes::new(
+                recovered.as_slice().to_vec(),
+                ByteLimit(limits.max_state_bytes),
             )
-            .unwrap();
-        assert_eq!(restarted.kcontrol.read_depth(), 1);
-        assert_eq!(restarted.kcontrol.evaluate(None, None), Decision::Hold);
-        let shelf = Shelf::cut(1, [0; 32]).unwrap();
-        restarted
-            .kcontrol
-            .record_round(&BTreeMap::from([(shelf, Some(40))]));
-        assert_eq!(restarted.kcontrol.evaluate(None, None), Decision::Rise(2));
+            .unwrap(),
+        }
+    }
+
+    fn rollback_and_recross(node: &mut Node, boundary: WallTime, entropy: &mut dyn Entropy) {
+        let before = node.kcontrol.checkpoint();
+        node.enable_depth_observations();
+        node.take_depth_observations();
+        for wall in [WallTime(boundary.0 - Duration::from_secs(1)), boundary] {
+            let clock = ClockSample {
+                wall,
+                ..node.last_clock
+            };
+            node.step(Input::ClockAdvanced, clock, entropy).unwrap();
+        }
+        assert!(
+            node.depth_work.rounds.is_empty(),
+            "already sampled boundary queued again"
+        );
+        assert!(
+            node.take_depth_observations().is_empty(),
+            "already sampled boundary evaluated again"
+        );
+        assert_eq!(node.kcontrol.checkpoint(), before);
+    }
+
+    #[test]
+    fn sampled_boundary_is_not_replayed_on_wall_clock_rollback() {
+        let (mut node, mut entropy, ring) = wake_node(1);
+        node.kcontrol = KControl::new(0, 0);
+        let knowledge = private_receive_fixture();
+        let boundary = knowledge.clock.boundary(1).unwrap();
+        node.state = Snapshot::with_conversation(knowledge, None);
+        let context = node.context_for(ring).unwrap();
+        complete_round(&mut node, context, 1, 40);
+        node.last_clock.wall = boundary;
+        node.advance_depth_work(&mut entropy).unwrap();
+        rollback_and_recross(&mut node, boundary, &mut entropy);
+    }
+
+    #[test]
+    fn sampled_boundary_is_not_replayed_on_wall_clock_rollback_after_reopen() {
+        for counted in [true, false] {
+            let (mut node, mut entropy, ring) = wake_node(1);
+            node.kcontrol = KControl::new(0, 0);
+            let knowledge = private_receive_fixture();
+            let boundary = knowledge.clock.boundary(1).unwrap();
+            node.state = Snapshot::with_conversation(knowledge, None);
+            let context = node.context_for(ring).unwrap();
+            complete_round(&mut node, context, 1, 40);
+            if !counted {
+                for reading in node
+                    .depth_work
+                    .rounds
+                    .get_mut(&boundary)
+                    .unwrap()
+                    .values_mut()
+                {
+                    *reading = Reading::Done(None);
+                }
+            }
+            node.last_clock.wall = boundary;
+            let effects = node
+                .step(Input::ClockAdvanced, node.last_clock, &mut entropy)
+                .unwrap();
+
+            let (mut restarted, mut entropy, _) = wake_node(1);
+            restarted.online = false;
+            restarted.kcontrol = KControl::new(0, 0);
+            restarted
+                .step(
+                    Input::Restore(reopen_checkpoint(&effects)),
+                    node.last_clock,
+                    &mut entropy,
+                )
+                .unwrap();
+            restarted.online = true;
+            rollback_and_recross(&mut restarted, boundary, &mut entropy);
+        }
     }
 
     #[test]

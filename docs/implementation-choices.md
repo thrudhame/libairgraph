@@ -131,7 +131,8 @@ consecutive finalized results at the same read depth. This replaces the
 old census-pressure event's displayed estimate operands. It does not
 change the census estimate used by core.
 
-Runtime schema 23 stores the device's live read depth and sample window.
+Runtime schema 24 stores the device's live read depth, sample window, and
+latest evaluated family boundary.
 Earlier schemas are refused before repair with `unsupported store schema,
 re-provision`. The working density target is 16 registered devices per shelf.
 Two consecutive round medians of at least 32 permit one rise within the
