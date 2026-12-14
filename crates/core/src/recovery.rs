@@ -148,7 +148,7 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(22);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(23);
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1169,6 +1169,8 @@ pub struct Snapshot {
     pub piece_history: PieceHistory,
     pub process_coverage: ProcessCoverage,
     #[doc(hidden)]
+    pub depth_checkpoint: Option<crate::kcontrol::DepthCheckpoint>,
+    #[doc(hidden)]
     pub own_commit_proofs: BTreeMap<[u8; 32], OwnCommitProof>,
     #[doc(hidden)]
     pub compact_reference_facts: bool,
@@ -1193,6 +1195,7 @@ impl Default for Snapshot {
             membership_heals_armed: BTreeSet::new(),
             piece_history: PieceHistory::default(),
             process_coverage: ProcessCoverage::default(),
+            depth_checkpoint: None,
             own_commit_proofs: BTreeMap::new(),
             compact_reference_facts: false,
         }
@@ -1667,6 +1670,8 @@ impl Snapshot {
             } else {
                 self.process_coverage.value()
             },
+            self.depth_checkpoint
+                .map_or(Value::Null, crate::kcontrol::DepthCheckpoint::value),
         ]);
         let bytes = encode_canonical(&value);
         erase_value(&mut value);
@@ -2170,7 +2175,7 @@ fn snapshot_transaction(state: &VersionedBytes) -> Result<TransactionId, StepErr
         return Err(StepError::UnsupportedStoreSchema);
     }
     let mut value = decode_strict(state.bytes.as_slice()).map_err(|_| StepError::InvalidInput)?;
-    let result = tuple(&value, 18).and_then(|fields| {
+    let result = tuple(&value, 19).and_then(|fields| {
         if fields[0].uint()? != u64::from(STATE_SCHEMA.0) {
             return Err(WireError::Schema("state version"));
         }
@@ -2194,7 +2199,7 @@ fn parse_snapshot(
     value: &Value,
     mut resolve: Option<&mut dyn FnMut([u8; 32]) -> Option<Vec<u8>>>,
 ) -> Result<Snapshot, WireError> {
-    let fields = tuple(value, 18)?;
+    let fields = tuple(value, 19)?;
     if fields[0].uint()? != u64::from(STATE_SCHEMA.0) {
         return Err(WireError::Schema("state version"));
     }
@@ -2378,6 +2383,10 @@ fn parse_snapshot(
             .collect::<Result<_, _>>()?,
         piece_history: PieceHistory::restore(&fields[16])?,
         process_coverage: ProcessCoverage::restore(&fields[17])?,
+        depth_checkpoint: match &fields[18] {
+            Value::Null => None,
+            checkpoint => Some(crate::kcontrol::DepthCheckpoint::restore(checkpoint)?),
+        },
         own_commit_proofs: BTreeMap::new(),
         compact_reference_facts: false,
     })

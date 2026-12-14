@@ -388,6 +388,29 @@ fn c10_actual_schema_19_reader_store_requires_reprovision_without_repair() {
     assert_eq!(store_tree_files(&path), expected);
 }
 
+#[test]
+fn actual_schema_22_store_requires_reprovision_without_repair() {
+    // Captured after a clean CLI stop with the encoder at da19c24.
+    let fixture = include_str!("fixtures/schema-22-stopped-store.hex");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("node");
+    let mut expected = copy_stopped_store_fixture(&path, fixture);
+    std::fs::copy(path.join("current.agstore"), path.join("current.next")).unwrap();
+    expected.insert(
+        "current.next".into(),
+        expected[Path::new("current.agstore")].clone(),
+    );
+    let error = Node::open(options(&path, pointer(), false))
+        .err()
+        .expect("schema 22 must require re-provisioning");
+    assert!(matches!(
+        error,
+        airgraph_transport::DriverError::UnsupportedStoreSchema
+    ));
+    assert_eq!(error.to_string(), "unsupported store schema, re-provision");
+    assert_eq!(store_tree_files(&path), expected);
+}
+
 fn copy_stopped_store_fixture(
     root: &Path,
     fixture: &str,

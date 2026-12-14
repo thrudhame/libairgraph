@@ -400,6 +400,89 @@ mod tests {
     }
 
     #[test]
+    fn reopened_store_keeps_read_depth_and_hysteresis() {
+        use crate::recovery::{PersistOperation, decode_persist};
+        use airgraph_store::{DurableBytes, FileStore, OpenMode, StoreLimits};
+
+        let (mut node, mut entropy, ring) = wake_node(1);
+        node.kcontrol = KControl::new(0, 0);
+        node.state = Snapshot::with_conversation(private_receive_fixture(), None);
+        let context = node.context_for(ring).unwrap();
+        for epoch in 1..=3 {
+            complete_round(&mut node, context, epoch, 40);
+            node.advance_depth_work(&mut entropy).unwrap();
+        }
+        assert_eq!(node.kcontrol.read_depth(), 1);
+        let effects = node.persist(AfterDurable::Effects(Vec::new())).unwrap();
+        let [Effect::Persist(write)] = effects.as_slice() else {
+            panic!("expected checkpoint")
+        };
+        let PersistOperation::Replace { state } = decode_persist(write).unwrap() else {
+            panic!("expected replacement")
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node");
+        let limits = StoreLimits {
+            max_state_bytes: 128 * 1024,
+        };
+        let initial = Snapshot::default()
+            .encode(ByteLimit(limits.max_state_bytes))
+            .unwrap();
+        let mut store = FileStore::open_exclusive(
+            &path,
+            OpenMode::Create(DurableBytes::new(
+                initial.version.0,
+                initial.bytes.into_vec(),
+            )),
+            limits,
+        )
+        .unwrap();
+        store
+            .replace_durable(DurableBytes::new(state.version.0, state.bytes.into_vec()))
+            .unwrap();
+        drop(store);
+        let store = FileStore::open_exclusive(&path, OpenMode::Existing, limits).unwrap();
+        let recovered = store.recover_current().unwrap().state;
+        let (mut restarted, _, _) = wake_node(1);
+        restarted.online = false;
+        restarted.kcontrol = KControl::new(0, 0);
+        restarted
+            .step(
+                Input::Restore(VersionedBytes {
+                    version: SchemaVersion(recovered.schema()),
+                    bytes: BoundedBytes::new(
+                        recovered.as_slice().to_vec(),
+                        ByteLimit(limits.max_state_bytes),
+                    )
+                    .unwrap(),
+                }),
+                node.last_clock,
+                &mut entropy,
+            )
+            .unwrap();
+        assert_eq!(restarted.kcontrol.read_depth(), 1);
+        assert_eq!(restarted.kcontrol.evaluate(None, None), Decision::Hold);
+        let shelf = Shelf::cut(1, [0; 32]).unwrap();
+        restarted
+            .kcontrol
+            .record_round(&BTreeMap::from([(shelf, Some(40))]));
+        assert_eq!(restarted.kcontrol.evaluate(None, None), Decision::Rise(2));
+    }
+
+    #[test]
+    fn a_counted_round_requests_its_own_checkpoint() {
+        let (mut node, mut entropy, ring) = wake_node(1);
+        node.kcontrol = KControl::new(0, 0);
+        node.state = Snapshot::with_conversation(private_receive_fixture(), None);
+        let context = node.context_for(ring).unwrap();
+        complete_round(&mut node, context, 1, 40);
+        let effects = node
+            .step(Input::ClockAdvanced, node.last_clock, &mut entropy)
+            .unwrap();
+        assert!(matches!(effects.as_slice(), [Effect::Persist(_)]));
+    }
+
+    #[test]
     fn two_low_rounds_need_a_direct_parent_listing() {
         let (mut node, mut entropy, ring) = wake_node(1);
         node.kcontrol = KControl::new(1, 0);

@@ -2140,6 +2140,7 @@ impl Node {
                 .ok_or(StepError::InvalidInput)?,
         );
         self.save_rings();
+        self.state.depth_checkpoint = Some(self.kcontrol.checkpoint());
         let transaction = self.state.transaction;
         let held = self.new_archive_boxes.as_mut().map(std::mem::take);
         let state = match &held {
@@ -2434,6 +2435,9 @@ impl Node {
     }
 
     fn install_restored(&mut self, mut state: Snapshot) {
+        if let Some(depth) = state.depth_checkpoint.take() {
+            self.kcontrol.restore_checkpoint(depth);
+        }
         self.emission_active = state
             .conversations
             .iter()
@@ -10614,7 +10618,13 @@ impl Node {
             for key in completed {
                 effects.extend(self.advance_registrations(key, entropy)?);
             }
-            effects.extend(self.advance_depth_work(entropy)?);
+            let before = self.kcontrol.checkpoint();
+            let depth_effects = self.advance_depth_work(entropy)?;
+            if self.kcontrol.checkpoint() == before {
+                effects.extend(depth_effects);
+            } else {
+                effects.extend(self.persist(AfterDurable::Effects(depth_effects))?);
+            }
         }
         effects = self.loopback_effects(effects);
         while self.pending.is_none() && !self.poisoned {
