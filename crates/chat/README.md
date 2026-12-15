@@ -37,3 +37,17 @@ The history includes received text saved before acknowledging it and outgoing
 text paired with its exact local commit. Scheduled sends that have yet to
 commit remain pending when chat closes; chat resumes them with the original
 keys when the kit is reopened.
+
+## Run a bot over plain chat
+
+From the repository root, with `airgraph-chat` on `PATH`:
+
+```sh
+python3 tools/chat-agent/stdio_bot.py --data KIT \
+  --endpoint http://127.0.0.1:8081/v1/chat/completions --model MODEL
+```
+
+The bot passes only the incoming message text to the configured endpoint and
+replies through `/send`. Without an endpoint, or if the request fails, it sends
+`echo: <text>`. Use `--chat /path/to/airgraph-chat` when the binary is outside
+`PATH` and `--port PORT` when another node uses the default UDP port.
