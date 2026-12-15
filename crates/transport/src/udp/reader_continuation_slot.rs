@@ -305,11 +305,22 @@ async fn r1_reader_continuation_slot_reply_open_and_request_ack_do_not_free_capa
             Producer::MoverApi,
         )
         .unwrap();
+    assert!(matches!(admission, QueueAdmission::Queued));
+    assert_eq!(reader.outbound_transfers(), MAX_SESSION_MESSAGES + 1);
+    assert_eq!(reader.outgoing_active, 1);
+    reader.tick(FIRST).unwrap();
+    assert_eq!(reader.outgoing_active, MAX_SESSION_MESSAGES);
+    let successor = MessageKey {
+        round: predecessor.round + 1,
+        ..predecessor
+    };
+    assert!(!reader.outgoing.contains_key(&successor));
     assert!(
-        matches!(admission, QueueAdmission::AtCapacity(Some(completion))
-        if completion.metadata == ask && completion.outcome == NetworkOutcome::GaveUp)
+        reader
+            .queued
+            .iter()
+            .any(|queued| queued.metadata.request == ask.request)
     );
-    assert_eq!(reader.outbound_transfers(), MAX_SESSION_MESSAGES);
     assert!(reader.outgoing[&predecessor].send.is_some());
     assert_eq!(reader.outgoing[&predecessor].outcome, None);
 }

@@ -1,6 +1,7 @@
 use super::*;
 
 mod field_scope;
+mod outbound_waiting;
 use airgraph_core::{census::make_heartbeat, tenant::Shelf};
 use airgraph_crypto::digest::hash_canonical;
 use airgraph_wire::{
