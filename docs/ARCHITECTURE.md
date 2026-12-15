@@ -649,6 +649,13 @@ start corrective discovery around a silent member. Current placement and
 stripe selection retire released or changed obligations, including their
 attempt owners, without delaying calendar erasure.
 
+Pull scheduling is scoped to the trigger. WAKE refreshes its held shelf;
+exact publication, emission and census commits pull the covering read shelf
+at the committed depth. An open pull of that exact shelf releases the write.
+Only missing registration obligations for the placement are started when
+custody is established. Rejoin completes registration discovery before starting
+its reader sweep. Cadence, import and depth changes still refresh the full ring.
+
 Wire choices live only in `wire::v0` when C02 implements them; they are
 working M1 formats, not an interop freeze. SPEC's current BATCH is 32 and
 carrying allows six helpers, with final receipt still allowed at zero.

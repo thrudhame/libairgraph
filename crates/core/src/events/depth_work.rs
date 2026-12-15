@@ -33,6 +33,18 @@ pub(super) struct DepthWork {
 }
 
 impl DepthWork {
+    pub(super) fn track_sample(&mut self, shelf: Shelf, id: PullId) {
+        self.rounds
+            .first_entry()
+            .expect("owned round")
+            .get_mut()
+            .insert(shelf, Reading::Walking(id));
+    }
+
+    pub(super) fn track_parent(&mut self, id: PullId) {
+        self.parent = Some(Reading::Walking(id));
+    }
+
     fn readings(&mut self) -> impl Iterator<Item = &mut Reading> {
         self.rounds
             .values_mut()
@@ -132,30 +144,6 @@ impl Node {
         Ok(())
     }
 
-    fn begin_parent_listing(
-        &mut self,
-        ring: ReaderPullRing,
-        shelf: Shelf,
-        entropy: &mut dyn Entropy,
-    ) -> Result<Effects, StepError> {
-        let id = self.allocate_pull_id()?;
-        let pull = Pull::new(
-            id,
-            ring.context,
-            shelf,
-            ring.epoch,
-            self.config.levers,
-            vec![],
-        )
-        .listing_only();
-        self.pulls.insert(
-            id,
-            Discovery::new(Lookup::new(shelf.key(), ring.candidates), pull),
-        );
-        self.depth_work.parent = Some(Reading::Walking(id));
-        self.advance_pulls(entropy)
-    }
-
     fn census_depth_cap(&self) -> Option<usize> {
         self.state.census.latest().map(|estimate| {
             census_cap_from_estimate(estimate.estimate(), self.kcontrol.minimum_depth())
@@ -189,13 +177,15 @@ impl Node {
             None => {}
         }
 
-        let Some(ring) = self
+        if !self.online || self.state.airplane {
+            return Ok(Vec::new());
+        }
+        let Some(key) = self
             .rings
             .keys()
             .copied()
             .filter(|key| self.rings[key].ring.phase() == RingPhase::Ready)
             .min_by_key(|key| (key.connection.0, key.family == AddressFamily::Ipv6))
-            .and_then(|key| self.reader_pull_ring(key))
         else {
             return Ok(Vec::new());
         };
@@ -205,15 +195,16 @@ impl Node {
                 .filter_map(|(&shelf, &reading)| (reading == Reading::Waiting).then_some(shelf))
                 .collect();
             if !waiting.is_empty() {
+                let mut effects = Vec::new();
                 for shelf in waiting {
-                    let id = self.ensure_reader_pull(&ring, shelf, true, false, entropy)?;
-                    self.depth_work
-                        .rounds
-                        .get_mut(&boundary)
-                        .expect("owned round")
-                        .insert(shelf, Reading::Walking(id));
+                    effects.extend(self.schedule_pulls(
+                        key,
+                        PullScope::DepthSample(shelf),
+                        entropy,
+                    )?);
                 }
-                return self.advance_pulls(entropy);
+                effects.extend(self.advance_pulls(entropy)?);
+                return Ok(effects);
             }
             if round
                 .values()
@@ -252,7 +243,7 @@ impl Node {
             }
             if decision == Decision::MeasureParent {
                 let parent = Shelf::cut(previous - 1, shelf.key()).expect("shallower shelf");
-                return self.begin_parent_listing(ring, parent, entropy);
+                return self.schedule_pulls(key, PullScope::ParentListing(parent), entropy);
             }
         }
         Ok(Vec::new())
@@ -279,7 +270,7 @@ impl Node {
         keys.sort_by_key(|key| (key.connection.0, key.family == AddressFamily::Ipv6));
         let mut effects = Vec::new();
         for key in keys {
-            effects.extend(self.begin_pulls(key, entropy)?);
+            effects.extend(self.schedule_pulls(key, PullScope::AllHeld, entropy)?);
         }
         Ok(effects)
     }

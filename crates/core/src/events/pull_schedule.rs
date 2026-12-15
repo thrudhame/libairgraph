@@ -1,0 +1,331 @@
+//! Start reader and registration discovery only for the triggering scope.
+use super::*;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum PullPriority {
+    #[default]
+    Background,
+    Interactive,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PullScope {
+    Wake(Shelf),
+    BeforeWrite(Shelf),
+    DepthSample(Shelf),
+    ParentListing(Shelf),
+    RejoinRegistrations,
+    RejoinReaders,
+    AllHeld,
+}
+
+pub(super) fn covering_read_shelf(placement: Shelf) -> Result<Shelf, StepError> {
+    placement
+        .depth()
+        .checked_sub(1)
+        .and_then(|depth| Shelf::cut(depth, placement.key()))
+        .ok_or(StepError::InvalidInput)
+}
+
+impl Node {
+    pub(super) fn schedule_pulls(
+        &mut self,
+        key: RingKey,
+        scope: PullScope,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        if matches!(scope, PullScope::RejoinRegistrations) {
+            return self.begin_registrations(key, entropy);
+        }
+        let Some(ring) = self.reader_pull_ring(key) else {
+            return Ok(Vec::new());
+        };
+        match scope {
+            PullScope::Wake(shelf) if !self.tenants.contains_key(&shelf) => Ok(Vec::new()),
+            PullScope::Wake(shelf) | PullScope::BeforeWrite(shelf) => {
+                self.ensure_reader_pull(
+                    &ring,
+                    shelf,
+                    true,
+                    false,
+                    PullPriority::Interactive,
+                    entropy,
+                )?;
+                self.advance_pulls(entropy)
+            }
+            PullScope::DepthSample(shelf) => {
+                let id = self.ensure_reader_pull(
+                    &ring,
+                    shelf,
+                    true,
+                    false,
+                    PullPriority::Background,
+                    entropy,
+                )?;
+                // The sampling owner starts every shelf before advancing the round.
+                self.depth_work.track_sample(shelf, id);
+                Ok(Vec::new())
+            }
+            PullScope::ParentListing(shelf) => {
+                self.begin_parent_listing(ring, shelf)?;
+                self.advance_pulls(entropy)
+            }
+            PullScope::RejoinReaders => self.begin_reader_pulls(&ring, entropy),
+            PullScope::AllHeld => {
+                let mut effects = self.begin_reader_pulls(&ring, entropy)?;
+                effects.extend(self.begin_registrations(key, entropy)?);
+                Ok(effects)
+            }
+            PullScope::RejoinRegistrations => unreachable!("handled before the ready fence"),
+        }
+    }
+
+    fn begin_reader_pulls(
+        &mut self,
+        ring: &ReaderPullRing,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let key = ring.context.ring;
+        let reconnect = self
+            .reconnect_inventory
+            .as_mut()
+            .is_some_and(|inventory| inventory.begin_ring(key));
+        // Only a full shelf sweep releases the previous withheld contribution.
+        self.release_serving_withhold();
+        let wall = self.current_wall();
+        let mut shelves = Vec::new();
+        let mut historical = Vec::new();
+        let mut own_shelves = BTreeMap::<Shelf, BTreeSet<ConversationId>>::new();
+        for (&conv_id, conv) in &self.state.conversations {
+            let knowledge = &conv.knowledge;
+            let live = knowledge.clock.held_epochs(wall);
+            for row in &knowledge.writers {
+                let own = self.restored_writers.get(&conv_id).is_some_and(|writer| {
+                    writer
+                        .rings
+                        .get(&key)
+                        .is_some_and(|pass| pass.context.is_none())
+                        && row.current_writer()
+                        && row.stream_index == writer.stream
+                        && crate::identity::cert_digest(&row.cert).ok() == Some(writer.cert)
+                });
+                for &epoch in &live {
+                    let shelf = stream_shelf(
+                        &knowledge.secret,
+                        &row.stream_index,
+                        epoch,
+                        self.kcontrol.read_depth(),
+                    )
+                    .map_err(|_| StepError::InvalidInput)?;
+                    if !shelves.contains(&shelf) {
+                        shelves.push(shelf);
+                    }
+                    if own {
+                        own_shelves.entry(shelf).or_default().insert(conv_id);
+                    }
+                }
+                // Only the initial reconnect inventory or the exact restored
+                // writer's unmapped pass can discover unheld historical shelves.
+                if (reconnect || own)
+                    && let Some(tip) = &row.tip
+                {
+                    for epoch in knowledge.clock.recovery_epochs(wall).rev() {
+                        if epoch < tip.epoch {
+                            break;
+                        }
+                        if !live.contains(&epoch) {
+                            let shelf = stream_shelf(
+                                &knowledge.secret,
+                                &row.stream_index,
+                                epoch,
+                                self.kcontrol.read_depth(),
+                            )
+                            .map_err(|_| StepError::InvalidInput)?;
+                            if !historical.contains(&shelf) {
+                                historical.push(shelf);
+                            }
+                            if own {
+                                own_shelves.entry(shelf).or_default().insert(conv_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for record in &self.state.census.records {
+            if let Some(read) = record.read_shelf()
+                && !shelves.contains(&read)
+            {
+                shelves.push(read);
+            }
+        }
+        for entry in &self.state.outbox {
+            if self.outbox_entry_is_current(entry) {
+                let read = covering_read_shelf(entry.boxed.placement())?;
+                if !shelves.contains(&read) {
+                    shelves.push(read);
+                }
+            }
+        }
+        for (&shelf, tenant) in self.tenants.iter() {
+            // A former live shelf can leave an empty tenant record.
+            if tenant.next_expiry().is_some() && !shelves.contains(&shelf) {
+                shelves.push(shelf);
+            }
+        }
+        // Recovery-only shelves use the current directory edition without
+        // creating tenancy. Already active work proceeds in advance_pulls.
+        historical.retain(|shelf| !shelves.contains(shelf));
+        for (shelf, tenant) in shelves
+            .into_iter()
+            .map(|shelf| (shelf, true))
+            .chain(historical.into_iter().map(|shelf| (shelf, false)))
+        {
+            let owners = own_shelves.remove(&shelf).unwrap_or_default();
+            let id = self.ensure_reader_pull(
+                ring,
+                shelf,
+                tenant,
+                reconnect,
+                PullPriority::Background,
+                entropy,
+            )?;
+            self.track_own_pull(key, id, owners);
+        }
+        for writer in self.restored_writers.values_mut() {
+            if let Some(pass) = writer.rings.get_mut(&key) {
+                pass.context.get_or_insert(ring.context);
+            }
+        }
+        self.advance_pulls(entropy)
+    }
+
+    fn ensure_reader_pull(
+        &mut self,
+        ring: &ReaderPullRing,
+        shelf: Shelf,
+        tenant: bool,
+        reconnect: bool,
+        priority: PullPriority,
+        entropy: &mut dyn Entropy,
+    ) -> Result<PullId, StepError> {
+        if let Some(id) = self.active_reader_pull(ring.context, shelf) {
+            let discovery = self.pulls.get_mut(&id).expect("active reader pull");
+            discovery.priority = discovery.priority.max(priority);
+            return Ok(id);
+        }
+        if tenant {
+            self.tenants
+                .entry(shelf)
+                .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
+                .begin_pull();
+        }
+        let id = self.allocate_pull_id()?;
+        let mut known = self
+            .known_holders
+            .get(&shelf_ring_key(ring.context.ring, shelf))
+            .cloned()
+            .unwrap_or_default();
+        shuffle(&mut known, entropy)?;
+        let mut pull = Pull::new(
+            id,
+            ring.context,
+            shelf,
+            ring.epoch,
+            self.config.levers,
+            known,
+        );
+        if reconnect {
+            pull.track_reconnect();
+            self.reconnect_inventory
+                .as_mut()
+                .expect("open reconnect")
+                .track(id);
+        }
+        let mut discovery = Discovery::new(Lookup::new(shelf.key(), ring.candidates.clone()), pull);
+        discovery.priority = priority;
+        self.pulls.insert(id, discovery);
+        Ok(id)
+    }
+
+    fn begin_parent_listing(
+        &mut self,
+        ring: ReaderPullRing,
+        shelf: Shelf,
+    ) -> Result<(), StepError> {
+        let id = self.allocate_pull_id()?;
+        let pull = Pull::new(
+            id,
+            ring.context,
+            shelf,
+            ring.epoch,
+            self.config.levers,
+            vec![],
+        )
+        .listing_only();
+        self.pulls.insert(
+            id,
+            Discovery::new(Lookup::new(shelf.key(), ring.candidates), pull),
+        );
+        self.depth_work.track_parent(id);
+        Ok(())
+    }
+
+    fn begin_registrations(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let ladders = self.registration_ladders()?;
+        self.retain_registration_ladders(&ladders);
+        for ladder in ladders {
+            self.registration_discovery(key, ladder);
+        }
+        self.advance_registrations(key, entropy)
+    }
+
+    pub(super) fn ensure_write_ladder_for_custody(
+        &mut self,
+        placements: BTreeSet<Shelf>,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let mut effects = Vec::new();
+        if placements.is_empty() {
+            return Ok(effects);
+        }
+        let mut rings: Vec<_> = self.rings.keys().copied().collect();
+        rings.sort_by_key(|key| (key.connection.0, key.family == AddressFamily::Ipv6));
+        for key in rings {
+            if !matches!(
+                self.rings[&key].ring.phase(),
+                RingPhase::Ready | RingPhase::Registering
+            ) {
+                continue;
+            }
+            let mut started = false;
+            for &placement in &placements {
+                started |= self.ensure_write_ladder(key, placement);
+            }
+            if started {
+                effects.extend(self.advance_registrations(key, entropy)?);
+            }
+        }
+        Ok(effects)
+    }
+
+    fn ensure_write_ladder(&mut self, key: RingKey, placement: Shelf) -> bool {
+        let ring = &self.rings[&key].ring;
+        let (context, epoch) = (ring.context(), ring.epoch());
+        let mut started = false;
+        for ancestor in placement.ancestors(self.kcontrol.minimum_depth()) {
+            let ladder = (ancestor, placement.depth());
+            if !self.registration_lookups.contains_key(&(key, ladder))
+                && !self.registrations.has_ladder(context, epoch, ladder)
+            {
+                self.registration_discovery(key, ladder);
+                started = true;
+            }
+        }
+        started
+    }
+}
