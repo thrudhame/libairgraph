@@ -406,11 +406,16 @@ impl Node {
         if conv.emission.items.is_empty() {
             self.emission_active.remove(&release.conv_id);
         }
+        let read_shelf = covering_read_shelf(entry.boxed.placement())?;
         self.note_snapshot_expiry(self.state.outbox_expiry(&entry, self.current_wall()));
         self.state.outbox.push(entry);
         let rings: Vec<_> = self.rings.keys().copied().collect();
         for key in rings {
-            effects.extend(self.begin_pulls(key, entropy)?);
+            effects.extend(self.schedule_pulls(
+                key,
+                PullScope::BeforeWrite(read_shelf),
+                entropy,
+            )?);
         }
         Ok(effects)
     }

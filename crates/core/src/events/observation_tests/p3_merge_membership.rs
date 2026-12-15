@@ -152,8 +152,9 @@ fn own_placement_uses_exact_primary_and_waits_for_durability() {
         );
         node.state.transaction = entry.transaction;
         node.state.outbox.push(entry.clone());
+        satisfy_fixture_ladder(&mut node, key, entry.boxed.placement());
         let (effects, work) =
-            merge_membership_work::observe(|| node.reconcile_outbox(&mut entropy).unwrap());
+            merge_membership_work::observe(|| reconcile_fixture_placement(&mut node, &mut entropy));
         assert_eq!(node.placed_outbox, BTreeSet::from([entry.transaction]));
         let checkpoint = node.checkpoint_placement(effects).unwrap();
         assert!(matches!(checkpoint.as_slice(), [Effect::Persist(_)]));
@@ -216,7 +217,7 @@ fn restored_additional_exact_owner_does_not_retire_own_journal() {
         Discovery::new(Lookup::new(shelf.key(), vec![]), released),
     );
     assert!(node.tenants[&shelf].holds_exact(&entry.boxed));
-    assert!(node.reconcile_outbox(&mut entropy).unwrap().is_empty());
+    assert!(reconcile_fixture_placement(&mut node, &mut entropy).is_empty());
     assert!(node.placed_outbox.is_empty());
     assert_eq!(node.state.outbox[0].boxed.bytes(), entry.boxed.bytes());
     assert_eq!(node.state.held.len(), 2);

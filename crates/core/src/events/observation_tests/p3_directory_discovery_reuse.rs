@@ -28,7 +28,7 @@ fn chain(reader: bool, registration: bool) -> (Vec<Vec<Peer>>, Vec<NodeId>, Vec<
     if reader {
         b06_hold(&mut node, shelf, 1);
         effects.extend(
-            node.begin_held_shelf_pull(key, shelf, &mut entropy)
+            node.schedule_pulls(key, PullScope::Wake(shelf), &mut entropy)
                 .unwrap(),
         );
     }
@@ -145,7 +145,7 @@ fn b26_registration_exclusion_does_not_remove_reader_or_share_extra_query() {
         .unwrap();
     let register = only_send(&register).metadata;
     let reader = node
-        .begin_held_shelf_pull(key, shelf, &mut entropy)
+        .schedule_pulls(key, PullScope::Wake(shelf), &mut entropy)
         .unwrap();
     node.registration_discovery(key, ladder);
     let writer = node.advance_registrations(key, &mut entropy).unwrap();
@@ -209,7 +209,7 @@ fn b26_exact_failure_fans_out_once_to_both_walks() {
         wake_contact(&mut node, key, peer);
         b06_hold(&mut node, shelf, 1);
         let reader = node
-            .begin_held_shelf_pull(key, shelf, &mut entropy)
+            .schedule_pulls(key, PullScope::Wake(shelf), &mut entropy)
             .unwrap();
         let request = queries(&reader, shelf.key())[0];
         let ladder = (shelf, 4);
@@ -337,7 +337,7 @@ fn b26_each_carried_fallback_keeps_its_namer_and_exact_observation() {
     // either writer's carrier and needs a fresh direct query after both.
     b06_hold(&mut node, shelf, 1);
     assert!(
-        node.begin_held_shelf_pull(key, shelf, &mut entropy)
+        node.schedule_pulls(key, PullScope::Wake(shelf), &mut entropy)
             .unwrap()
             .is_empty()
     );

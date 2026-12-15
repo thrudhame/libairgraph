@@ -124,6 +124,10 @@ profile name. Current-only directory/orphan epochs never replace
 conversation current/previous reads. Tenant-blind admission and both owned
 SPEC 2.1 risks remain unchanged.
 
+The withholding lever releases the prior contribution on a full reader sweep
+(cadence, ready rejoin, import or depth change). A scoped before-write pull
+does not release withholding across the ring.
+
 The working v0 C ABI reports census pressure as observed heartbeat and shelf
 counts plus the read depth. Its optional expectation uses a big-endian
 numerator in the event payload and a separate denominator, and only compares

@@ -174,6 +174,18 @@ impl Registrations {
             .any(|entry| entry.initial == Initial::Armed(token))
     }
 
+    pub(crate) fn has_ladder(
+        &self,
+        context: GenerationContext,
+        epoch: u64,
+        ladder: Ladder,
+    ) -> bool {
+        let order = ring_order(context.ring);
+        self.jobs
+            .range((order, ladder, [0; 32])..=(order, ladder, [u8::MAX; 32]))
+            .any(|(_, entry)| entry.job.context == context && entry.job.epoch == epoch)
+    }
+
     pub(crate) fn eligible(
         &self,
         context: GenerationContext,

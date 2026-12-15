@@ -58,8 +58,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod depth_work;
 mod emission_queue;
+mod pull_schedule;
 pub use depth_work::DepthObservation;
 use depth_work::DepthWork;
+use pull_schedule::{PullPriority, PullScope, covering_read_shelf};
 
 pub const COMMAND_SCHEMA: SchemaVersion = SchemaVersion(4);
 pub const EVENT_SCHEMA: SchemaVersion = SchemaVersion(4);
@@ -1026,6 +1028,7 @@ struct Discovery {
     lookup: Lookup,
     pull: Pull,
     failed: HashSet<NodeId>,
+    priority: PullPriority,
 }
 impl Discovery {
     fn new(lookup: Lookup, pull: Pull) -> Self {
@@ -1033,6 +1036,7 @@ impl Discovery {
             lookup,
             pull,
             failed: HashSet::new(),
+            priority: PullPriority::Background,
         }
     }
 
@@ -1409,7 +1413,7 @@ enum AfterDurable {
     EmissionEnqueue(Publication),
     EmissionIntent(EmissionRelease),
     EmissionExact(EmissionRelease),
-    CensusCommitted,
+    CensusCommitted(Shelf),
     AppAck([u8; 32]),
     ReaderData(Box<ReaderDataPage>),
     Effects(Effects),
@@ -3237,7 +3241,7 @@ impl Node {
         if !work.ring.joined(context) {
             return Ok(Vec::new());
         }
-        self.begin_registrations(key, entropy)
+        self.schedule_pulls(key, PullScope::RejoinRegistrations, entropy)
     }
 
     fn finish_registration_schedule(
@@ -3267,7 +3271,7 @@ impl Node {
             },
             None,
         )];
-        effects.extend(self.begin_reader_pulls(key, entropy)?);
+        effects.extend(self.schedule_pulls(key, PullScope::RejoinReaders, entropy)?);
         effects.extend(self.schedule_census(entropy)?);
         effects.push(
             self.arm(
@@ -3282,24 +3286,6 @@ impl Node {
         );
         Ok(effects)
     }
-    fn begin_pulls(
-        &mut self,
-        key: RingKey,
-        entropy: &mut dyn Entropy,
-    ) -> Result<Effects, StepError> {
-        let mut effects = self.begin_reader_pulls(key, entropy)?;
-        if self
-            .rings
-            .get(&key)
-            .is_some_and(|work| work.ring.phase() == RingPhase::Ready)
-            && self.online
-            && !self.state.airplane
-        {
-            effects.extend(self.begin_registrations(key, entropy)?);
-        }
-        Ok(effects)
-    }
-
     fn reader_pull_ring(&self, key: RingKey) -> Option<ReaderPullRing> {
         let ring = &self.rings.get(&key)?.ring;
         if !self.online || self.state.airplane || ring.phase() != RingPhase::Ready {
@@ -3318,184 +3304,14 @@ impl Node {
         })
     }
 
-    fn begin_held_shelf_pull(
-        &mut self,
-        key: RingKey,
-        shelf: Shelf,
-        entropy: &mut dyn Entropy,
-    ) -> Result<Effects, StepError> {
-        let Some(ring) = self.reader_pull_ring(key) else {
-            return Ok(Vec::new());
-        };
-        if !self.tenants.contains_key(&shelf) {
-            return Ok(Vec::new());
-        }
-        // A WAKE is a pull of its held shelf, not a ring-wide opportunity.
-        self.ensure_reader_pull(&ring, shelf, true, false, entropy)?;
-        self.advance_pulls(entropy)
-    }
-
-    fn begin_reader_pulls(
-        &mut self,
-        key: RingKey,
-        entropy: &mut dyn Entropy,
-    ) -> Result<Effects, StepError> {
-        let Some(ring) = self.reader_pull_ring(key) else {
-            return Ok(Vec::new());
-        };
-        let reconnect = self
-            .reconnect_inventory
-            .as_mut()
-            .is_some_and(|inventory| inventory.begin_ring(key));
-        // Withholding is a local live choice: release the previous random
-        // contribution at the next ring-wide pull opportunity, not a timer or
-        // a new serving floor. Both M1 recipes leave it disabled.
-        self.release_serving_withhold();
-        let wall = self.current_wall();
-        let mut shelves = Vec::new();
-        let mut historical = Vec::new();
-        let mut own_shelves = BTreeMap::<Shelf, BTreeSet<ConversationId>>::new();
-        for (&conv_id, conv) in &self.state.conversations {
-            let knowledge = &conv.knowledge;
-            let live = knowledge.clock.held_epochs(wall);
-            for row in &knowledge.writers {
-                let own = self.restored_writers.get(&conv_id).is_some_and(|writer| {
-                    writer
-                        .rings
-                        .get(&key)
-                        .is_some_and(|pass| pass.context.is_none())
-                        && row.current_writer()
-                        && row.stream_index == writer.stream
-                        && crate::identity::cert_digest(&row.cert).ok() == Some(writer.cert)
-                });
-                for &epoch in &live {
-                    let shelf = stream_shelf(
-                        &knowledge.secret,
-                        &row.stream_index,
-                        epoch,
-                        self.kcontrol.read_depth(),
-                    )
-                    .map_err(|_| StepError::InvalidInput)?;
-                    if !shelves.contains(&shelf) {
-                        shelves.push(shelf);
-                    }
-                    if own {
-                        own_shelves.entry(shelf).or_default().insert(conv_id);
-                    }
-                }
-                // Only the initial reconnect inventory or the exact restored
-                // writer's unmapped pass can discover unheld historical shelves.
-                if (reconnect || own)
-                    && let Some(tip) = &row.tip
-                {
-                    for epoch in knowledge.clock.recovery_epochs(wall).rev() {
-                        if epoch < tip.epoch {
-                            break;
-                        }
-                        if !live.contains(&epoch) {
-                            let shelf = stream_shelf(
-                                &knowledge.secret,
-                                &row.stream_index,
-                                epoch,
-                                self.kcontrol.read_depth(),
-                            )
-                            .map_err(|_| StepError::InvalidInput)?;
-                            if !historical.contains(&shelf) {
-                                historical.push(shelf);
-                            }
-                            if own {
-                                own_shelves.entry(shelf).or_default().insert(conv_id);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for record in &self.state.census.records {
-            if let Some(read) = record.read_shelf()
-                && !shelves.contains(&read)
-            {
-                shelves.push(read);
-            }
-        }
-        shelves.extend(
-            self.tenants
-                .iter()
-                .filter_map(|(&shelf, tenant)| {
-                    // A former live shelf can leave an empty tenant record.
-                    (tenant.next_expiry().is_some() && !shelves.contains(&shelf)).then_some(shelf)
-                })
-                .collect::<Vec<_>>(),
-        );
-        // Recovery-only shelves use the current directory edition without
-        // creating tenancy. Already active work proceeds in advance_pulls.
-        historical.retain(|shelf| !shelves.contains(shelf));
-        for (shelf, tenant) in shelves
-            .into_iter()
-            .map(|shelf| (shelf, true))
-            .chain(historical.into_iter().map(|shelf| (shelf, false)))
-        {
-            let owners = own_shelves.remove(&shelf).unwrap_or_default();
-            let id = self.ensure_reader_pull(&ring, shelf, tenant, reconnect, entropy)?;
-            self.track_own_pull(key, id, owners);
-        }
-        for writer in self.restored_writers.values_mut() {
-            if let Some(pass) = writer.rings.get_mut(&key) {
-                pass.context.get_or_insert(ring.context);
-            }
-        }
-        self.advance_pulls(entropy)
-    }
-
-    fn ensure_reader_pull(
-        &mut self,
-        ring: &ReaderPullRing,
-        shelf: Shelf,
-        tenant: bool,
-        reconnect: bool,
-        entropy: &mut dyn Entropy,
-    ) -> Result<PullId, StepError> {
-        if let Some((&id, _)) = self.pulls.iter().find(|(_, discovery)| {
-            discovery.pull.context == ring.context
+    fn active_reader_pull(&self, context: GenerationContext, shelf: Shelf) -> Option<PullId> {
+        self.pulls.iter().find_map(|(&id, discovery)| {
+            (discovery.pull.context == context
                 && discovery.pull.shelf == shelf
                 && !discovery.pull.is_listing_only()
-                && discovery.pull.phase() != crate::pull::PullPhase::Complete
-        }) {
-            return Ok(id);
-        }
-        if tenant {
-            self.tenants
-                .entry(shelf)
-                .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
-                .begin_pull();
-        }
-        let id = self.allocate_pull_id()?;
-        let mut known = self
-            .known_holders
-            .get(&shelf_ring_key(ring.context.ring, shelf))
-            .cloned()
-            .unwrap_or_default();
-        shuffle(&mut known, entropy)?;
-        let mut pull = Pull::new(
-            id,
-            ring.context,
-            shelf,
-            ring.epoch,
-            self.config.levers,
-            known,
-        );
-        if reconnect {
-            pull.track_reconnect();
-            self.reconnect_inventory
-                .as_mut()
-                .expect("open reconnect")
-                .track(id);
-        }
-        self.pulls.insert(
-            id,
-            Discovery::new(Lookup::new(shelf.key(), ring.candidates.clone()), pull),
-        );
-        Ok(id)
+                && discovery.pull.phase() != crate::pull::PullPhase::Complete)
+                .then_some(id)
+        })
     }
 
     fn allocate_pull_id(&mut self) -> Result<PullId, StepError> {
@@ -3832,10 +3648,12 @@ impl Node {
                 repeat.insert((key, target));
             }
         }
-        // Both exact-commit acknowledgements reach this pass through
-        // begin_pulls, even if they reuse a pull whose gate is already open.
+        // Exact-commit acknowledgements reach this pass through BeforeWrite,
+        // even if they reuse a pull whose gate is already open.
         // Keep terminal pulls here until their final placement opportunity.
-        effects.extend(self.reconcile_outbox(entropy)?);
+        let (placement, custody) = self.reconcile_outbox(entropy)?;
+        effects.extend(placement);
+        effects.extend(self.ensure_write_ladder_for_custody(custody, entropy)?);
         let count = self.pulls.len();
         self.pulls
             .retain(|_, discovery| discovery.pull.phase() != crate::pull::PullPhase::Complete);
@@ -3845,7 +3663,7 @@ impl Node {
         }
         self.prune_ask_observations();
         for (key, shelf) in repeat {
-            effects.extend(self.begin_held_shelf_pull(key, shelf, entropy)?);
+            effects.extend(self.schedule_pulls(key, PullScope::Wake(shelf), entropy)?);
         }
         effects.extend(self.schedule_open_entries()?);
         Ok(effects)
@@ -4633,19 +4451,6 @@ impl Node {
         Ok(ladders)
     }
 
-    fn begin_registrations(
-        &mut self,
-        key: RingKey,
-        entropy: &mut dyn Entropy,
-    ) -> Result<Effects, StepError> {
-        let ladders = self.registration_ladders()?;
-        self.retain_registration_ladders(&ladders);
-        for ladder in ladders {
-            self.registration_discovery(key, ladder);
-        }
-        self.advance_registrations(key, entropy)
-    }
-
     fn registration_discovery(
         &mut self,
         key: RingKey,
@@ -4883,7 +4688,24 @@ impl Node {
             }
         }
     }
-    fn reconcile_outbox(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
+    fn outbox_entry_is_current(&self, entry: &crate::author::CommittedEntry) -> bool {
+        let now = self.current_wall();
+        !self.placed_outbox.contains(&entry.transaction)
+            && self.state.outbox_expiry(entry, now) > now
+    }
+
+    fn write_gate_open(&self, shelf: Shelf) -> bool {
+        self.pulls.values().any(|discovery| {
+            !discovery.pull.is_listing_only()
+                && discovery.pull.writes_released()
+                && discovery.pull.shelf == shelf
+        })
+    }
+
+    fn reconcile_outbox(
+        &mut self,
+        entropy: &mut dyn Entropy,
+    ) -> Result<(Effects, BTreeSet<Shelf>), StepError> {
         if !self.online
             || self.state.airplane
             || !self
@@ -4891,36 +4713,24 @@ impl Node {
                 .values()
                 .any(|work| work.ring.phase() == RingPhase::Ready)
         {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), BTreeSet::new()));
         }
-        let now = self.current_wall();
         let mut effects = Vec::new();
-        let entries: Vec<_> = self
+        let mut custody = BTreeSet::new();
+        let mut entries = Vec::new();
+        for entry in self
             .state
             .outbox
             .iter()
-            .filter(|entry| {
-                entry.expires > now
-                    && !self.placed_outbox.contains(&entry.transaction)
-                    && self
-                        .state
-                        .conversations
-                        .get(&entry.conv_id)
-                        .is_some_and(|conv| entry.position.epoch == conv.knowledge.clock.epoch(now))
-                    && self.pulls.values().any(|discovery| {
-                        discovery.pull.writes_released()
-                            && discovery.pull.shelf.covers(entry.boxed.placement())
-                    })
-            })
-            .cloned()
-            .collect();
-        for entry in entries {
+            .filter(|entry| self.outbox_entry_is_current(entry))
+        {
+            let shelf = covering_read_shelf(entry.boxed.placement())?;
+            if self.write_gate_open(shelf) {
+                entries.push((shelf, entry.clone()));
+            }
+        }
+        for (shelf, entry) in entries {
             let placement = entry.boxed.placement();
-            let shelf = placement
-                .depth()
-                .checked_sub(1)
-                .and_then(|depth| Shelf::cut(depth, placement.key()))
-                .ok_or(StepError::InvalidInput)?;
             let holding = self.holding(&entry.boxed);
             let result = self.merge_tenant(shelf, vec![holding.clone()], entry.received);
             if result.new_boxes > 0 {
@@ -4941,6 +4751,7 @@ impl Node {
             }
             if self.tenants[&shelf].primary_is(&holding) {
                 self.placed_outbox.insert(entry.transaction);
+                custody.insert(placement);
             }
         }
         let records: Vec<_> = self
@@ -4951,21 +4762,22 @@ impl Node {
             .enumerate()
             .filter(|(_, record)| {
                 !record.released
-                    && self.pulls.values().any(|discovery| {
-                        discovery.pull.writes_released()
-                            && discovery.pull.shelf.covers(record.boxed.placement())
-                    })
+                    && record
+                        .read_shelf()
+                        .is_some_and(|shelf| self.write_gate_open(shelf))
             })
             .map(|(index, record)| (index, record.clone()))
             .collect();
         for (index, record) in records {
             let shelf = record.read_shelf().ok_or(StepError::InvalidInput)?;
+            let placement = record.boxed.placement();
             if self
                 .tenants
                 .values()
                 .any(|tenant| tenant.holds_exact(&record.boxed))
             {
                 self.state.census.records[index].released = true;
+                custody.insert(placement);
                 continue;
             }
             let result = self.merge_tenant(shelf, vec![record.boxed.clone()], record.received);
@@ -4973,11 +4785,12 @@ impl Node {
                 let id = record.boxed.id();
                 self.place_held_box((shelf, record.boxed, record.received));
                 self.state.census.records[index].released = true;
+                custody.insert(placement);
                 self.withhold_merge(shelf, &[id], entropy)?;
                 effects.extend(self.cascade_merge(shelf, result.new_boxes, true, entropy)?);
             }
         }
-        Ok(effects)
+        Ok((effects, custody))
     }
     fn schedule_census(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
         let cohort = Self::network_epoch(self.last_clock);
@@ -5027,6 +4840,7 @@ impl Node {
         };
         let boxed =
             make_heartbeat(cohort, read_depth + 1, entropy).map_err(|_| StepError::InvalidInput)?;
+        let read_shelf = covering_read_shelf(boxed.placement())?;
         self.hold_census_record(HeartbeatRecord {
             cohort,
             boxed,
@@ -5034,7 +4848,7 @@ impl Node {
             released: false,
         });
         self.state.census.memory.record_committed(cohort);
-        self.persist(AfterDurable::CensusCommitted)
+        self.persist(AfterDurable::CensusCommitted(read_shelf))
     }
     fn cascade_merge(
         &mut self,
@@ -5956,12 +5770,13 @@ impl Node {
             }
             Verb::Wake { shelf, fingerprint } => {
                 let shelf = Shelf::from_placement(shelf);
-                if self
-                    .tenants
-                    .get_mut(&shelf)
-                    .is_some_and(|tenant| tenant.offer_wake(shelf, fingerprint))
+                if let Some(tenant) = self.tenants.get_mut(&shelf)
+                    && (tenant.offer_wake(shelf, fingerprint)
+                        || self
+                            .active_reader_pull(metadata.request.context, shelf)
+                            .is_some())
                 {
-                    effects.extend(self.begin_held_shelf_pull(key, shelf, entropy)?);
+                    effects.extend(self.schedule_pulls(key, PullScope::Wake(shelf), entropy)?);
                 }
             }
             Verb::Forward {
@@ -6840,7 +6655,9 @@ impl Node {
             // On DATA, preserve the write merge before the read
             // cascade and any waiter fingerprint. The pull pass
             // below also reconciles without relying on this edge.
-            effects.extend(self.reconcile_outbox(entropy)?);
+            let (placement, custody) = self.reconcile_outbox(entropy)?;
+            effects.extend(placement);
+            effects.extend(self.ensure_write_ladder_for_custody(custody, entropy)?);
         }
         effects.extend(self.cascade_merge(ask.shelf, new_boxes, false, entropy)?);
         effects.extend(self.advance_pulls(entropy)?);
@@ -9509,7 +9326,7 @@ impl Node {
                 effects.extend(self.schedule_receipt_retry()?);
                 let rings: Vec<_> = self.rings.keys().copied().collect();
                 for key in rings {
-                    effects.extend(self.begin_pulls(key, entropy)?);
+                    effects.extend(self.schedule_pulls(key, PullScope::AllHeld, entropy)?);
                 }
                 self.persist(AfterDurable::Effects(effects))?
             }
@@ -9570,11 +9387,16 @@ impl Node {
                         .expect("keyed exact commit owns a result");
                     effects.push(publication.committed(key, result));
                 }
+                let read_shelf = covering_read_shelf(entry.boxed.placement())?;
                 self.note_snapshot_expiry(self.state.outbox_expiry(&entry, clock.wall));
                 self.state.outbox.push(entry);
                 let rings: Vec<_> = self.rings.keys().copied().collect();
                 for key in rings {
-                    effects.extend(self.begin_pulls(key, entropy)?);
+                    effects.extend(self.schedule_pulls(
+                        key,
+                        PullScope::BeforeWrite(read_shelf),
+                        entropy,
+                    )?);
                 }
                 effects
             }
@@ -9589,14 +9411,18 @@ impl Node {
             AfterDurable::EmissionExact(release) => {
                 self.finish_emission(release, transaction, entropy)?
             }
-            AfterDurable::CensusCommitted => {
+            AfterDurable::CensusCommitted(read_shelf) => {
                 if self.new_archive_boxes.is_some() {
                     self.state.census.archive_committed_bodies();
                 }
                 let mut effects = Vec::new();
                 let rings: Vec<_> = self.rings.keys().copied().collect();
                 for key in rings {
-                    effects.extend(self.begin_pulls(key, entropy)?);
+                    effects.extend(self.schedule_pulls(
+                        key,
+                        PullScope::BeforeWrite(read_shelf),
+                        entropy,
+                    )?);
                 }
                 effects
             }
@@ -10384,7 +10210,7 @@ impl Node {
                 let keys: Vec<_> = self.rings.keys().copied().collect();
                 for key in keys {
                     effects.extend(self.send_registration_jobs(key, None, entropy)?);
-                    effects.extend(self.begin_pulls(key, entropy)?);
+                    effects.extend(self.schedule_pulls(key, PullScope::AllHeld, entropy)?);
                 }
                 effects.push(self.arm_pull_cadence(Duration::from_secs(v0::PULL_SECS))?);
                 Ok(effects)
@@ -10810,6 +10636,7 @@ mod observation_tests {
     mod p3_bundle_generation;
     mod p3_directory_discovery_reuse;
     mod p3_seal_candidates;
+    mod pull_scoping;
 
     mod p2_registration_join {
         use super::*;
@@ -13453,6 +13280,28 @@ mod observation_tests {
         send
     }
 
+    fn satisfy_fixture_ladder(node: &mut Node, key: RingKey, placement: Shelf) {
+        let ring = &node.rings[&key].ring;
+        let (context, epoch) = (ring.context(), ring.epoch());
+        for shelf in placement.ancestors(node.kcontrol.minimum_depth()) {
+            node.registrations.select_current(
+                context,
+                epoch,
+                (shelf, placement.depth()),
+                [(ring.peer(), None)].into_iter(),
+            );
+        }
+    }
+
+    fn reconcile_fixture_placement(node: &mut Node, entropy: &mut Sequence) -> Effects {
+        let (mut effects, custody) = node.reconcile_outbox(entropy).unwrap();
+        effects.extend(
+            node.ensure_write_ladder_for_custody(custody, entropy)
+                .unwrap(),
+        );
+        effects
+    }
+
     mod p3_merge_membership;
 
     mod p3_recovery_shelves {
@@ -14434,7 +14283,8 @@ mod observation_tests {
             received: node.current_wall(),
             released: false,
         });
-        let effects = node.reconcile_outbox(entropy).unwrap();
+        satisfy_fixture_ladder(node, key, boxed.placement());
+        let effects = reconcile_fixture_placement(node, entropy);
         assert!(node.tenants[&shelf].holds_exact(&boxed));
         assert!(
             node.cascades.is_empty(),
@@ -14792,7 +14642,9 @@ mod observation_tests {
         entropy: &mut Sequence,
     ) -> Effects {
         set_up_followed_shelf(node, key, shelf, peer);
-        let registration = node.begin_registrations(key, entropy).unwrap();
+        let registration = node
+            .schedule_pulls(key, PullScope::RejoinRegistrations, entropy)
+            .unwrap();
         assert!(wake_requests(&registration).any(|(send, _)| matches!(
             &node.attempts[&send.metadata.request].purpose,
             Pending::Directory(flight) if flight.active.iter().any(|subscriber|
@@ -14876,7 +14728,8 @@ mod observation_tests {
             received: writer.current_wall(),
             released: false,
         });
-        let merge = writer.reconcile_outbox(&mut writer_entropy).unwrap();
+        satisfy_fixture_ladder(&mut writer, key, boxed.placement());
+        let merge = reconcile_fixture_placement(&mut writer, &mut writer_entropy);
         assert!(writer.tenants[&child].holds_exact(&boxed));
         assert!(!writer.tenants.contains_key(&parent));
         let wake = only_send(&merge);

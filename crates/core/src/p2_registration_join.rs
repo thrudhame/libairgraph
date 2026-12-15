@@ -290,7 +290,7 @@ fn registration_fixture_at(
     let shelf = held_heartbeat(&mut node, &mut entropy, depth, received);
     let member = remote(0x43, 3);
     wake_contact(&mut node, key, member);
-    let starts = node.begin_pulls(key, &mut entropy).unwrap();
+    let starts = node.schedule_pulls(key, PullScope::AllHeld, &mut entropy).unwrap();
     let mut effects = Vec::new();
     for request in sends(&starts, |v| matches!(v, Verb::FindNode { .. })) {
         effects.extend(answer(
