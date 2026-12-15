@@ -57,10 +57,12 @@ use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
 mod depth_work;
+mod discovery_pace;
 mod emission_queue;
 mod pull_schedule;
 pub use depth_work::DepthObservation;
 use depth_work::DepthWork;
+use discovery_pace::DiscoveryPace;
 use pull_schedule::{PullPriority, PullScope, covering_read_shelf};
 
 pub const COMMAND_SCHEMA: SchemaVersion = SchemaVersion(4);
@@ -1124,6 +1126,7 @@ struct DirectorySubscriber {
 #[derive(Debug, Clone)]
 struct DirectoryFlight {
     query: DirectoryQuery,
+    priority: PullPriority,
     active: Vec<DirectorySubscriber>,
     // Different continuations cannot borrow one another's named routes. Run
     // them serially, after the one shared direct leg reported unreachable.
@@ -1841,6 +1844,7 @@ pub struct Node {
     reader_membership: ReaderMembership,
     attempts: HashMap<RequestToken, Attempt>,
     directory_flights: HashMap<DirectoryQuery, RequestToken>,
+    discovery_pace: DiscoveryPace,
     deadlines: HashMap<DeadlineToken, Task>,
     asks: AskPool,
     pulls: HashMap<PullId, Discovery>,
@@ -1936,6 +1940,7 @@ impl Node {
             reader_membership: ReaderMembership::default(),
             attempts: HashMap::new(),
             directory_flights: HashMap::new(),
+            discovery_pace: DiscoveryPace::default(),
             deadlines: HashMap::new(),
             asks: AskPool::new(v0::DEVICE_CONNECTIONS),
             pulls: HashMap::new(),
@@ -3449,6 +3454,7 @@ impl Node {
         peer: Peer,
         target: NodeId,
         subscriber: DirectorySubscriber,
+        priority: PullPriority,
         entropy: &mut dyn Entropy,
     ) -> Result<Option<Effect>, StepError> {
         let context = self.context_for(key).ok_or(StepError::InvalidInput)?;
@@ -3461,7 +3467,7 @@ impl Node {
             flight.attach(attempt.via, subscriber);
             return Ok(None);
         }
-        self.start_directory_query(query, vec![subscriber], entropy)
+        self.start_directory_query(query, vec![subscriber], priority, entropy)
             .map(Some)
     }
 
@@ -3469,6 +3475,7 @@ impl Node {
         &mut self,
         query @ (context, peer, target): DirectoryQuery,
         active: Vec<DirectorySubscriber>,
+        priority: PullPriority,
         entropy: &mut dyn Entropy,
     ) -> Result<Effect, StepError> {
         let effect = self.send_request(
@@ -3477,6 +3484,7 @@ impl Node {
             Verb::FindNode { target },
             Pending::Directory(Box::new(DirectoryFlight {
                 query,
+                priority,
                 active,
                 fallbacks: Vec::new(),
                 waiting: Vec::new(),
@@ -3513,6 +3521,7 @@ impl Node {
 
     fn advance_pulls(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
         let mut effects = self.resume_waiters(entropy)?;
+        effects.extend(self.refill_directory(entropy)?);
         let mut ids: Vec<_> = self.pulls.keys().copied().collect();
         ids.sort_by_key(|id| id.0);
         if !ids.is_empty() {
@@ -3521,35 +3530,21 @@ impl Node {
         }
         let mut repeat = HashSet::new();
         for id in ids {
-            let (key, target, next, settled, settled_now, members) = {
-                let discovery = self.pulls.get_mut(&id).expect("pull");
-                let was_settled = discovery.lookup.settled();
-                let next = discovery.lookup.advance_lookup(v0::LOOKUP_ALPHA);
-                let settled = discovery.lookup.settled();
-                (
-                    discovery.pull.context.ring,
-                    discovery.pull.shelf,
-                    next,
-                    settled,
-                    settled && !was_settled,
-                    discovery.lookup.members().to_vec(),
-                )
-            };
-            for peer in next {
-                effects.extend(self.query_directory(
-                    key,
-                    peer,
-                    target.key(),
-                    DirectorySubscriber {
-                        consumer: DirectoryConsumer::Reader(id),
-                        namer: None,
-                    },
-                    entropy,
-                )?);
-            }
+            let discovery = &self.pulls[&id];
+            let context = discovery.pull.context;
+            let key = context.ring;
+            let target = discovery.pull.shelf;
+            let was_settled = discovery.lookup.settled();
+            effects.extend(self.advance_directory(
+                context,
+                DirectoryConsumer::Reader(id),
+                entropy,
+            )?);
+            let discovery = &self.pulls[&id];
+            let settled = discovery.lookup.settled();
             if settled {
                 let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
-                let mut candidates = members;
+                let mut candidates = discovery.lookup.members().to_vec();
                 candidates.push(own);
                 let seats = seat_members(&target.key(), &candidates, v0::N_IDX);
                 let members: Vec<_> = seats
@@ -3562,7 +3557,7 @@ impl Node {
                     .expect("pull")
                     .pull
                     .shuffle_discovered_members(&members, entropy)?;
-                if settled_now {
+                if !was_settled {
                     self.observe(|| PolicyObservation::DirectorySettled {
                         pull: id,
                         context,
@@ -3659,6 +3654,7 @@ impl Node {
             .retain(|_, discovery| discovery.pull.phase() != crate::pull::PullPhase::Complete);
         if self.pulls.len() != count {
             self.prune_directory_owners();
+            effects.extend(self.refill_directory(entropy)?);
             self.prune_reader_projections();
         }
         self.prune_ask_observations();
@@ -4505,7 +4501,7 @@ impl Node {
         key: RingKey,
         entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
-        let mut effects = Vec::new();
+        let mut effects = self.refill_directory(entropy)?;
         let mut destinations: Vec<_> = self
             .registration_lookups
             .keys()
@@ -4514,32 +4510,15 @@ impl Node {
             .collect();
         destinations.sort_unstable();
         let own = self.rings[&key].ring.peer();
+        let context = self.rings[&key].ring.context();
         for ladder @ (shelf, _) in destinations {
-            let (queries, settled) = {
-                let work = self
-                    .registration_lookups
-                    .get_mut(&(key, ladder))
-                    .expect("lookup");
-                let next = work.walk.lookup.advance_lookup(v0::LOOKUP_ALPHA);
-                (
-                    next.into_iter()
-                        .map(|peer| (peer, work.walk.namer(peer, own)))
-                        .collect::<Vec<_>>(),
-                    work.walk.lookup.settled() && work.referrals.is_empty(),
-                )
-            };
-            for (peer, namer) in queries {
-                effects.extend(self.query_directory(
-                    key,
-                    peer,
-                    shelf.key(),
-                    DirectorySubscriber {
-                        consumer: DirectoryConsumer::Registration(ladder),
-                        namer,
-                    },
-                    entropy,
-                )?);
-            }
+            effects.extend(self.advance_directory(
+                context,
+                DirectoryConsumer::Registration(ladder),
+                entropy,
+            )?);
+            let work = &self.registration_lookups[&(key, ladder)];
+            let settled = work.walk.lookup.settled() && work.referrals.is_empty();
             if settled {
                 let work = &self.rings[&key];
                 let context = work.ring.context();
@@ -4560,6 +4539,7 @@ impl Node {
                 self.prune_registration_owners();
             }
         }
+        effects.extend(self.refill_directory(entropy)?);
         let work = &self.rings[&key];
         if work.ring.phase() == RingPhase::Ready
             || !self
@@ -6088,7 +6068,6 @@ impl Node {
             else {
                 unreachable!();
             };
-            let challenge = matches!(response, Response::RecognitionChallenge { .. });
             let results = match response {
                 Response::Nodes(nodes) if !flight.active.is_empty() => {
                     Some((self.file_nodes(key, namer, &nodes), namer))
@@ -6103,7 +6082,8 @@ impl Node {
                     .map(|(peers, namer)| (peers.as_slice(), *namer)),
             );
             effects.extend(self.continue_directory_attempt(attempt, *flight, entropy)?);
-            if reader && (results.is_some() || challenge) {
+            effects.extend(self.refill_directory(entropy)?);
+            if reader {
                 effects.extend(self.advance_pulls(entropy)?);
             }
             if registration {
@@ -8091,6 +8071,7 @@ impl Node {
         self.depth_work = DepthWork::default();
         self.attempts.clear();
         self.directory_flights.clear();
+        self.discovery_pace = DiscoveryPace::default();
         self.pulls.clear();
         self.prune_reader_projections();
         self.own_pull_consumers.clear();
@@ -8137,6 +8118,7 @@ impl Node {
         self.attempts.retain(|token, _| token.context != context);
         self.directory_flights
             .retain(|(ctx, _, _), _| *ctx != context);
+        self.discovery_pace.retire(context);
         if let Some(work) = self.rings.get_mut(&context.ring)
             && let Some(deadline) = work.book_maintenance.take()
         {
@@ -9776,23 +9758,30 @@ impl Node {
         mut flight: DirectoryFlight,
         entropy: &mut dyn Entropy,
     ) -> Result<Option<Effect>, StepError> {
+        let query = flight.query;
         flight.active.clear();
         if let Some(carrier) = flight.next_carrier() {
             // Keep the original token so that the mover can bind the FORWARD
             // to the originally dialled destination; it owns the wire round.
             attempt.via = Some((carrier, v0::MAX_HELPERS));
             attempt.delivered = false;
+            attempt.foreground = true;
             attempt.purpose = Pending::Directory(Box::new(flight));
-            let effect = attempt.send_current_round()?;
+            let effect = attempt.send_current_round().inspect_err(|_| {
+                self.directory_flights.remove(&query);
+            })?;
             self.attempts.insert(attempt.metadata.request, attempt);
             return Ok(Some(effect));
         }
-        self.directory_flights.remove(&flight.query);
         if flight.waiting.is_empty() {
+            self.directory_flights.remove(&query);
             Ok(None)
         } else {
-            self.start_directory_query(flight.query, flight.waiting, entropy)
+            self.start_directory_query(query, flight.waiting, flight.priority, entropy)
                 .map(Some)
+                .inspect_err(|_| {
+                    self.directory_flights.remove(&query);
+                })
         }
     }
 
@@ -9856,6 +9845,7 @@ impl Node {
             }
             let (_, registration) = self.apply_directory_result(flight.query, &flight.active, None);
             effects.extend(self.continue_directory_attempt(attempt, *flight, entropy)?);
+            effects.extend(self.refill_directory(entropy)?);
             if registration {
                 effects.extend(self.advance_registrations(token.context.ring, entropy)?);
             }
@@ -10554,6 +10544,7 @@ impl Node {
             effects = self.checkpoint_placement(effects)?;
         }
         if self.pending.is_none() && self.online && !self.state.airplane {
+            effects.extend(self.refill_directory(entropy)?);
             let completed: Vec<_> = self
                 .rings
                 .iter()
@@ -10632,6 +10623,7 @@ mod observation_tests {
     use super::*;
     use crate::recovery::{PersistOperation, decode_persist};
 
+    mod directory_pacing;
     mod field_scope_requester;
     mod p3_bundle_generation;
     mod p3_directory_discovery_reuse;

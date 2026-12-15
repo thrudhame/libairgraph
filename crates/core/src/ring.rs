@@ -70,9 +70,41 @@ impl Lookup {
         self.advance_nearest(alpha, usize::MAX)
     }
 
+    pub(crate) fn has_unqueried(&self) -> bool {
+        self.unqueried().next().is_some()
+    }
+
+    pub(crate) fn can_issue(&self, alpha: usize, admit: impl FnMut(Peer) -> bool) -> bool {
+        !self.settled && self.pending.len() < alpha && self.unqueried().any(admit)
+    }
+
+    fn unqueried(&self) -> impl Iterator<Item = Peer> + '_ {
+        self.known
+            .iter()
+            .copied()
+            .filter(|peer| !self.queried.contains(&peer.id))
+    }
+
+    pub(crate) fn advance_lookup_admitted(
+        &mut self,
+        alpha: usize,
+        admit: impl FnMut(Peer) -> bool,
+    ) -> Vec<Peer> {
+        self.advance_nearest_admitted(alpha, usize::MAX, admit)
+    }
+
     /// Point resolution walks the nearest frontier, not the full membership
     /// required by shelf discovery. Previously queried ids are never revisited.
     pub(crate) fn advance_nearest(&mut self, alpha: usize, limit: usize) -> Vec<Peer> {
+        self.advance_nearest_admitted(alpha, limit, |_| true)
+    }
+
+    fn advance_nearest_admitted(
+        &mut self,
+        alpha: usize,
+        limit: usize,
+        mut admit: impl FnMut(Peer) -> bool,
+    ) -> Vec<Peer> {
         if self.settled || alpha == 0 {
             return Vec::new();
         }
@@ -108,6 +140,7 @@ impl Lookup {
             .iter()
             .take(limit)
             .filter(|peer| !self.queried.contains(&peer.id))
+            .filter(|peer| admit(**peer))
             .take(available)
             .copied()
             .collect();
@@ -115,11 +148,41 @@ impl Lookup {
             self.queried.insert(peer.id);
             self.pending.insert(peer.id);
         }
-        if next.is_empty() && self.pending.is_empty() {
+        if self.pending.is_empty()
+            && self
+                .known
+                .iter()
+                .take(limit)
+                .all(|peer| self.queried.contains(&peer.id))
+        {
             self.settled = true;
         }
         next
     }
+}
+
+#[cfg(test)]
+#[test]
+fn lookup_admission_leaves_deferred_members_unqueried_and_settles_without_a_grant() {
+    let peers = [1, 2, 3].map(|serial| Peer {
+        id: [serial; 32],
+        pointer: ([192, 0, 2, serial], 1700).into(),
+    });
+    let mut lookup = Lookup::new([0; 32], peers.to_vec());
+    assert_eq!(
+        lookup.advance_lookup_admitted(3, |peer| peer != peers[0]),
+        peers[1..]
+    );
+    assert_eq!(lookup.advance_lookup_admitted(3, |_| false), []);
+    lookup.observe_reply(peers[1].id, &[]);
+    lookup.observe_reply(peers[2].id, &[]);
+    assert_eq!(lookup.advance_lookup_admitted(3, |_| false), []);
+    assert!(!lookup.settled());
+    assert_eq!(lookup.advance_lookup_admitted(3, |_| true), peers[..1]);
+    lookup.observe_reply(peers[0].id, &[]);
+    assert_eq!(lookup.advance_lookup_admitted(3, |_| false), []);
+    assert!(lookup.settled());
+    assert_eq!(lookup.members(), peers);
 }
 
 /// A walk owns the exact pointer/namer pairs it learned, even if the book

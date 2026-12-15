@@ -128,6 +128,13 @@ The withholding lever releases the prior contribution on a full reader sweep
 (cadence, ready rejoin, import or depth change). A scoped before-write pull
 does not release withholding across the ring.
 
+Reader and registration directory walks share a local window per ring
+generation: 24 distinct flights, with at most 21 started for background work.
+WAKE and before-write work can use the reserve. Matching subscribers share one
+flight, including during delivery and serial carrier changes. A slot returns
+when the directory flight ends; mover delivery alone leaves the reply pending.
+Waiting for this window does not change lookup membership or per-walk width.
+
 The working v0 C ABI reports census pressure as observed heartbeat and shelf
 counts plus the read depth. Its optional expectation uses a big-endian
 numerator in the event payload and a separate denominator, and only compares
