@@ -19,13 +19,21 @@ quotes and escape embedded `"` and `\` with `\`. For example:
 /send "Friend: A" hello
 ```
 
-Use `/list`, `/name <ID prefix> <nickname>`, `/probe [n]`, `/help`, and `/quit`
-in either mode.
+Use `/list`, `/history [n]`, `/name <ID prefix> <nickname>`, `/probe [n]`,
+`/help`, and `/quit` in either mode. `/history` shows the last 20 messages by
+default. Interactive chat also shows that history when it opens a conversation.
+Opening a conversation clears its session unread count.
 
 Plain mode writes `ready` when online and `[HH:MM] <target>: <text>` for
 incoming chat. Quoted targets use the same grammar as `/send`. Embedded
 carriage returns and line feeds in messages are displayed as `\r` and `\n`.
-`/list` writes tab-separated nickname, short ID, unread count, and activity.
+`/list` writes tab-separated nickname, short ID, unread count, and last message.
 Command errors begin with `error:` on stdout; fatal errors and optional
 `--trace` diagnostics go to stderr. Closing stdin stops the node after the
 last input line is handled.
+
+Chat saves its local history under `KIT/history/`, separate from `KIT/state/`.
+The history includes received text saved before acknowledging it and outgoing
+text paired with its exact local commit. Scheduled sends that have yet to
+commit remain pending when chat closes; chat resumes them with the original
+keys when the kit is reopened.

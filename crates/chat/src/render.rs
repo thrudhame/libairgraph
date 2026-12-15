@@ -1,4 +1,5 @@
 use crate::mode::Mode;
+use crate::{history, local_time};
 use std::borrow::Cow;
 use std::io::{self, Write};
 
@@ -78,6 +79,27 @@ pub fn error(out: &mut impl Write, mode: Mode, detail: impl std::fmt::Display) -
         Mode::Plain => writeln!(out, "error: {detail}"),
         Mode::Interactive => writeln!(out, "{detail}"),
     }
+}
+
+pub fn snippet(text: &str) -> String {
+    let line = one_line(text);
+    match line.char_indices().nth(60) {
+        Some((end, _)) => format!("{}...", &line[..end]),
+        None => line,
+    }
+}
+
+pub fn history(out: &mut impl Write, record: &history::Record) -> io::Result<()> {
+    let direction = match record.dir {
+        history::Direction::In => "in",
+        history::Direction::Out => "out",
+    };
+    writeln!(
+        out,
+        "history [{}] {direction}: {}",
+        local_time::at(record.ts_unix),
+        one_line(&record.text)
+    )
 }
 
 pub struct Terminal<W> {
