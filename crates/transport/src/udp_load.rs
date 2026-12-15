@@ -836,28 +836,23 @@ async fn chat_delivery_releases_body_capacity_before_semantic_reply() {
             chat.get(peer).unwrap();
         }
     }
-    assert!(matches!(chat.get(1), Err(MoverError::Limit)));
+    chat.get(1).unwrap();
+    assert_eq!(chat.movers[0].queued.len(), MAX_SESSION_MESSAGES + 1);
+    assert_eq!(chat.movers[0].outgoing_active, 0);
     chat.sample("queued");
-    let (requests, delivered) = chat.pump(false);
-    assert_eq!(delivered, MAX_SESSION_MESSAGES);
+    let (mut requests, delivered) = chat.pump(false);
+    assert_eq!(delivered, MAX_SESSION_MESSAGES + 1);
     assert_eq!(requests.len(), delivered);
-    let awaiting_reply = chat.sample("received final deliveries, DATA withheld");
-    let next = chat.get(1);
-    let mut requests = requests;
-    if next.is_ok() {
-        let (extra, delivered) = chat.pump(false);
-        assert_eq!(delivered, 1);
-        requests.extend(extra);
-    }
+    assert_eq!(chat.sample("received final deliveries, DATA withheld").1, 0);
+    assert_eq!(chat.movers[0].outgoing_active, 0);
+    chat.get(1).unwrap();
+    let (extra, new_deliveries) = chat.pump(false);
+    assert_eq!(new_deliveries, 1);
+    requests.extend(extra);
     for request in requests {
         chat.reply(request);
     }
-    assert_eq!(
-        chat.pump(true).0.len(),
-        delivered + usize::from(next.is_ok())
-    );
-    assert_eq!(awaiting_reply.1, 0);
-    assert!(next.is_ok(), "new transfer after delivery: {next:?}");
+    assert_eq!(chat.pump(true).0.len(), delivered + new_deliveries);
     assert_eq!(chat.sample("DATA received").1, 0);
 }
 

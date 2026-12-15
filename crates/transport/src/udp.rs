@@ -1799,10 +1799,13 @@ impl UdpMover {
     ) -> Result<bool, MoverError> {
         self.reclaim_sessions(now);
         let has_route = match queued {
-            Some(work) if work.origin.initial_request => self
-                .queued_key(work, now)
-                .is_some_and(|key| self.has_session_budget(key.session)),
-            _ => self.session_id(peer, now).is_some(),
+            Some(work) => self.queued_key(work, now).is_some_and(|key| {
+                // Local admission needs a route, even when promotion must
+                // wait. Automatic redials still need room on the session.
+                (work.open.forwarded_for.is_none() && work.retry_born.is_none())
+                    || self.has_session_budget(key.session)
+            }),
+            None => self.session_id(peer, now).is_some(),
         };
         if has_route || self.handshakes.contains_key(&peer) {
             return Ok(true);
@@ -2181,9 +2184,10 @@ impl UdpMover {
             Some(("rounds", self.rounds.len(), tracking_limit))
         } else if bytes > REASSEMBLY_BYTES {
             Some(("queue_bytes", self.send_bytes_used(), REASSEMBLY_BYTES))
-        } else if occupied >= MAX_SESSION_MESSAGES && !reply && released_slots == 0 {
-            // A waiting authenticated reply is not an active slot. Only a
-            // fresh non-reply enqueue must fit the existing aggregate guard.
+        } else if forwarded_for.is_some() && occupied >= MAX_SESSION_MESSAGES && released_slots == 0
+        {
+            // Carrying for a remote origin is still subject to the helper's
+            // count budget. Local work waits for the active transfer window.
             Some(("queue_count", occupied, MAX_SESSION_MESSAGES))
         } else if candidate.reply_path.is_some() {
             self.reclaim_sessions(now);
@@ -4122,11 +4126,33 @@ impl UdpMover {
             .is_some_and(|born| request_expired(born, now))
     }
 
+    fn queued_first_promotions(&self) -> HashSet<RequestToken> {
+        self.queued
+            .iter()
+            .filter(|queued| {
+                queued.origin.initial_request
+                    && queued.retry_born.is_none()
+                    && self.queued_lifetime_born(queued).is_none()
+                    && self.owns_initial_round(queued.metadata, queued.wire.round)
+            })
+            .map(|queued| queued.metadata.request)
+            .collect()
+    }
+
     fn promotion_born(&mut self, queued: &Queued, now: Duration) -> Duration {
-        let born = self
-            .queued_lifetime_born(queued)
-            .or(queued.retry_born)
-            .unwrap_or(now);
+        let inherited = self.queued_lifetime_born(queued).or(queued.retry_born);
+        let born = inherited.unwrap_or(now);
+        if inherited.is_none()
+            && queued.origin.initial_request
+            && self.owns_initial_round(queued.metadata, queued.wire.round)
+        {
+            let token = queued.metadata.request;
+            self.attempt_owners
+                .get_mut(&token)
+                .expect("owned request")
+                .last = born;
+            self.rounds.get_mut(&token).expect("owned round").1 = born;
+        }
         if let Some(shelf) = queued.get_shelf
             && let Some(owner) = self.attempt_owners.get_mut(&queued.metadata.request)
             && owner.owns_get(queued.metadata, shelf)
@@ -4261,16 +4287,19 @@ impl UdpMover {
                     .extend(abandoned_send(metadata, false).map(MoverEvent::Completion));
             }
         }
+        let first_promotions = self.queued_first_promotions();
         self.rounds.retain(|token, (_, last)| {
             !request_expired(*last, now)
+                || first_promotions.contains(token)
                 || self
                     .attempt_owners
                     .get(token)
                     .is_some_and(|owner| owner.get.is_some())
         });
-        self.attempt_owners.retain(|_, owner| {
+        self.attempt_owners.retain(|token, owner| {
             owner.get.is_some()
                 || !request_expired(owner.last, now)
+                || first_promotions.contains(token)
                 || owner
                     .recovery_born
                     .is_some_and(|born| !request_expired(born, now))
@@ -4450,7 +4479,17 @@ impl UdpMover {
                     }
                     continue;
                 }
-                if key.is_some() {
+                if let Some(key) = key {
+                    if !queued.priority_delayed
+                        && queued.open.forwarded_for.is_none()
+                        && let Some(events) = &mut self.observations
+                    {
+                        events.push(
+                            queued
+                                .observe("mover_queued", "outbound_budget", Some(key.session))
+                                .occupancy(self.outgoing_active, MAX_SESSION_MESSAGES),
+                        );
+                    }
                     queued.priority_delayed = true;
                     wait.push_back(queued);
                     continue;
@@ -4675,11 +4714,13 @@ impl UdpMover {
                 self.retire_send(key, reason, outcome, &mut output);
             }
         }
-        // The first promotion can be later than local admission. Keep its
-        // lookup and round numbering alive for that interval, but don't reap
-        // the lookup at the cut until queued continuations have used it.
+        // Fresh work can wait longer than an active request lives. Keep its
+        // exact admission tracking until promotion, without renewing queued
+        // continuations or redials at their original lifetime cut.
+        let first_promotions = self.queued_first_promotions();
         self.attempt_owners.retain(|token, owner| {
             !request_expired(owner.last, now)
+                || first_promotions.contains(token)
                 || owner
                     .recovery_born
                     .is_some_and(|born| !request_expired(born, now))
@@ -4697,6 +4738,7 @@ impl UdpMover {
         });
         self.rounds.retain(|token, (_, last)| {
             !request_expired(*last, now)
+                || first_promotions.contains(token)
                 || self
                     .attempt_owners
                     .get(token)
@@ -5006,6 +5048,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::provenance::CoreInput;
 
+    mod outbound_waiting;
+
     const NOW: Duration = Duration::from_secs(1);
 
     fn transfer_pair() -> (UdpMover, NetworkMetadata, [u8; 16]) {
@@ -5062,7 +5106,7 @@ pub(crate) mod tests {
             .insert(key(b, false, 7), delivered_request(b, path, 7, NOW))
             .unwrap();
         let initial_bytes = mover.outgoing_bytes;
-        let unqueued = filler(80);
+        let overflow = key(filler(80).metadata, false, 0);
         assert_eq!(mover.outbound_transfers(), MAX_SESSION_MESSAGES);
         for ask in [a, b] {
             mover.queue(response(ask, Response::Pong), NOW).unwrap();
@@ -5072,13 +5116,13 @@ pub(crate) mod tests {
             mover.queue(response(a, Response::Accepted), NOW),
             Err(MoverError::Conflict)
         ));
-        assert!(matches!(mover.queue(unqueued, NOW), Err(MoverError::Limit)));
+        mover.queue(filler(80), NOW).unwrap();
         assert_eq!(mover.outgoing_bytes, initial_bytes);
-        assert_eq!(mover.queued.len(), 3);
+        assert_eq!(mover.queued.len(), 4);
         mover.tick(NOW).unwrap();
         assert!(mover.outgoing.contains_key(&key(a, true, 7)));
         assert_eq!(mover.outgoing_active, MAX_SESSION_MESSAGES);
-        assert_eq!(mover.queued.len(), 2);
+        assert_eq!(mover.queued.len(), 3);
         assert!(
             mover.next_deadline(NOW).is_some_and(|next| next > NOW),
             "a blocked FIFO cannot spin"
@@ -5091,7 +5135,7 @@ pub(crate) mod tests {
         mover.tick(NOW).unwrap();
         assert!(mover.outgoing.contains_key(&key(b, true, 7)));
         assert!(!mover.outgoing.contains_key(&local));
-        assert_eq!(mover.queued.len(), 1);
+        assert_eq!(mover.queued.len(), 2);
         assert_eq!(mover.outgoing_active, MAX_SESSION_MESSAGES);
         mover
             .remove_outgoing(key(filler(11).metadata, false, 0))
@@ -5100,6 +5144,14 @@ pub(crate) mod tests {
         assert!(mover.outgoing.contains_key(&local));
         assert_eq!(mover.outgoing_active, MAX_SESSION_MESSAGES);
         assert_eq!(mover.session_sent[&session], MAX_SESSION_MESSAGES);
+        assert!(!mover.outgoing.contains_key(&overflow));
+        assert_eq!(mover.queued.len(), 1);
+        mover
+            .remove_outgoing(key(filler(12).metadata, false, 0))
+            .unwrap();
+        mover.tick(NOW).unwrap();
+        assert!(mover.outgoing.contains_key(&overflow));
+        assert_eq!(mover.outgoing_active, MAX_SESSION_MESSAGES);
         assert_eq!(mover.queued_bytes, 0);
         assert_eq!(mover.outgoing_bytes, initial_bytes + 2);
     }

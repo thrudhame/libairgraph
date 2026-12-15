@@ -300,6 +300,11 @@ these replies in arrival order ahead of queued local sends, within the same
 active send bounds, without evicting active work or extending a relay
 successor's inherited lifetime.
 
+Local requests wait in the mover's send queue behind authenticated replies
+when all active slots are occupied. A fresh request's lifetime starts at
+promotion. Work carried for another origin can still be refused under the
+helper's send budget.
+
 For a carried GET recognition successor, the driver lends core the mover's
 authenticated inbound round and session. Core applies the existing helper
 admission before offering the successor with its exact older reverse handle.
