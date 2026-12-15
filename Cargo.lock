@@ -47,9 +47,11 @@ dependencies = [
  "airgraph-wire",
  "clap",
  "ctrlc",
+ "libc",
  "serde",
  "tempfile",
  "toml",
+ "windows-sys",
 ]
 
 [[package]]
