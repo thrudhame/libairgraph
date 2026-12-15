@@ -1,8 +1,10 @@
 use airgraph_chat_contacts::{Contacts, FILE_NAME, Id, hex};
+use airgraph_core::contract::CommandId;
 use airgraph_transport::blocking::{BlockingNode, BlockingOptions, BlockingRing, ReaderLevers};
-use airgraph_transport::driver::Output;
+use airgraph_transport::driver::{Output, OwnedEvent};
 use airgraph_transport::{ConversationInfo, NodeEvent};
 use clap::Parser;
+use history::{Direction, Log, PendingSend, PendingSends, Record};
 use mode::Mode;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -18,6 +20,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod history;
 mod local_time;
 mod mode;
 mod probe;
@@ -26,7 +29,8 @@ mod profiles;
 mod render;
 
 const POLL: Duration = Duration::from_millis(25);
-const HELP: &str = "/list | /open <target> | /send <target> <text> | /name <ID prefix> <nickname> | /probe [n] | /help | /quit";
+const DEFAULT_HISTORY_COUNT: usize = 20;
+const HELP: &str = "/list | /open <target> | /send <target> <text> | /history [n] | /name <ID prefix> <nickname> | /probe [n] | /help | /quit";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
@@ -60,6 +64,7 @@ enum Input<'a> {
     List,
     Open(&'a str),
     Send(Cow<'a, str>, &'a str),
+    History(usize),
     Name(&'a str, &'a str),
     Probe(u32),
     Help,
@@ -82,6 +87,11 @@ fn input(line: &str) -> std::result::Result<Input<'_>, &'static str> {
         ("/open", "") => Err("Usage: /open <nickname or ID prefix>"),
         ("/open", args) => Ok(Input::Open(args)),
         ("/send", args) => send_input(args),
+        ("/history", "") => Ok(Input::History(DEFAULT_HISTORY_COUNT)),
+        ("/history", args) => args
+            .parse()
+            .map(Input::History)
+            .map_err(|_| "Usage: /history [nonnegative count]"),
         ("/name", args) => match args.split_once(char::is_whitespace) {
             Some((id, name)) if !name.trim_start().is_empty() => {
                 Ok(Input::Name(id, name.trim_start()))
@@ -170,24 +180,25 @@ fn printable(payload: &[u8]) -> Option<&str> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-#[derive(Debug)]
 struct Conversation {
     id: Id,
     hex: String,
     local_author: Option<Id>,
-    last_message: Option<Instant>,
+    log: Log,
+    unread: usize,
     probe: Option<probe::Batch>,
 }
 
 impl Conversation {
-    fn new(info: ConversationInfo) -> Self {
-        Self {
+    fn new(info: ConversationInfo, directory: &Path) -> io::Result<Self> {
+        Ok(Self {
             id: info.conv_id,
             hex: hex(&info.conv_id),
             local_author: info.local_author,
-            last_message: None,
+            log: Log::open(directory, &info.conv_id)?,
+            unread: 0,
             probe: None,
-        }
+        })
     }
 
     fn short_id(&self) -> &str {
@@ -215,8 +226,8 @@ impl Conversation {
         &mut self,
         label: &str,
         out: &mut impl Write,
-        publish: impl FnOnce(Id, Vec<u8>) -> Result<()>,
-    ) -> io::Result<()> {
+        publish: impl FnOnce(Id, String) -> Result<()>,
+    ) -> Result<()> {
         let Some(batch) = &mut self.probe else {
             return Ok(());
         };
@@ -231,16 +242,12 @@ impl Conversation {
             write_probe_summary(out, label, batch)?;
             self.probe = None;
         } else if let Some(probe) = batch.start_next(Instant::now(), probe::unix_ms()) {
-            if let Err(error) = publish(self.id, probe.text().into_bytes()) {
-                writeln!(out, "[{label}] Probe {} publish failed: {error}", probe.seq)?;
-                self.probe = None;
-            } else {
-                writeln!(
-                    out,
-                    "[{label}] Probe {} sent (send_ms={}).",
-                    probe.seq, probe.sent_ms
-                )?;
-            }
+            publish(self.id, probe.text())?;
+            writeln!(
+                out,
+                "[{label}] Probe {} sent (send_ms={}).",
+                probe.seq, probe.sent_ms
+            )?;
         }
         Ok(())
     }
@@ -298,6 +305,8 @@ struct Chat {
     conversations: BTreeMap<Id, Conversation>,
     contact_file: PathBuf,
     contacts: Contacts,
+    history_directory: PathBuf,
+    pending: PendingSends,
     active: Option<Id>,
     ready: bool,
 }
@@ -306,15 +315,23 @@ impl Chat {
     fn new(rows: Vec<ConversationInfo>, contact_file: PathBuf) -> Result<Self> {
         let contacts = Contacts::load(&contact_file)
             .map_err(|e| format!("{}: {e}", contact_file.display()))?;
+        let data = contact_file
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let history_directory = history::open_directory(data)?;
+        let pending = PendingSends::load(&history_directory)?;
         let active = (rows.len() == 1).then(|| rows[0].conv_id);
         let conversations = rows
             .into_iter()
-            .map(|row| (row.conv_id, Conversation::new(row)))
-            .collect();
+            .map(|row| Ok((row.conv_id, Conversation::new(row, &history_directory)?)))
+            .collect::<io::Result<_>>()?;
         Ok(Self {
             conversations,
             contact_file,
             contacts,
+            history_directory,
+            pending,
             active,
             ready: false,
         })
@@ -340,7 +357,12 @@ impl Chat {
     fn select(&mut self, selector: &str) -> Result<&str> {
         let id = self.resolve(selector, true)?;
         self.active = Some(id);
-        Ok(self.conversations[&id].label(&self.contacts))
+        let row = self
+            .conversations
+            .get_mut(&id)
+            .expect("selected conversation");
+        row.unread = 0;
+        Ok(row.label(&self.contacts))
     }
 
     fn active_label(&self) -> Option<&str> {
@@ -348,17 +370,64 @@ impl Chat {
             .map(|id| self.conversations[&id].label(&self.contacts))
     }
 
-    fn send(
-        &self,
-        selector: Option<&str>,
-        text: &str,
-        publish: impl FnOnce(Id, Vec<u8>) -> Result<()>,
-    ) -> Result<()> {
-        let id = match selector {
-            Some(selector) => self.resolve(selector, true)?,
-            None => self.active.ok_or("Open a conversation first; use /list.")?,
-        };
-        publish(id, text.as_bytes().to_vec())
+    fn send_target(&self, selector: Option<&str>) -> Result<Id> {
+        match selector {
+            Some(selector) => self.resolve(selector, true),
+            None => self
+                .active
+                .ok_or_else(|| "Open a conversation first; use /list.".into()),
+        }
+    }
+
+    fn history(&self, count: usize, out: &mut impl Write) -> io::Result<()> {
+        if let Some(id) = self.active {
+            for record in self.conversations[&id].log.tail(count) {
+                render::history(out, record)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn resume_pending(&mut self, node: &mut BlockingNode) -> Result<()> {
+        for (&key, pending) in &mut self.pending.items {
+            submit_pending(node, key, pending)?;
+        }
+        Ok(())
+    }
+
+    fn publish_committed(&mut self, conversation: Id, key: u64, entry_id: Id) -> io::Result<()> {
+        if let Some(pending) = self.pending.items.get(&key) {
+            if pending.conversation != conversation {
+                return Err(io::Error::other(
+                    "chat publish receipt conversation mismatch",
+                ));
+            }
+            let row = self
+                .conversations
+                .get_mut(&conversation)
+                .ok_or_else(|| io::Error::other("chat publish receipt for unknown conversation"))?;
+            row.log.append(Record::new(
+                history::unix_elapsed().as_secs(),
+                Direction::Out,
+                entry_id,
+                pending.text.clone(),
+            ))?;
+            self.pending.remove(&self.history_directory, key)?;
+        }
+        Ok(())
+    }
+
+    fn publish_failed(&mut self, command: Option<CommandId>, conversation: Id) -> io::Result<()> {
+        let key = command.and_then(|command| {
+            self.pending.items.iter().find_map(|(&key, pending)| {
+                (pending.command == Some(command) && pending.conversation == conversation)
+                    .then_some(key)
+            })
+        });
+        if let Some(key) = key {
+            self.pending.remove(&self.history_directory, key)?;
+        }
+        Ok(())
     }
 
     fn rename(&mut self, selector: &str, nickname: &str) -> Result<()> {
@@ -370,12 +439,12 @@ impl Chat {
         Ok(())
     }
 
-    fn list(&self, now: Instant, mode: Mode, out: &mut impl Write) -> io::Result<()> {
+    fn list(&self, mode: Mode, out: &mut impl Write) -> io::Result<()> {
         if mode == Mode::Interactive {
             if self.conversations.is_empty() {
                 return writeln!(out, "No established conversations.");
             }
-            writeln!(out, "  Nickname | ID | Last message (this session)")?;
+            writeln!(out, "  Nickname | ID | Unread | Last message")?;
         }
         for row in self.conversations.values() {
             let active = if self.active == Some(row.id) {
@@ -383,15 +452,17 @@ impl Chat {
             } else {
                 ' '
             };
-            let last = row.last_message.map_or_else(
-                || "-".into(),
-                |time| format!("{}s ago", now.saturating_duration_since(time).as_secs()),
-            );
+            let last = row
+                .log
+                .tail(1)
+                .last()
+                .map_or_else(|| "-".into(), |record| render::snippet(&record.text));
             let label = row.label(&self.contacts);
             let id = row.short_id();
+            let unread = row.unread;
             match mode {
-                Mode::Plain => writeln!(out, "{label}\t{id}\t0\t{last}")?,
-                Mode::Interactive => writeln!(out, "{active} {label} | {id} | {last}")?,
+                Mode::Plain => writeln!(out, "{label}\t{id}\t{unread}\t{last}")?,
+                Mode::Interactive => writeln!(out, "{active} {label} | {id} | {unread} | {last}")?,
             }
         }
         Ok(())
@@ -428,10 +499,13 @@ impl Chat {
                     &hex(&blob_ref)[..8]
                 )?;
             }
-            NodeEvent::ContentPlaced { conv_id, .. } => {
-                if let Some(row) = self.conversations.get_mut(&conv_id) {
-                    row.last_message = Some(now);
-                }
+            NodeEvent::PublishCommitted {
+                conv_id,
+                key,
+                entry_id,
+                ..
+            } => {
+                self.publish_committed(conv_id, key, entry_id)?;
             }
             NodeEvent::Message {
                 conv_id,
@@ -441,10 +515,24 @@ impl Chat {
                 ..
             } => {
                 let recv_ms = probe::unix_ms();
-                if let Some(row) = self.conversations.get_mut(&conv_id)
-                    && row.local_author != Some(author_cert)
-                {
-                    row.last_message = Some(now);
+                if let Some(row) = self.conversations.get_mut(&conv_id) {
+                    if row.local_author == Some(author_cert) {
+                        return Ok(Some(entry_id));
+                    }
+                    let text = String::from_utf8_lossy(&payload);
+                    let fresh = row.log.append(Record::new(
+                        recv_ms / 1000,
+                        Direction::In,
+                        entry_id,
+                        text.into_owned(),
+                    ))?;
+                    if !fresh {
+                        return Ok(Some(entry_id));
+                    }
+                    let inactive = self.active != Some(conv_id);
+                    if inactive {
+                        row.unread += 1;
+                    }
                     let label = self.contacts.nickname(&row.id).unwrap_or(&row.hex[..8]);
                     if let Some(reply) = probe::parse_reply(&payload)
                         && let Some(batch) = &mut row.probe
@@ -452,17 +540,10 @@ impl Chat {
                     {
                         write_probe_sample(out, label, &entry_id, sample)?;
                     } else if let Some(text) = printable(&payload) {
-                        render::message(
-                            out,
-                            mode,
-                            &local_time::now(),
-                            label,
-                            self.active != Some(conv_id),
-                            text,
-                        )?;
+                        render::message(out, mode, &local_time::now(), label, inactive, text)?;
                     }
+                    return Ok(Some(entry_id));
                 }
-                return Ok(Some(entry_id));
             }
             _ => {}
         }
@@ -477,19 +558,36 @@ impl Chat {
             .start_probe(count)
     }
 
-    fn advance_probes(&mut self, node: &mut BlockingNode, out: &mut impl Write) -> io::Result<()> {
+    fn advance_probes(&mut self, node: &mut BlockingNode, out: &mut impl Write) -> Result<()> {
         for row in self
             .conversations
             .values_mut()
             .filter(|row| row.probe.is_some())
         {
             let label = row.label(&self.contacts).to_owned();
-            row.advance_probe(&label, out, |id, bytes| {
-                Ok(node.publish(id, bytes).map(|_| ())?)
+            row.advance_probe(&label, out, |id, text| {
+                stage_publish(&self.history_directory, &mut self.pending, node, id, text)
             })?;
         }
         Ok(())
     }
+}
+
+fn submit_pending(node: &mut BlockingNode, key: u64, send: &mut PendingSend) -> Result<()> {
+    send.command =
+        Some(node.submit_keyed_publish(send.conversation, key, send.text.as_bytes().to_vec())?);
+    Ok(())
+}
+
+fn stage_publish(
+    directory: &Path,
+    pending: &mut PendingSends,
+    node: &mut BlockingNode,
+    id: Id,
+    text: String,
+) -> Result<()> {
+    let key = pending.stage(directory, id, text)?;
+    submit_pending(node, key, pending.items.get_mut(&key).expect("just staged"))
 }
 
 fn chat_output(
@@ -497,13 +595,13 @@ fn chat_output(
     trace: bool,
     out: &mut impl Write,
     diagnostics: &mut impl Write,
-) -> io::Result<Option<NodeEvent>> {
+) -> io::Result<Option<OwnedEvent>> {
     match row {
         Output::Event(row) => {
             if trace {
                 trace_chat_event(&row.event, diagnostics)?;
             }
-            Ok(Some(row.event))
+            Ok(Some(row))
         }
         Output::Observation(row) if trace => {
             writeln!(diagnostics, "{} {row:?}", probe::unix_ms())?;
@@ -554,6 +652,24 @@ fn trace_chat_event(event: &NodeEvent, out: &mut impl Write) -> io::Result<()> {
     }
 }
 
+fn apply_output(
+    row: Output,
+    chat: &mut Chat,
+    mode: Mode,
+    trace: bool,
+    lines: &mut impl Write,
+) -> io::Result<Option<Id>> {
+    let Some(row) = chat_output(row, trace, lines, &mut io::stderr().lock())? else {
+        return Ok(None);
+    };
+    if let NodeEvent::PublishFull { conv_id } | NodeEvent::PublishRejected { conv_id, .. } =
+        &row.event
+    {
+        chat.publish_failed(row.command, *conv_id)?;
+    }
+    chat.event(row.event, Instant::now(), mode, lines)
+}
+
 fn console() -> io::Result<Receiver<io::Result<String>>> {
     let (tx, rx) = mpsc::sync_channel(1);
     thread::Builder::new()
@@ -579,8 +695,12 @@ fn run_chat(
 ) -> Result<()> {
     let mut terminal = render::Terminal::new(out, mode);
     let mut lines = Vec::new();
+    chat.resume_pending(node)?;
     if mode == Mode::Interactive {
-        terminal.show(b"Connecting...\n", chat.active_label())?;
+        lines.extend_from_slice(b"Connecting...\n");
+        chat.history(DEFAULT_HISTORY_COUNT, &mut lines)?;
+        terminal.show(&lines, chat.active_label())?;
+        lines.clear();
     }
     while !stop.load(Ordering::Relaxed) {
         match keys.try_recv() {
@@ -599,10 +719,7 @@ fn run_chat(
         terminal.show(&lines, chat.active_label())?;
         lines.clear();
         if let Some(row) = node.poll_output(POLL)? {
-            let entry = match chat_output(row, trace, &mut lines, &mut io::stderr().lock())? {
-                Some(event) => chat.event(event, Instant::now(), mode, &mut lines)?,
-                None => None,
-            };
+            let entry = apply_output(row, chat, mode, trace, &mut lines)?;
             terminal.show(&lines, chat.active_label())?;
             lines.clear();
             if let Some(entry) = entry {
@@ -619,34 +736,75 @@ fn run_command(
     node: &mut BlockingNode,
     mode: Mode,
     out: &mut impl Write,
-) -> io::Result<()> {
-    let mut send = |target, text| {
-        if let Err(error) = chat.send(target, text, |id, bytes| {
-            Ok(node.publish(id, bytes).map(|_| ())?)
-        }) {
-            render::error(out, mode, format!("Could not publish: {error}"))?;
-        }
-        Ok(())
-    };
+) -> Result<()> {
     match command {
-        Input::List => chat.list(Instant::now(), mode, out),
+        Input::List => chat.list(mode, out)?,
         Input::Open(selector) => match chat.select(selector) {
-            Ok(label) => writeln!(out, "Opened {label}."),
-            Err(error) => render::error(out, mode, error),
+            Ok(label) => {
+                writeln!(out, "Opened {label}.")?;
+                if mode == Mode::Interactive {
+                    chat.history(DEFAULT_HISTORY_COUNT, out)?;
+                }
+            }
+            Err(error) => render::error(out, mode, error)?,
         },
         Input::Name(id, nickname) => match chat.rename(id, nickname) {
-            Ok(()) => writeln!(out, "Named {nickname}."),
-            Err(error) => render::error(out, mode, format!("Could not name conversation: {error}")),
+            Ok(()) => writeln!(out, "Named {nickname}.")?,
+            Err(error) => {
+                render::error(out, mode, format!("Could not name conversation: {error}"))?
+            }
         },
         Input::Probe(count) => match chat.start_probe(count) {
-            Ok(()) => Ok(()),
-            Err(error) => render::error(out, mode, error),
+            Ok(()) => {}
+            Err(error) => render::error(out, mode, error)?,
         },
-        Input::Send(target, text) => send(Some(&target), text),
-        Input::Publish(text) => send(None, text),
-        Input::Help => writeln!(out, "{HELP}"),
-        Input::Ignore | Input::Quit => Ok(()),
+        Input::History(count) => match chat.send_target(None) {
+            Ok(_) => chat.history(count, out)?,
+            Err(error) => render::error(out, mode, error)?,
+        },
+        Input::Send(target, text) => send_text(chat, node, mode, out, Some(&target), text)?,
+        Input::Publish(text) => send_text(chat, node, mode, out, None, text)?,
+        Input::Help => writeln!(out, "{HELP}")?,
+        Input::Ignore | Input::Quit => {}
     }
+    Ok(())
+}
+
+fn send_text(
+    chat: &mut Chat,
+    node: &mut BlockingNode,
+    mode: Mode,
+    out: &mut impl Write,
+    target: Option<&str>,
+    text: &str,
+) -> Result<()> {
+    match chat.send_target(target) {
+        Ok(id) => stage_publish(
+            &chat.history_directory,
+            &mut chat.pending,
+            node,
+            id,
+            text.into(),
+        ),
+        Err(error) => Ok(render::error(out, mode, error)?),
+    }
+}
+
+fn drain_stopped_chat(
+    node: &mut BlockingNode,
+    chat: &mut Chat,
+    mode: Mode,
+    trace: bool,
+    mut out: impl Write,
+) -> Result<()> {
+    while let Some(row) = node.poll_output(Duration::ZERO)? {
+        let entry = apply_output(row, chat, mode, trace, &mut out)?;
+        out.flush()?;
+        if let Some(entry) = entry {
+            node.acknowledge(entry)?;
+        }
+    }
+    Ok(())
 }
 
 fn run(args: Args) -> Result<()> {
@@ -683,8 +841,10 @@ fn run(args: Args) -> Result<()> {
     })();
     // The input channel reports EOF only after every buffered command was read.
     // Stop waits for foreground durability, including resumed deferred sends.
-    let stopped = node.stop().map(|_| ()).map_err(Into::into);
-    result.and(stopped)
+    let stopped = node.stop();
+    result?;
+    stopped?;
+    drain_stopped_chat(&mut node, &mut chat, mode, args.trace, io::stdout().lock())
 }
 
 fn main() -> ExitCode {
@@ -747,12 +907,7 @@ mod tests {
         chat.rename("2222", "Friend A").unwrap();
         chat.select("Friend").unwrap();
         for selector in ["Friend A", "2222"] {
-            chat.send(Some(selector), "hello", |id, bytes| {
-                assert_eq!(id, [0x22; 32]);
-                assert_eq!(bytes, b"hello");
-                Ok(())
-            })
-            .unwrap();
+            assert_eq!(chat.send_target(Some(selector)).unwrap(), [0x22; 32]);
             assert_eq!(chat.active, Some([0x11; 32]));
         }
     }
@@ -770,6 +925,155 @@ mod tests {
         )
         .unwrap();
         assert_eq!(chat.active, Some(conv_id));
+    }
+
+    #[test]
+    fn prototype_history_records_incoming_before_returning_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_id = [0x12; 32];
+        let entry_id = [0x23; 32];
+        let mut chat = Chat::new(
+            vec![ConversationInfo {
+                conv_id,
+                local_author: None,
+            }],
+            dir.path().join(FILE_NAME),
+        )
+        .unwrap();
+        let event = NodeEvent::Message {
+            conv_id,
+            entry_id,
+            author_cert: [0x34; 32],
+            position: airgraph_core::stream::Position {
+                epoch: 1,
+                counter: 0,
+            },
+            payload: b"persist me".to_vec(),
+        };
+        assert_eq!(
+            chat.event(event, Instant::now(), Mode::Plain, &mut Vec::new())
+                .unwrap(),
+            Some(entry_id)
+        );
+        let file = dir
+            .path()
+            .join("history")
+            .join(format!("{}.jsonl", hex(&conv_id)));
+        let stored = fs::read_to_string(file).unwrap();
+        assert!(stored.contains("persist me"));
+        assert!(stored.contains(&hex(&entry_id)));
+    }
+
+    #[test]
+    fn prototype_history_command_accepts_a_count() {
+        assert_eq!(input("/history"), Ok(Input::History(20)));
+        assert_eq!(input("/history 5"), Ok(Input::History(5)));
+        assert!(input("/history -1").is_err());
+    }
+
+    #[test]
+    fn prototype_history_reconciles_the_exact_key_and_keeps_the_latest_five() {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_id = [0x12; 32];
+        let rows = vec![ConversationInfo {
+            conv_id,
+            local_author: None,
+        }];
+        let path = dir.path().join(FILE_NAME);
+        let mut chat = Chat::new(rows.clone(), path.clone()).unwrap();
+        let keys: Vec<_> = (1..=6)
+            .map(|n| {
+                chat.pending
+                    .stage(&chat.history_directory, conv_id, n.to_string())
+                    .unwrap()
+            })
+            .collect();
+        for (i, &key) in keys.iter().enumerate().rev() {
+            let event = NodeEvent::PublishCommitted {
+                conv_id,
+                key,
+                entry_id: [i as u8; 32],
+                position: airgraph_core::stream::Position {
+                    epoch: 1,
+                    counter: i as u64,
+                },
+            };
+            chat.event(event, Instant::now(), Mode::Plain, &mut Vec::new())
+                .unwrap();
+        }
+        assert!(chat.pending.items.is_empty());
+        let reopened = Chat::new(rows, path).unwrap();
+        let log = &reopened.conversations[&conv_id].log;
+        assert_eq!(log.tail(20).len(), 6);
+        assert_eq!(log.tail(20)[0].entry_id, hex(&[5; 32]));
+        for (i, record) in log.tail(20).iter().rev().enumerate() {
+            assert_eq!(record.entry_id, hex(&[i as u8; 32]));
+            assert_eq!(record.text, (i + 1).to_string());
+            assert_eq!(record.dir, Direction::Out);
+        }
+        let mut out = Vec::new();
+        reopened.history(5, &mut out).unwrap();
+        let lines = String::from_utf8(out).unwrap();
+        assert_eq!(lines.lines().count(), 5);
+        assert!(lines.lines().next().unwrap().ends_with("out: 5"));
+        assert!(lines.lines().last().unwrap().ends_with("out: 1"));
+    }
+
+    #[test]
+    fn prototype_history_write_failure_never_returns_an_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_id = [0x12; 32];
+        let mut chat = Chat::new(
+            vec![ConversationInfo {
+                conv_id,
+                local_author: None,
+            }],
+            dir.path().join(FILE_NAME),
+        )
+        .unwrap();
+        fs::create_dir(
+            chat.history_directory
+                .join(format!("{}.jsonl", hex(&conv_id))),
+        )
+        .unwrap();
+        let event = NodeEvent::Message {
+            conv_id,
+            entry_id: [0x23; 32],
+            author_cert: [0x34; 32],
+            position: airgraph_core::stream::Position {
+                epoch: 1,
+                counter: 0,
+            },
+            payload: b"cannot save".to_vec(),
+        };
+        let mut out = Vec::new();
+        assert!(
+            chat.event(event, Instant::now(), Mode::Plain, &mut out)
+                .is_err()
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn prototype_retiring_a_failed_publish_only_removes_its_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chat = Chat::new(vec![], dir.path().join(FILE_NAME)).unwrap();
+        let id = [1; 32];
+        let first = chat
+            .pending
+            .stage(&chat.history_directory, id, "first".into())
+            .unwrap();
+        let second = chat
+            .pending
+            .stage(&chat.history_directory, id, "second".into())
+            .unwrap();
+        chat.pending.items.get_mut(&first).unwrap().command = Some(CommandId(8));
+        chat.pending.items.get_mut(&second).unwrap().command = Some(CommandId(9));
+        chat.publish_failed(None, id).unwrap();
+        assert_eq!(chat.pending.items.len(), 2);
+        chat.publish_failed(Some(CommandId(8)), id).unwrap();
+        assert!(!chat.pending.items.contains_key(&first));
+        assert!(chat.pending.items.contains_key(&second));
     }
 
     #[test]
@@ -865,7 +1169,9 @@ mod tests {
                     event: event.clone(),
                 });
                 assert_eq!(
-                    chat_output(row, trace, &mut out, &mut diagnostics).unwrap(),
+                    chat_output(row, trace, &mut out, &mut diagnostics)
+                        .unwrap()
+                        .map(|row| row.event),
                     Some(event)
                 );
             }
@@ -912,7 +1218,7 @@ mod tests {
                 let event = chat_output(row, trace, &mut out, &mut diagnostics)
                     .unwrap()
                     .unwrap();
-                chat.event(event, Instant::now(), Mode::Plain, &mut out)
+                chat.event(event.event, Instant::now(), Mode::Plain, &mut out)
                     .unwrap();
             }
             assert_eq!(!diagnostics.is_empty(), trace);
@@ -1032,11 +1338,27 @@ mod tests {
                 .unwrap(),
             Some([7; 32])
         );
-        chat.list(now + Duration::from_secs(7), Mode::Interactive, &mut out)
-            .unwrap();
+        assert_eq!(chat.conversations[&b].unread, 1);
+        let output_before_duplicate = out.clone();
+        assert_eq!(
+            chat.event(event([0; 32]), now, Mode::Plain, &mut out)
+                .unwrap(),
+            Some([7; 32])
+        );
+        assert_eq!(chat.conversations[&b].unread, 1);
+        assert_eq!(out, output_before_duplicate);
+        chat.list(Mode::Interactive, &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("] Buddy: hello\n"));
-        assert!(text.contains("* 12121212 | 12121212 | -\n"));
-        assert!(text.contains("  Buddy | 34343434 | 7s ago\n"));
+        assert!(text.contains("* 12121212 | 12121212 | 0 | -\n"));
+        assert!(text.contains("  Buddy | 34343434 | 1 | hello\n"));
+        chat.select("Buddy").unwrap();
+        let mut out = Vec::new();
+        chat.list(Mode::Plain, &mut out).unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("Buddy\t34343434\t0\thello\n")
+        );
     }
 }

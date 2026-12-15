@@ -49,6 +49,7 @@ dependencies = [
  "ctrlc",
  "libc",
  "serde",
+ "serde_json",
  "tempfile",
  "toml",
  "windows-sys",

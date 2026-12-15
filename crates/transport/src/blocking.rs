@@ -5,7 +5,7 @@ use crate::driver::{
 };
 use crate::udp::SessionSlotsSnapshot;
 use airgraph_core::contract::{
-    AddressFamily, ByteLimit, CommandRejection, ConnectionId, RingKey, StepError,
+    AddressFamily, ByteLimit, CommandId, CommandRejection, ConnectionId, RingKey, StepError,
 };
 use airgraph_store::StoreLimits;
 use std::io;
@@ -280,6 +280,17 @@ impl BlockingNode {
             rt.block_on(node.flush_emission_queue(conv_id))
                 .map(|id| id.0)
         })
+    }
+
+    /// Submit a keyed publication without waiting for its final receipt.
+    /// The caller receives the correlated outcome through ordinary polling.
+    pub fn submit_keyed_publish(
+        &mut self,
+        conv_id: [u8; 32],
+        key: u64,
+        bytes: Vec<u8>,
+    ) -> Result<CommandId, BlockingError> {
+        self.call(move |rt, node| rt.block_on(node.publish_keyed(conv_id, key, bytes)))
     }
 
     /// Wait for this command's exact durable result, not network placement.

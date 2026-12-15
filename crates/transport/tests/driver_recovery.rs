@@ -780,6 +780,57 @@ fn blocking_keyed_wait_keeps_unrelated_outputs_and_returns_exact_replay() {
     assert_eq!(node.store_status().unwrap().usage.body_count, 1);
 }
 
+#[test]
+fn blocking_keyed_submit_allows_the_next_command_to_fill_a_batch() {
+    use airgraph_transport::blocking::EmissionPolicy;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("writer");
+    writer_fixture(&path);
+    let mut node = blocking_writer(&path);
+    let conv_id = node.list_conversations().unwrap()[0].conv_id;
+    node.set_emission_policy(
+        conv_id,
+        EmissionPolicy::Batch {
+            max_entries: 2,
+            max_wait_secs: 3600,
+        },
+    )
+    .unwrap();
+    let first = node
+        .submit_keyed_publish(conv_id, 11, b"first".to_vec())
+        .unwrap();
+    assert_eq!(node.store_status().unwrap().usage.body_count, 0);
+    let second = node
+        .submit_keyed_publish(conv_id, 12, b"second".to_vec())
+        .unwrap();
+    assert_ne!(first, second);
+
+    let mut receipts = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while receipts.len() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing exact batch receipts"
+        );
+        if let Some(row) = node.poll_event(Duration::from_secs(1)).unwrap()
+            && let NodeEvent::PublishCommitted {
+                key,
+                conv_id: actual,
+                entry_id,
+                position,
+            } = row.event
+        {
+            assert_eq!(actual, conv_id);
+            receipts.push((row.command.unwrap(), key, entry_id, position));
+        }
+    }
+    assert_eq!((receipts[0].0, receipts[0].1), (first, 11));
+    assert_eq!((receipts[1].0, receipts[1].1), (second, 12));
+    assert_ne!(receipts[0].2, receipts[1].2);
+    assert!(receipts[0].3 < receipts[1].3);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn actual_author_reserve_commit_and_restart_preserve_exact_ciphertext() {
     let directory = tempfile::tempdir().unwrap();
