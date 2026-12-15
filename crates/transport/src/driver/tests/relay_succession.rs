@@ -1301,7 +1301,9 @@ async fn held_mover_get(cross_epoch: bool, roll_back: bool, fill_slots: bool) {
     while hub.poll_output(Duration::ZERO).await.unwrap().is_some() {}
     let drained = hub.store_status().unwrap();
     assert_eq!(drained.held_for_others, if roll_back { 1 } else { 2 });
-    for _ in 0..128 {
+    // Wait for replies without driving another hub service turn between pumps.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
         pump_r3_mover(&mut hub, ring, &mut client, &mut outcomes, &mut replies).await;
         if replies
             .iter()
@@ -1309,10 +1311,13 @@ async fn held_mover_get(cross_epoch: bool, roll_back: bool, fill_slots: bool) {
         {
             break;
         }
+        let _ =
+            tokio::time::timeout(Duration::from_millis(5), client.peek_datagram_for_test()).await;
     }
     assert!(replies.contains(&(deposit.request.id, Response::Accepted)));
     if fill_slots {
-        for _ in 0..128 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
             pump_r3_mover(&mut hub, ring, &mut client, &mut outcomes, &mut replies).await;
             if deferred_ids
                 .iter()
@@ -1320,6 +1325,8 @@ async fn held_mover_get(cross_epoch: bool, roll_back: bool, fill_slots: bool) {
             {
                 break;
             }
+            let _ = tokio::time::timeout(Duration::from_millis(5), client.peek_datagram_for_test())
+                .await;
         }
         assert_eq!(hub.movers[&ring].ingress_slots_for_test(), (0, 0));
         assert_eq!(hub.movers[&ring].reassembly_bytes(), 0);
