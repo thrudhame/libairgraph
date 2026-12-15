@@ -3,6 +3,8 @@ use airgraph_transport::blocking::{BlockingNode, BlockingOptions, BlockingRing, 
 use airgraph_transport::driver::Output;
 use airgraph_transport::{ConversationInfo, NodeEvent};
 use clap::Parser;
+use mode::Mode;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
@@ -16,13 +18,15 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod local_time;
+mod mode;
 mod probe;
 #[path = "../../cli/src/profiles.rs"]
 mod profiles;
+mod render;
 
 const POLL: Duration = Duration::from_millis(25);
-const HELP: &str =
-    "/list | /open <nickname or ID prefix> | /name <ID prefix> <nickname> | /probe [n] | /quit";
+const HELP: &str = "/list | /open <target> | /send <target> <text> | /name <ID prefix> <nickname> | /probe [n] | /help | /quit";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
@@ -43,14 +47,22 @@ struct Args {
     /// Emit timestamped diagnostic observations to stderr (no message text).
     #[arg(long)]
     trace: bool,
+    /// Use line-oriented input and output, even on a terminal.
+    #[arg(long, conflicts_with = "interactive")]
+    plain: bool,
+    /// Show the terminal prompt, even when input or output is redirected.
+    #[arg(long)]
+    interactive: bool,
 }
 
 #[derive(PartialEq, Debug)]
 enum Input<'a> {
     List,
     Open(&'a str),
+    Send(Cow<'a, str>, &'a str),
     Name(&'a str, &'a str),
     Probe(u32),
+    Help,
     Quit,
     Ignore,
     Publish(&'a str),
@@ -65,9 +77,11 @@ fn input(line: &str) -> std::result::Result<Input<'_>, &'static str> {
     match (word, args) {
         ("", _) => Ok(Input::Ignore),
         ("/list", "") => Ok(Input::List),
+        ("/help", "") => Ok(Input::Help),
         ("/quit", "") => Ok(Input::Quit),
         ("/open", "") => Err("Usage: /open <nickname or ID prefix>"),
         ("/open", args) => Ok(Input::Open(args)),
+        ("/send", args) => send_input(args),
         ("/name", args) => match args.split_once(char::is_whitespace) {
             Some((id, name)) if !name.trim_start().is_empty() => {
                 Ok(Input::Name(id, name.trim_start()))
@@ -79,9 +93,19 @@ fn input(line: &str) -> std::result::Result<Input<'_>, &'static str> {
             .parse::<std::num::NonZeroU32>()
             .map(|count| Input::Probe(count.get()))
             .map_err(|_| "Usage: /probe [positive count]"),
-        (word, _) if word.starts_with('/') => Err(HELP),
+        (word, _) if word.starts_with('/') => Err("Unknown command or arguments; use /help."),
         _ => Ok(Input::Publish(line)),
     }
+}
+
+fn send_input(args: &str) -> std::result::Result<Input<'_>, &'static str> {
+    let usage = r#"Usage: /send <nickname or ID prefix> <text> (quote names like "Friend A")"#;
+    let (target, rest) = render::parse_target_token(args).ok_or(usage)?;
+    let text = rest.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
+    if target.is_empty() || text.is_empty() || text.len() == rest.len() {
+        return Err(usage);
+    }
+    Ok(Input::Send(target, text))
 }
 
 fn seed_addrs(text: &str) -> Result<Vec<SocketAddr>> {
@@ -141,13 +165,9 @@ fn chat_node_options(
     }
 }
 
-fn printable(payload: &[u8]) -> Option<String> {
+fn printable(payload: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(payload).ok()?;
-    (!text.trim().is_empty()).then(|| {
-        text.chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect()
-    })
+    (!text.trim().is_empty()).then_some(text)
 }
 
 #[derive(Debug)]
@@ -279,12 +299,14 @@ struct Chat {
     contact_file: PathBuf,
     contacts: Contacts,
     active: Option<Id>,
+    ready: bool,
 }
 
 impl Chat {
     fn new(rows: Vec<ConversationInfo>, contact_file: PathBuf) -> Result<Self> {
         let contacts = Contacts::load(&contact_file)
             .map_err(|e| format!("{}: {e}", contact_file.display()))?;
+        let active = (rows.len() == 1).then(|| rows[0].conv_id);
         let conversations = rows
             .into_iter()
             .map(|row| (row.conv_id, Conversation::new(row)))
@@ -293,7 +315,8 @@ impl Chat {
             conversations,
             contact_file,
             contacts,
-            active: None,
+            active,
+            ready: false,
         })
     }
 
@@ -320,6 +343,24 @@ impl Chat {
         Ok(self.conversations[&id].label(&self.contacts))
     }
 
+    fn active_label(&self) -> Option<&str> {
+        self.active
+            .map(|id| self.conversations[&id].label(&self.contacts))
+    }
+
+    fn send(
+        &self,
+        selector: Option<&str>,
+        text: &str,
+        publish: impl FnOnce(Id, Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        let id = match selector {
+            Some(selector) => self.resolve(selector, true)?,
+            None => self.active.ok_or("Open a conversation first; use /list.")?,
+        };
+        publish(id, text.as_bytes().to_vec())
+    }
+
     fn rename(&mut self, selector: &str, nickname: &str) -> Result<()> {
         let id = self.resolve(selector, false)?;
         let mut updated = Contacts::load(&self.contact_file)?;
@@ -329,11 +370,13 @@ impl Chat {
         Ok(())
     }
 
-    fn list(&self, now: Instant, out: &mut impl Write) -> io::Result<()> {
-        if self.conversations.is_empty() {
-            return writeln!(out, "No established conversations.");
+    fn list(&self, now: Instant, mode: Mode, out: &mut impl Write) -> io::Result<()> {
+        if mode == Mode::Interactive {
+            if self.conversations.is_empty() {
+                return writeln!(out, "No established conversations.");
+            }
+            writeln!(out, "  Nickname | ID | Last message (this session)")?;
         }
-        writeln!(out, "  Nickname | ID | Last message (this session)")?;
         for row in self.conversations.values() {
             let active = if self.active == Some(row.id) {
                 '*'
@@ -344,12 +387,12 @@ impl Chat {
                 || "-".into(),
                 |time| format!("{}s ago", now.saturating_duration_since(time).as_secs()),
             );
-            writeln!(
-                out,
-                "{active} {} | {} | {last}",
-                row.label(&self.contacts),
-                row.short_id()
-            )?;
+            let label = row.label(&self.contacts);
+            let id = row.short_id();
+            match mode {
+                Mode::Plain => writeln!(out, "{label}\t{id}\t0\t{last}")?,
+                Mode::Interactive => writeln!(out, "{active} {label} | {id} | {last}")?,
+            }
         }
         Ok(())
     }
@@ -358,12 +401,23 @@ impl Chat {
         &mut self,
         event: NodeEvent,
         now: Instant,
+        mode: Mode,
         out: &mut impl Write,
     ) -> io::Result<Option<Id>> {
         match event {
-            NodeEvent::LocalReady { .. } => writeln!(out, "Network ready.")?,
-            NodeEvent::PublishFull { .. } => writeln!(out, "Message not sent: store full.")?,
-            NodeEvent::RemoteJoined { .. } => writeln!(out, "Remote peer joined.")?,
+            NodeEvent::LocalReady { .. } if !self.ready => {
+                self.ready = true;
+                match mode {
+                    Mode::Plain => writeln!(out, "ready")?,
+                    Mode::Interactive => writeln!(out, "Ready.")?,
+                }
+            }
+            NodeEvent::PublishFull { .. } => {
+                render::error(out, mode, "Message not sent: store full.")?;
+            }
+            NodeEvent::PublishRejected { rejection, .. } => {
+                render::error(out, mode, format!("Could not publish: {rejection}"))?;
+            }
             NodeEvent::ContentFlagged { conv_id, .. } => {
                 writeln!(out, "[flag] content flagged in {}", &hex(&conv_id)[..8])?;
             }
@@ -398,8 +452,14 @@ impl Chat {
                     {
                         write_probe_sample(out, label, &entry_id, sample)?;
                     } else if let Some(text) = printable(&payload) {
-                        writeln!(out, "[{}] {text}", row.label(&self.contacts))?;
-                        out.flush()?;
+                        render::message(
+                            out,
+                            mode,
+                            &local_time::now(),
+                            label,
+                            self.active != Some(conv_id),
+                            text,
+                        )?;
                     }
                 }
                 return Ok(Some(entry_id));
@@ -459,6 +519,7 @@ fn chat_output(
 
 fn trace_chat_event(event: &NodeEvent, out: &mut impl Write) -> io::Result<()> {
     match event {
+        NodeEvent::RemoteJoined { .. } => writeln!(out, "{} Remote peer joined.", probe::unix_ms()),
         NodeEvent::ContentPlaced {
             conv_id,
             entry_id,
@@ -512,64 +573,84 @@ fn run_chat(
     chat: &mut Chat,
     keys: Receiver<io::Result<String>>,
     stop: &AtomicBool,
+    mode: Mode,
     trace: bool,
-    mut out: impl Write,
+    out: impl Write,
 ) -> Result<()> {
-    writeln!(
-        out,
-        "Airgraph chat. Open a conversation before sending text."
-    )?;
-    writeln!(out, "{HELP}")?;
-    out.flush()?;
+    let mut terminal = render::Terminal::new(out, mode);
+    let mut lines = Vec::new();
+    if mode == Mode::Interactive {
+        terminal.show(b"Connecting...\n", chat.active_label())?;
+    }
     while !stop.load(Ordering::Relaxed) {
         match keys.try_recv() {
-            Ok(line) => match input(&line?) {
-                Ok(Input::Quit) => return Ok(()),
-                Ok(Input::List) => chat.list(Instant::now(), &mut out)?,
-                Ok(Input::Open(selector)) => match chat.select(selector) {
-                    Ok(label) => writeln!(out, "Opened {label}.")?,
-                    Err(error) => writeln!(out, "{error}")?,
-                },
-                Ok(Input::Name(id, nickname)) => match chat.rename(id, nickname) {
-                    Ok(()) => writeln!(out, "Named {nickname}.")?,
-                    Err(error) => writeln!(out, "Could not name conversation: {error}")?,
-                },
-                Ok(Input::Probe(count)) => {
-                    if let Err(error) = chat.start_probe(count) {
-                        writeln!(out, "{error}")?;
-                    }
+            Ok(line) => {
+                terminal.input_received();
+                match input(&line?) {
+                    Ok(Input::Quit) => return Ok(()),
+                    Ok(command) => run_command(command, chat, node, mode, &mut lines)?,
+                    Err(detail) => render::error(&mut lines, mode, detail)?,
                 }
-                Ok(Input::Publish(text)) => match chat.active {
-                    Some(id) => {
-                        if let Err(error) = node.publish(id, text.as_bytes().to_vec()) {
-                            writeln!(out, "Could not publish: {error}")?;
-                        }
-                    }
-                    None => writeln!(out, "Open a conversation first; use /list.")?,
-                },
-                Ok(Input::Ignore) => {}
-                Err(detail) => writeln!(out, "{detail}")?,
-            },
+            }
             Err(TryRecvError::Disconnected) => return Ok(()),
             Err(TryRecvError::Empty) => {}
         }
-        chat.advance_probes(node, &mut out)?;
-        out.flush()?;
+        chat.advance_probes(node, &mut lines)?;
+        terminal.show(&lines, chat.active_label())?;
+        lines.clear();
         if let Some(row) = node.poll_output(POLL)? {
-            if let Some(event) = chat_output(row, trace, &mut out, &mut io::stderr().lock())?
-                && let Some(entry) = chat.event(event, Instant::now(), &mut out)?
-            {
-                // Chat is session-local. A handled message is consumed;
-                // the CLI's separate inbox owns durable app history.
+            let entry = match chat_output(row, trace, &mut lines, &mut io::stderr().lock())? {
+                Some(event) => chat.event(event, Instant::now(), mode, &mut lines)?,
+                None => None,
+            };
+            terminal.show(&lines, chat.active_label())?;
+            lines.clear();
+            if let Some(entry) = entry {
                 node.acknowledge(entry)?;
             }
-            out.flush()?;
         }
     }
     Ok(())
 }
 
+fn run_command(
+    command: Input<'_>,
+    chat: &mut Chat,
+    node: &mut BlockingNode,
+    mode: Mode,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let mut send = |target, text| {
+        if let Err(error) = chat.send(target, text, |id, bytes| {
+            Ok(node.publish(id, bytes).map(|_| ())?)
+        }) {
+            render::error(out, mode, format!("Could not publish: {error}"))?;
+        }
+        Ok(())
+    };
+    match command {
+        Input::List => chat.list(Instant::now(), mode, out),
+        Input::Open(selector) => match chat.select(selector) {
+            Ok(label) => writeln!(out, "Opened {label}."),
+            Err(error) => render::error(out, mode, error),
+        },
+        Input::Name(id, nickname) => match chat.rename(id, nickname) {
+            Ok(()) => writeln!(out, "Named {nickname}."),
+            Err(error) => render::error(out, mode, format!("Could not name conversation: {error}")),
+        },
+        Input::Probe(count) => match chat.start_probe(count) {
+            Ok(()) => Ok(()),
+            Err(error) => render::error(out, mode, error),
+        },
+        Input::Send(target, text) => send(Some(&target), text),
+        Input::Publish(text) => send(None, text),
+        Input::Help => writeln!(out, "{HELP}"),
+        Input::Ignore | Input::Quit => Ok(()),
+    }
+}
+
 fn run(args: Args) -> Result<()> {
+    let mode = Mode::detect(args.plain, args.interactive);
     let data = match args.data {
         Some(data) => data,
         None => std::env::current_exe()?
@@ -595,10 +676,13 @@ fn run(args: Args) -> Result<()> {
             &mut chat,
             console()?,
             &stop,
+            mode,
             args.trace,
             io::stdout().lock(),
         )
     })();
+    // The input channel reports EOF only after every buffered command was read.
+    // Stop waits for foreground durability, including resumed deferred sends.
     let stopped = node.stop().map(|_| ()).map_err(Into::into);
     result.and(stopped)
 }
@@ -616,6 +700,77 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prototype_output_mode_flags_are_mutually_exclusive() {
+        for mode in ["--plain", "--interactive"] {
+            assert!(Args::try_parse_from(["airgraph-chat", mode]).is_ok());
+        }
+        assert!(Args::try_parse_from(["airgraph-chat", "--plain", "--interactive"]).is_err());
+    }
+
+    #[test]
+    fn prototype_accepts_help_and_addressed_sends() {
+        assert_eq!(input("/help"), Ok(Input::Help));
+        for (command, target, text) in [
+            ("/send Friend A hello", "Friend", "A hello"),
+            (r#"/send "Friend A" hello"#, "Friend A", "hello"),
+            (r#"/send "Friend: A" hello"#, "Friend: A", "hello"),
+            (
+                r#"/send "Friend \"A\" \\" hello"#,
+                "Friend \"A\" \\",
+                "hello",
+            ),
+            ("/send 1234abcd hello", "1234abcd", "hello"),
+        ] {
+            assert_eq!(input(command), Ok(Input::Send(Cow::Borrowed(target), text)));
+        }
+        for invalid in [
+            "/send",
+            "/send Friend",
+            r#"/send "Friend"hello"#,
+            r#"/send "Friend\q" hello"#,
+        ] {
+            assert!(input(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn prototype_addressed_send_keeps_the_active_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let conversations = [[0x11; 32], [0x22; 32]].map(|conv_id| ConversationInfo {
+            conv_id,
+            local_author: None,
+        });
+        let mut chat = Chat::new(conversations.to_vec(), dir.path().join(FILE_NAME)).unwrap();
+        chat.rename("1111", "Friend").unwrap();
+        chat.rename("2222", "Friend A").unwrap();
+        chat.select("Friend").unwrap();
+        for selector in ["Friend A", "2222"] {
+            chat.send(Some(selector), "hello", |id, bytes| {
+                assert_eq!(id, [0x22; 32]);
+                assert_eq!(bytes, b"hello");
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(chat.active, Some([0x11; 32]));
+        }
+    }
+
+    #[test]
+    fn prototype_auto_opens_a_single_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_id = [0x12; 32];
+        let chat = Chat::new(
+            vec![ConversationInfo {
+                conv_id,
+                local_author: None,
+            }],
+            dir.path().join(FILE_NAME),
+        )
+        .unwrap();
+        assert_eq!(chat.active, Some(conv_id));
+    }
 
     #[test]
     fn ea3_chat_accepts_both_offered_profiles() {
@@ -651,7 +806,7 @@ mod tests {
             },
             NodeEvent::PayloadComplete { blob_ref },
         ] {
-            assert_eq!(chat.event(event, now, &mut out).unwrap(), None);
+            assert_eq!(chat.event(event, now, Mode::Plain, &mut out).unwrap(), None);
         }
         assert!(out.is_empty());
         for event in [
@@ -661,7 +816,7 @@ mod tests {
             },
             NodeEvent::PayloadConflict { blob_ref, index: 0 },
         ] {
-            assert_eq!(chat.event(event, now, &mut out).unwrap(), None);
+            assert_eq!(chat.event(event, now, Mode::Plain, &mut out).unwrap(), None);
         }
         let output = String::from_utf8(out).unwrap();
         assert!(
@@ -722,6 +877,55 @@ mod tests {
     }
 
     #[test]
+    fn prototype_ready_once_and_remote_join_only_in_trace() {
+        use airgraph_core::contract::{AddressFamily, ConnectionId, Peer, RingKey};
+        use airgraph_transport::OwnedEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut chat = Chat::new(vec![], dir.path().join(FILE_NAME)).unwrap();
+        let ring = RingKey {
+            connection: ConnectionId(1),
+            family: AddressFamily::Ipv4,
+        };
+        let mut out = Vec::new();
+        let mut diagnostics = Vec::new();
+        let remote = NodeEvent::RemoteJoined {
+            ring,
+            peer: Peer {
+                id: [0; 32],
+                pointer: "127.0.0.1:1701".parse().unwrap(),
+            },
+        };
+        for trace in [false, true] {
+            for event in [
+                NodeEvent::LocalReady {
+                    ring,
+                    id: [1; 32],
+                    epoch: 1,
+                },
+                remote.clone(),
+            ] {
+                let row = Output::Event(OwnedEvent {
+                    command: None,
+                    event,
+                });
+                let event = chat_output(row, trace, &mut out, &mut diagnostics)
+                    .unwrap()
+                    .unwrap();
+                chat.event(event, Instant::now(), Mode::Plain, &mut out)
+                    .unwrap();
+            }
+            assert_eq!(!diagnostics.is_empty(), trace);
+        }
+        assert_eq!(out, b"ready\n");
+        assert!(
+            String::from_utf8(diagnostics)
+                .unwrap()
+                .contains("Remote peer joined.")
+        );
+    }
+
+    #[test]
     fn commands_do_not_reinterpret_plain_text() {
         assert_eq!(input("  a b  "), Ok(Input::Publish("  a b  ")));
         assert_eq!(input("@friend hello"), Ok(Input::Publish("@friend hello")));
@@ -750,7 +954,10 @@ mod tests {
         assert!(node_address(None, 0, &seeds).is_err());
         assert!(seed_addrs("127.0.0.1:0").is_err());
         assert!(seed_addrs("garbage").is_err());
-        assert_eq!(printable(b"hey\n\x1b[2J"), Some("hey  [2J".into()));
+        assert_eq!(
+            render::one_line(printable(b"hey\n\x1b[2J").unwrap()),
+            "hey\\n [2J"
+        );
         assert_eq!(printable(&[0xff]), None);
     }
 
@@ -816,17 +1023,19 @@ mod tests {
         let now = Instant::now();
         let mut out = Vec::new();
         assert_eq!(
-            chat.event(event(own), now, &mut out).unwrap(),
+            chat.event(event(own), now, Mode::Plain, &mut out).unwrap(),
             Some([7; 32])
         );
         assert!(out.is_empty());
         assert_eq!(
-            chat.event(event([0; 32]), now, &mut out).unwrap(),
+            chat.event(event([0; 32]), now, Mode::Plain, &mut out)
+                .unwrap(),
             Some([7; 32])
         );
-        chat.list(now + Duration::from_secs(7), &mut out).unwrap();
+        chat.list(now + Duration::from_secs(7), Mode::Interactive, &mut out)
+            .unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("[Buddy] hello\n"));
+        assert!(text.contains("] Buddy: hello\n"));
         assert!(text.contains("* 12121212 | 12121212 | -\n"));
         assert!(text.contains("  Buddy | 34343434 | 7s ago\n"));
     }
