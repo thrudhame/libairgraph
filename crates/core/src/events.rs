@@ -2262,7 +2262,7 @@ impl Node {
             // now belongs to this token's ordinary driver failure path.
             let prepared = self
                 .state
-                .reference_image(inner_limit)
+                .reference_image_for_archive(inner_limit, self.config.state_limit)
                 .and_then(|reference| action.operation(transaction, reference, &self.state))
                 .map(|operation| {
                     let mut facts = self.state.take_reference_delta(receipt);
@@ -2665,6 +2665,8 @@ impl Node {
         hash: [u8; 32],
         expiry: WallTime,
     ) {
+        self.state.dropped_boxes.record_dropped(shelf, id, expiry);
+        self.note_snapshot_expiry(expiry);
         let Some(index) = self.state.held.iter().position(|(held, boxed, received)| {
             *held == shelf
                 && boxed.id() == id
@@ -6387,7 +6389,10 @@ impl Node {
                 let mut read_only = Vec::new();
                 let mut slots = self.archive_tenant_slots();
                 let mut admission = Vec::new();
-                for boxed in verified {
+                for boxed in verified
+                    .into_iter()
+                    .filter(|boxed| !self.state.dropped_boxes.is_dropped(ask.shelf, &boxed.id()))
+                {
                     if !self.holding_index.contains(ask.shelf, boxed.id()) {
                         if slots == 0 {
                             read_only.push(boxed);
@@ -6478,7 +6483,7 @@ impl Node {
         let mut duplicates = Vec::new();
         let mut rejected = false;
         for boxed in verified {
-            if !seen.insert(boxed.id()) {
+            if self.state.dropped_boxes.is_dropped(shelf, &boxed.id()) || !seen.insert(boxed.id()) {
                 continue;
             }
             if self.holding_index.contains(shelf, boxed.id()) {
@@ -6946,6 +6951,8 @@ impl Node {
                 .get(&ask.shelf)
                 .map(Tenant::ids)
                 .unwrap_or_default()
+                .into_iter()
+                .chain(self.state.dropped_boxes.dropped_ids(ask.shelf))
             {
                 bloom.insert_digest(
                     &hash_canonical(&bloom_preimage(&salt, &id))
@@ -19509,6 +19516,20 @@ mod observation_tests {
 
     #[test]
     fn r1_finite_union_recovers_an_actual_bloom_false_positive() {
+        check_eviction_recognition(2400, 0, true);
+    }
+
+    #[test]
+    fn f1_dropped_ids_keep_saturated_sweep_safe_without_readmission() {
+        check_eviction_recognition(2400, 2380, true);
+    }
+
+    #[test]
+    fn f1_dropped_ids_suppress_retransfer_in_low_risk_bloom() {
+        check_eviction_recognition(60, 40, false);
+    }
+
+    fn check_eviction_recognition(total: usize, dropped: usize, saturated: bool) {
         struct InventoryEntropy(u64);
         impl Entropy for InventoryEntropy {
             fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
@@ -19565,18 +19586,36 @@ mod observation_tests {
         reader.config.state_limit = ByteLimit(1024 * 1024);
         reader.new_archive_boxes = Some(Vec::new());
         let mut fixture_entropy = InventoryEntropy(0);
-        let inventory: Vec<_> = (0..2400)
+        let inventory: Vec<_> = (0..total)
             .map(|_| make_heartbeat(0, 1, &mut fixture_entropy).unwrap())
             .collect();
-        let common = 2 * v0::BATCH + 2;
+        let common = if saturated { 2 * v0::BATCH + 2 } else { total };
         for boxed in &inventory {
             reader.hold_box((shelf, boxed.archive_descriptor(), reader.current_wall()));
         }
         reader.restore_tenants();
+        let expires = WallTime(reader.current_wall().0 + Node::ttl());
+        for boxed in &inventory[..dropped] {
+            reader.retire_archived_holding(shelf, boxed.id(), boxed.body_hash(), expires);
+        }
+        assert_eq!(
+            reader.tenants[&shelf].ids().len(),
+            inventory.len() - dropped
+        );
         holder.config.tenant_capacity = usize::MAX;
         holder.merge_tenant(shelf, inventory[..common].to_vec(), holder.current_wall());
         let request = reader.advance_pulls(&mut entropy).unwrap();
         let first = only_send(&request);
+        let expected_round_zero = airgraph_wire::recognition::fingerprint_from_digest(
+            hash_canonical(&airgraph_wire::recognition::set_fingerprint_preimage(
+                inventory[dropped..].iter().map(VerifiedBox::id),
+            ))
+            .unwrap(),
+        );
+        assert!(matches!(
+            airgraph_wire::decode_verb(first.body.as_slice()).unwrap(),
+            Verb::Get { recognition: Recognition::Fingerprint(fp), .. } if fp == expected_round_zero
+        ));
         let serve =
             |holder: &mut Node, entropy: &mut Sequence, sent: &NetworkEnvelope, serial: u8| {
                 let len = sent.body.len();
@@ -19616,30 +19655,35 @@ mod observation_tests {
             .iter()
             .map(|byte| byte.count_ones())
             .sum::<u32>();
-        assert!(
-            occupied >= 3600,
-            "ordinary fixture Bloom occupancy: {occupied}"
+        assert_eq!(
+            bloom.has_high_false_positive_risk(),
+            saturated,
+            "fixture Bloom occupancy: {occupied}"
         );
-        assert!(bloom.has_high_false_positive_risk());
         let missing = (0..16)
             .map(|_| make_heartbeat(0, 1, &mut fixture_entropy).unwrap())
             .find(|boxed| {
                 bloom.contains_digest(
                     &hash_canonical(&bloom_preimage(&bloom.salt, &boxed.id())).unwrap(),
-                )
+                ) == saturated
             })
-            .expect("an actual valid absent box is a Bloom false positive");
+            .expect("a valid absent box with the required Bloom match");
         assert!(!inventory.iter().any(|held| held.id() == missing.id()));
         let now = holder.current_wall();
         holder.merge_tenant(shelf, vec![missing.clone()], now);
 
-        let expected: BTreeSet<_> = inventory[..common]
+        let expected: BTreeSet<_> = inventory[..if saturated { common } else { 0 }]
             .iter()
             .chain([&missing])
             .map(VerifiedBox::id)
             .collect();
         let mut seen = BTreeSet::new();
-        for (index, batch_len) in [v0::BATCH, v0::BATCH, 3, 0].into_iter().enumerate() {
+        let batch_lengths: &[usize] = if saturated {
+            &[v0::BATCH, v0::BATCH, 3, 0]
+        } else {
+            &[1]
+        };
+        for (index, &batch_len) in batch_lengths.iter().enumerate() {
             let mut sends = next.iter().filter_map(|effect| match effect {
                 Effect::Send(send) => Some(send.as_ref()),
                 _ => None,
@@ -19676,7 +19720,7 @@ mod observation_tests {
             );
             next = receive_answer(&mut reader, sent.metadata, answer, &mut entropy);
             if ids.contains(&missing.id()) {
-                assert!(reader.asks.ask(first.metadata.request).is_some());
+                assert_eq!(reader.asks.ask(first.metadata.request).is_some(), saturated);
                 let [Effect::Persist(persist)] = next.as_slice() else {
                     panic!("merge must persist before the next round")
                 };
@@ -19696,8 +19740,33 @@ mod observation_tests {
         }
         assert_eq!(seen, expected);
         assert!(reader.tenants[&shelf].holds_exact(&missing));
-        assert_eq!(reader.tenants[&shelf].ids().len(), inventory.len() + 1);
+        assert_eq!(
+            reader.tenants[&shelf].ids().len(),
+            inventory.len() - dropped + 1
+        );
         assert!(reader.asks.ask(first.metadata.request).is_none());
+        if !saturated {
+            // One newly admitted box leaves the actual holding fingerprints
+            // unequal. The next ordinary ask must finish on empty Bloom DATA.
+            let get = next
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Send(send) if send.metadata.recipient == target => Some(send.as_ref()),
+                    _ => None,
+                })
+                .expect("next GET to the holder");
+            let response = serve(&mut holder, &mut holder_entropy, get, 10);
+            let response = Response::decode(only_send(&response).body.as_slice()).unwrap();
+            assert!(matches!(response, Response::RecognitionChallenge { .. }));
+            let fallback = receive_answer(&mut reader, get.metadata, response, &mut entropy);
+            let get = only_send(&fallback);
+            let response = serve(&mut holder, &mut holder_entropy, get, 11);
+            let response = Response::decode(only_send(&response).body.as_slice()).unwrap();
+            assert!(
+                matches!(&response, Response::Data(Verb::Data { boxes, .. }) if boxes.is_empty())
+            );
+            next = receive_answer(&mut reader, get.metadata, response, &mut entropy);
+        }
         assert!(!reader.pulls.contains_key(&pull));
         assert!(next.iter().all(|effect| !matches!(effect, Effect::Send(_))));
     }

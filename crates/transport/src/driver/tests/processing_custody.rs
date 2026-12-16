@@ -679,6 +679,7 @@ async fn f1_retention_admits_then_reopens_without_the_oldest_droppable_holding()
     page.seed().await;
     let [oldest, second, newest, incoming] = page.ids();
     let (mut node, ask) = page.at_line().await;
+    node.enable_observations();
     assert!(matches!(retention_serve_cut(&mut node, &page, 91),
         Response::Data(Verb::Data { boxes, .. }) if boxes.is_empty()));
     let batch = page.data(&mut node, ask, 3..4);
@@ -696,6 +697,10 @@ async fn f1_retention_admits_then_reopens_without_the_oldest_droppable_holding()
         node.status().await.unwrap().evicted_holdings,
         (4 - live.len()) as u64
     );
+    assert!(node.events.iter().any(|output| matches!(
+        output,
+        Output::Observation(Trace::EvictedHoldings { count }) if *count == (4 - live.len()) as u64
+    )));
     assert!(node.store_status().unwrap().usage.total_bytes <= node.measuring_line.0);
     assert_retention_serves_new_or_challenges(
         retention_serve_cut(&mut node, &page, 92),
@@ -732,6 +737,86 @@ async fn f1_retention_admits_then_reopens_without_the_oldest_droppable_holding()
         retention_serve_cut(&mut reopened, &page, 93),
         &page.boxes[3].boxed,
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f1_dropped_ids_stop_readmission_after_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let page = RetentionPage::new(root.path().join("node"));
+    page.seed().await;
+    let (mut node, ask) = page.at_line().await;
+    let batch = page.data(&mut node, ask, 3..4);
+    node.drive_fixture(batch).unwrap();
+    let live = retention_holdings(&node);
+    let oldest = page.ids()[0];
+    assert!(!live.contains(&oldest));
+    assert!(
+        !node
+            .events
+            .iter()
+            .any(|output| matches!(output, Output::Observation(Trace::EvictedHoldings { .. })))
+    );
+    drop(node);
+
+    for _ in 0..10 {
+        let mut node = page.open();
+        node.start().await.unwrap();
+        let ask = initial_get(&mut node, page.peer, page.shelf);
+        let batch = page.data(&mut node, ask, 0..1);
+        node.drive_fixture(batch).unwrap();
+        assert_eq!(
+            retention_holdings(&node),
+            live,
+            "re-admitted the oldest box"
+        );
+        assert_eq!(node.status().await.unwrap().evicted_holdings, 0);
+    }
+}
+
+#[test]
+fn f1_victim_order_is_blind_to_own_and_tenant_roles() {
+    let root = tempfile::tempdir().unwrap();
+    let page = RetentionPage::new(root.path().join("node"));
+    let node = open(page.path.clone(), false, RECEIVED + 10).unwrap();
+    let shelf = encode_placement(&page.shelf.placement());
+    let files = page.boxes.map(|entry| {
+        let id = entry.boxed.id();
+        let placement = encode_placement(&entry.boxed.placement().placement());
+        (
+            BoxHeader {
+                role: BoxRole::Tenant,
+                own_commit: None,
+                protocol_id: id,
+                shelf,
+                placement,
+                expires: EXPIRY,
+                conversation: Some(entry.conv_id),
+                ring: [0; 9],
+            },
+            entry.boxed.bytes().to_vec(),
+        )
+    });
+    node.store_fixture(move |durability| {
+        let roles = [BoxRole::Own, BoxRole::Tenant, BoxRole::Tenant, BoxRole::Own];
+        let mut holdings = BTreeSet::new();
+        let mut expected = Vec::new();
+        for ((mut header, body), role) in files.into_iter().zip(roles) {
+            header.role = role;
+            if role == BoxRole::Tenant {
+                header.conversation = None;
+            }
+            let file = durability.store.write_box(header, &body).unwrap();
+            holdings.insert((header.shelf, header.protocol_id, file.body, header.expires));
+            expected.push(file.key);
+        }
+        let candidates = durability
+            .retention_candidates(&holdings, &BTreeSet::new(), &[], None)
+            .unwrap();
+        assert_eq!(
+            candidates.iter().map(|file| file.key).collect::<Vec<_>>(),
+            expected
+        );
+    });
 }
 
 #[tokio::test(flavor = "current_thread")]

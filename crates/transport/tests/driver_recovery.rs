@@ -411,6 +411,37 @@ fn actual_schema_22_store_requires_reprovision_without_repair() {
     assert_eq!(store_tree_files(&path), expected);
 }
 
+#[test]
+fn schema_24_store_requires_reprovision_without_repair() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("node");
+    let state = state_bytes(&Snapshot::default());
+    // The empty schema-24 snapshot had 19 fields and no dropped table.
+    let Value::Array(mut fields) = airgraph_wire::codec::decode_strict(state.as_slice()).unwrap()
+    else {
+        panic!("snapshot tuple");
+    };
+    fields.truncate(19);
+    fields[0] = Value::Uint(24);
+    drop(
+        FileStore::open(
+            &root,
+            OpenMode::CreateWithOrdinalProof(DurableBytes::new(
+                24,
+                airgraph_wire::codec::encode_canonical(&Value::Array(fields)),
+            )),
+        )
+        .unwrap(),
+    );
+    std::fs::copy(root.join("current.agstore"), root.join("current.next")).unwrap();
+    let before = store_tree_files(&root);
+    let error = Node::open(options(&root, pointer(), false))
+        .err()
+        .expect("schema 24 must require re-provisioning");
+    assert_eq!(error.to_string(), "unsupported store schema, re-provision");
+    assert_eq!(store_tree_files(&root), before);
+}
+
 fn copy_stopped_store_fixture(
     root: &Path,
     fixture: &str,

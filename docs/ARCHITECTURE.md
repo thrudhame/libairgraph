@@ -535,13 +535,18 @@ journal. To fit a new tenant holding or exact own commit, the store projects
 all post-sweep bytes and selects the oldest fitting prefix of droppable
 verified tenant references. The own journal, fork evidence and unfinished
 PROCESS (including the open reconnect inventory) protect their dependencies.
-The same image commits removals and admission, followed by reference
-retirement and sweeping. Before that image, reopen keeps the old references.
+The same image commits removals and admission, plus one compact per-shelf
+table of evicted IDs and their original expiry. Reference retirement and
+sweeping follow. Before that image, reopen keeps the old references.
 DATA retains its verified page and original receipt until the adapter reports
 the owning image's admitted prefix; live membership, fingerprints and
 continuations then use the committed holdings. No-fit DATA remains read-only;
 a no-fit publish leaves no exact commit and never reuses its reserved position.
-Eviction is silent except for logging and the node status counter.
+DATA skips admission of dropped IDs until their original expiry. The reader's
+round-0 fingerprint remains a fingerprint of its holdings alone. Its Bloom
+includes dropped IDs for the queried shelf. Low-risk Bloom selection suppresses
+retransfers; a saturated Bloom still triggers the ordinary exact safety sweep.
+Eviction counts appear in opt-in trace and node status.
 Ordinary orphan deposits and ancestor copies still go through the same
 directory admission: current edition, proximity (including closer refusal),
 and the existing deposit budget. Admitted deposits expire at the Network Epoch
