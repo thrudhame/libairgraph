@@ -15,6 +15,7 @@ pub mod agreement;
 pub mod digest;
 pub mod kem;
 pub mod persona;
+pub mod pow_inner;
 pub mod secretstream;
 pub mod sign;
 
