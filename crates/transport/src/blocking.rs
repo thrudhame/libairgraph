@@ -309,6 +309,11 @@ impl BlockingNode {
         })
     }
 
+    /// Export the node's public contact card, if a self identity was provisioned.
+    pub fn export_card(&mut self) -> Result<Option<String>, BlockingError> {
+        self.call(|_, node| node.export_card())
+    }
+
     pub fn list_conversations(&mut self) -> Result<Vec<crate::ConversationInfo>, BlockingError> {
         self.call(|rt, node| rt.block_on(node.list_conversations()))
     }

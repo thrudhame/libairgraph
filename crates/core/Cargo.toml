@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 airgraph-wire.workspace = true
 airgraph-crypto.workspace = true
+base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
 minicbor.workspace = true
 zeroize.workspace = true
 

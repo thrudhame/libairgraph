@@ -5,16 +5,15 @@ use airgraph_core::author::{Author, LocalIdentity, WriterIdentity};
 use airgraph_core::clock::FamilyClock;
 use airgraph_core::contract::{BoundedBytes, ByteLimit, SchemaVersion, VersionedBytes, WallTime};
 use airgraph_core::identity::{
-    Knowledge, WriterRow, author_fingerprint, mint_device_cert, sign_knowledge_bundle,
+    Knowledge, WriterRow, author_fingerprint, provision_fresh_identity, sign_knowledge_bundle,
     verify_import_bundle,
 };
 use airgraph_core::recovery::{Conversation, Snapshot};
 use airgraph_core::stream::{Tip, derive_secret, erase_value};
 use airgraph_crypto::digest::hash_canonical;
-use airgraph_crypto::kem::derive_pq_companion;
-use airgraph_crypto::persona::{derive_persona, stretch_seed_once};
-use airgraph_crypto::sign::public_key;
+use airgraph_crypto::persona::stretch_seed_once;
 use airgraph_crypto::{Secret, fill_random};
+use airgraph_store::platform::write_private_file_in_new_directory;
 use airgraph_store::{DurableBytes, FileStore, OpenMode, StoreLimits};
 use airgraph_wire::codec::{Value, encode_canonical};
 use airgraph_wire::schema::{Card, b};
@@ -53,20 +52,6 @@ fn write_new_durable(path: &Path, bytes: &[u8]) -> FixtureResult<()> {
     let mut file = private_options().open(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
-    }
-    Ok(())
-}
-
-fn private_directory(path: &Path) -> FixtureResult<()> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)?;
     if let Some(parent) = path.parent() {
         File::open(parent)?.sync_all()?;
     }
@@ -132,35 +117,17 @@ pub fn write_post_genesis_fixture(paths: &FixturePaths, now: WallTime) -> Fixtur
 }
 
 fn write_identity(vault: &Path) -> FixtureResult<(Arc<LocalIdentity>, Card)> {
-    private_directory(vault)?;
     let seed = random_secret()?;
     let mut salt = [0; 16];
     fill_random(&mut salt)?;
     let mut vault_value = Value::Array(vec![Value::Uint(1), b(&salt), b(seed.as_bytes())]);
     let vault_bytes = Zeroizing::new(encode_canonical(&vault_value));
     erase_value(&mut vault_value);
-    write_new_durable(&vault.join("seed.cbor"), &vault_bytes)?;
+    write_private_file_in_new_directory(&vault.join("seed.cbor"), &vault_bytes)?;
     let stretched = stretch_seed_once(seed.as_bytes(), &salt)?;
-    let persona = derive_persona(&stretched, 1)?;
-    let next = derive_persona(&stretched, 2)?;
-    let next_promise = hash_canonical(&Value::Array(vec![b(&public_key(&next))]))?;
-    let pq = derive_pq_companion(&persona)?;
-    let card = Card {
-        persona_pub: public_key(&persona),
-        h_next: next_promise,
-        pq_fp: pq.fingerprint()?,
-    };
-    let device = random_secret()?;
-    let cert = mint_device_cert(&persona, public_key(&device))
-        .map_err(|error| format!("certificate: {error:?}"))?;
-    Ok((
-        Arc::new(LocalIdentity {
-            persona_seed: persona,
-            device_seed: device,
-            cert,
-        }),
-        card,
-    ))
+    let identity = provision_fresh_identity(&stretched, random_secret()?)
+        .map_err(|error| format!("identity: {error:?}"))?;
+    Ok((Arc::clone(identity.local()), identity.card()))
 }
 
 type ConversationSecrets = ([u8; 32], Secret<32>, [Secret<32>; 2]);

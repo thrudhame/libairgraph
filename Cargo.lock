@@ -86,6 +86,7 @@ dependencies = [
  "airgraph-crypto",
  "airgraph-store",
  "airgraph-wire",
+ "base64ct",
  "minicbor",
  "serde_json",
  "tempfile",

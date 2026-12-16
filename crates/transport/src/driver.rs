@@ -3271,6 +3271,11 @@ impl Node {
         }
     }
 
+    /// Export only the public card and matching KEM public key.
+    pub fn export_card(&self) -> Result<Option<String>, DriverError> {
+        Ok(self.core.export_card()?)
+    }
+
     pub async fn list_conversations(&mut self) -> Result<Vec<ConversationInfo>, DriverError> {
         let id = self
             .command_boundary(Command::ListConversations, true)

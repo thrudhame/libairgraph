@@ -16,7 +16,11 @@
 //!
 //! Windows bindings are windows-sys 0.61.2, not handwritten foreign layouts.
 
-use std::{fs::File, io, path::Path};
+use std::{
+    fs::File,
+    io::{self, Write},
+    path::Path,
+};
 
 #[cfg(windows)]
 #[path = "platform_windows.rs"]
@@ -120,6 +124,51 @@ pub(crate) use native::{
     create_directory, open_directory, open_file, replace, sync_directory, sync_file,
     sync_publication,
 };
+
+/// Create a new owner-only directory and write its first private file.
+/// Neither an existing directory nor an existing file is replaced.
+pub fn write_private_file_in_new_directory(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty() && path.file_name().is_some())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a file in a new directory",
+            )
+        })?;
+    create_directory(parent)?;
+    let directory = open_directory(parent)?;
+    let mut file = open_file(path, true)?;
+    file.write_all(bytes)?;
+    sync_file(&file)?;
+    sync_directory(&directory)?;
+    #[cfg(unix)]
+    sync_created_parent(parent)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod private_file_tests {
+    use super::*;
+
+    #[test]
+    fn creates_private_outputs_without_replacing_existing_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("private");
+        let path = directory.join("file");
+        write_private_file_in_new_directory(&path, b"first").unwrap();
+        open_directory(&directory).unwrap();
+        open_file(&path, false).unwrap();
+        assert_eq!(
+            write_private_file_in_new_directory(&path, b"second")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+    }
+}
 
 /// Every acquired store lock has one logical owner, including while opening
 /// the store. Dropping that owner releases the lock, not just its descriptor.

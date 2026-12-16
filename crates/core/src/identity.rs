@@ -1,18 +1,26 @@
 //! Real device certificates and signed read capability import. No enrollment is
 //! conferred by a bundle, even when the listener happens to have another cert.
+#[cfg(test)]
+mod shareable_card_tests;
+
+use crate::author::LocalIdentity;
 use crate::clock::FamilyClock;
 use crate::contract::WallTime;
 use crate::stream::{Tip, erase_value};
 use airgraph_crypto::digest::hash_canonical;
-use airgraph_crypto::persona::PersonaPublic;
+use airgraph_crypto::kem::{
+    CheckedEncapsulationKey, PqCompanion, derive_pq_companion, pq_fingerprint,
+};
+use airgraph_crypto::persona::{PersonaPublic, derive_persona};
 use airgraph_crypto::sign::{CheckedVerifyingKey, public_key, sign, verify_strict};
 use airgraph_crypto::{CryptoError, Secret};
 use airgraph_wire::codec::{
-    ArraySpan, Value, WireError, decode_strict_with_array_spans, encode_canonical,
+    ArraySpan, Value, WireError, decode_strict, decode_strict_with_array_spans, encode_canonical,
 };
 use airgraph_wire::schema::{Card, DeviceCert, b, tuple, u, validate_object};
 use airgraph_wire::v0::{TYPE_BUNDLE, TYPE_BUNDLE_HOP};
-use std::{collections::BTreeMap, ops::RangeInclusive};
+use base64ct::{Base64UrlUnpadded, Encoding};
+use std::{collections::BTreeMap, ops::RangeInclusive, sync::Arc};
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +42,104 @@ impl From<CryptoError> for IdentityError {
     fn from(_: CryptoError) -> Self {
         Self::Signature
     }
+}
+
+const SHAREABLE_CARD_PREFIX: &str = "airgraph1:";
+// CBOR: array of two (1), Card (103), and ML-KEM-768 bstr (3 + 1184).
+const SHAREABLE_CARD_BYTES: usize = 1 + 103 + 3 + 1184;
+
+/// Encode the unsigned public card and its matching KEM key for sharing.
+pub fn encode_shareable_card(card: &Card, pq_pk: &[u8; 1184]) -> Result<String, IdentityError> {
+    validate_shareable_card(card, pq_pk)?;
+    let value = Value::Array(vec![card.value(), b(pq_pk)]);
+    let encoded = Base64UrlUnpadded::encode_string(&encode_canonical(&value));
+    Ok(format!("{SHAREABLE_CARD_PREFIX}{encoded}"))
+}
+
+/// Parse a canonical shareable card. Trust in the persona still comes from the
+/// channel that delivered the card, not from proof of possession.
+pub fn decode_shareable_card(text: &str) -> Result<(Card, [u8; 1184]), IdentityError> {
+    let encoded = text
+        .strip_prefix(SHAREABLE_CARD_PREFIX)
+        .ok_or(IdentityError::Wire)?;
+    let mut bytes = [0; SHAREABLE_CARD_BYTES];
+    let bytes = Base64UrlUnpadded::decode(encoded, &mut bytes).map_err(|_| IdentityError::Wire)?;
+    let value = decode_strict(bytes)?;
+    let fields = tuple(&value, 2)?;
+    let card = Card::from_value(&fields[0])?;
+    let pq_pk = fields[1].fixed()?;
+    validate_shareable_card(&card, &pq_pk)?;
+    Ok((card, pq_pk))
+}
+
+fn validate_shareable_card(card: &Card, pq_pk: &[u8; 1184]) -> Result<(), IdentityError> {
+    PersonaPublic::from_ed25519(&card.persona_pub)?;
+    CheckedEncapsulationKey::parse(pq_pk).map_err(|_| IdentityError::Wire)?;
+    if pq_fingerprint(pq_pk)? != card.pq_fp {
+        return Err(IdentityError::Fingerprint);
+    }
+    Ok(())
+}
+
+/// Hot generation authority. Only the card and local identity go into a
+/// snapshot; the private KEM companion is regenerated from K_cur.
+#[derive(Debug)]
+pub struct SelfIdentity {
+    card: Card,
+    local: Arc<LocalIdentity>,
+    pq: PqCompanion,
+}
+
+impl SelfIdentity {
+    fn from_local(local: Arc<LocalIdentity>, h_next: [u8; 32]) -> Result<Self, IdentityError> {
+        let pq = derive_pq_companion(&local.persona_seed)?;
+        let card = Card {
+            persona_pub: local.cert.persona_pub,
+            h_next,
+            pq_fp: pq.fingerprint()?,
+        };
+        Ok(Self { card, local, pq })
+    }
+
+    pub(crate) fn restore(card: Card, local: Arc<LocalIdentity>) -> Result<Self, IdentityError> {
+        let identity = Self::from_local(local, card.h_next)?;
+        if identity.card != card {
+            return Err(IdentityError::Authority);
+        }
+        Ok(identity)
+    }
+
+    pub fn card(&self) -> Card {
+        self.card
+    }
+
+    pub fn local(&self) -> &Arc<LocalIdentity> {
+        &self.local
+    }
+
+    pub fn export_card(&self) -> Result<String, IdentityError> {
+        encode_shareable_card(&self.card, self.pq.public_key())
+    }
+}
+
+/// Derive the first generation after the adapter has durably written the vault
+/// and stretched its seed once. K_next is used only to compute the commitment.
+pub fn provision_fresh_identity(
+    stretched: &Secret<32>,
+    device_seed: Secret<32>,
+) -> Result<SelfIdentity, IdentityError> {
+    let persona_seed = derive_persona(stretched, 1)?;
+    let next_public = public_key(&derive_persona(stretched, 2)?);
+    let h_next = hash_canonical(&Value::Array(vec![b(&next_public)]))?;
+    let cert = mint_device_cert(&persona_seed, public_key(&device_seed))?;
+    SelfIdentity::from_local(
+        Arc::new(LocalIdentity {
+            persona_seed,
+            device_seed,
+            cert,
+        }),
+        h_next,
+    )
 }
 
 #[derive(Debug)]
