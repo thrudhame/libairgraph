@@ -405,9 +405,10 @@ impl FileStore {
     }
 
     /// Publish the discard proof before reclaiming these complete lifetimes.
-    /// The caller selects distinct, currently retained removal ordinals and
-    /// proves their eligibility. Legacy formats and incomplete timelines cannot
-    /// compact. Neither live references nor bodies are changed by this call.
+    /// The caller selects distinct removal ordinals and proves their
+    /// eligibility. Already-discarded ordinals are a no-op. Legacy formats and
+    /// incomplete timelines cannot compact. Live references and bodies are
+    /// unchanged by this call.
     pub fn compact_retired_box_references(
         &mut self,
         removals: &[BoxSequence],

@@ -3,6 +3,8 @@ use airgraph_core::{clock::TENANT_TTL, tenant::VerifiedBox};
 use airgraph_wire::schema::encode_placement;
 use airgraph_wire::schema::{Response, Verb, decode_verb};
 
+mod compaction;
+
 const RECEIVED: u64 = 10_000;
 const EXPIRY: u64 = RECEIVED + TENANT_TTL.as_secs();
 const STATE_LIMIT: ByteLimit = ByteLimit(1024 * 1024);

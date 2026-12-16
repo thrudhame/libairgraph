@@ -382,8 +382,9 @@ matching ordered receipt releases dependent effects. While it waits, the
 node can return already durable events and answer eligible GETs against the
 committed membership and body reader. GETs that cannot use that cut stay in
 the mover's charged ingress FIFO until they can be answered. No second
-queue or capacity is reserved for those GETs. Cleanup runs as lower-priority
-worker jobs.
+queue or capacity is reserved for those GETs. The worker interleaves bounded
+cleanup slices with foreground jobs. Proved removal compaction can reclaim
+space before the next admission is priced.
 
 The later core's required ordering is:
 
@@ -507,7 +508,9 @@ exclusive owner materializes
 canonical removal records in bounded service passes, sharing a directory
 barrier among the records in each touched bucket. Reopen validates and
 replays the same decision before lending bodies; proof compaction can only
-discard its tombstones after the watermark is durably redundant.
+discard its tombstones after the watermark is durably redundant. Once proved
+reclaimable, a removal stays eligible as the archive advances. Applying a
+proof a second time leaves already-retired ordinals unchanged.
 Census posting keeps the greatest committed Network Epoch, suppressing posts
 at or below that epoch even after a clock rollback. This does not govern body
 custody, admission or expiry. Counting keeps exact shelf keys and content IDs

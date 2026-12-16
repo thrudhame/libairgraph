@@ -713,6 +713,13 @@ fn r1_proof_publication_and_existing_tombstone_unlink_process_exits() {
         assert_eq!(store.box_files().unwrap().collect::<Vec<_>>(), [live]);
         assert_eq!(body_count(&path), 2);
         r1_assert_physical_usage(&path, &store);
+        if installed && !damage {
+            let before = r1_store_snapshot(&path);
+            store
+                .retire_proved_box_references(&[BoxSequence(7), BoxSequence(5)])
+                .unwrap();
+            assert_eq!(r1_store_snapshot(&path), before, "retry after {cut}");
+        }
         eprintln!(
             "cut={cut} installed={installed} first_unlinked={first_unlinked} unrelated_damage={damage}: exit 86, exact journal/live bytes preserved"
         );
