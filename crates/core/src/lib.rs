@@ -8,6 +8,7 @@ pub mod contract;
 pub mod directory;
 mod emission;
 pub mod events;
+pub mod first_contact;
 pub mod helper;
 pub mod identity;
 pub mod inventory_selection;

@@ -65,6 +65,11 @@ impl CheckedEncapsulationKey {
         fill_random(randomness.as_mut())?;
         Ok(encapsulate_with_random(self, &randomness))
     }
+
+    /// Encapsulate with one fresh, uniformly random input from the caller.
+    pub fn encapsulate_with_entropy(&self, entropy: &Secret<32>) -> Encapsulation {
+        encapsulate_with_random(self, entropy.as_bytes())
+    }
 }
 
 impl std::fmt::Debug for CheckedEncapsulationKey {

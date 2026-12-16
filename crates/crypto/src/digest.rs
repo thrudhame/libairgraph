@@ -151,7 +151,7 @@ fn postage_meets_floor(
     Ok(has_leading_zero_bits(&digest, POW_OUTER_LEADING_BITS))
 }
 
-fn has_leading_zero_bits(bytes: &[u8; 32], bits: u8) -> bool {
+pub(crate) fn has_leading_zero_bits(bytes: &[u8; 32], bits: u8) -> bool {
     let whole = usize::from(bits / 8);
     let remainder = bits % 8;
     bytes[..whole].iter().all(|byte| *byte == 0)

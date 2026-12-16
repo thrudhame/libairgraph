@@ -108,7 +108,19 @@ pub fn hpke_base_seal(
 ) -> Result<([u8; 32], Vec<u8>), CryptoError> {
     let mut bytes = Zeroizing::new([0; 32]);
     fill_random(bytes.as_mut())?;
-    let mut rng = HpkeEntropy::new(bytes);
+    hpke_base_seal_with_entropy(recipient_public, info, aad, plaintext, &Secret::new(*bytes))
+}
+
+/// Base-mode sealing with fresh HPKE key-generation entropy from the caller.
+/// Never use the same entropy for two seals.
+pub fn hpke_base_seal_with_entropy(
+    recipient_public: &[u8; 32],
+    info: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+    entropy: &Secret<32>,
+) -> Result<([u8; 32], Vec<u8>), CryptoError> {
+    let mut rng = HpkeEntropy::new(Zeroizing::new(*entropy.as_bytes()));
     let result = hpke_seal_with_rng(recipient_public, info, aad, plaintext, &mut rng);
     if rng.failed {
         return Err(CryptoError::Entropy);

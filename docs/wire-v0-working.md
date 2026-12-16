@@ -121,8 +121,18 @@ that descriptor without changing the request token's local generation.
 plaintext. All ordinary objects, verbs, frames and boxes use strict full-input
 decoding. No outer layer adds random padding: core/crypto supplies randomness
 at the innermost prescribed plaintext. Size-measurement zeroes in geometry are
-not production padding. Pre-channel POW_INNER widths remain unassigned opaque
-bytes in schema and are not authorization to implement a contact route.
+not production padding. In the M1 contact profile, POW_INNER is Argon2id v19
+with 16384 KiB, 2 passes, 1 lane and 32 bytes of output, of which the leading
+8 bits must be zero. The canonical `airgraph:pow-inner:v0` context is the
+Argon2 password and the 8-byte proof nonce is the salt. The solver walks
+big-endian nonce values from a fresh random start.
+
+A KNOCK uses its full 103-byte canonical card as a byte-string shelf input
+and nests that card shape where the transcript requires a Card array. The
+M1 intro budget is the largest intro whose payload fits the measured one-box
+`C_knock`, including room for the widest posted epoch so a re-drop can fit
+the same intro. Only the inner plaintext is padded. The outer HPKE and
+POW_OUTER envelopes fill the ordinary fixed box without padding.
 
 Unassigned/unexercised freeze slots: POW_INNER, dial Unicode/PSL and record
 grammar, held-line maintenance, full heal/contact/governance product flows,
