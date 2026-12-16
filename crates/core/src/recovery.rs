@@ -6,7 +6,7 @@ use crate::identity::Knowledge;
 use crate::piece_history::PieceHistory;
 use crate::receiver::Reader;
 use crate::stream::{Position, Tip, erase_value};
-use crate::tenant::{BoxReadError, Shelf, VerifiedBox};
+use crate::tenant::{BoxReadError, DroppedBoxes, Shelf, VerifiedBox};
 use airgraph_crypto::Secret;
 use airgraph_wire::codec::{Value, WireError, decode_strict, encode_canonical};
 use airgraph_wire::schema::{DeviceCert, b, tuple};
@@ -84,6 +84,41 @@ pub struct ArchiveHandoff<'a> {
 pub struct ReferenceImage {
     state: VersionedBytes,
     transaction: TransactionId,
+    drops: ReferenceDrops,
+}
+
+/// Typed tail of the prepared image; the file owner supplies only the exact
+/// eviction candidates. No other prepared fields are decoded or changed.
+#[derive(Debug)]
+pub struct ReferenceDrops {
+    dropped: DroppedBoxes,
+    offset: usize,
+    limit: ByteLimit,
+}
+
+impl ReferenceDrops {
+    pub fn with_evictions(
+        &self,
+        image: &[u8],
+        evictions: impl IntoIterator<Item = (Shelf, [u8; 32], WallTime)>,
+    ) -> Option<VersionedBytes> {
+        let mut dropped = self.dropped.clone();
+        for (shelf, id, expires) in evictions {
+            dropped.record_dropped(shelf, id, expires);
+        }
+        let tail = encode_canonical(&dropped.value());
+        let len = self.offset.checked_add(tail.len())?;
+        if len > self.limit.0 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(len);
+        bytes.extend_from_slice(image.get(..self.offset)?);
+        bytes.extend(tail);
+        Some(VersionedBytes {
+            version: STATE_SCHEMA,
+            bytes: BoundedBytes::new(bytes, self.limit).expect("checked projected image length"),
+        })
+    }
 }
 
 impl ReferenceImage {
@@ -93,6 +128,10 @@ impl ReferenceImage {
 
     pub fn into_state(self) -> VersionedBytes {
         self.state
+    }
+
+    pub fn into_eviction_parts(self) -> (VersionedBytes, ReferenceDrops) {
+        (self.state, self.drops)
     }
 
     /// Validate the previously installed inline image as before. Only its
@@ -148,7 +187,7 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(24);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(25);
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1157,6 +1196,8 @@ pub struct Snapshot {
     pub conversations: BTreeMap<[u8; 32], Conversation>,
     pub rings: Vec<SavedRing>,
     pub held: Vec<HeldBox>,
+    #[doc(hidden)]
+    pub dropped_boxes: DroppedBoxes,
     pub outbox: Vec<CommittedEntry>,
     pub acknowledged: BTreeSet<[u8; 32]>,
     pub batch: ProcessingBatch,
@@ -1184,6 +1225,7 @@ impl Default for Snapshot {
             conversations: BTreeMap::new(),
             rings: Vec::new(),
             held: Vec::new(),
+            dropped_boxes: DroppedBoxes::default(),
             outbox: Vec::new(),
             acknowledged: BTreeSet::new(),
             batch: ProcessingBatch::default(),
@@ -1487,12 +1529,14 @@ impl Snapshot {
 
     pub fn encode(&self, limit: ByteLimit) -> Result<VersionedBytes, StepError> {
         self.encode_state(limit, false, false, &self.held, false)
+            .map(|(state, _)| state)
     }
 
     /// The adapter uses this form for disk: the archive owns exact pending
     /// bytes. The core checkpoint records only descriptors used to resolve them.
     pub fn encode_reference_state(&self, limit: ByteLimit) -> Result<VersionedBytes, StepError> {
         self.encode_state(limit, true, true, &[], false)
+            .map(|(state, _)| state)
     }
 
     /// Compare the entire typed inline checkpoint at the installed inline
@@ -1505,9 +1549,23 @@ impl Snapshot {
     /// The exact durable projection of the transfer, without reading it back.
     #[doc(hidden)]
     pub fn reference_image(&self, limit: ByteLimit) -> Result<ReferenceImage, StepError> {
+        self.reference_image_for_archive(limit, limit)
+    }
+
+    pub(crate) fn reference_image_for_archive(
+        &self,
+        limit: ByteLimit,
+        eviction_limit: ByteLimit,
+    ) -> Result<ReferenceImage, StepError> {
+        let (state, offset) = self.encode_state(limit, true, true, &[], true)?;
         Ok(ReferenceImage {
             transaction: self.transaction,
-            state: self.encode_state(limit, true, true, &[], true)?,
+            state,
+            drops: ReferenceDrops {
+                dropped: self.dropped_boxes.clone(),
+                offset,
+                limit: eviction_limit,
+            },
         })
     }
 
@@ -1559,6 +1617,7 @@ impl Snapshot {
         reference_facts: bool,
     ) -> Result<VersionedBytes, StepError> {
         self.encode_state(limit, false, reference_facts, new_boxes, false)
+            .map(|(state, _)| state)
     }
 
     fn encode_state(
@@ -1568,7 +1627,7 @@ impl Snapshot {
         reference_facts: bool,
         held: &[HeldBox],
         after_transfer: bool,
-    ) -> Result<VersionedBytes, StepError> {
+    ) -> Result<(VersionedBytes, usize), StepError> {
         let local = self.writer_identity()?;
         if self
             .conversations
@@ -1672,13 +1731,20 @@ impl Snapshot {
             },
             self.depth_checkpoint
                 .map_or(Value::Null, crate::kcontrol::DepthCheckpoint::value),
+            Value::Array(Vec::new()),
         ]);
-        let bytes = encode_canonical(&value);
+        let mut bytes = encode_canonical(&value);
         erase_value(&mut value);
-        Ok(VersionedBytes {
+        // The final field is encoded separately so the file owner can price
+        // the selected eviction prefix without decoding the prepared image.
+        bytes.pop().expect("one-byte empty array tail");
+        let offset = bytes.len();
+        bytes.extend(encode_canonical(&self.dropped_boxes.value()));
+        let state = VersionedBytes {
             version: STATE_SCHEMA,
             bytes: BoundedBytes::new(bytes, limit).map_err(|_| StepError::InvalidInput)?,
-        })
+        };
+        Ok((state, offset))
     }
 
     fn census_checkpoint(&self, journal_references: bool, after_transfer: bool) -> Value {
@@ -1916,6 +1982,7 @@ impl Snapshot {
                     .filter_map(|conv| conv.reader.next_expiry()),
             )
             .chain(self.process_coverage.next_expiry(ttl))
+            .chain(self.dropped_boxes.next_expiry())
             .min()
     }
 
@@ -2003,7 +2070,8 @@ impl Snapshot {
                     })
                 }));
         self.compact_reference_facts |= fact_expiry;
-        (wall_due && self.batch.erase_expired(now, ttl)) | fact_expiry
+        (wall_due && (self.batch.erase_expired(now, ttl) | self.dropped_boxes.prune_dropped(now)))
+            | fact_expiry
     }
 
     pub(crate) fn retire_placed(&mut self, placed: &BTreeSet<TransactionId>) {
@@ -2175,7 +2243,7 @@ fn snapshot_transaction(state: &VersionedBytes) -> Result<TransactionId, StepErr
         return Err(StepError::UnsupportedStoreSchema);
     }
     let mut value = decode_strict(state.bytes.as_slice()).map_err(|_| StepError::InvalidInput)?;
-    let result = tuple(&value, 19).and_then(|fields| {
+    let result = tuple(&value, 20).and_then(|fields| {
         if fields[0].uint()? != u64::from(STATE_SCHEMA.0) {
             return Err(WireError::Schema("state version"));
         }
@@ -2199,7 +2267,7 @@ fn parse_snapshot(
     value: &Value,
     mut resolve: Option<&mut dyn FnMut([u8; 32]) -> Option<Vec<u8>>>,
 ) -> Result<Snapshot, WireError> {
-    let fields = tuple(value, 19)?;
+    let fields = tuple(value, 20)?;
     if fields[0].uint()? != u64::from(STATE_SCHEMA.0) {
         return Err(WireError::Schema("state version"));
     }
@@ -2353,6 +2421,7 @@ fn parse_snapshot(
         conversations,
         rings,
         held,
+        dropped_boxes: DroppedBoxes::restore(&fields[19])?,
         outbox,
         acknowledged: fields[7]
             .array()?
@@ -2395,6 +2464,50 @@ fn parse_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f1_dropped_ids_are_snapshot_local_and_expire_at_the_original_cut() {
+        let limit = ByteLimit(4096);
+        let snapshot = Snapshot::default();
+        let one = Shelf::cut(1, [0; 32]).unwrap();
+        let two = Shelf::cut(1, [0xff; 32]).unwrap();
+        let id = [1; 32];
+        let cutoff = WallTime(Duration::from_secs(100));
+        let later = WallTime(Duration::from_secs(101));
+        let (state, projection) = snapshot
+            .reference_image(limit)
+            .unwrap()
+            .into_eviction_parts();
+        let updated = projection
+            .with_evictions(
+                state.bytes.as_slice(),
+                [
+                    (one, id, cutoff),
+                    (two, id, later),
+                    (one, id, WallTime(Duration::ZERO)),
+                ],
+            )
+            .unwrap();
+        let mut dropped = Snapshot::decode(updated).unwrap();
+        assert_eq!(dropped.next_expiry(cutoff, Duration::ZERO), Some(cutoff));
+        assert_eq!(
+            dropped.dropped_boxes.dropped_ids(one).collect::<Vec<_>>(),
+            [id]
+        );
+        assert!(dropped.erase_expired(cutoff, Duration::ZERO));
+        assert!(!dropped.dropped_boxes.is_dropped(one, &id));
+        assert!(dropped.dropped_boxes.is_dropped(two, &id));
+        assert!(dropped.erase_expired(later, Duration::ZERO));
+        assert!(dropped.dropped_boxes.next_expiry().is_none());
+        assert_eq!(
+            dropped
+                .encode_reference_state(limit)
+                .unwrap()
+                .bytes
+                .as_slice(),
+            state.bytes.as_slice()
+        );
+    }
 
     #[test]
     fn c23_commit_exact_rejects_archived_outbox_descriptor() {

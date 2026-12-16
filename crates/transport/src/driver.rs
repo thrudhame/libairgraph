@@ -45,7 +45,7 @@ use airgraph_core::events::{
 use airgraph_core::recognition_history::{RecognitionDelta, ServingLifetime, ServingProjection};
 use airgraph_core::recovery::{
     ArchiveHandoff, ArchiveUploads, Conversation, HeldBox, PersistOperation, PreparedArchive,
-    PublicationResult, ReferenceFactDelta, ReferenceImage, STATE_SCHEMA, Snapshot,
+    PublicationResult, ReferenceDrops, ReferenceFactDelta, ReferenceImage, STATE_SCHEMA, Snapshot,
 };
 use airgraph_core::tenant::{Shelf, VerifiedBox};
 use airgraph_crypto::fill_random;
@@ -1353,9 +1353,9 @@ impl Durability {
                 .map(|completion| ArchiveExecution::Durable(completion, Vec::new()));
         }
         let mut checkpoint = None;
-        let operation =
-            operation.map_state(|image| checkpoint = Some(to_store(image.into_state())));
-        let checkpoint = checkpoint.expect("operation always contains an image");
+        let operation = operation.map_state(|image| checkpoint = Some(image.into_eviction_parts()));
+        let (checkpoint, drops) = checkpoint.expect("operation always contains an image");
+        let checkpoint = to_store(checkpoint);
         let limit = ByteLimit(checkpoint.as_slice().len());
         let mut writes = Vec::new();
         let processing = if self.archive {
@@ -1485,31 +1485,33 @@ impl Durability {
                         &writes,
                         Some(exact.as_slice()),
                     )?;
-                    let keys: Vec<_> = files.iter().map(|file| file.key).collect();
-                    let fitting = if let Some(proof) = proof {
-                        self.store.fit_own_exact_checkpoint(
-                            reservation,
-                            (&exact, proof),
-                            digest,
-                            &checkpoint,
-                            &keys,
-                            self.measuring_line.0,
-                        )?
-                    } else {
-                        self.store.fit_exact_checkpoint(
-                            reservation,
-                            &exact,
-                            digest,
-                            &checkpoint,
-                            &keys,
-                            self.measuring_line.0,
-                        )?
-                    };
-                    let Some(fitting) = fitting else {
+                    let Some(selected) =
+                        fit_with_evictions(&mut checkpoint, &drops, files, |checkpoint, keys| {
+                            if let Some(proof) = proof {
+                                self.store.fit_own_exact_checkpoint(
+                                    reservation,
+                                    (&exact, proof),
+                                    digest,
+                                    checkpoint,
+                                    keys,
+                                    self.measuring_line.0,
+                                )
+                            } else {
+                                self.store.fit_exact_checkpoint(
+                                    reservation,
+                                    &exact,
+                                    digest,
+                                    checkpoint,
+                                    keys,
+                                    self.measuring_line.0,
+                                )
+                            }
+                        })?
+                    else {
                         return Ok(ArchiveExecution::PublishRefused);
                     };
-                    evicted.extend(files.into_iter().take(fitting.len()));
-                    removals = fitting;
+                    evicted = selected;
+                    removals = evicted.iter().map(|file| file.key).collect::<Vec<_>>();
                     checkpoint.removals = &removals;
                 }
                 let receipt = if let Some(proof) = proof {
@@ -1531,8 +1533,13 @@ impl Durability {
                 if let Some(protected) = protected {
                     let has_data = !data_offers.is_empty();
                     if has_data || new_processing {
-                        let selected =
-                            self.fit_replacement(&mut checkpoint, required, &holdings, protected)?;
+                        let selected = self.fit_replacement(
+                            &mut checkpoint,
+                            &drops,
+                            required,
+                            &holdings,
+                            protected,
+                        )?;
                         evicted = selected;
                         if has_data {
                             data_admitted = Some(checkpoint.writes.len() - required);
@@ -1553,14 +1560,18 @@ impl Durability {
                     {
                         let candidates =
                             self.retention_candidates(&holdings, protected, &writes, None)?;
-                        let keys: Vec<_> = candidates.iter().map(|file| file.key).collect();
-                        let Some(prefix) =
-                            self.store
-                                .fit_replace_checkpoint(&checkpoint, &keys, line)?
+                        let Some(selected) = fit_with_evictions(
+                            &mut checkpoint,
+                            &drops,
+                            candidates,
+                            |checkpoint, keys| {
+                                self.store.fit_replace_checkpoint(checkpoint, keys, line)
+                            },
+                        )?
                         else {
                             return Ok(ArchiveExecution::PublishRefused);
                         };
-                        evicted.extend(candidates.into_iter().take(prefix.len()));
+                        evicted = selected;
                     }
                 }
                 let removals: Vec<_> = evicted.iter().map(|file| file.key).collect();
@@ -1607,6 +1618,7 @@ impl Durability {
     fn fit_replacement<'a>(
         &self,
         checkpoint: &mut ArchiveCheckpoint<'a>,
+        drops: &ReferenceDrops,
         required: usize,
         holdings: &BTreeSet<HoldingKey>,
         protected: &BTreeSet<[u8; 32]>,
@@ -1629,9 +1641,12 @@ impl Durability {
             }
             let candidates =
                 self.retention_candidates(holdings, protected, checkpoint.writes, None)?;
-            let keys: Vec<_> = candidates.iter().map(|file| file.key).collect();
-            if let Some(prefix) = self.store.fit_replace_checkpoint(checkpoint, &keys, line)? {
-                return Ok(candidates.into_iter().take(prefix.len()).collect());
+            if let Some(selected) =
+                fit_with_evictions(checkpoint, drops, candidates, |checkpoint, keys| {
+                    self.store.fit_replace_checkpoint(checkpoint, keys, line)
+                })?
+            {
+                return Ok(selected);
             }
         }
         Ok(Vec::new())
@@ -1713,6 +1728,52 @@ impl Durability {
         self.last_core = completion.core;
         true
     }
+}
+
+fn eviction_identity(file: &BoxFile) -> Result<(Shelf, [u8; 32], WallTime), DriverError> {
+    let placement = airgraph_wire::schema::decode_placement(&file.header.shelf)
+        .map_err(|_| DriverError::PersistenceProtocol)?;
+    Ok((
+        Shelf::from_placement(placement),
+        file.header.protocol_id,
+        WallTime(Duration::from_secs(file.header.expires)),
+    ))
+}
+
+/// Price the actual image and victim prefix together. Adding more dropped
+/// IDs can only increase the image charge, so each retry grows the prefix.
+fn fit_with_evictions(
+    checkpoint: &mut ArchiveCheckpoint<'_>,
+    drops: &ReferenceDrops,
+    candidates: Vec<BoxFile>,
+    fit: impl Fn(&ArchiveCheckpoint<'_>, &[BoxKey]) -> Result<Option<Vec<BoxKey>>, StoreError>,
+) -> Result<Option<Vec<BoxFile>>, DriverError> {
+    let keys: Vec<_> = candidates.iter().map(|file| file.key).collect();
+    let mut priced = 0;
+    let mut projection = None;
+    while let Some(fitting) = fit(projection.as_ref().unwrap_or(checkpoint), &keys)? {
+        if fitting.len() == priced {
+            if let Some(image) = projection {
+                checkpoint.state = image.state;
+            }
+            return Ok(Some(candidates.into_iter().take(priced).collect()));
+        }
+        priced = fitting.len();
+        let evictions = candidates[..priced]
+            .iter()
+            .map(eviction_identity)
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some(state) = drops.with_evictions(checkpoint.state.as_slice(), evictions) else {
+            return Ok(None);
+        };
+        projection = Some(ArchiveCheckpoint {
+            state: to_store(state),
+            facts: checkpoint.facts,
+            writes: checkpoint.writes,
+            removals: checkpoint.removals,
+        });
+    }
+    Ok(None)
 }
 
 #[derive(Debug)]
@@ -2374,21 +2435,17 @@ impl Node {
 
     fn apply_retention_evictions(&mut self, evicted: Vec<BoxFile>) -> Result<(), DriverError> {
         for file in &evicted {
-            let placement = airgraph_wire::schema::decode_placement(&file.header.shelf)
-                .map_err(|_| DriverError::PersistenceProtocol)?;
-            self.core.retire_archived_holding(
-                Shelf::from_placement(placement),
-                file.header.protocol_id,
-                file.body,
-                WallTime(Duration::from_secs(file.header.expires)),
-            );
+            let (shelf, id, expires) = eviction_identity(file)?;
+            self.core
+                .retire_archived_holding(shelf, id, file.body, expires);
         }
         if !evicted.is_empty() {
-            self.evicted_holdings = self.evicted_holdings.saturating_add(evicted.len() as u64);
-            eprintln!(
-                "airgraph: evicted {} holdings at the measuring line",
-                evicted.len()
-            );
+            let count = evicted.len() as u64;
+            self.evicted_holdings = self.evicted_holdings.saturating_add(count);
+            if self.observe {
+                self.events
+                    .push_back(Output::Observation(Trace::EvictedHoldings { count }));
+            }
         }
         Ok(())
     }

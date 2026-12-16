@@ -373,6 +373,9 @@ fn request_row(v: &AgEvent, data: &[u8]) -> io::Result<Value> {
     let (stage, reason) = labels
         .split_once('\0')
         .ok_or_else(|| io::Error::other("invalid request trace labels"))?;
+    if stage == "evicted_holdings" {
+        return Ok(json!({"event": stage, "reason": reason, "count": v.count}));
+    }
     let has = |flag| v.cohort & flag != 0;
     Ok(json!({
         "event": "request_path", "stage": stage, "reason": reason,

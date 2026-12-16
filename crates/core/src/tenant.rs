@@ -78,6 +78,90 @@ fn shelf_codec_rejects_a_nonzero_padding_bit() {
     assert!(Shelf::from_value(&Value::Array(vec![Value::Uint(9), b(&[0xff; 32])])).is_err());
 }
 
+/// Compact expiry-only memory of boxes evicted after custody on a shelf.
+#[derive(Clone, Debug, Default)]
+pub struct DroppedBoxes(Arc<BTreeMap<Shelf, BTreeMap<NodeId, WallTime>>>);
+
+impl DroppedBoxes {
+    pub(crate) fn record_dropped(&mut self, shelf: Shelf, id: NodeId, expires: WallTime) {
+        let entry = Arc::make_mut(&mut self.0)
+            .entry(shelf)
+            .or_default()
+            .entry(id)
+            .or_insert(expires);
+        *entry = (*entry).max(expires);
+    }
+
+    pub(crate) fn is_dropped(&self, shelf: Shelf, id: &NodeId) -> bool {
+        self.0.get(&shelf).is_some_and(|ids| ids.contains_key(id))
+    }
+
+    pub(crate) fn dropped_ids(&self, shelf: Shelf) -> impl Iterator<Item = NodeId> + '_ {
+        self.0
+            .get(&shelf)
+            .into_iter()
+            .flat_map(|ids| ids.keys().copied())
+    }
+
+    pub(crate) fn next_expiry(&self) -> Option<WallTime> {
+        self.0.values().flat_map(BTreeMap::values).copied().min()
+    }
+
+    pub(crate) fn prune_dropped(&mut self, now: WallTime) -> bool {
+        if self.next_expiry().is_none_or(|expires| expires > now) {
+            return false;
+        }
+        Arc::make_mut(&mut self.0).retain(|_, ids| {
+            ids.retain(|_, expires| *expires > now);
+            !ids.is_empty()
+        });
+        true
+    }
+
+    pub(crate) fn value(&self) -> Value {
+        Value::Array(
+            self.0
+                .iter()
+                .map(|(&shelf, ids)| {
+                    Value::Array(vec![
+                        shelf.value(),
+                        Value::Array(
+                            ids.iter()
+                                .map(|(id, expires)| {
+                                    Value::Array(vec![b(id), Value::Uint(expires.0.as_secs())])
+                                })
+                                .collect(),
+                        ),
+                    ])
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn restore(value: &Value) -> Result<Self, WireError> {
+        let mut shelves = BTreeMap::new();
+        for row in value.array()? {
+            let [shelf, ids] = tuple(row, 2)? else {
+                unreachable!("checked dropped shelf tuple")
+            };
+            let mut dropped = BTreeMap::new();
+            for row in ids.array()? {
+                let [id, expires] = tuple(row, 2)? else {
+                    unreachable!("checked dropped box tuple")
+                };
+                let expires = WallTime(Duration::from_secs(expires.uint()?));
+                if dropped.insert(id.fixed()?, expires).is_some() {
+                    return Err(WireError::Schema("duplicate dropped box"));
+                }
+            }
+            if dropped.is_empty() || shelves.insert(Shelf::from_value(shelf)?, dropped).is_some() {
+                return Err(WireError::Schema("empty or duplicate dropped shelf"));
+            }
+        }
+        Ok(Self(Arc::new(shelves)))
+    }
+}
+
 /// Inline bytes carry proof of their exact outer envelope. An archived box
 /// is only a descriptor; its metadata alone establishes no receive proof.
 #[derive(Debug, PartialEq, Eq)]

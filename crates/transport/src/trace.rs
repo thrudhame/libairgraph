@@ -18,6 +18,9 @@ pub use airgraph_core::{
 pub enum Trace {
     Policy(PolicyObservation),
     Request(RequestObservation),
+    EvictedHoldings {
+        count: u64,
+    },
     SessionSlots {
         ring: RingKey,
         snapshot: SessionSlotsSnapshot,

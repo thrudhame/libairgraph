@@ -153,6 +153,16 @@ step down per two fresh samples. `AG_K_BAND` carries both depths and the
 verified conversation and author certificate IDs. The CLI prints it as
 `k-band`; it does not block delivery or change local policy.
 
+Runtime schema 25 stores dropped box IDs and their original expiry in a
+compact snapshot table grouped by shelf. It records only discretionary
+evictions from actual custody. DATA cannot re-admit those IDs on that shelf
+before expiry. The round-0 fingerprint still covers actual holdings only.
+A low-risk Bloom also includes dropped IDs, suppressing their retransfer.
+Starting at 1,723 occupied bits, the existing newest-first full sweep can
+retransfer them to recover true missing boxes hidden by Bloom false positives.
+The receiving node still skips re-admission. Schema 24 must be re-provisioned;
+there is no wire change.
+
 Scheduled send defaults to `now`. The CLI accepts `policy CONV_ID now`,
 `policy CONV_ID quiet SECONDS`, `policy CONV_ID batch COUNT SECONDS`, and
 `flush CONV_ID`. C callers use `ag_set_emission_policy` and

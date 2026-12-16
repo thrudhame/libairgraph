@@ -521,6 +521,10 @@ pub(crate) fn own_trace(trace: Trace) -> Result<*const AgEvent, Failure> {
     match trace {
         Trace::Policy(fact) => data = encode_policy(fact, &mut view),
         Trace::Request(fact) => data = encode_request(fact, &mut view),
+        Trace::EvictedHoldings { count } => {
+            view.count = count;
+            data = request_labels(&mut view, "evicted_holdings", "measuring_line");
+        }
         Trace::SessionSlots { ring, snapshot } => {
             view.kind = AG_TRACE_SESSION_SLOTS;
             let slots = SessionSlotsAllocation::new([(ring, snapshot)])?;
