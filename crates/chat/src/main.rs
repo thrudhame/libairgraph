@@ -1,17 +1,19 @@
 use airgraph_chat_contacts::{Contacts, FILE_NAME, Id, hex};
 use airgraph_core::contract::CommandId;
+use airgraph_core::identity::{author_fingerprint, decode_shareable_card};
 use airgraph_transport::blocking::{BlockingNode, BlockingOptions, BlockingRing, ReaderLevers};
-use airgraph_transport::driver::{Output, OwnedEvent};
+use airgraph_transport::driver::{Output, OwnedEvent, SystemClock};
+use airgraph_transport::provision::provision_fresh_kit;
 use airgraph_transport::{ConversationInfo, NodeEvent};
 use clap::Parser;
 use history::{Direction, Log, PendingSend, PendingSends, Record};
 use mode::Mode;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -30,15 +32,18 @@ mod render;
 
 const POLL: Duration = Duration::from_millis(25);
 const DEFAULT_HISTORY_COUNT: usize = 20;
-const HELP: &str = "/list | /open <target> | /send <target> <text> | /history [n] | /name <ID prefix> <nickname> | /probe [n] | /help | /quit";
+const HELP: &str = "/list | /card | /open <target> | /send <target> <text> | /history [n] | /name <ID prefix> <nickname> | /probe [n] | /help | /quit";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
-#[command(version, about = "Chat in established Airgraph conversations")]
+#[command(version, about = "Run an Airgraph chat participant")]
 struct Args {
-    /// Kit containing state/, seeds.txt and optional contacts.toml (default: beside the binary).
+    /// Data directory to open or initialize (default: beside the binary).
     #[arg(long)]
     data: Option<PathBuf>,
+    /// Seed address or hostname and UDP port; repeat as needed (default: read seeds.txt).
+    #[arg(long, value_name = "ADDR:PORT")]
+    seed: Vec<String>,
     /// Override the local address selected from the route to the seed.
     #[arg(long)]
     ip: Option<IpAddr>,
@@ -62,6 +67,7 @@ struct Args {
 #[derive(PartialEq, Debug)]
 enum Input<'a> {
     List,
+    Card,
     Open(&'a str),
     Send(Cow<'a, str>, &'a str),
     History(usize),
@@ -82,6 +88,7 @@ fn input(line: &str) -> std::result::Result<Input<'_>, &'static str> {
     match (word, args) {
         ("", _) => Ok(Input::Ignore),
         ("/list", "") => Ok(Input::List),
+        ("/card", "") => Ok(Input::Card),
         ("/help", "") => Ok(Input::Help),
         ("/quit", "") => Ok(Input::Quit),
         ("/open", "") => Err("Usage: /open <nickname or ID prefix>"),
@@ -118,21 +125,114 @@ fn send_input(args: &str) -> std::result::Result<Input<'_>, &'static str> {
     Ok(Input::Send(target, text))
 }
 
-fn seed_addrs(text: &str) -> Result<Vec<SocketAddr>> {
-    let seeds: Vec<SocketAddr> = text
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::parse)
-        .collect::<std::result::Result<_, _>>()?;
-    if seeds.is_empty()
-        || seeds
-            .iter()
-            .any(|s| s.port() == 0 || s.ip().is_unspecified())
-    {
-        return Err("seeds.txt must name at least one seed address and UDP port".into());
+fn resolve_seed(seed: &str) -> Result<Vec<SocketAddr>> {
+    if seed.contains(char::is_whitespace) {
+        return Err(format!("invalid seed {seed:?}: whitespace in address").into());
     }
-    Ok(seeds)
+    let addresses: Vec<_> = seed
+        .to_socket_addrs()
+        .map_err(|error| format!("invalid seed {seed:?}: {error}"))?
+        .filter(|addr| addr.port() != 0 && !addr.ip().to_canonical().is_unspecified())
+        .collect();
+    if addresses.is_empty() {
+        return Err(format!(
+            "invalid seed {seed:?}: need a specified address and nonzero UDP port"
+        )
+        .into());
+    }
+    Ok(addresses)
+}
+
+fn seed_addrs<'a>(
+    seeds: impl IntoIterator<Item = &'a str>,
+    bind_ip: Option<IpAddr>,
+) -> Result<Vec<SocketAddr>> {
+    let resolved = seeds
+        .into_iter()
+        .map(resolve_seed)
+        .collect::<Result<Vec<_>>>()?;
+    let first = resolved
+        .first()
+        .ok_or("seeds.txt must name at least one seed address and UDP port")?;
+    // Chat owns one ring. A dual-stack name can participate in either family,
+    // but each supplied seed must have an address on the selected ring.
+    let ipv4 = first
+        .iter()
+        .map(SocketAddr::is_ipv4)
+        .find(|&ipv4| {
+            bind_ip.is_none_or(|ip| ip.is_ipv4() == ipv4)
+                && resolved
+                    .iter()
+                    .all(|addresses| addresses.iter().any(|address| address.is_ipv4() == ipv4))
+        })
+        .ok_or("seed addresses and --ip must share an IP address family")?;
+    let mut seen = BTreeSet::new();
+    Ok(resolved
+        .into_iter()
+        .flatten()
+        .filter(|addr| addr.is_ipv4() == ipv4 && seen.insert(*addr))
+        .collect())
+}
+
+fn load_seeds(
+    data: &Path,
+    supplied: &[String],
+    bind_ip: Option<IpAddr>,
+) -> Result<Vec<SocketAddr>> {
+    if !supplied.is_empty() {
+        return seed_addrs(supplied.iter().map(String::as_str), bind_ip);
+    }
+    let path = data.join("seeds.txt");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(format!("Pass --seed ADDR:PORT or supply {}", path.display()).into());
+        }
+        Err(error) => return Err(format!("{}: {error}", path.display()).into()),
+    };
+    seed_addrs(
+        text.lines().map(str::trim).filter(|line| !line.is_empty()),
+        bind_ip,
+    )
+}
+
+fn save_supplied_seeds(data: &Path, supplied: &[String]) -> io::Result<()> {
+    let path = data.join("seeds.txt");
+    if supplied.is_empty() || path.try_exists()? {
+        return Ok(());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(data)?;
+    for seed in supplied {
+        writeln!(file, "{seed}")?;
+    }
+    file.as_file().sync_all()?;
+    match file.persist_noclobber(path) {
+        Ok(_) => {
+            #[cfg(unix)]
+            fs::File::open(data)?.sync_all()?;
+            Ok(())
+        }
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.error),
+    }
+}
+
+fn ensure_state(data: &Path) -> Result<()> {
+    match fs::symlink_metadata(data.join("state")) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(data)?;
+    provision_fresh_kit(data, SystemClock::default().sample()?.wall)?;
+    Ok(())
 }
 
 fn node_address(ip: Option<IpAddr>, port: u16, seeds: &[SocketAddr]) -> Result<SocketAddr> {
@@ -699,9 +799,12 @@ fn run_chat(
     if mode == Mode::Interactive {
         lines.extend_from_slice(b"Connecting...\n");
         chat.history(DEFAULT_HISTORY_COUNT, &mut lines)?;
-        terminal.show(&lines, chat.active_label())?;
-        lines.clear();
     }
+    if chat.conversations.is_empty() {
+        lines.extend_from_slice(b"No established conversations. Use /card or /help.\n");
+    }
+    terminal.show(&lines, chat.active_label())?;
+    lines.clear();
     while !stop.load(Ordering::Relaxed) {
         match keys.try_recv() {
             Ok(line) => {
@@ -739,6 +842,7 @@ fn run_command(
 ) -> Result<()> {
     match command {
         Input::List => chat.list(mode, out)?,
+        Input::Card => show_card(node, mode, out)?,
         Input::Open(selector) => match chat.select(selector) {
             Ok(label) => {
                 writeln!(out, "Opened {label}.")?;
@@ -766,6 +870,19 @@ fn run_command(
         Input::Publish(text) => send_text(chat, node, mode, out, None, text)?,
         Input::Help => writeln!(out, "{HELP}")?,
         Input::Ignore | Input::Quit => {}
+    }
+    Ok(())
+}
+
+fn show_card(node: &mut BlockingNode, mode: Mode, out: &mut impl Write) -> Result<()> {
+    match node.export_card()? {
+        Some(encoded) => {
+            let (card, _) = decode_shareable_card(&encoded)
+                .map_err(|error| format!("node exported an invalid contact card: {error:?}"))?;
+            let fingerprint = author_fingerprint(&card.persona_pub)?;
+            render::contact_card(out, &fingerprint, &encoded)?;
+        }
+        None => render::error(out, mode, "This store has no contact card.")?,
     }
     Ok(())
 }
@@ -816,10 +933,13 @@ fn run(args: Args) -> Result<()> {
             .ok_or("binary has no parent folder")?
             .to_path_buf(),
     };
-    let seeds = seed_addrs(&fs::read_to_string(data.join("seeds.txt"))?)?;
+    let seeds = load_seeds(&data, &args.seed, args.ip)?;
     let bind = node_address(args.ip, args.port, &seeds)?;
     let recipe = profiles::load_recipe(&args.profile)?;
-    let mut node = BlockingNode::open(chat_node_options(&data, bind, seeds, &recipe))?;
+    ensure_state(&data).map_err(|error| format!("{}: {error}", data.display()))?;
+    let mut node = BlockingNode::open(chat_node_options(&data, bind, seeds, &recipe))
+        .map_err(|error| format!("{}: {error}", data.join("state").display()))?;
+    save_supplied_seeds(&data, &args.seed)?;
     if args.trace {
         node.enable_observations()?;
     }
@@ -867,6 +987,12 @@ mod tests {
             assert!(Args::try_parse_from(["airgraph-chat", mode]).is_ok());
         }
         assert!(Args::try_parse_from(["airgraph-chat", "--plain", "--interactive"]).is_err());
+    }
+
+    #[test]
+    fn card_command_accepts_no_arguments() {
+        assert_eq!(input(" /card "), Ok(Input::Card));
+        assert!(input("/card extra").is_err());
     }
 
     #[test]
@@ -1252,19 +1378,40 @@ mod tests {
 
     #[test]
     fn single_port_and_route() {
-        let seeds = seed_addrs("127.0.0.1:1700\n\n").unwrap();
+        let seeds = seed_addrs(["127.0.0.1:1700"], None).unwrap();
         assert_eq!(
             node_address(None, 65535, &seeds).unwrap(),
             "127.0.0.1:65535".parse().unwrap()
         );
         assert!(node_address(None, 0, &seeds).is_err());
-        assert!(seed_addrs("127.0.0.1:0").is_err());
-        assert!(seed_addrs("garbage").is_err());
+        assert!(seed_addrs(["127.0.0.1:0"], None).is_err());
+        assert!(seed_addrs(["garbage"], None).is_err());
         assert_eq!(
             render::one_line(printable(b"hey\n\x1b[2J").unwrap()),
             "hey\\n [2J"
         );
         assert_eq!(printable(&[0xff]), None);
+    }
+
+    #[test]
+    fn seed_names_resolve_on_the_same_ring_and_duplicate_addresses_collapse() {
+        let bind = Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        let seeds = seed_addrs(["localhost:7890", "127.0.0.1:7890"], bind).unwrap();
+        assert_eq!(seeds, ["127.0.0.1:7890".parse::<SocketAddr>().unwrap()]);
+        assert!(seed_addrs(["127.0.0.1:7890", "[::1]:7890"], None).is_err());
+        assert!(resolve_seed("[::ffff:0.0.0.0]:7890").is_err());
+    }
+
+    #[test]
+    fn first_seed_file_is_saved_without_overwriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seeds.txt");
+        save_supplied_seeds(dir.path(), &[]).unwrap();
+        assert!(!path.exists());
+        for seed in ["localhost:7890", "[::1]:7891"] {
+            save_supplied_seeds(dir.path(), &[seed.into()]).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "localhost:7890\n");
+        }
     }
 
     #[test]

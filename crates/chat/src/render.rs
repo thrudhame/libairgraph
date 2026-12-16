@@ -1,5 +1,6 @@
 use crate::mode::Mode;
 use crate::{history, local_time};
+use airgraph_chat_contacts::{Id, hex};
 use std::borrow::Cow;
 use std::io::{self, Write};
 
@@ -79,6 +80,11 @@ pub fn error(out: &mut impl Write, mode: Mode, detail: impl std::fmt::Display) -
         Mode::Plain => writeln!(out, "error: {detail}"),
         Mode::Interactive => writeln!(out, "{detail}"),
     }
+}
+
+pub fn contact_card(out: &mut impl Write, fingerprint: &Id, encoded: &str) -> io::Result<()> {
+    writeln!(out, "Persona fingerprint: {}", &hex(fingerprint)[..8])?;
+    writeln!(out, "{encoded}")
 }
 
 pub fn snippet(text: &str) -> String {
@@ -223,5 +229,12 @@ mod tests {
             terminal.out,
             b"Connecting...\n[ark]> \r\x1b[2K[12:00] [new in bob] bob: hi\n[ark]> "
         );
+    }
+
+    #[test]
+    fn contact_card_is_printed_on_its_own_line() {
+        let mut out = Vec::new();
+        contact_card(&mut out, &[0xab; 32], "airgraph1:example").unwrap();
+        assert_eq!(out, b"Persona fingerprint: abababab\nairgraph1:example\n");
     }
 }
