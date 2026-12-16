@@ -29,11 +29,16 @@ impl PqCompanion {
     }
 
     pub fn fingerprint(&self) -> Result<[u8; 32], CryptoError> {
-        hash_canonical(&Value::Array(vec![
-            Value::Text("airgraph:pq-fp:v0".into()),
-            Value::Bytes(self.public.to_vec()),
-        ]))
+        pq_fingerprint(&self.public)
     }
+}
+
+/// SPEC 2.7/5.3 fingerprint for a persona's ML-KEM-768 public key.
+pub fn pq_fingerprint(public: &[u8; 1184]) -> Result<[u8; 32], CryptoError> {
+    hash_canonical(&Value::Array(vec![
+        Value::Text("airgraph:pq-fp:v0".into()),
+        Value::Bytes(public.to_vec()),
+    ]))
 }
 
 pub fn derive_pq_companion(persona_seed: &Secret<32>) -> Result<PqCompanion, CryptoError> {

@@ -2329,6 +2329,14 @@ impl Node {
         }
     }
 
+    pub fn export_card(&self) -> Result<Option<String>, StepError> {
+        self.state
+            .self_identity
+            .as_ref()
+            .map(|identity| identity.export_card().map_err(|_| StepError::InvalidInput))
+            .transpose()
+    }
+
     /// Restore verified durable state supplied by the driver before networking.
     /// Subsequent persistence requests transfer only newly held boxes.
     pub fn restore_archive(

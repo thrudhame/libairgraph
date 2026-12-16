@@ -2,14 +2,14 @@
 use crate::author::{Author, CommittedEntry, LocalIdentity, WriterIdentity};
 use crate::contract::*;
 use crate::emission::EmissionQueue;
-use crate::identity::Knowledge;
+use crate::identity::{Knowledge, SelfIdentity};
 use crate::piece_history::PieceHistory;
 use crate::receiver::Reader;
 use crate::stream::{Position, Tip, erase_value};
 use crate::tenant::{BoxReadError, DroppedBoxes, Shelf, VerifiedBox};
 use airgraph_crypto::Secret;
 use airgraph_wire::codec::{Value, WireError, decode_strict, encode_canonical};
-use airgraph_wire::schema::{DeviceCert, b, tuple};
+use airgraph_wire::schema::{Card, DeviceCert, b, tuple};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -187,7 +187,7 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(25);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(26);
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1193,6 +1193,7 @@ impl ProcessCoverage {
 pub struct Snapshot {
     pub transaction: TransactionId,
     pub airplane: bool,
+    pub self_identity: Option<SelfIdentity>,
     pub conversations: BTreeMap<[u8; 32], Conversation>,
     pub rings: Vec<SavedRing>,
     pub held: Vec<HeldBox>,
@@ -1222,6 +1223,7 @@ impl Default for Snapshot {
         Self {
             transaction: TransactionId(0),
             airplane: false,
+            self_identity: None,
             conversations: BTreeMap::new(),
             rings: Vec::new(),
             held: Vec::new(),
@@ -1628,7 +1630,7 @@ impl Snapshot {
         held: &[HeldBox],
         after_transfer: bool,
     ) -> Result<(VersionedBytes, usize), StepError> {
-        let local = self.writer_identity()?;
+        let local = self.local_identity()?;
         if self
             .conversations
             .iter()
@@ -1731,6 +1733,9 @@ impl Snapshot {
             },
             self.depth_checkpoint
                 .map_or(Value::Null, crate::kcontrol::DepthCheckpoint::value),
+            self.self_identity
+                .as_ref()
+                .map_or(Value::Null, |identity| identity.card().value()),
             Value::Array(Vec::new()),
         ]);
         let mut bytes = encode_canonical(&value);
@@ -1771,12 +1776,17 @@ impl Snapshot {
         }
         value
     }
-    fn writer_identity(&self) -> Result<Option<&LocalIdentity>, StepError> {
+    fn local_identity(&self) -> Result<Option<&LocalIdentity>, StepError> {
         let mut writers = self
             .conversations
             .values()
             .filter_map(|conv| conv.author.as_ref());
-        let Some(first) = writers.next().map(|author| &author.identity.local) else {
+        let first = self
+            .self_identity
+            .as_ref()
+            .map(SelfIdentity::local)
+            .or_else(|| writers.next().map(|author| &author.identity.local));
+        let Some(first) = first else {
             return Ok(None);
         };
         if writers.any(|author| !Arc::ptr_eq(first, &author.identity.local)) {
@@ -2243,7 +2253,7 @@ fn snapshot_transaction(state: &VersionedBytes) -> Result<TransactionId, StepErr
         return Err(StepError::UnsupportedStoreSchema);
     }
     let mut value = decode_strict(state.bytes.as_slice()).map_err(|_| StepError::InvalidInput)?;
-    let result = tuple(&value, 20).and_then(|fields| {
+    let result = tuple(&value, 21).and_then(|fields| {
         if fields[0].uint()? != u64::from(STATE_SCHEMA.0) {
             return Err(WireError::Schema("state version"));
         }
@@ -2267,7 +2277,7 @@ fn parse_snapshot(
     value: &Value,
     mut resolve: Option<&mut dyn FnMut([u8; 32]) -> Option<Vec<u8>>>,
 ) -> Result<Snapshot, WireError> {
-    let fields = tuple(value, 20)?;
+    let fields = tuple(value, 21)?;
     if fields[0].uint()? != u64::from(STATE_SCHEMA.0) {
         return Err(WireError::Schema("state version"));
     }
@@ -2278,6 +2288,13 @@ fn parse_snapshot(
         None
     } else {
         Some(parse_local_identity(&fields[11])?)
+    };
+    let self_identity = if fields[19] == Value::Null {
+        None
+    } else {
+        let bad = WireError::Schema("self identity");
+        let local = Arc::clone(local.as_ref().ok_or(bad)?);
+        Some(SelfIdentity::restore(Card::from_value(&fields[19])?, local).map_err(|_| bad)?)
     };
     let mut conversations = BTreeMap::new();
     for value in fields[3].array()? {
@@ -2418,10 +2435,11 @@ fn parse_snapshot(
     Ok(Snapshot {
         transaction: TransactionId(fields[1].uint()?),
         airplane,
+        self_identity,
         conversations,
         rings,
         held,
-        dropped_boxes: DroppedBoxes::restore(&fields[19])?,
+        dropped_boxes: DroppedBoxes::restore(&fields[20])?,
         outbox,
         acknowledged: fields[7]
             .array()?

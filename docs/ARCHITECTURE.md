@@ -41,6 +41,13 @@ queue. Callers service poll for network and calendar progress. Dropping the
 facade joins the owner and releases its resources; callers use explicit
 `stop` for orderly shutdown. This adds no wire, store or core contract.
 
+Fresh-kit provisioning writes `state.vault/seed.cbor` before stretching the
+seed and installing the runtime store in `state/`. The runtime snapshot
+keeps only the public card and current persona/device authority. Core
+regenerates the KEM companion from the current persona seed on restore.
+`BlockingNode::export_card` asks the node owner for the public card and its
+matching KEM public key.
+
 Ordinary polls may return an already queued FIFO head before unrelated
 driver work. Before another such return, one normal service turn must
 complete, even if output remains queued. An empty FIFO still gets service

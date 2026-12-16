@@ -4,6 +4,7 @@ pub mod blocking;
 pub mod driver;
 pub mod parts;
 pub mod provenance;
+pub mod provision;
 pub mod session;
 pub mod trace;
 pub mod udp;
