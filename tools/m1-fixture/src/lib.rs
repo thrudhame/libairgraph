@@ -224,7 +224,7 @@ fn write_snapshot(state: &Path, snapshot: &Snapshot) -> FixtureResult<()> {
     let runtime = snapshot.encode(ByteLimit(fixture_limits().max_state_bytes))?;
     let _store = FileStore::open_exclusive(
         state,
-        OpenMode::Create(DurableBytes::new(
+        OpenMode::CreateWithOrdinalProof(DurableBytes::new(
             runtime.version.0,
             runtime.bytes.into_vec(),
         )),

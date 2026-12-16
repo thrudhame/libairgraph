@@ -14,11 +14,27 @@ pub(super) struct StoreCut {
     pub(super) cleanup: bool,
 }
 
+impl Durability {
+    pub(super) fn enable_legacy_compaction(&mut self) -> Result<(), DriverError> {
+        self.legacy_compaction = !self.store.requires_ordinal_proof()?;
+        Ok(())
+    }
+
+    fn legacy_removals_pending(&self) -> Result<bool, DriverError> {
+        Ok(self.legacy_compaction && self.store.retired_box_references()?.next().is_some())
+    }
+
+    fn cleanup_pending(&self) -> Result<bool, DriverError> {
+        Ok(self.store.has_cleanup() || self.legacy_removals_pending()?)
+    }
+}
+
 impl StoreCut {
     pub(super) fn capture(
-        store: &mut FileStore,
+        durable: &mut Durability,
         previous: Option<&Self>,
     ) -> Result<Self, DriverError> {
+        let store = &mut durable.store;
         let sequence = store.box_reference_high_water()?;
         let journal = store.committed_journal()?;
         let unchanged = previous.filter(|old| old.sequence == sequence && &*old.journal == journal);
@@ -47,7 +63,7 @@ impl StoreCut {
                 usage,
                 held_for_others,
             },
-            cleanup: store.has_cleanup(),
+            cleanup: durable.cleanup_pending()?,
         })
     }
 }
@@ -60,6 +76,15 @@ pub(super) struct StoreUpdate {
 pub(super) struct RecognitionUpdate {
     pub(super) change: RecognitionChange,
     pub(super) compact_nonserving: Option<Vec<u64>>,
+}
+
+impl RecognitionUpdate {
+    pub(super) fn lacks_history(&self) -> bool {
+        matches!(
+            self.change,
+            RecognitionChange::Replace { serving: None, .. }
+        )
+    }
 }
 
 pub(super) enum RecognitionChange {
@@ -152,9 +177,9 @@ impl StoreUpdate {
         old: &StoreCut,
         recognition_verified: bool,
     ) -> Result<Self, DriverError> {
-        let cut = Arc::new(StoreCut::capture(&mut durable.store, Some(old))?);
+        let sequence = durable.store.box_reference_high_water()?;
         let removed = std::mem::take(&mut durable.removed_boxes);
-        let recognition = if recognition_verified && cut.sequence != old.sequence {
+        let recognition = if recognition_verified && sequence != old.sequence {
             Some(collect_live_recognition(
                 &mut durable.store,
                 old.sequence,
@@ -164,7 +189,7 @@ impl StoreUpdate {
         } else if !recognition_verified && removed {
             Some(RecognitionUpdate {
                 change: RecognitionChange::Replace {
-                    sequence: cut.sequence,
+                    sequence,
                     serving: None,
                     removals_since: Some(0),
                 },
@@ -173,6 +198,13 @@ impl StoreUpdate {
         } else {
             None
         };
+        if recognition
+            .as_ref()
+            .is_some_and(RecognitionUpdate::lacks_history)
+        {
+            durable.enable_legacy_compaction()?;
+        }
+        let cut = Arc::new(StoreCut::capture(durable, Some(old))?);
         Ok(Self { cut, recognition })
     }
 }
@@ -193,16 +225,23 @@ pub(super) fn execute_commit(
 ) -> Result<CommitResult, DriverError> {
     // A proof created while another cleanup was in flight may not have its
     // own queued job yet. Price the admission only after applying that proof.
-    let reclaimed = proof
-        .map(|proof| cleanup_slice(durable, Some(proof), recognition).map(Box::new))
-        .transpose()?;
+    let reclaimed = if proof.is_some()
+        || (!durable.store.has_expiry_cleanup() && durable.legacy_removals_pending()?)
+    {
+        Some(Box::new(cleanup_slice(durable, proof, recognition)?))
+    } else {
+        None
+    };
     let execution = durable.execute_archive_work(work, fence)?;
     let update = match &execution {
-        ArchiveExecution::Durable(receipt, _) => {
+        ArchiveExecution::Durable(receipt, evicted) => {
             // Advance the worker's private mapping by exactly what complete
             // minted. The node still validates the receipt before using it.
             if !durable.finish_durable(receipt) {
                 return Err(DriverError::PersistenceProtocol);
+            }
+            if !evicted.is_empty() {
+                durable.enable_legacy_compaction()?;
             }
             Some(StoreUpdate::capture(durable, &before, recognition)?)
         }
@@ -264,7 +303,16 @@ pub(super) fn cleanup_slice(
         store.service_cleanup()?;
     }
     let finished_expiry = finishing_expiry && !store.has_expiry_cleanup();
-    let update = if recognition_verified && (pruned || finished_expiry) {
+    let compact_legacy = !store.has_expiry_cleanup() && durable.legacy_removals_pending()?;
+    let store = &mut durable.store;
+    if compact_legacy {
+        store.compact_box_references(sequence)?;
+    }
+    let update = if recognition_verified && compact_legacy {
+        // Legacy compaction creates a gap rather than publishing a proof.
+        // Replace the old recognition cut and invalidate stale fingerprints.
+        Some(collect_recognition(store, false, Some(0))?)
+    } else if recognition_verified && (pruned || finished_expiry) {
         Some(collect_live_recognition(
             store,
             sequence,
@@ -274,12 +322,13 @@ pub(super) fn cleanup_slice(
     } else {
         None
     };
+    let usage = store.post_sweep_usage()?;
     Ok(CleanupResult {
         sequence,
         update,
         retired,
-        more: store.has_cleanup(),
-        usage: store.post_sweep_usage()?,
+        more: durable.cleanup_pending()?,
+        usage,
         pending,
     })
 }

@@ -83,6 +83,10 @@ fn shelf_codec_rejects_a_nonzero_padding_bit() {
 pub struct DroppedBoxes(Arc<BTreeMap<Shelf, BTreeMap<NodeId, WallTime>>>);
 
 impl DroppedBoxes {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(crate) fn record_dropped(&mut self, shelf: Shelf, id: NodeId, expires: WallTime) {
         let entry = Arc::make_mut(&mut self.0)
             .entry(shelf)

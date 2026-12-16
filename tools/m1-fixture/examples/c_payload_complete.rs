@@ -79,7 +79,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let image = reader.encode(ByteLimit(limits.max_state_bytes))?;
     let mut store = FileStore::open_exclusive(
         root.join("reader"),
-        OpenMode::Create(DurableBytes::new(image.version.0, image.bytes.into_vec())),
+        OpenMode::CreateWithOrdinalProof(DurableBytes::new(
+            image.version.0,
+            image.bytes.into_vec(),
+        )),
         limits,
     )?;
     store.write_box(

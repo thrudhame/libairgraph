@@ -11,6 +11,10 @@ use std::time::Duration;
 
 fn read_state(path: &Path) -> Snapshot {
     let store = FileStore::open_exclusive(path, OpenMode::Existing, fixture_limits()).unwrap();
+    assert!(
+        store.requires_ordinal_proof().unwrap(),
+        "fixture stores must support proof-backed compaction"
+    );
     let recovered = store.recover_current().unwrap();
     Snapshot::decode(VersionedBytes {
         version: SchemaVersion(recovered.state.schema()),

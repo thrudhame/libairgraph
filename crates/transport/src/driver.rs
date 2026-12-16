@@ -257,6 +257,7 @@ struct Durability {
     // by the store. No catalog scan on writes that leave this set unchanged.
     processing: ProcessingReferences,
     removed_boxes: bool,
+    legacy_compaction: bool,
 }
 
 struct ArchiveWork {
@@ -1138,6 +1139,7 @@ impl Durability {
             measuring_line: (0, 0),
             processing: BTreeSet::new(),
             removed_boxes: false,
+            legacy_compaction: false,
         })
     }
 
@@ -2029,7 +2031,16 @@ impl Node {
             let recognition = verified
                 .then(|| collect_recognition(&mut durable.store, true, None))
                 .transpose()?;
-            let cut = Arc::new(StoreCut::capture(&mut durable.store, None)?);
+            // Dropped IDs are committed with the eviction. They still arm
+            // cleanup if the process stopped before the first tombstone sweep.
+            if !snapshot.dropped_boxes.is_empty()
+                || recognition
+                    .as_ref()
+                    .is_none_or(RecognitionUpdate::lacks_history)
+            {
+                durable.enable_legacy_compaction()?;
+            }
+            let cut = Arc::new(StoreCut::capture(&mut durable, None)?);
             let last_store = durable.last_store;
             let measuring_line = durable.measuring_line;
             Ok((
