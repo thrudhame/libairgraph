@@ -128,7 +128,10 @@ fn fixture(path: &Path, state: &Snapshot) {
     drop(
         FileStore::open(
             path,
-            OpenMode::Create(DurableBytes::new(state.version.0, state.bytes.into_vec())),
+            OpenMode::CreateWithOrdinalProof(DurableBytes::new(
+                state.version.0,
+                state.bytes.into_vec(),
+            )),
         )
         .unwrap(),
     );
