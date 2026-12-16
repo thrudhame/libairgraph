@@ -192,6 +192,9 @@ impl Node {
             )?;
             self.track_own_pull(key, id, owners);
         }
+        if let Some(shelf) = self.prepare_card_read(ring.epoch)? {
+            self.ensure_reader_pull(ring, shelf, false, false, PullPriority::Background, entropy)?;
+        }
         for writer in self.restored_writers.values_mut() {
             if let Some(pass) = writer.rings.get_mut(&key) {
                 pass.context.get_or_insert(ring.context);

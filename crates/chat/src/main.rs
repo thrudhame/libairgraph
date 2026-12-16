@@ -4,7 +4,7 @@ use airgraph_core::identity::{author_fingerprint, decode_shareable_card};
 use airgraph_transport::blocking::{BlockingNode, BlockingOptions, BlockingRing, ReaderLevers};
 use airgraph_transport::driver::{Output, OwnedEvent, SystemClock};
 use airgraph_transport::provision::provision_fresh_kit;
-use airgraph_transport::{ConversationInfo, NodeEvent};
+use airgraph_transport::{ConversationInfo, KnockTerms, NodeEvent};
 use clap::Parser;
 use history::{Direction, Log, PendingSend, PendingSends, Record};
 use mode::Mode;
@@ -32,7 +32,8 @@ mod render;
 
 const POLL: Duration = Duration::from_millis(25);
 const DEFAULT_HISTORY_COUNT: usize = 20;
-const HELP: &str = "/list | /card | /open <target> | /send <target> <text> | /history [n] | /name <ID prefix> <nickname> | /probe [n] | /help | /quit";
+const HELP: &str = "/list | /card | /connect <airgraph1:...> [intro...] | /knocks | /open <target> | /send <target> <text> | /history [n] | /name <ID prefix> <nickname> | /probe [n] | /help | /quit";
+const CONTACT_WINDOW_HOURS: u64 = 72;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
@@ -68,6 +69,8 @@ struct Args {
 enum Input<'a> {
     List,
     Card,
+    Connect(&'a str, Option<&'a str>),
+    Knocks,
     Open(&'a str),
     Send(Cow<'a, str>, &'a str),
     History(usize),
@@ -89,6 +92,13 @@ fn input(line: &str) -> std::result::Result<Input<'_>, &'static str> {
         ("", _) => Ok(Input::Ignore),
         ("/list", "") => Ok(Input::List),
         ("/card", "") => Ok(Input::Card),
+        ("/knocks", "") => Ok(Input::Knocks),
+        ("/connect", "") => Err("Usage: /connect <airgraph1:...> [intro...]"),
+        ("/connect", args) => {
+            let (card, intro) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+            let intro = intro.trim_start();
+            Ok(Input::Connect(card, (!intro.is_empty()).then_some(intro)))
+        }
         ("/help", "") => Ok(Input::Help),
         ("/quit", "") => Ok(Input::Quit),
         ("/open", "") => Err("Usage: /open <nickname or ID prefix>"),
@@ -645,6 +655,20 @@ impl Chat {
                     return Ok(Some(entry_id));
                 }
             }
+            NodeEvent::KnockReceived {
+                thread_id,
+                persona_fingerprint,
+                intro,
+            } => {
+                render::knock(
+                    out,
+                    "Knock received",
+                    &thread_id,
+                    &persona_fingerprint,
+                    true,
+                    intro.as_deref(),
+                )?;
+            }
             _ => {}
         }
         Ok(None)
@@ -801,7 +825,7 @@ fn run_chat(
         chat.history(DEFAULT_HISTORY_COUNT, &mut lines)?;
     }
     if chat.conversations.is_empty() {
-        lines.extend_from_slice(b"No established conversations. Use /card or /help.\n");
+        lines.extend_from_slice(b"No established conversations. Use /card, /connect, or /help.\n");
     }
     terminal.show(&lines, chat.active_label())?;
     lines.clear();
@@ -843,6 +867,18 @@ fn run_command(
     match command {
         Input::List => chat.list(mode, out)?,
         Input::Card => show_card(node, mode, out)?,
+        Input::Connect(card, intro) => {
+            let terms = KnockTerms {
+                epoch_hours: airgraph_wire::v0::MIN_EPOCH_HOURS,
+                window_hours: CONTACT_WINDOW_HOURS,
+                intro: intro.map(|text| text.as_bytes().to_vec()),
+            };
+            match node.send_knock(card.to_owned(), terms) {
+                Ok(_) => writeln!(out, "Knock queued.")?,
+                Err(error) => render::error(out, mode, error)?,
+            }
+        }
+        Input::Knocks => render::knocks(out, node.list_knocks()?)?,
         Input::Open(selector) => match chat.select(selector) {
             Ok(label) => {
                 writeln!(out, "Opened {label}.")?;
@@ -993,6 +1029,21 @@ mod tests {
     fn card_command_accepts_no_arguments() {
         assert_eq!(input(" /card "), Ok(Input::Card));
         assert!(input("/card extra").is_err());
+    }
+
+    #[test]
+    fn knock_commands_parse_the_card_and_optional_intro() {
+        assert_eq!(
+            input("/connect airgraph1:example"),
+            Ok(Input::Connect("airgraph1:example", None))
+        );
+        assert_eq!(
+            input("/connect airgraph1:example  hello bob"),
+            Ok(Input::Connect("airgraph1:example", Some("hello bob")))
+        );
+        assert!(input("/connect").is_err());
+        assert_eq!(input("/knocks"), Ok(Input::Knocks));
+        assert!(input("/knocks extra").is_err());
     }
 
     #[test]

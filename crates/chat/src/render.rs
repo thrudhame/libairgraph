@@ -87,6 +87,60 @@ pub fn contact_card(out: &mut impl Write, fingerprint: &Id, encoded: &str) -> io
     writeln!(out, "{encoded}")
 }
 
+pub fn knock(
+    out: &mut impl Write,
+    label: &str,
+    thread: &Id,
+    persona: &Id,
+    unverified: bool,
+    intro: Option<&[u8]>,
+) -> io::Result<()> {
+    let direction = if unverified { "from" } else { "to" };
+    write!(
+        out,
+        "{label} {} {direction} {}",
+        &hex(thread)[..8],
+        &hex(persona)[..8]
+    )?;
+    if unverified {
+        write!(out, " (unverified)")?;
+    }
+    if let Some(intro) = intro {
+        let text = String::from_utf8_lossy(intro);
+        let inert = one_line(&text).replace(
+            [
+                '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+                '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+            ],
+            " ",
+        );
+        write!(out, ": {inert}")?;
+    }
+    writeln!(out)
+}
+
+pub fn knocks(out: &mut impl Write, rows: airgraph_transport::Knocks) -> io::Result<()> {
+    if rows.outbound.is_empty() && rows.inbound.is_empty() {
+        return writeln!(out, "No knocks.");
+    }
+    for (label, unverified, rows) in [
+        ("Outbound", false, rows.outbound),
+        ("Inbound", true, rows.inbound),
+    ] {
+        for row in rows {
+            knock(
+                out,
+                label,
+                &row.thread_id,
+                &row.persona_fingerprint,
+                unverified,
+                row.intro.as_deref(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub fn snippet(text: &str) -> String {
     let line = one_line(text);
     match line.char_indices().nth(60) {
@@ -236,5 +290,23 @@ mod tests {
         let mut out = Vec::new();
         contact_card(&mut out, &[0xab; 32], "airgraph1:example").unwrap();
         assert_eq!(out, b"Persona fingerprint: abababab\nairgraph1:example\n");
+    }
+
+    #[test]
+    fn knock_intro_is_inert_and_the_claim_is_unverified() {
+        let mut out = Vec::new();
+        knock(
+            &mut out,
+            "Knock received",
+            &[0xab; 32],
+            &[0xcd; 32],
+            true,
+            Some("hi\n\u{1b}[31m\u{202e}bob".as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            b"Knock received abababab from cdcdcdcd (unverified): hi\\n [31m bob\n"
+        );
     }
 }

@@ -117,6 +117,10 @@ impl SelfIdentity {
         &self.local
     }
 
+    pub(crate) fn pq_companion(&self) -> &PqCompanion {
+        &self.pq
+    }
+
     pub fn export_card(&self) -> Result<String, IdentityError> {
         encode_shareable_card(&self.card, self.pq.public_key())
     }

@@ -314,6 +314,19 @@ impl BlockingNode {
         self.call(|_, node| node.export_card())
     }
 
+    /// Return after the outbound thread is durable. UDP placement is asynchronous.
+    pub fn send_knock(
+        &mut self,
+        card: String,
+        terms: crate::KnockTerms,
+    ) -> Result<u64, BlockingError> {
+        self.call(move |rt, node| rt.block_on(node.send_knock(card, terms)).map(|id| id.0))
+    }
+
+    pub fn list_knocks(&mut self) -> Result<crate::Knocks, BlockingError> {
+        self.call(|rt, node| rt.block_on(node.list_knocks()))
+    }
+
     pub fn list_conversations(&mut self) -> Result<Vec<crate::ConversationInfo>, BlockingError> {
         self.call(|rt, node| rt.block_on(node.list_conversations()))
     }

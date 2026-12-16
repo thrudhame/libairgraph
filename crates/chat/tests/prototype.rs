@@ -6,6 +6,9 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+#[path = "support/knock_udp.rs"]
+mod knock_udp;
+
 fn local_socket() -> UdpSocket {
     UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
 }

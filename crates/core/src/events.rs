@@ -59,6 +59,7 @@ use zeroize::{Zeroize, Zeroizing};
 mod depth_work;
 mod discovery_pace;
 mod emission_queue;
+mod knocks;
 mod pull_schedule;
 pub use depth_work::DepthObservation;
 use depth_work::DepthWork;
@@ -159,6 +160,11 @@ pub enum Command {
         author_fingerprint: [u8; 32],
     },
     ListConversations,
+    SendKnock {
+        card: String,
+        terms: crate::first_contact::KnockTerms,
+    },
+    ListKnocks,
     PublishTo {
         conv_id: [u8; 32],
         payload: Vec<u8>,
@@ -200,6 +206,14 @@ impl Command {
                 b(&author_fingerprint),
             ]),
             Self::ListConversations => Value::Array(vec![Value::Uint(7)]),
+            Self::SendKnock { card, terms } => Value::Array(vec![
+                Value::Uint(12),
+                Value::Text(card),
+                Value::Uint(terms.epoch_hours),
+                Value::Uint(terms.window_hours),
+                terms.intro.map_or(Value::Null, Value::Bytes),
+            ]),
+            Self::ListKnocks => Value::Array(vec![Value::Uint(13)]),
             Self::PublishTo { conv_id, payload } => {
                 Value::Array(vec![Value::Uint(5), b(&conv_id), Value::Bytes(payload)])
             }
@@ -292,6 +306,20 @@ fn decode_command_value(value: &Value) -> Result<Command, StepError> {
         (11, 2) => Ok(Command::FlushEmissionQueue {
             conv_id: fields[1].fixed().map_err(bad)?,
         }),
+        (12, 5) => {
+            let Value::Text(card) = &fields[1] else {
+                return Err(StepError::InvalidInput);
+            };
+            Ok(Command::SendKnock {
+                card: card.clone(),
+                terms: crate::first_contact::KnockTerms {
+                    epoch_hours: fields[2].uint().map_err(bad)?,
+                    window_hours: fields[3].uint().map_err(bad)?,
+                    intro: knocks::parse_intro(&fields[4])?,
+                },
+            })
+        }
+        (13, 1) => Ok(Command::ListKnocks),
         _ => Err(StepError::InvalidInput),
     }
 }
@@ -302,9 +330,17 @@ pub struct ConversationInfo {
     pub local_author: Option<[u8; 32]>,
 }
 
+pub use knocks::{KnockInfo, Knocks};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeEvent {
     Conversations(Vec<ConversationInfo>),
+    Knocks(Knocks),
+    KnockReceived {
+        thread_id: [u8; 32],
+        persona_fingerprint: [u8; 32],
+        intro: Option<Vec<u8>>,
+    },
     LocalReady {
         ring: RingKey,
         id: [u8; 32],
@@ -479,6 +515,21 @@ pub enum AskDecision {
 
 fn event_value(event: &NodeEvent) -> Value {
     match event {
+        NodeEvent::Knocks(rows) => Value::Array(vec![
+            Value::Uint(20),
+            Value::Array(rows.outbound.iter().map(KnockInfo::value).collect()),
+            Value::Array(rows.inbound.iter().map(KnockInfo::value).collect()),
+        ]),
+        NodeEvent::KnockReceived {
+            thread_id,
+            persona_fingerprint,
+            intro,
+        } => Value::Array(vec![
+            Value::Uint(21),
+            b(thread_id),
+            b(persona_fingerprint),
+            intro.as_deref().map_or(Value::Null, b),
+        ]),
         NodeEvent::Conversations(rows) => Value::Array(vec![
             Value::Uint(10),
             Value::Array(
@@ -793,6 +844,15 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
             peer_depth: u16::try_from(fields[4].uint().map_err(bad)?)
                 .map_err(|_| StepError::InvalidInput)?,
         }),
+        (20, 3) => Ok(NodeEvent::Knocks(Knocks {
+            outbound: knocks::parse_knocks(&fields[1])?,
+            inbound: knocks::parse_knocks(&fields[2])?,
+        })),
+        (21, 4) => Ok(NodeEvent::KnockReceived {
+            thread_id: fields[1].fixed().map_err(bad)?,
+            persona_fingerprint: fields[2].fixed().map_err(bad)?,
+            intro: knocks::parse_intro(&fields[3])?,
+        }),
         _ => Err(StepError::InvalidInput),
     }
 }
@@ -815,7 +875,10 @@ fn publish_rejection_value(rejection: CommandRejection) -> Value {
         CommandRejection::WriterIdentity(error) => (3, Some(error)),
         CommandRejection::ReservePosition(error) => (4, Some(error)),
         CommandRejection::CommitPublication(error) => (5, Some(error)),
-        CommandRejection::Import(_) | CommandRejection::ForgetRequiresListener => {
+        CommandRejection::Import(_)
+        | CommandRejection::ForgetRequiresListener
+        | CommandRejection::KnockRequiresIdentity
+        | CommandRejection::KnockRejected => {
             unreachable!("not a publication rejection")
         }
     };
@@ -1202,6 +1265,7 @@ struct CopyWork {
     epoch: u64,
     original: [u8; 32],
     boxed: VerifiedBox,
+    primary_until: Option<WallTime>,
     lookups: BTreeMap<Shelf, Lookup>,
     checks: Vec<CopyCheck>,
     started: HashSet<(Shelf, [u8; 32])>,
@@ -1418,6 +1482,7 @@ enum AfterDurable {
     EmissionExact(EmissionRelease),
     CensusCommitted(Shelf),
     AppAck([u8; 32]),
+    KnockQueued,
     ReaderData(Box<ReaderDataPage>),
     Effects(Effects),
     BatchSealed(Effects),
@@ -1514,6 +1579,7 @@ struct ReaderDataPage {
     accepted: Option<usize>,
     retired: BTreeSet<[u8; 32]>,
     copy_ids: Vec<NodeId>,
+    knock_events: Effects,
 }
 
 struct LiveRecognition {
@@ -1898,6 +1964,8 @@ pub struct Node {
     open_slice: Option<(OpenKey, u64)>,
     copy_work: HashMap<CopyKey, CopyWork>,
     copy_consumers: HashMap<PullId, CopyKey>,
+    knock_posts: HashSet<(GenerationContext, NodeId)>,
+    card_read: Option<knocks::CardRead>,
     calendar_events: Vec<NodeEvent>,
     message_validity: HashMap<[u8; 32], WallTime>,
     receipt_retries: BTreeSet<[u8; 32]>,
@@ -1997,6 +2065,8 @@ impl Node {
             open_slice: None,
             copy_work: HashMap::new(),
             copy_consumers: HashMap::new(),
+            knock_posts: HashSet::new(),
+            card_read: None,
             calendar_events: Vec::new(),
             message_validity: HashMap::new(),
             receipt_retries: BTreeSet::new(),
@@ -3287,6 +3357,7 @@ impl Node {
             None,
         )];
         effects.extend(self.schedule_pulls(key, PullScope::RejoinReaders, entropy)?);
+        effects.extend(self.schedule_knock_posts(key, entropy)?);
         effects.extend(self.schedule_census(entropy)?);
         effects.push(
             self.arm(
@@ -3342,6 +3413,9 @@ impl Node {
         self.last_clock.wall
     }
     fn fingerprint(&mut self, ring: RingKey, shelf: Shelf) -> Result<Fingerprint, StepError> {
+        if let Some(read) = self.read_only_card(shelf) {
+            return read.fingerprint();
+        }
         let tracked = self.tenants.contains_key(&shelf)
             || self.pulls.values().any(|discovery| {
                 discovery.pull.shelf == shelf
@@ -3582,9 +3656,16 @@ impl Node {
                     .pull
                     .discover_members(&[], false);
             }
+            let card_fingerprint = self
+                .read_only_card(target)
+                .map(knocks::CardRead::fingerprint)
+                .transpose()?;
             let mut examined = HashSet::new();
             loop {
                 let asks = self.pulls[&id].pull.resume_pull_with(|| {
+                    if let Some(fingerprint) = card_fingerprint {
+                        return Ok(fingerprint);
+                    }
                     Self::reader_fingerprint(
                         &mut self.reader_membership,
                         &mut self.rings,
@@ -4149,6 +4230,17 @@ impl Node {
         if destination != boxed.placement() {
             return Ok(());
         }
+        self.begin_deposit_work(key, original, epoch, boxed, None)
+    }
+
+    fn begin_deposit_work(
+        &mut self,
+        key: RingKey,
+        original: NodeId,
+        epoch: u64,
+        boxed: VerifiedBox,
+        primary_until: Option<WallTime>,
+    ) -> Result<(), StepError> {
         let copy = CopyKey {
             ring: key,
             blob: boxed.id(),
@@ -4170,10 +4262,18 @@ impl Node {
             .filter(|contact| contact.peer.id != own.id)
             .map(|contact| contact.peer)
             .collect();
-        let lookups = destination
-            .ancestors(self.kcontrol.minimum_depth())
+        let destination = boxed.placement();
+        let destinations = if primary_until.is_some() {
+            vec![destination]
+        } else {
+            destination
+                .ancestors(self.kcontrol.minimum_depth())
+                .into_iter()
+                .skip(1)
+                .collect()
+        };
+        let lookups = destinations
             .into_iter()
-            .skip(1)
             .map(|shelf| (shelf, Lookup::new(shelf.key(), book.clone())))
             .collect();
         self.copy_consumers.insert(consumer, copy);
@@ -4184,6 +4284,7 @@ impl Node {
                 epoch,
                 original,
                 boxed,
+                primary_until,
                 lookups,
                 checks: Vec::new(),
                 started: HashSet::new(),
@@ -4228,21 +4329,34 @@ impl Node {
             let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
             let work = self.copy_work.get_mut(&copy).expect("copy pass");
             if work.checks.is_empty() && work.lookups.values().all(Lookup::settled) {
-                work.checks = plan_ancestor_copies(
-                    work.original,
-                    work.boxed.placement(),
-                    self.kcontrol.minimum_depth(),
-                    copy.blob,
-                    |shelf| {
-                        let mut peers = work
-                            .lookups
-                            .get(&shelf)
-                            .map(|lookup| lookup.members().to_vec())
-                            .unwrap_or_default();
-                        peers.push(own);
-                        seat_members(&shelf.key(), &peers, v0::N_IDX)
-                    },
-                );
+                work.checks = if work.primary_until.is_some() {
+                    let shelf = work.boxed.placement();
+                    seat_members(&shelf.key(), work.lookups[&shelf].members(), v0::N_IDX)
+                        .iter()
+                        .filter_map(|seat| stripe_member(seat, &work.original))
+                        .map(|member| CopyCheck {
+                            shelf,
+                            member,
+                            blob_id: copy.blob,
+                        })
+                        .collect()
+                } else {
+                    plan_ancestor_copies(
+                        work.original,
+                        work.boxed.placement(),
+                        self.kcontrol.minimum_depth(),
+                        copy.blob,
+                        |shelf| {
+                            let mut peers = work
+                                .lookups
+                                .get(&shelf)
+                                .map(|lookup| lookup.members().to_vec())
+                                .unwrap_or_default();
+                            peers.push(own);
+                            seat_members(&shelf.key(), &peers, v0::N_IDX)
+                        },
+                    )
+                };
                 shuffle(&mut work.checks, entropy)?;
             }
             let consumer = work.consumer;
@@ -4317,6 +4431,12 @@ impl Node {
                 continue;
             };
             if work.epoch != self.rings[&copy.ring].ring.epoch() {
+                continue;
+            }
+            if work
+                .primary_until
+                .is_some_and(|until| self.current_wall() >= until)
+            {
                 continue;
             }
             let Some(check) = work
@@ -6312,11 +6432,13 @@ impl Node {
                 let real_pull = consumers
                     .iter()
                     .any(|consumer| self.pulls.contains_key(consumer));
-                let (offers, duplicates, rejected) = if self.exact_data_admission && real_pull {
-                    self.offer_verified_data(ask.shelf, &verified)
-                } else {
-                    (Vec::new(), Vec::new(), false)
-                };
+                let card_only = real_pull && self.read_only_card(ask.shelf).is_some();
+                let (offers, duplicates, rejected) =
+                    if self.exact_data_admission && real_pull && !card_only {
+                        self.offer_verified_data(ask.shelf, &verified)
+                    } else {
+                        (Vec::new(), Vec::new(), false)
+                    };
                 if single_copy_checked && offers.is_empty() {
                     effects.extend(self.finish_copy_consumers(
                         &consumers, ask, &verified, snapshot, entropy, read,
@@ -6344,6 +6466,37 @@ impl Node {
                     shelf: ask.shelf,
                     boxes: verified.iter().map(VerifiedBox::id).collect(),
                 });
+                let knock_events = self.read_card_boxes(ask.shelf, &verified)?;
+                if let Some(seen) = &mut attempt.finite_copy_seen {
+                    seen.extend(verified.iter().map(VerifiedBox::id));
+                }
+                if card_only {
+                    let changed = !knock_events.is_empty();
+                    effects.extend(knock_events);
+                    let page = ReaderDataPage {
+                        attempt,
+                        ask,
+                        consumers,
+                        snapshot,
+                        nonempty,
+                        all_valid,
+                        single_copy_checked,
+                        received: self.current_wall(),
+                        offers: Vec::new(),
+                        duplicates: Vec::new(),
+                        accepted: None,
+                        retired: BTreeSet::new(),
+                        copy_ids: Vec::new(),
+                        knock_events: Vec::new(),
+                    };
+                    let effects =
+                        self.finish_reader_page(page, effects, all_valid, 0, entropy, read)?;
+                    return if changed {
+                        self.persist(AfterDurable::Effects(effects))
+                    } else {
+                        Ok(effects)
+                    };
+                }
                 // Census trials belong to fetched envelopes, irrespective of
                 // later admission or stream processing, not to retained holdings.
                 let network_epoch = Self::network_epoch(self.last_clock);
@@ -6360,9 +6513,6 @@ impl Node {
                         &verified,
                     );
                 let now = self.current_wall();
-                if let Some(seen) = &mut attempt.finite_copy_seen {
-                    seen.extend(verified.iter().map(VerifiedBox::id));
-                }
                 // Tag every exact verified answer, including read-only DATA,
                 // recognition continuations and already-held protocol IDs.
                 for &consumer in &consumers {
@@ -6391,6 +6541,7 @@ impl Node {
                         accepted: None,
                         retired: BTreeSet::new(),
                         copy_ids: verified.iter().map(VerifiedBox::id).collect(),
+                        knock_events,
                     })));
                 }
                 let mut new = Vec::new();
@@ -6449,7 +6600,10 @@ impl Node {
                     accepted: None,
                     retired: BTreeSet::new(),
                     copy_ids: Vec::new(),
+                    knock_events: Vec::new(),
                 };
+                let knock_changed = !knock_events.is_empty();
+                effects.extend(knock_events);
                 effects = self.finish_reader_page(
                     page,
                     effects,
@@ -6458,7 +6612,7 @@ impl Node {
                     entropy,
                     read,
                 )?;
-                if !new.is_empty() || !read_only.is_empty() || census_changed {
+                if !new.is_empty() || !read_only.is_empty() || census_changed || knock_changed {
                     return self.persist(AfterDurable::Effects(effects));
                 }
             }
@@ -6508,7 +6662,7 @@ impl Node {
 
     fn finish_admitted_data(
         &mut self,
-        page: ReaderDataPage,
+        mut page: ReaderDataPage,
         entropy: &mut dyn Entropy,
         read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
@@ -6533,13 +6687,13 @@ impl Node {
             }
         }
         let added = admitted.len();
+        let mut effects = std::mem::take(&mut page.knock_events);
         if self.context_for(page.ask.context.ring) != Some(page.ask.context) || !self.online {
             self.capture_committed_serving();
-            return Ok(Vec::new());
+            return Ok(effects);
         }
         self.withhold_merge(shelf, &admitted, entropy)?;
         self.capture_committed_serving();
-        let mut effects = Vec::new();
         if page.single_copy_checked {
             effects.extend(self.finish_copy_consumers_for_ids(
                 &page.consumers,
@@ -6954,6 +7108,14 @@ impl Node {
         };
         let mut bloom = Bloom::empty(salt);
         if !copy_only {
+            if let Some(read) = self.read_only_card(ask.shelf) {
+                for id in &read.seen {
+                    bloom.insert_digest(
+                        &hash_canonical(&bloom_preimage(&salt, id))
+                            .map_err(|_| StepError::InvalidInput)?,
+                    );
+                }
+            }
             for id in self
                 .tenants
                 .get(&ask.shelf)
@@ -8105,6 +8267,8 @@ impl Node {
         self.validated_sessions.clear();
         self.copy_work.clear();
         self.copy_consumers.clear();
+        self.knock_posts.clear();
+        self.card_read = None;
         self.asks = AskPool::new(v0::DEVICE_CONNECTIONS);
         for work in self.rings.values_mut() {
             work.ring.suspend();
@@ -8162,6 +8326,7 @@ impl Node {
     }
 
     fn retire_copy_ring(&mut self, key: RingKey) {
+        self.knock_posts.retain(|(context, _)| context.ring != key);
         let consumers: Vec<_> = self
             .copy_work
             .iter()
@@ -8309,6 +8474,13 @@ impl Node {
             self.retire_pending_plaintext(clock.wall);
         }
         let epoch = Self::network_epoch(clock);
+        if self
+            .card_read
+            .as_ref()
+            .is_some_and(|read| read.epoch != epoch)
+        {
+            self.card_read = None;
+        }
         if self.state.census.finalize(epoch).is_some()
             && let Some(pressure) = self.state.census.pressure()
         {
@@ -8437,6 +8609,8 @@ impl Node {
                 }
             }
             Command::ListConversations => self.conversation_output(envelope.id),
+            Command::SendKnock { card, terms } => self.queue_knock(&card, terms, entropy),
+            Command::ListKnocks => self.knock_output(envelope.id),
             Command::PublishTo { conv_id, payload } => self.submit_publication(
                 Publication {
                     conv_id,
@@ -9424,6 +9598,7 @@ impl Node {
                 effects
             }
             AfterDurable::AppAck(_) => Vec::new(),
+            AfterDurable::KnockQueued => self.schedule_all_knock_posts(entropy)?,
             AfterDurable::Forgotten {
                 conv_id, command, ..
             } => {
@@ -10216,6 +10391,7 @@ impl Node {
                 for key in keys {
                     effects.extend(self.send_registration_jobs(key, None, entropy)?);
                     effects.extend(self.schedule_pulls(key, PullScope::AllHeld, entropy)?);
+                    effects.extend(self.schedule_knock_posts(key, entropy)?);
                 }
                 effects.push(self.arm_pull_cadence(Duration::from_secs(v0::PULL_SECS))?);
                 Ok(effects)
@@ -13287,6 +13463,204 @@ mod observation_tests {
         send
     }
 
+    #[test]
+    fn phase2_knock_creates_a_durable_intent_before_sending() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        let alice = crate::identity::provision_fresh_identity(
+            &airgraph_crypto::Secret::new([1; 32]),
+            airgraph_crypto::Secret::new([2; 32]),
+        )
+        .unwrap();
+        let bob = crate::identity::provision_fresh_identity(
+            &airgraph_crypto::Secret::new([3; 32]),
+            airgraph_crypto::Secret::new([4; 32]),
+        )
+        .unwrap();
+        node.state.self_identity = Some(alice);
+        let command = Input::Command(CommandEnvelope {
+            id: CommandId(42),
+            body: VersionedBytes {
+                version: COMMAND_SCHEMA,
+                bytes: BoundedBytes::new(
+                    encode_canonical(&Value::Array(vec![
+                        Value::Uint(12),
+                        Value::Text(bob.export_card().unwrap()),
+                        Value::Uint(8),
+                        Value::Uint(96),
+                        b(b"hello"),
+                    ])),
+                    ByteLimit(4096),
+                )
+                .unwrap(),
+            },
+        });
+        let clock = node.last_clock;
+        let effects = node.step(command, clock, &mut entropy).unwrap();
+        let [Effect::Persist(persist)] = effects.as_slice() else {
+            panic!("a knock must first issue only a WAL request: {effects:?}");
+        };
+        let transaction = persist.transaction;
+        let saved = phase2_checkpoint(&effects);
+        assert_eq!(saved.outbound_knocks.len(), 1);
+        let thread = &saved.outbound_knocks[0].thread;
+        assert_eq!(thread.recipient, bob.card());
+        assert_eq!(
+            thread.offer.terms.intro.as_deref(),
+            Some(b"hello".as_slice())
+        );
+        let key = phase2_join_with_peer(&mut node, holder_peer(6));
+        let ring = &mut node.rings.get_mut(&key).unwrap().ring;
+        assert!(ring.registrations_scheduled(ring.context()));
+        let wrong = TransactionId(persist.transaction.0 + 1);
+        let effects = node
+            .step(Input::Durable(wrong), clock, &mut entropy)
+            .unwrap();
+        assert!(effects.is_empty(), "the wrong receipt released work");
+        assert!(node.copy_work.is_empty());
+        let effects = node
+            .step(Input::Durable(transaction), clock, &mut entropy)
+            .unwrap();
+        let target = crate::first_contact::card_shelf(
+            &bob.card(),
+            Node::network_epoch(clock),
+            crate::first_contact::M1_CARD_DEPTH,
+        )
+        .unwrap();
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Send(send)
+                if send.metadata.request.context.ring == key
+                    && airgraph_wire::schema::decode_verb(send.body.as_slice()) == Ok(Verb::FindNode { target: target.key() })
+        )));
+        assert!(
+            node.copy_work
+                .values()
+                .any(|work| work.boxed.placement() == target)
+        );
+    }
+
+    fn phase2_checkpoint(effects: &Effects) -> Snapshot {
+        let crate::recovery::PersistOperation::Replace { state } = checkpoint(effects) else {
+            panic!("expected replacement snapshot");
+        };
+        Snapshot::decode(state).unwrap()
+    }
+
+    fn phase2_join_with_peer(node: &mut Node, peer: Peer) -> RingKey {
+        let key = node.config.rings[0].key;
+        let ring = &mut node.rings.get_mut(&key).unwrap().ring;
+        let context = ring.context();
+        ring.observe_contact(
+            context,
+            Contact {
+                peer,
+                namer: None,
+                first_hand: true,
+            },
+        );
+        assert!(ring.joined(context));
+        node.online = true;
+        key
+    }
+
+    #[test]
+    fn phase2_turn_and_reopen_redrop_the_same_thread_and_deduplicate_the_recipient() {
+        use crate::first_contact::{KnockTerms, M1_CARD_DEPTH, open_knock_drop};
+        use crate::identity::provision_fresh_identity;
+        use airgraph_crypto::Secret;
+        let (mut alice, mut entropy, _, _) = pull_input();
+        alice.state.self_identity =
+            Some(provision_fresh_identity(&Secret::new([11; 32]), Secret::new([12; 32])).unwrap());
+        let (mut bob, mut bob_entropy, _, _) = pull_input();
+        bob.state.self_identity =
+            Some(provision_fresh_identity(&Secret::new([13; 32]), Secret::new([14; 32])).unwrap());
+        let card = bob.export_card().unwrap().unwrap();
+        let key = phase2_join_with_peer(&mut alice, holder_peer(6));
+        let ring = &mut alice.rings.get_mut(&key).unwrap().ring;
+        assert!(ring.registrations_scheduled(ring.context()));
+        let clock = alice.last_clock;
+        let command = Command::SendKnock {
+            card,
+            terms: KnockTerms {
+                epoch_hours: 8,
+                window_hours: 96,
+                intro: Some(b"one thread".to_vec()),
+            },
+        }
+        .encode(CommandId(7))
+        .unwrap();
+        let write = alice.step(command, clock, &mut entropy).unwrap();
+        let saved_alice = phase2_checkpoint(&write);
+        alice
+            .step(persistence_receipt(write), clock, &mut entropy)
+            .unwrap();
+        let first = alice.copy_work.values().next().unwrap().boxed.clone();
+        assert!(
+            alice
+                .schedule_knock_posts(key, &mut entropy)
+                .unwrap()
+                .is_empty()
+        );
+
+        let first_shelf = bob.prepare_card_read(0).unwrap().unwrap();
+        let notices = bob
+            .read_card_boxes(first_shelf, std::slice::from_ref(&first))
+            .unwrap();
+        assert_eq!(notices.len(), 1);
+        let write = bob.persist(AfterDurable::Effects(notices)).unwrap();
+        let saved_bob = phase2_checkpoint(&write);
+        let received = bob
+            .step(persistence_receipt(write), clock, &mut bob_entropy)
+            .unwrap();
+        assert!(received.iter().any(|effect| matches!(
+            effect,
+            Effect::Emit(event) if matches!(decode_event(event), Ok(NodeEvent::KnockReceived { .. }))
+        )));
+
+        let (mut reopened, _, _, _) = pull_input();
+        reopened.install_restored(saved_alice);
+        let turn = ClockSample {
+            wall: WallTime(Duration::from_secs(v0::NETWORK_EPOCH_HOURS * 3600)),
+            ..clock
+        };
+        reopened.last_clock = turn;
+        reopened.rings.clear();
+        reopened.pulls.clear();
+        reopened.initialize_rings(turn, &mut entropy).unwrap();
+        let key = phase2_join_with_peer(&mut reopened, holder_peer(6));
+        assert!(
+            !reopened
+                .finish_registration_schedule(key, &mut entropy)
+                .unwrap()
+                .is_empty()
+        );
+        let second = reopened.copy_work.values().next().unwrap().boxed.clone();
+        assert_ne!(first.id(), second.id());
+        assert_ne!(first.placement(), second.placement());
+        let local = saved_bob.self_identity.as_ref().unwrap();
+        let next = open_knock_drop(local, 1, M1_CARD_DEPTH, &second).unwrap();
+        let original = &saved_bob.inbound_knocks[0].opened;
+        assert_eq!(next.keys.thread_id, original.keys.thread_id);
+        assert_eq!(next.keys.transcript_hash, original.keys.transcript_hash);
+        assert_eq!(next.keys.knock.as_bytes(), original.keys.knock.as_bytes());
+
+        let (mut recipient, _, _, _) = pull_input();
+        recipient.install_restored(saved_bob);
+        recipient.last_clock = turn;
+        let shelf = recipient.prepare_card_read(1).unwrap().unwrap();
+        assert!(
+            recipient
+                .read_card_boxes(shelf, &[first, second])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(recipient.state.inbound_knocks.len(), 1);
+        assert!(!recipient.tenants.contains_key(&shelf));
+        assert!(
+            !reopened.state.outbound_knocks[0].in_window(WallTime(Duration::from_secs(96 * 3600)))
+        );
+    }
+
     fn satisfy_fixture_ladder(node: &mut Node, key: RingKey, placement: Shelf) {
         let ring = &node.rings[&key].ring;
         let (context, epoch) = (ring.context(), ring.epoch());
@@ -15571,6 +15945,7 @@ mod observation_tests {
                     epoch: node.rings[&context.ring].ring.epoch(),
                     original: [8; 32],
                     boxed,
+                    primary_until: None,
                     lookups: BTreeMap::new(),
                     checks: vec![CopyCheck {
                         shelf,
@@ -17042,6 +17417,7 @@ mod observation_tests {
                     epoch: 0,
                     original: own.id,
                     boxed: deposit.clone(),
+                    primary_until: None,
                     lookups: BTreeMap::new(),
                     checks: vec![CopyCheck {
                         shelf,

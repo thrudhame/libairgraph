@@ -1,0 +1,281 @@
+//! The node's first-contact WAL, placement, and current-edition reader.
+use super::*;
+use crate::first_contact::{
+    InboundKnock, KnockTerms, M1_CARD_DEPTH, OutboundKnock, build_knock_thread, card_shelf,
+    open_knock_drop, seal_knock_drop,
+};
+use crate::identity::{author_fingerprint, decode_shareable_card};
+use airgraph_crypto::CryptoError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnockInfo {
+    pub thread_id: [u8; 32],
+    pub persona_fingerprint: [u8; 32],
+    pub intro: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Knocks {
+    pub outbound: Vec<KnockInfo>,
+    pub inbound: Vec<KnockInfo>,
+}
+
+impl KnockInfo {
+    fn new(thread_id: NodeId, persona: &NodeId, intro: Option<&[u8]>) -> Result<Self, StepError> {
+        let persona_fingerprint =
+            author_fingerprint(persona).map_err(|_| StepError::InvalidInput)?;
+        Ok(Self {
+            thread_id,
+            persona_fingerprint,
+            intro: intro.map(<[u8]>::to_vec),
+        })
+    }
+
+    pub(super) fn value(&self) -> Value {
+        Value::Array(vec![
+            b(&self.thread_id),
+            b(&self.persona_fingerprint),
+            self.intro.as_deref().map_or(Value::Null, b),
+        ])
+    }
+}
+
+pub(super) fn parse_intro(value: &Value) -> Result<Option<Vec<u8>>, StepError> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Bytes(bytes) => Ok(Some(bytes.clone())),
+        _ => Err(StepError::InvalidInput),
+    }
+}
+
+pub(super) fn parse_knocks(value: &Value) -> Result<Vec<KnockInfo>, StepError> {
+    let bad = |_| StepError::InvalidInput;
+    value
+        .array()
+        .map_err(bad)?
+        .iter()
+        .map(|row| {
+            let fields = tuple(row, 3).map_err(bad)?;
+            Ok(KnockInfo {
+                thread_id: fields[0].fixed().map_err(bad)?,
+                persona_fingerprint: fields[1].fixed().map_err(bad)?,
+                intro: parse_intro(&fields[2])?,
+            })
+        })
+        .collect()
+}
+
+pub(super) struct CardRead {
+    pub(super) epoch: u64,
+    shelf: Shelf,
+    pub(super) seen: BTreeSet<NodeId>,
+}
+
+impl CardRead {
+    pub(super) fn fingerprint(&self) -> Result<Fingerprint, StepError> {
+        hash_canonical(&set_fingerprint_preimage(self.seen.iter().copied()))
+            .map(fingerprint_from_digest)
+            .map_err(|_| StepError::InvalidInput)
+    }
+}
+
+fn knock_error(error: CryptoError) -> StepError {
+    match error {
+        CryptoError::Entropy => StepError::Entropy(EntropyError::Unavailable),
+        _ => StepError::CommandRejected(CommandRejection::KnockRejected),
+    }
+}
+
+impl Node {
+    pub(super) fn queue_knock(
+        &mut self,
+        card_text: &str,
+        terms: KnockTerms,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let identity = self
+            .state
+            .self_identity
+            .as_ref()
+            .ok_or(StepError::CommandRejected(
+                CommandRejection::KnockRequiresIdentity,
+            ))?;
+        let (card, pq) = decode_shareable_card(card_text)
+            .map_err(|_| StepError::CommandRejected(CommandRejection::KnockRejected))?;
+        let thread =
+            build_knock_thread(identity, card, &pq, terms, entropy).map_err(knock_error)?;
+        if self
+            .state
+            .outbound_knocks
+            .iter()
+            .any(|row| row.thread.keys.thread_id == thread.keys.thread_id)
+        {
+            return Err(StepError::Entropy(EntropyError::Unavailable));
+        }
+        self.state.outbound_knocks.push(OutboundKnock {
+            started: WallTime(Duration::from_secs(self.current_wall().0.as_secs())),
+            thread,
+        });
+        self.persist(AfterDurable::KnockQueued)
+    }
+
+    pub(super) fn knock_output(&self, id: CommandId) -> Result<Effects, StepError> {
+        let outbound = self
+            .state
+            .outbound_knocks
+            .iter()
+            .map(|row| {
+                KnockInfo::new(
+                    row.thread.keys.thread_id,
+                    &row.thread.recipient.persona_pub,
+                    row.thread.offer.terms.intro.as_deref(),
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        let inbound = self
+            .state
+            .inbound_knocks
+            .iter()
+            .map(|row| {
+                KnockInfo::new(
+                    row.opened.keys.thread_id,
+                    &row.opened.offer.sender.persona_pub,
+                    row.opened.offer.terms.intro.as_deref(),
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(vec![Self::emit(
+            NodeEvent::Knocks(Knocks { outbound, inbound }),
+            Some(id),
+        )])
+    }
+
+    pub(super) fn schedule_all_knock_posts(
+        &mut self,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let rings: Vec<_> = self.rings.keys().copied().collect();
+        let mut effects = Vec::new();
+        for key in rings {
+            effects.extend(self.schedule_knock_posts(key, entropy)?);
+        }
+        Ok(effects)
+    }
+
+    pub(super) fn schedule_knock_posts(
+        &mut self,
+        ring: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        if self.state.outbound_knocks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(ready) = self.reader_pull_ring(ring) else {
+            return Ok(Vec::new());
+        };
+        if ready.candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let own = self.peer_for(ring).ok_or(StepError::InvalidInput)?;
+        let now = self.current_wall();
+        let mut started = false;
+        for index in 0..self.state.outbound_knocks.len() {
+            let row = &self.state.outbound_knocks[index];
+            let owner = (ready.context, row.thread.keys.thread_id);
+            if row.in_window(now) && !self.knock_posts.contains(&owner) {
+                let boxed = seal_knock_drop(&row.thread, ready.epoch, M1_CARD_DEPTH, entropy)
+                    .map_err(knock_error)?;
+                self.begin_deposit_work(ring, own.id, ready.epoch, boxed, Some(row.post_until()))?;
+                self.knock_posts.insert(owner);
+                started = true;
+            }
+        }
+        if started {
+            self.advance_copies(ring, entropy)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub(super) fn prepare_card_read(&mut self, epoch: u64) -> Result<Option<Shelf>, StepError> {
+        let Some(identity) = &self.state.self_identity else {
+            return Ok(None);
+        };
+        if let Some(read) = &self.card_read
+            && read.epoch == epoch
+        {
+            return Ok(Some(read.shelf));
+        }
+        let shelf = card_shelf(&identity.card(), epoch, M1_CARD_DEPTH)
+            .map_err(|_| StepError::InvalidInput)?;
+        self.card_read = Some(CardRead {
+            epoch,
+            shelf,
+            seen: BTreeSet::new(),
+        });
+        Ok(Some(shelf))
+    }
+
+    pub(super) fn read_only_card(&self, shelf: Shelf) -> Option<&CardRead> {
+        self.card_read
+            .as_ref()
+            .filter(|read| read.shelf == shelf && !self.tenants.contains_key(&shelf))
+    }
+
+    pub(super) fn read_card_boxes(
+        &mut self,
+        shelf: Shelf,
+        boxes: &[VerifiedBox],
+    ) -> Result<Effects, StepError> {
+        let now = self.current_wall();
+        let epoch = Self::network_epoch(self.last_clock);
+        let Some(read) = self
+            .card_read
+            .as_mut()
+            .filter(|read| read.epoch == epoch && read.shelf == shelf)
+        else {
+            return Ok(Vec::new());
+        };
+        let identity = self
+            .state
+            .self_identity
+            .as_ref()
+            .ok_or(StepError::InvalidInput)?;
+        let mut effects = Vec::new();
+        for boxed in boxes {
+            if !read.seen.insert(boxed.id()) {
+                continue;
+            }
+            let Ok(opened) = open_knock_drop(identity, epoch, M1_CARD_DEPTH, boxed) else {
+                continue;
+            };
+            let thread_id = opened.keys.thread_id;
+            if self
+                .state
+                .inbound_knocks
+                .iter()
+                .any(|row| row.opened.keys.thread_id == thread_id)
+            {
+                continue;
+            }
+            let knock = KnockInfo::new(
+                thread_id,
+                &opened.offer.sender.persona_pub,
+                opened.offer.terms.intro.as_deref(),
+            )?;
+            self.state.inbound_knocks.push(InboundKnock {
+                received: now,
+                opened,
+            });
+            effects.push(Self::emit(
+                NodeEvent::KnockReceived {
+                    thread_id,
+                    persona_fingerprint: knock.persona_fingerprint,
+                    intro: knock.intro,
+                },
+                None,
+            ));
+        }
+        Ok(effects)
+    }
+}

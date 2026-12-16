@@ -444,25 +444,34 @@ fn schema_24_store_requires_reprovision_without_repair() {
 
 #[test]
 fn rejects_schema_25_without_modifying_files() {
+    // Exact Snapshot::default() bytes from 39d903a.
+    assert_rejects_legacy_runtime_snapshot(
+        25,
+        include_str!("fixtures/schema-25-empty-runtime.hex"),
+    );
+}
+
+#[test]
+fn phase2_schema_26_store_is_refused_without_rewriting_the_checkpoint() {
+    // Exact Snapshot::default() bytes from ea07409.
+    assert_rejects_legacy_runtime_snapshot(
+        26,
+        include_str!("fixtures/schema-26-empty-runtime.hex"),
+    );
+}
+
+fn assert_rejects_legacy_runtime_snapshot(schema: u32, fixture: &str) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("state");
-    let state = Snapshot::default().encode(ByteLimit(usize::MAX)).unwrap();
-    let codec = airgraph_wire::codec::decode_strict(state.bytes.as_slice()).unwrap();
-    let Value::Array(mut fields) = codec else {
-        panic!("snapshot tuple");
-    };
-    assert_eq!(fields.len(), usize::from(state.version.0 == 26) + 20);
-    if state.version.0 == 26 {
-        fields.remove(19);
-    }
-    fields[0] = Value::Uint(25);
+    let hex = fixture.trim();
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
     drop(
         FileStore::open(
             &root,
-            OpenMode::CreateWithOrdinalProof(DurableBytes::new(
-                25,
-                airgraph_wire::codec::encode_canonical(&Value::Array(fields)),
-            )),
+            OpenMode::CreateWithOrdinalProof(DurableBytes::new(schema, bytes)),
         )
         .unwrap(),
     );
@@ -470,7 +479,11 @@ fn rejects_schema_25_without_modifying_files() {
     let before = store_tree_files(&root);
     let error = Node::open(options(&root, pointer(), false))
         .err()
-        .expect("schema 25 must require re-provisioning");
+        .unwrap_or_else(|| panic!("schema {schema} must require re-provisioning"));
+    assert!(matches!(
+        error,
+        airgraph_transport::DriverError::UnsupportedStoreSchema
+    ));
     assert_eq!(error.to_string(), "unsupported store schema, re-provision");
     assert_eq!(store_tree_files(&root), before);
 }
