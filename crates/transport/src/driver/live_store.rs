@@ -4,6 +4,7 @@ use super::*;
 use airgraph_store::{CommittedBoxReader, ExpiryDecision};
 use tokio::sync::oneshot;
 
+#[derive(Clone)]
 pub(super) struct StoreCut {
     pub(super) reader: Arc<CommittedBoxReader>,
     pub(super) journal: Arc<[CommittedRef]>,
@@ -179,6 +180,7 @@ impl StoreUpdate {
 pub(super) struct CommitResult {
     pub(super) execution: ArchiveExecution,
     pub(super) update: Option<StoreUpdate>,
+    pub(super) reclaimed: Option<Box<CleanupResult>>,
 }
 
 pub(super) fn execute_commit(
@@ -187,7 +189,13 @@ pub(super) fn execute_commit(
     fence: u64,
     before: Arc<StoreCut>,
     recognition: bool,
+    proof: Option<RemovalProof>,
 ) -> Result<CommitResult, DriverError> {
+    // A proof created while another cleanup was in flight may not have its
+    // own queued job yet. Price the admission only after applying that proof.
+    let reclaimed = proof
+        .map(|proof| cleanup_slice(durable, Some(proof), recognition).map(Box::new))
+        .transpose()?;
     let execution = durable.execute_archive_work(work, fence)?;
     let update = match &execution {
         ArchiveExecution::Durable(receipt, _) => {
@@ -200,7 +208,11 @@ pub(super) fn execute_commit(
         }
         ArchiveExecution::PublishRefused => None,
     };
-    Ok(CommitResult { execution, update })
+    Ok(CommitResult {
+        execution,
+        update,
+        reclaimed,
+    })
 }
 
 pub(super) struct CleanupResult {
@@ -208,6 +220,8 @@ pub(super) struct CleanupResult {
     pub(super) update: Option<RecognitionUpdate>,
     pub(super) retired: Vec<u64>,
     pub(super) more: bool,
+    pub(super) usage: airgraph_store::StoreUsage,
+    pub(super) pending: Option<RemovalProof>,
 }
 
 pub(super) struct RemovalProof {
@@ -225,7 +239,16 @@ pub(super) fn cleanup_slice(
     let sequence = store.box_reference_high_water()?;
     let mut retired = Vec::new();
     let mut pruned = false;
-    if let Some(proof) = proof.filter(|proof| proof.sequence == sequence) {
+    let mut pending = proof.filter(|proof| proof.sequence <= sequence);
+    let finishing_expiry = store.has_expiry_cleanup();
+    if finishing_expiry {
+        store.service_cleanup()?;
+    }
+    // A newer archive sequence cannot unprove an old removal. Expiry keeps
+    // its own authority until its removal records are durably materialized.
+    if !store.has_expiry_cleanup()
+        && let Some(proof) = pending.take()
+    {
         let ordinals: Vec<_> = proof
             .serving
             .iter()
@@ -237,8 +260,9 @@ pub(super) fn cleanup_slice(
         pruned = !ordinals.is_empty();
         retired = proof.serving;
     }
-    let finishing_expiry = store.has_expiry_cleanup();
-    store.service_cleanup()?;
+    if !finishing_expiry || pruned {
+        store.service_cleanup()?;
+    }
     let finished_expiry = finishing_expiry && !store.has_expiry_cleanup();
     let update = if recognition_verified && (pruned || finished_expiry) {
         Some(collect_live_recognition(
@@ -255,6 +279,8 @@ pub(super) fn cleanup_slice(
         update,
         retired,
         more: store.has_cleanup(),
+        usage: store.post_sweep_usage()?,
+        pending,
     })
 }
 
@@ -324,6 +350,17 @@ impl<T> StoreReply<T> {
             Err(error) => Some(Err(
                 StoreError::worker_io(std::io::Error::other(error)).into()
             )),
+        }
+    }
+
+    pub(super) fn take_ready_when(
+        &mut self,
+        accept: impl FnOnce(&Result<T, DriverError>) -> bool,
+    ) -> Option<Result<T, DriverError>> {
+        if self.is_ready() && self.ready.as_ref().is_some_and(accept) {
+            self.ready.take()
+        } else {
+            None
         }
     }
 }

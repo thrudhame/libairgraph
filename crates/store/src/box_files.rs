@@ -1509,12 +1509,12 @@ impl BoxFiles {
                 "expiry materialization pending",
             ));
         }
-        if !self.has_proof() {
+        let Some(proof) = &self.proof else {
             return Err(StoreError::new(
                 ErrorKind::UnsupportedVersion,
                 "ordinal proof unavailable",
             ));
-        }
+        };
         if !self.complete {
             return Err(StoreError::new(
                 ErrorKind::InvalidOperation,
@@ -1530,6 +1530,7 @@ impl BoxFiles {
         }
         removals_set
             .into_iter()
+            .filter(|&sequence| !proof.contains(sequence))
             .map(|sequence| {
                 self.removed.get(&sequence).copied().ok_or_else(|| {
                     StoreError::new(ErrorKind::InvalidOperation, "unknown selected removal")

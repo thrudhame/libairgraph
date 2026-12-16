@@ -69,20 +69,26 @@ impl<T: Send + 'static> StoreWorker<T> {
             }
         }
         let _close = Close(mailbox);
-        while let Some(job) = Self::take_work(mailbox) {
+        let mut cleanup_turn = false;
+        while let Some(job) = Self::take_work(mailbox, &mut cleanup_turn) {
             job(state);
         }
     }
 
-    fn take_work(mailbox: &Mailbox<T>) -> Option<Work<T>> {
+    fn take_work(mailbox: &Mailbox<T>, cleanup_turn: &mut bool) -> Option<Work<T>> {
         let (queue, wake) = mailbox;
         let mut queue = queue.lock().expect("store queue");
         loop {
-            if let Some(job) = queue
-                .foreground
-                .pop_front()
-                .or_else(|| queue.cleanup.pop_front())
-            {
+            if *cleanup_turn && let Some(job) = queue.cleanup.pop_front() {
+                *cleanup_turn = false;
+                return Some(job);
+            }
+            if let Some(job) = queue.foreground.pop_front() {
+                *cleanup_turn = true;
+                return Some(job);
+            }
+            if let Some(job) = queue.cleanup.pop_front() {
+                *cleanup_turn = false;
                 return Some(job);
             }
             if queue.closed {
@@ -327,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn r3_store_worker_orders_three_store_groups_before_waiting_cleanup() {
+    fn f1_compaction_interleaves_cleanup_with_ordered_foreground() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("store");
         let limits = limits();
@@ -376,7 +382,7 @@ mod tests {
         drop(worker); // hand back the exclusive lock only after the jobs finish
         let [one, two, three] = [first, second, third].map(|x| x.blocking_recv().unwrap());
         assert!(one < two && two < three);
-        assert_eq!(cleanup.blocking_recv().unwrap(), 3);
+        assert_eq!(cleanup.blocking_recv().unwrap(), 1);
         let reopened = FileStore::open_exclusive(path, OpenMode::Existing, limits).unwrap();
         assert_eq!(reopened.recover_metadata().unwrap().state.as_slice(), &[3]);
     }

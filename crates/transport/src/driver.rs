@@ -2386,6 +2386,7 @@ impl Node {
                     };
                     let fence = self.fence;
                     let recognition = self.recognition_verified;
+                    let proof = self.removal_proof.take();
                     let receipt = self.worker.submit(false, move |durable| {
                         ForegroundResult::Commit(execute_commit(
                             durable,
@@ -2393,6 +2394,7 @@ impl Node {
                             fence,
                             before,
                             recognition,
+                            proof,
                         ))
                     });
                     self.foreground = Some((
@@ -2681,31 +2683,48 @@ impl Node {
         if let Some(recognition) = update.recognition {
             self.install_recognition(recognition)?;
         }
+        self.schedule_cleanup();
+        Ok(())
+    }
+
+    fn apply_cleanup_result(&mut self, result: CleanupResult) -> Result<(), DriverError> {
+        // A newer proof already covers any of these ordinals still retained.
+        if self.removal_proof.is_none() {
+            self.removal_proof = result.pending;
+        }
+        if result.sequence == self.cut.sequence {
+            self.cleanup_needed = result.more;
+            let cut = Arc::make_mut(&mut self.cut);
+            cut.cleanup = result.more;
+            cut.status.usage = result.usage;
+            if let Some(recognition) = result.update {
+                return self.install_recognition(recognition);
+            }
+        }
+        self.core.discard_archive_removals(&result.retired);
         Ok(())
     }
 
     fn reap_cleanup(&mut self) {
-        if let Some(reply) = self.cleanup_reply.as_mut().and_then(StoreReply::try_take) {
+        // A cleanup after a foreground write can be ready before the node
+        // has installed that write's cut. Apply those receipts in store order.
+        let awaiting_foreground = self.foreground.is_some();
+        let sequence = self.cut.sequence;
+        if let Some(reply) = self.cleanup_reply.as_mut().and_then(|reply| {
+            reply.take_ready_when(|reply| {
+                !awaiting_foreground
+                    || !matches!(reply, Ok(Ok(result)) if result.sequence > sequence)
+            })
+        }) {
             self.cleanup_reply = None;
-            let result = match reply.and_then(|result| result) {
-                Ok(result) => result,
-                Err(error) => {
-                    // A lower-priority failure cannot take the foreground
-                    // transaction's place, or skip its ordered release.
-                    self.cleanup_error = Some(error);
-                    return;
-                }
-            };
-            if result.sequence == self.cut.sequence {
-                self.cleanup_needed = result.more;
-                if let Some(recognition) = result.update {
-                    if let Err(error) = self.install_recognition(recognition) {
-                        self.cleanup_error = Some(error);
-                    }
-                    return;
-                }
+            if let Err(error) = reply
+                .and_then(|result| result)
+                .and_then(|result| self.apply_cleanup_result(result))
+            {
+                // A cleanup failure cannot take the foreground transaction's
+                // place, or skip its ordered release.
+                self.cleanup_error = Some(error);
             }
-            self.core.discard_archive_removals(&result.retired);
         }
     }
 
@@ -2734,10 +2753,19 @@ impl Node {
                     ForegroundJob::Commit { transaction, fence },
                     Ok(ForegroundResult::Commit(result)),
                 ) => {
-                    let CommitResult { execution, update } = match result {
+                    let CommitResult {
+                        execution,
+                        update,
+                        reclaimed,
+                    } = match result {
                         Ok(value) => value,
                         Err(error) => return self.fail_commit(transaction, error),
                     };
+                    if let Some(reclaimed) = reclaimed
+                        && let Err(error) = self.apply_cleanup_result(*reclaimed)
+                    {
+                        return self.fail_commit(transaction, error);
+                    }
                     match (&execution, update) {
                         (ArchiveExecution::Durable(receipt, _), Some(update))
                             if receipt.core == transaction
@@ -2786,6 +2814,7 @@ impl Node {
                 _ => return Err(DriverError::PersistenceProtocol),
             }
         }
+        self.reap_cleanup();
         self.schedule_expiry(self.clock.sample()?);
         if self.foreground.is_some() {
             return Ok(foreground_reaped);
@@ -2868,11 +2897,13 @@ impl Node {
             return;
         }
         let proof = self.removal_proof.take();
+        let ordinary = proof.is_none();
         let verified = self.recognition_verified;
-        self.cleanup_reply =
-            Some(StoreReply::new(self.worker.submit(true, move |durable| {
+        self.cleanup_reply = Some(StoreReply::new(
+            self.worker.submit(ordinary, move |durable| {
                 cleanup_slice(durable, proof, verified)
-            })));
+            }),
+        ));
     }
 
     async fn wait_foreground(&mut self) -> Result<(), DriverError> {
