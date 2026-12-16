@@ -676,7 +676,18 @@ pub unsafe extern "C" fn ag_poll_event(
             let out = output(out)?;
             out.write(ptr::null());
             let (node, ring_family) = require_node(live)?;
-            let event = node.poll_output(Duration::from_millis(u64::from(wait_ms)))?;
+            let budget = Duration::from_millis(u64::from(wait_ms));
+            let start = std::time::Instant::now();
+            let event = loop {
+                let event = node.poll_output(budget.saturating_sub(start.elapsed()))?;
+                if !matches!(
+                    &event,
+                    Some(Output::Event(row))
+                        if matches!(&row.event, airgraph_transport::NodeEvent::KnockReceived { .. })
+                ) {
+                    break event;
+                }
+            };
             let Some(event) = event else {
                 return Err(Failure::new(AG_NO_EVENT, "no event available"));
             };

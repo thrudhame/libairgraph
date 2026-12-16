@@ -55,9 +55,11 @@ use airgraph_store::{
     FileStore, OpenMode, RecoveryMetadata, Reservation, StoreError, StoreLimits, Transaction,
 };
 
+use airgraph_core::events::Knocks;
 pub use airgraph_core::events::{
     ConversationInfo, EmissionPolicy, NodeConfig, NodeEvent, RingConfig,
 };
+use airgraph_core::first_contact::KnockTerms;
 pub use airgraph_core::pull::ReaderLevers;
 
 type ReadyDatagram = (RingKey, Result<DatagramRead, MoverError>);
@@ -3274,6 +3276,31 @@ impl Node {
     /// Export only the public card and matching KEM public key.
     pub fn export_card(&self) -> Result<Option<String>, DriverError> {
         Ok(self.core.export_card()?)
+    }
+
+    pub async fn send_knock(
+        &mut self,
+        card: String,
+        terms: KnockTerms,
+    ) -> Result<CommandId, DriverError> {
+        self.command_boundary(Command::SendKnock { card, terms }, true)
+            .await
+    }
+
+    pub async fn list_knocks(&mut self) -> Result<Knocks, DriverError> {
+        let id = self.command_boundary(Command::ListKnocks, true).await?;
+        let index = self.events.iter().position(|event| matches!(
+            event,
+            Output::Event(OwnedEvent { command: Some(command), event: NodeEvent::Knocks(_) })
+                if *command == id
+        )).ok_or(DriverError::PersistenceProtocol)?;
+        match self.events.remove(index) {
+            Some(Output::Event(OwnedEvent {
+                event: NodeEvent::Knocks(rows),
+                ..
+            })) => Ok(rows),
+            _ => Err(DriverError::PersistenceProtocol),
+        }
     }
 
     pub async fn list_conversations(&mut self) -> Result<Vec<ConversationInfo>, DriverError> {

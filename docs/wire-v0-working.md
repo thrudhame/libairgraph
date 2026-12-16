@@ -134,7 +134,12 @@ M1 intro budget is the largest intro whose payload fits the measured one-box
 the same intro. Only the inner plaintext is padded. The outer HPKE and
 POW_OUTER envelopes fill the ordinary fixed box without padding.
 
-Unassigned/unexercised freeze slots: POW_INNER, dial Unicode/PSL and record
+The prototype uses a fixed 12-bit card shelf rung and the current Network Epoch
+for both placement and reads. `airgraph-chat` authors a 2-hour conversation
+clock and a 72-hour knock retry window. Private runtime schema 27 records both
+knock queues; earlier stores require re-provisioning.
+
+Unassigned/unexercised freeze slots: POW_INNER calibration, dial Unicode/PSL and record
 grammar, held-line maintenance, full heal/contact/governance product flows,
 native IPv6 acceptance and external crypto review. Store/ABI schemas are
 independent namespaces and are never inferred from v0.

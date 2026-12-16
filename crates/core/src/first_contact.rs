@@ -23,6 +23,12 @@ use airgraph_wire::v0::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+mod wal;
+pub use wal::{InboundKnock, OutboundKnock};
+
+/// Fixed contact-card profile rung; independent of conversation k-control.
+pub(crate) const M1_CARD_DEPTH: u16 = 12;
+
 pub fn card_shelf(card: &Card, epoch: u64, depth: u16) -> Result<Shelf, CryptoError> {
     contact_shelf("airgraph:card:v0", &card.encode(), epoch, depth)
 }
@@ -47,7 +53,7 @@ fn contact_shelf(
     Shelf::cut(depth, digest?).ok_or(CryptoError::InvalidEncoding)
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct KnockTerms {
     pub epoch_hours: u64,
     pub window_hours: u64,
@@ -284,9 +290,8 @@ pub fn open_knock_drop(
     if payload.len() != capacity + NONCE_BYTES + AEAD_TAG_BYTES {
         return Err(CryptoError::InvalidEncoding);
     }
-    let pq = airgraph_crypto::kem::derive_pq_companion(seed)?;
     let mut pq_1 = None;
-    let plaintext = decapsulate_authenticated_open(&pq, &ct_1, |shared| {
+    let plaintext = decapsulate_authenticated_open(recipient.pq_companion(), &ct_1, |shared| {
         let (key, aad) = payload_context(shared, card_hash, epoch, &ct_1)?;
         let plaintext = aead_open(&key, &aad, payload)?;
         pq_1 = Some(Secret::new(*shared.as_bytes()));
@@ -501,15 +506,7 @@ fn authenticate_payload(
         return Err(CryptoError::Authentication);
     }
     let offer = KnockOffer::from_fields(&fields[1..11]).map_err(invalid_wire)?;
-    if offer.sender.persona_pub == recipient.persona_pub
-        || offer.cert.persona_pub != offer.sender.persona_pub
-        || offer.generation == 0
-    {
-        return Err(CryptoError::InvalidKey);
-    }
-    check_terms(&offer.terms)?;
-    verify_device_cert(&offer.cert).map_err(|_| CryptoError::InvalidSignature)?;
-    CheckedEncapsulationKey::parse(&offer.pq_public)?;
+    validate_offer(&offer, recipient)?;
     let ephemeral = EphemeralPublic::from_bytes(offer.ephemeral_public);
     let es = agree_persona_ephemeral(seed, &ephemeral)?;
     let keys = KnockKeys::derive(card_hash, &ct_1, &offer, &es, &pq_1)?;
@@ -530,6 +527,19 @@ fn authenticate_payload(
         pq_1,
         keys,
     })
+}
+
+fn validate_offer(offer: &KnockOffer, recipient: Card) -> Result<(), CryptoError> {
+    if offer.sender.persona_pub == recipient.persona_pub
+        || offer.cert.persona_pub != offer.sender.persona_pub
+        || offer.generation == 0
+    {
+        return Err(CryptoError::InvalidKey);
+    }
+    check_terms(&offer.terms)?;
+    verify_device_cert(&offer.cert).map_err(|_| CryptoError::InvalidSignature)?;
+    CheckedEncapsulationKey::parse(&offer.pq_public)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 use airgraph_core::contract::WallTime;
 use airgraph_core::identity::decode_shareable_card;
+use airgraph_core::recovery::STATE_SCHEMA;
 use airgraph_crypto::digest::hash_canonical;
 use airgraph_crypto::persona::{derive_persona, stretch_seed_once};
 use airgraph_crypto::sign::public_key;
@@ -76,7 +77,10 @@ fn fresh_kit_separates_the_vault_and_reopens_with_the_same_card() {
     assert_eq!(&journal[..12], b"AGSTORE\0\0\0\x02\x06");
     let store = FileStore::open(&state, OpenMode::Existing).unwrap();
     assert!(store.requires_ordinal_proof().unwrap());
-    assert_eq!(store.recover_metadata().unwrap().state.schema(), 26);
+    assert_eq!(
+        store.recover_metadata().unwrap().state.schema(),
+        STATE_SCHEMA.0
+    );
     drop(store);
 
     let mut node = open(&state, false);

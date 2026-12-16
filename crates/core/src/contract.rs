@@ -370,6 +370,8 @@ pub type Effects = Vec<Effect>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandRejection {
     Import(crate::identity::IdentityError),
+    KnockRequiresIdentity,
+    KnockRejected,
     ForgetRequiresListener,
     MissingKnowledge,
     MissingAuthor,
@@ -383,6 +385,12 @@ impl fmt::Display for CommandRejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Import(error) => write!(f, "knowledge bundle rejected: {error:?}"),
+            Self::KnockRequiresIdentity => {
+                f.write_str("sending a knock requires a local contact card")
+            }
+            Self::KnockRejected => {
+                f.write_str("invalid contact card, knock terms, or intro length")
+            }
             Self::ForgetRequiresListener => {
                 write!(f, "only an imported listener conversation can be forgotten")
             }

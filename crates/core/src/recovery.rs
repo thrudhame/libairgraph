@@ -2,6 +2,7 @@
 use crate::author::{Author, CommittedEntry, LocalIdentity, WriterIdentity};
 use crate::contract::*;
 use crate::emission::EmissionQueue;
+use crate::first_contact::{InboundKnock, OutboundKnock};
 use crate::identity::{Knowledge, SelfIdentity};
 use crate::piece_history::PieceHistory;
 use crate::receiver::Reader;
@@ -187,7 +188,8 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(26);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(27);
+const SNAPSHOT_FIELDS: usize = 23;
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1194,6 +1196,8 @@ pub struct Snapshot {
     pub transaction: TransactionId,
     pub airplane: bool,
     pub self_identity: Option<SelfIdentity>,
+    pub outbound_knocks: Vec<OutboundKnock>,
+    pub inbound_knocks: Vec<InboundKnock>,
     pub conversations: BTreeMap<[u8; 32], Conversation>,
     pub rings: Vec<SavedRing>,
     pub held: Vec<HeldBox>,
@@ -1224,6 +1228,8 @@ impl Default for Snapshot {
             transaction: TransactionId(0),
             airplane: false,
             self_identity: None,
+            outbound_knocks: Vec::new(),
+            inbound_knocks: Vec::new(),
             conversations: BTreeMap::new(),
             rings: Vec::new(),
             held: Vec::new(),
@@ -1736,6 +1742,18 @@ impl Snapshot {
             self.self_identity
                 .as_ref()
                 .map_or(Value::Null, |identity| identity.card().value()),
+            Value::Array(
+                self.outbound_knocks
+                    .iter()
+                    .map(OutboundKnock::value)
+                    .collect(),
+            ),
+            Value::Array(
+                self.inbound_knocks
+                    .iter()
+                    .map(InboundKnock::value)
+                    .collect(),
+            ),
             Value::Array(Vec::new()),
         ]);
         let mut bytes = encode_canonical(&value);
@@ -2253,7 +2271,7 @@ fn snapshot_transaction(state: &VersionedBytes) -> Result<TransactionId, StepErr
         return Err(StepError::UnsupportedStoreSchema);
     }
     let mut value = decode_strict(state.bytes.as_slice()).map_err(|_| StepError::InvalidInput)?;
-    let result = tuple(&value, 21).and_then(|fields| {
+    let result = tuple(&value, SNAPSHOT_FIELDS).and_then(|fields| {
         if fields[0].uint()? != u64::from(STATE_SCHEMA.0) {
             return Err(WireError::Schema("state version"));
         }
@@ -2277,7 +2295,7 @@ fn parse_snapshot(
     value: &Value,
     mut resolve: Option<&mut dyn FnMut([u8; 32]) -> Option<Vec<u8>>>,
 ) -> Result<Snapshot, WireError> {
-    let fields = tuple(value, 21)?;
+    let fields = tuple(value, SNAPSHOT_FIELDS)?;
     if fields[0].uint()? != u64::from(STATE_SCHEMA.0) {
         return Err(WireError::Schema("state version"));
     }
@@ -2296,6 +2314,32 @@ fn parse_snapshot(
         let local = Arc::clone(local.as_ref().ok_or(bad)?);
         Some(SelfIdentity::restore(Card::from_value(&fields[19])?, local).map_err(|_| bad)?)
     };
+    let required_identity = || {
+        self_identity
+            .as_ref()
+            .ok_or(WireError::Schema("knock identity"))
+    };
+    let outbound_knocks: Vec<OutboundKnock> = fields[20]
+        .array()?
+        .iter()
+        .map(|row| OutboundKnock::restore(row, required_identity()?))
+        .collect::<Result<_, _>>()?;
+    let inbound_knocks: Vec<InboundKnock> = fields[21]
+        .array()?
+        .iter()
+        .map(|row| InboundKnock::restore(row, required_identity()?))
+        .collect::<Result<_, _>>()?;
+    let outbound_ids: BTreeSet<_> = outbound_knocks
+        .iter()
+        .map(|row| row.thread.keys.thread_id)
+        .collect();
+    let inbound_ids: BTreeSet<_> = inbound_knocks
+        .iter()
+        .map(|row| row.opened.keys.thread_id)
+        .collect();
+    if outbound_ids.len() != outbound_knocks.len() || inbound_ids.len() != inbound_knocks.len() {
+        return Err(WireError::Schema("duplicate knock thread"));
+    }
     let mut conversations = BTreeMap::new();
     for value in fields[3].array()? {
         let conversation = Conversation::restore(value, local.as_ref())?;
@@ -2436,10 +2480,12 @@ fn parse_snapshot(
         transaction: TransactionId(fields[1].uint()?),
         airplane,
         self_identity,
+        outbound_knocks,
+        inbound_knocks,
         conversations,
         rings,
         held,
-        dropped_boxes: DroppedBoxes::restore(&fields[20])?,
+        dropped_boxes: DroppedBoxes::restore(&fields[22])?,
         outbox,
         acknowledged: fields[7]
             .array()?
@@ -2482,6 +2528,16 @@ fn parse_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase2_refuses_schema_26_before_decoding_its_contents() {
+        let mut old = Snapshot::default().encode(ByteLimit(usize::MAX)).unwrap();
+        old.version = SchemaVersion(26);
+        assert!(matches!(
+            Snapshot::decode(old),
+            Err(StepError::UnsupportedStoreSchema)
+        ));
+    }
 
     #[test]
     fn f1_dropped_ids_are_snapshot_local_and_expire_at_the_original_cut() {
