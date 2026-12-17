@@ -24,8 +24,9 @@ use windows_sys::Win32::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
         FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers, GetFileInformationByHandle,
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers, GetDiskFreeSpaceExW,
+        GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        OPEN_EXISTING,
     },
 };
 
@@ -47,6 +48,29 @@ fn wide(path: &Path) -> io::Result<Vec<u16>> {
     }
     value.push(0);
     Ok(value)
+}
+
+/// Bytes available to the current caller on the filesystem containing `path`.
+pub fn available_bytes(path: &Path) -> io::Result<u64> {
+    let path = std::fs::canonicalize(path)?;
+    let directory = if std::fs::metadata(&path)?.is_dir() {
+        path.as_path()
+    } else {
+        path.parent().expect("a file has a parent")
+    };
+    let path = wide(directory)?;
+    let mut bytes = 0;
+    // SAFETY: path is NUL-terminated, bytes is writable, and the other
+    // two outputs are optional.
+    bool_result(unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut bytes,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    })?;
+    Ok(bytes)
 }
 
 /// Aligned fixed buffers exceed TOKEN_USER plus SECURITY_MAX_SID_SIZE. Failure

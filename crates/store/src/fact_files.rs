@@ -72,6 +72,12 @@ pub(crate) struct FactFiles {
 }
 
 impl FactFiles {
+    pub(crate) fn staging_bytes(&self, prepared: Option<&PreparedFacts<'_>>) -> u64 {
+        prepared
+            .filter(|facts| !self.physical.contains_key(&facts.root))
+            .map_or(0, |facts| facts.frame.len() as u64)
+    }
+
     pub(crate) fn bytes_after(&self, prepared: Option<&PreparedFacts<'_>>) -> Option<u64> {
         match prepared {
             None => Some(self.reachable_bytes),

@@ -33,7 +33,7 @@ pub use box_files::{
     BoxWarning, box_body_hash,
 };
 pub use fact_files::{FactChange, FactRoot, FactUpdate};
-pub use file_store::{ArchiveCheckpoint, FileStore, OpenMode};
+pub use file_store::{ArchiveCheckpoint, CheckpointLimit, FileStore, OpenMode};
 pub use receipt_files::ReceiptCheckpoint;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

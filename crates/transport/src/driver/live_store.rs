@@ -62,6 +62,12 @@ impl StoreCut {
             status: StoreStatus {
                 usage,
                 held_for_others,
+                shelf_limit: if durable.disk_space.is_some() {
+                    ShelfLimit::Disk
+                } else {
+                    ShelfLimit::Fixed(durable.measuring_line.0)
+                },
+                available_bytes: None,
             },
             cleanup: durable.cleanup_pending()?,
         })

@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
 
 pub use crate::driver::ReaderLevers;
-pub use crate::driver::{EmissionPolicy, PublishOutcome};
+pub use crate::driver::{EmissionPolicy, PublishOutcome, ShelfLimit};
 
 #[derive(Debug)]
 pub struct BlockingRing {
@@ -138,6 +138,7 @@ type Job = Box<dyn FnOnce(&Runtime, &mut Node) + Send>;
 
 fn run_worker(
     options: OpenOptions,
+    shelf_limit: ShelfLimit,
     ready: SyncSender<Result<(), BlockingError>>,
     jobs: Receiver<Job>,
 ) {
@@ -146,7 +147,7 @@ fn run_worker(
             .enable_all()
             .build()
             .map_err(BlockingError::WorkerIo)?;
-        let node = runtime.block_on(async { Node::open(options) })?;
+        let node = runtime.block_on(async { Node::open_with_shelf_limit(options, shelf_limit) })?;
         Ok((runtime, node))
     };
     let (runtime, mut node) = match open() {
@@ -186,12 +187,19 @@ impl BlockingNode {
     }
 
     pub fn open(options: BlockingOptions) -> Result<Self, BlockingError> {
+        Self::open_with_shelf_limit(options, ShelfLimit::default())
+    }
+
+    pub fn open_with_shelf_limit(
+        options: BlockingOptions,
+        shelf_limit: ShelfLimit,
+    ) -> Result<Self, BlockingError> {
         let options = node_options(options)?;
         let (send, receive) = sync_channel(0);
         let (ready, opened) = sync_channel(1);
         let worker = thread::Builder::new()
             .name("airgraph-node".into())
-            .spawn(move || run_worker(options, ready, receive))
+            .spawn(move || run_worker(options, shelf_limit, ready, receive))
             .map_err(BlockingError::WorkerIo)?;
         let node = Self {
             jobs: Some(send),

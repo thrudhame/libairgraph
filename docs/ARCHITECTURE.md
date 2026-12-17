@@ -538,7 +538,7 @@ tenant holdings but never an indexer's mailbox or a serving-history cut.
 Calendar steps check the next wall expiry before walking snapshot rows. Tenant
 custody retires in due-time order, and family recovery floors independently
 retire reader evidence. Neither waits for a PROCESS batch marker.
-The 8 MiB soak measuring line
+The fixed measuring line defaults to 8 MiB and
 counts logical on-disk bytes in the image (including the journal), bodies and
 holding references, including orphan deposits, without double-counting the
 journal. To fit a new tenant holding or exact own commit, the store projects
@@ -557,11 +557,14 @@ round-0 fingerprint remains a fingerprint of its holdings alone. Its Bloom
 includes dropped IDs for the queried shelf. Low-risk Bloom selection suppresses
 retransfers; a saturated Bloom still triggers the ordinary exact safety sweep.
 Eviction counts appear in opt-in trace and node status.
+The disk setting checks staging space, including room for another replacement
+image, and does not evict. See [shelf capacity](implementation-choices.md#shelf-capacity).
 Ordinary orphan deposits and ancestor copies still go through the same
 directory admission: current edition, proximity (including closer refusal),
-and the existing deposit budget. Admitted deposits expire at the Network Epoch
-turn. The store enforces no disk cap. Re-provision old M1/M2a stores; the old
-layout is not migrated.
+and the existing deposit budget. In disk mode, the store checks staging
+space before the node acknowledges a new deposit or starts ancestor copies.
+Admitted deposits expire at the Network Epoch turn. Re-provision old M1/M2a
+stores; the old layout is not migrated.
 
 Reconnect inventories retained boxes and the initial holders' ordinary pull
 results before opening the finite batch. Stop and Airplane close the inventory
