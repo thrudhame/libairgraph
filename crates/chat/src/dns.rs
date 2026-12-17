@@ -32,6 +32,8 @@ pub(super) enum Answer {
 
 #[derive(Default)]
 pub(super) struct Reply {
+    /// Only a checked NOERROR or NXDOMAIN reply can prove name absence.
+    pub(super) confirmed: bool,
     pub(super) name_missing: bool,
     pub(super) answers: Vec<Answer>,
 }
@@ -237,6 +239,7 @@ fn parse_packet(packet: &[u8], id: [u8; 2], name: &[u8], kind: Kind) -> Option<P
     }
     if rcode == 3 {
         return Some(Packet::Answer(Reply {
+            confirmed: true,
             name_missing: true,
             answers: Vec::new(),
         }));
@@ -254,6 +257,7 @@ fn parse_packet(packet: &[u8], id: [u8; 2], name: &[u8], kind: Kind) -> Option<P
         .filter_map(|(name, data)| (name == owner).then_some(data))
         .collect();
     Some(Packet::Answer(Reply {
+        confirmed: true,
         name_missing: false,
         answers,
     }))

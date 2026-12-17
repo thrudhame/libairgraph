@@ -15,7 +15,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-const SCAN_WORKERS: usize = 6;
+const SCAN_WORKERS: usize = 16;
 
 pub(super) fn resolve_domain_seeds(
     resolver: &Resolver,
@@ -67,8 +67,12 @@ fn probe_domain(
         if skip_missing_apex && a.name_missing {
             continue;
         }
-        let aaaa = lookup(&derived, Kind::Aaaa);
-        let found = usable_seeds(a.answers.into_iter().chain(aaaa.answers), bind_ip);
+        let mut addresses = [(Kind::A, a), (Kind::Aaaa, lookup(&derived, Kind::Aaaa))];
+        discard_wildcard_addresses(domain, &mut addresses, &mut lookup)?;
+        let found = usable_seeds(
+            addresses.into_iter().flat_map(|(_, reply)| reply.answers),
+            bind_ip,
+        );
         if !found.is_empty() {
             return Ok(found);
         }
@@ -81,6 +85,39 @@ fn probe_domain(
         return Err(error);
     }
     Ok(Vec::new())
+}
+
+fn discard_wildcard_addresses(
+    domain: &str,
+    candidates: &mut [(Kind, Reply)],
+    mut lookup: impl FnMut(&str, Kind) -> Reply,
+) -> io::Result<()> {
+    if !candidates.iter().any(|(_, reply)| has_addresses(reply)) {
+        return Ok(());
+    }
+    let mut entropy = [0; 8];
+    OsEntropy
+        .fill(&mut entropy)
+        .map_err(|_| io::Error::other("dial canary entropy unavailable"))?;
+    let sibling = format!("{:016x}.{domain}", u64::from_be_bytes(entropy));
+    for (kind, reply) in candidates {
+        if has_addresses(reply) {
+            let canary = lookup(&sibling, *kind);
+            // Wildcards may rotate addresses. Only a confirmed empty answer
+            // for this family distinguishes the derived name from the canary.
+            if !canary.confirmed || has_addresses(&canary) {
+                reply.answers.clear();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_addresses(reply: &Reply) -> bool {
+    reply
+        .answers
+        .iter()
+        .any(|answer| matches!(answer, Answer::Address(_)))
 }
 
 fn usable_seeds(

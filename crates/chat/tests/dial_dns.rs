@@ -86,6 +86,7 @@ impl Record {
 struct Reply {
     records: Vec<Record>,
     nxdomain: bool,
+    servfail: bool,
     send_bad_packets_first: bool,
     discard: bool,
 }
@@ -107,7 +108,14 @@ impl Reply {
 
     fn encode(&self, request: &[u8]) -> Vec<u8> {
         let mut packet = request.to_vec();
-        packet[2..4].copy_from_slice(&[0x81, if self.nxdomain { 0x83 } else { 0x80 }]);
+        let flags = if self.servfail {
+            0x82
+        } else if self.nxdomain {
+            0x83
+        } else {
+            0x80
+        };
+        packet[2..4].copy_from_slice(&[0x81, flags]);
         packet[6..8].copy_from_slice(&(self.records.len() as u16).to_be_bytes());
         for record in &self.records {
             packet.extend_from_slice(&record.owner);
@@ -247,6 +255,16 @@ fn menu_names(period: u64, suffix: &str) -> impl Iterator<Item = String> {
     })
 }
 
+fn is_sibling_canary(query: &Query, domain: &str) -> bool {
+    query.name.split_once('.').is_some_and(|(label, suffix)| {
+        suffix == domain
+            && label.len() == 16
+            && label
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 #[test]
 fn sticker_uses_apex_txt_and_concatenates_only_inside_one_record() {
     let mock = MockDns::start(|query| {
@@ -320,14 +338,106 @@ fn sticker_tries_derived_address_records_before_derived_txt() {
         Query::new(&expected, A),
         Query::new(&expected, AAAA),
     ];
-    assert_eq!(mock.queries(), slots);
+    let queries = mock.queries();
+    assert_eq!(queries[..3], slots);
+    assert_eq!(queries.len(), 5);
+    for (query, kind) in queries[3..].iter().zip([A, AAAA]) {
+        assert!(is_sibling_canary(query, DOMAIN));
+        assert_eq!(query.kind, kind);
+    }
+    assert_eq!(queries[3].name, queries[4].name);
     let data = temp.path().join("ipv6");
     assert_join(
         &data,
         session(&data, mock.addr, &["--domain", DOMAIN, "--ip", "::1"]),
         "[::1]:1700\n",
     );
-    assert_eq!(mock.queries(), [&slots[..], &slots[..]].concat());
+    let queries = mock.queries();
+    assert_eq!(queries[5..8], slots);
+    assert_eq!(queries.len(), 10);
+    assert_eq!(queries[8].kind, A);
+    assert_eq!(queries[9].kind, AAAA);
+    assert_eq!(queries[8].name, queries[9].name);
+    assert!(is_sibling_canary(&queries[8], DOMAIN));
+}
+
+#[test]
+fn wildcard_address_pools_are_rejected_per_family() {
+    const NOW: u64 = 24 * DIAL_PERIOD_HOURS * 3600 + NETWORK_EPOCH_HOURS * 3600;
+    let derived = dial_subdomain(dial_period(NOW), DOMAIN).unwrap();
+    for (wildcard_aaaa, failed_canary_a) in [(false, false), (true, false), (true, true)] {
+        let derived = derived.clone();
+        let mock = MockDns::start(move |query| {
+            if query.name == derived {
+                return Reply::answer(match query.kind {
+                    A => vec![Record::new(A, [127, 0, 0, 1])],
+                    AAAA => vec![Record::new(AAAA, std::net::Ipv6Addr::LOCALHOST.octets())],
+                    TXT => vec![Record::txt(&["airgraph1 127.0.0.1:1702"])],
+                    _ => unreachable!(),
+                });
+            }
+            if is_sibling_canary(query, DOMAIN) {
+                return match query.kind {
+                    A if failed_canary_a => Reply {
+                        servfail: true,
+                        ..Reply::default()
+                    },
+                    A => Reply::answer(vec![Record::new(A, [127, 0, 0, 2])]),
+                    AAAA if wildcard_aaaa => Reply::answer(vec![Record::new(
+                        AAAA,
+                        "2001:db8::2"
+                            .parse::<std::net::Ipv6Addr>()
+                            .unwrap()
+                            .octets(),
+                    )]),
+                    _ => Reply::default(),
+                };
+            }
+            Reply::default()
+        });
+        let resolver = dns::Resolver::new(Some(mock.addr)).unwrap();
+        let expected = if wildcard_aaaa {
+            "127.0.0.1:1702"
+        } else {
+            "[::1]:1700"
+        };
+        assert_eq!(
+            dial::resolve_domain_seeds(&resolver, DOMAIN, NOW, None).unwrap(),
+            [expected.parse::<SocketAddr>().unwrap()]
+        );
+        let queries = mock.queries();
+        assert_eq!(
+            queries
+                .iter()
+                .filter(|q| is_sibling_canary(q, DOMAIN))
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn explicit_derived_a_is_kept_when_the_canary_returns_nxdomain() {
+    const NOW: u64 = 24 * DIAL_PERIOD_HOURS * 3600 + NETWORK_EPOCH_HOURS * 3600;
+    let derived = dial_subdomain(dial_period(NOW), DOMAIN).unwrap();
+    let mock = MockDns::start(move |query| {
+        if query.name == DOMAIN || (query.name == derived && query.kind == AAAA) {
+            Reply::default()
+        } else if query.name == derived && query.kind == A {
+            Reply::answer(vec![Record::new(A, [127, 0, 0, 1])])
+        } else {
+            Reply::missing()
+        }
+    });
+    let resolver = dns::Resolver::new(Some(mock.addr)).unwrap();
+    assert_eq!(
+        dial::resolve_domain_seeds(&resolver, DOMAIN, NOW, None).unwrap(),
+        ["127.0.0.1:1700".parse::<SocketAddr>().unwrap()]
+    );
+    let queries = mock.queries();
+    assert_eq!(queries.len(), 4);
+    assert_eq!(queries[3].kind, A);
+    assert!(is_sibling_canary(&queries[3], DOMAIN));
 }
 
 #[test]
@@ -354,15 +464,18 @@ fn sticker_tries_derived_txt_when_addresses_are_unusable() {
     );
     let queries = mock.queries();
     assert_eq!(
-        queries[..4],
+        queries[..3],
         [
             Query::new(DOMAIN, TXT),
             Query::new(&expected, A),
             Query::new(&expected, AAAA),
-            Query::new(&expected, TXT)
         ]
     );
-    assert_eq!(queries.len(), 4);
+    assert_eq!(queries.len(), 6);
+    assert!(is_sibling_canary(&queries[3], DOMAIN));
+    assert_eq!(queries[3].kind, A);
+    assert_eq!(queries[4], Query::new(&queries[3].name, AAAA));
+    assert_eq!(queries[5], Query::new(&expected, TXT));
 }
 
 #[test]
@@ -430,12 +543,28 @@ fn seedless_launch_scans_public_menu_and_psl_private_names_and_reuses_saved_seed
         silent_names.push(dial_subdomain(previous, &silent_apex).unwrap());
     }
     let expected_silent = silent_names.clone();
+    let parked_apex = dial_single_word_name(period, DIAL_NAMESPACES[1]);
+    let parked_derived = dial_subdomain(period, &parked_apex).unwrap();
+    let expected_parked = parked_apex.clone();
+    let expected_parked_derived: BTreeSet<_> = std::iter::once(parked_derived.clone())
+        .chain(
+            period
+                .checked_sub(1)
+                .and_then(|previous| dial_subdomain(previous, &parked_apex)),
+        )
+        .collect();
     let mock = MockDns::start(move |query| {
         if silent_names.contains(&query.name) {
             Reply {
                 discard: true,
                 ..Reply::default()
             }
+        } else if query.name == parked_derived && query.kind == A {
+            Reply::answer(vec![Record::new(A, [127, 0, 0, 9])])
+        } else if is_sibling_canary(query, &parked_apex) && query.kind == A {
+            Reply::answer(vec![Record::new(A, [127, 0, 0, 8])])
+        } else if query.name == parked_apex || query.name == parked_derived {
+            Reply::default()
         } else if query.kind == TXT && menu.contains(&query.name) {
             Reply::answer(vec![Record::txt(&["airgraph1 127.0.0.1:1702"])])
         } else {
@@ -451,8 +580,16 @@ fn seedless_launch_scans_public_menu_and_psl_private_names_and_reuses_saved_seed
         .position(|query| expected.contains(&query.name))
         .unwrap();
     assert!(queries[..first_menu].iter().all(|query| {
-        (query.kind == TXT && single.contains(&query.name)) || expected_silent.contains(&query.name)
+        (query.kind == TXT && single.contains(&query.name))
+            || expected_silent.contains(&query.name)
+            || expected_parked_derived.contains(&query.name)
+            || is_sibling_canary(query, &expected_parked)
     }));
+    assert!(
+        queries[..first_menu]
+            .iter()
+            .any(|query| { query.kind == A && is_sibling_canary(query, &expected_parked) })
+    );
     for suffix in DIAL_NAMESPACES {
         assert!(
             queries[..first_menu]
