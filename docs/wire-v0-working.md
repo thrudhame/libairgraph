@@ -139,10 +139,20 @@ for both placement and reads. `airgraph-chat` authors a 2-hour conversation
 clock and a 72-hour knock retry window. Private runtime schema 27 records both
 knock queues; earlier stores require re-provisioning.
 
-Unassigned/unexercised freeze slots: POW_INNER calibration, dial Unicode/PSL and record
-grammar, held-line maintenance, full heal/contact/governance product flows,
-native IPv6 acceptance and external crypto review. Store/ABI schemas are
-independent namespaces and are never inferred from v0.
+The bootstrap dial uses the SPEC 2.1 BIP-39 English alphabet and hash recipes.
+M1 lowercases ASCII DNS labels (including existing A-labels), strips one final
+root dot and obtains the registrable domain from the pinned Mozilla Public
+Suffix List (2026-08-29_12-33-06_UTC). It does not perform UTS-46 normalization.
+The dial namespaces come from exact rules in the snapshot's PRIVATE section,
+plus the three SPEC exceptions `com`, `net` and `org`. Each TXT resource record
+is parsed independently: `airgraph1` and valid address tokens must be separated
+by exactly one ASCII space. An invalid token rejects the whole record.
+
+Unassigned/unexercised freeze slots: POW_INNER calibration, exact dial Unicode
+processing, PSL version-skew and record grammar, held-line maintenance, full
+heal/contact/governance product flows, native IPv6 acceptance and external
+crypto review. Store/ABI schemas are independent namespaces and are never
+inferred from v0.
 
 ## M1 content inner envelope
 
