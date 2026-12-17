@@ -1,0 +1,13 @@
+[Unit]
+Description=Publish the airgraph bootstrap seed to Dynu
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Example /etc/airgraph-dial/dynu.env:
+# AIRGRAPH_DIAL_ZONES=seed-a.example,seed-b.example
+# AIRGRAPH_DIAL_PORT=1700
+# AIRGRAPH_DIAL_TOKEN_FILE=/etc/airgraph-dial/dynu.token
+EnvironmentFile=-/etc/airgraph-dial/dynu.env
+ExecStart=/usr/local/sbin/dynu_publish.py
