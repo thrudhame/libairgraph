@@ -43,6 +43,7 @@ version = "0.0.0"
 dependencies = [
  "airgraph-chat-contacts",
  "airgraph-core",
+ "airgraph-m1-fixture",
  "airgraph-transport",
  "airgraph-wire",
  "clap",
