@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the airgraph bootstrap seed TXT record every 15 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=15min
+RandomizedDelaySec=60s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

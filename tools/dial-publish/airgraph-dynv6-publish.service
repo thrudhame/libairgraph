@@ -1,0 +1,13 @@
+[Unit]
+Description=Publish the airgraph bootstrap seed to dynv6
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Example /etc/airgraph-dial/env:
+# AIRGRAPH_DIAL_ZONES=seed-a.example,seed-b.example
+# AIRGRAPH_DIAL_PORT=1700
+# AIRGRAPH_DIAL_TOKEN_FILE=/etc/airgraph-dial/dynv6.token
+EnvironmentFile=-/etc/airgraph-dial/env
+ExecStart=/usr/local/sbin/dynv6_publish.py
