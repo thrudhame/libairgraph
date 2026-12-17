@@ -22,6 +22,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod dial;
+mod dns;
 mod history;
 mod local_time;
 mod mode;
@@ -42,9 +44,21 @@ struct Args {
     /// Data directory to open or initialize (default: beside the binary).
     #[arg(long)]
     data: Option<PathBuf>,
-    /// Seed address or hostname and UDP port; repeat as needed (default: read seeds.txt).
+    /// Seed address or hostname and UDP port; repeat as needed. Overrides discovery.
     #[arg(long, value_name = "ADDR:PORT")]
     seed: Vec<String>,
+    /// Discover seeds from a sticker domain; repeat as needed.
+    #[arg(long, value_name = "DOMAIN")]
+    domain: Vec<String>,
+    /// Query this DNS server instead of the system nameservers.
+    #[arg(long, value_name = "IP:PORT")]
+    dns: Option<SocketAddr>,
+    /// Print volunteer DNS names and records for the current and next period.
+    #[arg(long, value_name = "DOMAIN", num_args = 0..=1)]
+    dial_info: Option<Option<String>>,
+    /// Include an additional DNS suffix in --dial-info.
+    #[arg(long, value_name = "SUFFIX", requires = "dial_info")]
+    namespace: Option<String>,
     /// Override the local address selected from the route to the seed.
     #[arg(long)]
     ip: Option<IpAddr>,
@@ -184,26 +198,61 @@ fn seed_addrs<'a>(
         .collect())
 }
 
-fn load_seeds(
-    data: &Path,
-    supplied: &[String],
-    bind_ip: Option<IpAddr>,
-) -> Result<Vec<SocketAddr>> {
-    if !supplied.is_empty() {
-        return seed_addrs(supplied.iter().map(String::as_str), bind_ip);
+fn load_seeds(data: &Path, args: &Args) -> Result<(Vec<SocketAddr>, Vec<String>)> {
+    if !args.seed.is_empty() {
+        let seeds = seed_addrs(args.seed.iter().map(String::as_str), args.ip)?;
+        return Ok((seeds, args.seed.clone()));
     }
     let path = data.join("seeds.txt");
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(format!("Pass --seed ADDR:PORT or supply {}", path.display()).into());
+    if args.domain.is_empty() {
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                let entries = text.lines().map(str::trim).filter(|line| !line.is_empty());
+                return Ok((seed_addrs(entries, args.ip)?, Vec::new()));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", path.display()).into()),
         }
-        Err(error) => return Err(format!("{}: {error}", path.display()).into()),
+    }
+    let hint = || {
+        format!(
+            "Pass --domain DOMAIN, --seed ADDR:PORT, or supply {}",
+            path.display()
+        )
     };
-    seed_addrs(
-        text.lines().map(str::trim).filter(|line| !line.is_empty()),
-        bind_ip,
-    )
+    let discovered =
+        discover_seeds(args).map_err(|error| format!("DNS bootstrap: {error}. {}", hint()))?;
+    let Some(first) = discovered.first() else {
+        return Err(format!("DNS bootstrap found no seed. {}", hint()).into());
+    };
+    // Persist only the family used by this single-ring chat instance, so
+    // rediscovery is not needed when the file is read on the next run.
+    let seeds: Vec<_> = discovered
+        .iter()
+        .copied()
+        .filter(|seed| seed.is_ipv4() == first.is_ipv4())
+        .collect();
+    let saved = seeds.iter().map(SocketAddr::to_string).collect();
+    Ok((seeds, saved))
+}
+
+fn discover_seeds(args: &Args) -> Result<Vec<SocketAddr>> {
+    let resolver = dns::Resolver::new(args.dns)?;
+    let unix_seconds = SystemClock::default().sample()?.wall.0.as_secs();
+    if args.domain.is_empty() {
+        eprintln!("Looking for an Airgraph bootstrap seed using DNS...");
+        return Ok(dial::scan_dial_seeds(&resolver, unix_seconds, args.ip)?);
+    }
+    let mut seeds = Vec::new();
+    let mut seen = BTreeSet::new();
+    for domain in &args.domain {
+        seeds.extend(
+            dial::resolve_domain_seeds(&resolver, domain, unix_seconds, args.ip)?
+                .into_iter()
+                .filter(|seed| seen.insert(*seed)),
+        );
+    }
+    Ok(seeds)
 }
 
 fn save_supplied_seeds(data: &Path, supplied: &[String]) -> io::Result<()> {
@@ -961,21 +1010,28 @@ fn drain_stopped_chat(
 }
 
 fn run(args: Args) -> Result<()> {
+    if let Some(domain) = &args.dial_info {
+        let unix_seconds = SystemClock::default().sample()?.wall.0.as_secs();
+        let info =
+            dial::format_dial_info(unix_seconds, domain.as_deref(), args.namespace.as_deref())?;
+        io::stdout().lock().write_all(info.as_bytes())?;
+        return Ok(());
+    }
     let mode = Mode::detect(args.plain, args.interactive);
-    let data = match args.data {
-        Some(data) => data,
+    let data = match &args.data {
+        Some(data) => data.clone(),
         None => std::env::current_exe()?
             .parent()
             .ok_or("binary has no parent folder")?
             .to_path_buf(),
     };
-    let seeds = load_seeds(&data, &args.seed, args.ip)?;
+    let (seeds, supplied) = load_seeds(&data, &args)?;
     let bind = node_address(args.ip, args.port, &seeds)?;
     let recipe = profiles::load_recipe(&args.profile)?;
     ensure_state(&data).map_err(|error| format!("{}: {error}", data.display()))?;
     let mut node = BlockingNode::open(chat_node_options(&data, bind, seeds, &recipe))
         .map_err(|error| format!("{}: {error}", data.join("state").display()))?;
-    save_supplied_seeds(&data, &args.seed)?;
+    save_supplied_seeds(&data, &supplied)?;
     if args.trace {
         node.enable_observations()?;
     }
