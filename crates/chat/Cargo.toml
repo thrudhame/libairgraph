@@ -18,6 +18,9 @@ serde_json.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 
+[dev-dependencies]
+airgraph-m1-fixture = { path = "../../tools/m1-fixture" }
+
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 

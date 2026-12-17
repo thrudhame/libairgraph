@@ -1,7 +1,9 @@
 use airgraph_chat_contacts::{Contacts, FILE_NAME, Id, hex};
 use airgraph_core::contract::CommandId;
 use airgraph_core::identity::{author_fingerprint, decode_shareable_card};
-use airgraph_transport::blocking::{BlockingNode, BlockingOptions, BlockingRing, ReaderLevers};
+use airgraph_transport::blocking::{
+    BlockingNode, BlockingOptions, BlockingRing, ReaderLevers, ShelfLimit,
+};
 use airgraph_transport::driver::{Output, OwnedEvent, SystemClock};
 use airgraph_transport::provision::provision_fresh_kit;
 use airgraph_transport::{ConversationInfo, KnockTerms, NodeEvent};
@@ -16,7 +18,6 @@ use std::io::{self, BufRead, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -35,7 +36,10 @@ mod render;
 const POLL: Duration = Duration::from_millis(25);
 const DEFAULT_HISTORY_COUNT: usize = 20;
 const HELP: &str = "/list | /card | /connect <airgraph1:...> [intro...] | /knocks | /open <target> | /send <target> <text> | /history [n] | /name <ID prefix> <nickname> | /probe [n] | /help | /quit";
+const HUB_HELP: &str =
+    "Startup options: --shelf-limit <BYTES|disk> | --no-input (plain output until interrupted)";
 const CONTACT_WINDOW_HOURS: u64 = 72;
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
@@ -77,6 +81,22 @@ struct Args {
     /// Show the terminal prompt, even when input or output is redirected.
     #[arg(long)]
     interactive: bool,
+    /// Maximum shelf size in bytes, or disk to use available filesystem space.
+    #[arg(long, value_name = "BYTES|disk", value_parser = parse_shelf_limit)]
+    shelf_limit: Option<ShelfLimit>,
+    /// Serve without reading standard input; interrupt to stop.
+    #[arg(long, conflicts_with = "interactive")]
+    no_input: bool,
+}
+
+fn parse_shelf_limit(value: &str) -> std::result::Result<ShelfLimit, &'static str> {
+    if value == "disk" {
+        return Ok(ShelfLimit::Disk);
+    }
+    value
+        .parse::<std::num::NonZeroU64>()
+        .map(|bytes| ShelfLimit::Fixed(bytes.get()))
+        .map_err(|_| "expected a positive byte count or disk")
 }
 
 #[derive(PartialEq, Debug)]
@@ -857,10 +877,40 @@ fn console() -> io::Result<Receiver<io::Result<String>>> {
     Ok(rx)
 }
 
+fn install_stop_handlers(_no_input: bool) -> Result<()> {
+    ctrlc::set_handler(|| STOP_REQUESTED.store(true, Ordering::Relaxed))?;
+    #[cfg(unix)]
+    if _no_input {
+        install_termination_handler()?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn install_termination_handler() -> io::Result<()> {
+    extern "C" fn terminate(_: libc::c_int) {
+        STOP_REQUESTED.store(true, Ordering::Relaxed);
+    }
+
+    // SAFETY: Initialize the C structure and its signal mask before installing
+    // a handler that only stores to a lock-free atomic.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = terminate as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        if libc::sigemptyset(&mut action.sa_mask) != 0
+            || libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut()) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 fn run_chat(
     node: &mut BlockingNode,
     chat: &mut Chat,
-    keys: Receiver<io::Result<String>>,
+    keys: Option<Receiver<io::Result<String>>>,
     stop: &AtomicBool,
     mode: Mode,
     trace: bool,
@@ -879,17 +929,19 @@ fn run_chat(
     terminal.show(&lines, chat.active_label())?;
     lines.clear();
     while !stop.load(Ordering::Relaxed) {
-        match keys.try_recv() {
-            Ok(line) => {
-                terminal.input_received();
-                match input(&line?) {
-                    Ok(Input::Quit) => return Ok(()),
-                    Ok(command) => run_command(command, chat, node, mode, &mut lines)?,
-                    Err(detail) => render::error(&mut lines, mode, detail)?,
+        if let Some(keys) = &keys {
+            match keys.try_recv() {
+                Ok(line) => {
+                    terminal.input_received();
+                    match input(&line?) {
+                        Ok(Input::Quit) => return Ok(()),
+                        Ok(command) => run_command(command, chat, node, mode, &mut lines)?,
+                        Err(detail) => render::error(&mut lines, mode, detail)?,
+                    }
                 }
+                Err(TryRecvError::Disconnected) => return Ok(()),
+                Err(TryRecvError::Empty) => {}
             }
-            Err(TryRecvError::Disconnected) => return Ok(()),
-            Err(TryRecvError::Empty) => {}
         }
         chat.advance_probes(node, &mut lines)?;
         terminal.show(&lines, chat.active_label())?;
@@ -953,7 +1005,7 @@ fn run_command(
         },
         Input::Send(target, text) => send_text(chat, node, mode, out, Some(&target), text)?,
         Input::Publish(text) => send_text(chat, node, mode, out, None, text)?,
-        Input::Help => writeln!(out, "{HELP}")?,
+        Input::Help => writeln!(out, "{HELP}\n{HUB_HELP}")?,
         Input::Ignore | Input::Quit => {}
     }
     Ok(())
@@ -1017,7 +1069,11 @@ fn run(args: Args) -> Result<()> {
         io::stdout().lock().write_all(info.as_bytes())?;
         return Ok(());
     }
-    let mode = Mode::detect(args.plain, args.interactive);
+    let mode = if args.no_input {
+        Mode::Plain
+    } else {
+        Mode::detect(args.plain, args.interactive)
+    };
     let data = match &args.data {
         Some(data) => data.clone(),
         None => std::env::current_exe()?
@@ -1029,23 +1085,24 @@ fn run(args: Args) -> Result<()> {
     let bind = node_address(args.ip, args.port, &seeds)?;
     let recipe = profiles::load_recipe(&args.profile)?;
     ensure_state(&data).map_err(|error| format!("{}: {error}", data.display()))?;
-    let mut node = BlockingNode::open(chat_node_options(&data, bind, seeds, &recipe))
-        .map_err(|error| format!("{}: {error}", data.join("state").display()))?;
+    let mut node = BlockingNode::open_with_shelf_limit(
+        chat_node_options(&data, bind, seeds, &recipe),
+        args.shelf_limit.unwrap_or_default(),
+    )
+    .map_err(|error| format!("{}: {error}", data.join("state").display()))?;
     save_supplied_seeds(&data, &supplied)?;
     if args.trace {
         node.enable_observations()?;
     }
     let mut chat = Chat::new(node.list_conversations()?, data.join(FILE_NAME))?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let signal = Arc::clone(&stop);
-    ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
+    install_stop_handlers(args.no_input)?;
     node.start()?;
     let result = (|| {
         run_chat(
             &mut node,
             &mut chat,
-            console()?,
-            &stop,
+            (!args.no_input).then(console).transpose()?,
+            &STOP_REQUESTED,
             mode,
             args.trace,
             io::stdout().lock(),
@@ -1072,6 +1129,34 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hub_flags_parse_and_report_invalid_combinations() {
+        let parse = |flags: &[&str]| {
+            Args::try_parse_from(std::iter::once("airgraph-chat").chain(flags.iter().copied()))
+        };
+        let default = parse(&[]).unwrap();
+        assert!(!default.no_input);
+        assert_eq!(default.shelf_limit, None);
+        let hub = parse(&["--no-input", "--plain", "--shelf-limit", "disk"]).unwrap();
+        assert!(hub.no_input);
+        assert_eq!(hub.shelf_limit, Some(ShelfLimit::Disk));
+        assert_eq!(
+            parse(&["--shelf-limit", "1024"]).unwrap().shelf_limit,
+            Some(ShelfLimit::Fixed(1024))
+        );
+        for invalid in ["0", "garbage", "18446744073709551616"] {
+            let error = parse(&["--shelf-limit", invalid]).err().unwrap();
+            assert!(error.to_string().contains("positive byte count or disk"));
+        }
+        assert_eq!(
+            parse(&["--no-input", "--interactive"])
+                .err()
+                .unwrap()
+                .kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+    }
 
     #[test]
     fn prototype_output_mode_flags_are_mutually_exclusive() {

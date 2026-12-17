@@ -27,6 +27,7 @@ Run `airgraph-chat --data KIT --port PORT` (on Windows, `airgraph-chat.exe`).
 The kit contains `state/`, `seeds.txt` (one reachable test seed address and
 UDP port per line), and optionally `contacts.toml`. `--ip` overrides the
 interface selected by the seed route.
+Use `--shelf-limit <BYTES|disk>` to set shelf capacity and `--no-input` to serve with plain output until interrupted.
 
 Use `/list` to see names, eight-character IDs, and last message activity in
 this session. Use `/open <nickname or unique hex prefix>`, then type text.
