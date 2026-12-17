@@ -29,8 +29,8 @@ use crate::recognition_history::{
 };
 use crate::recovery::{
     ArchiveHandoff, AuthorIntent, ExaminedScope, ExaminedScopes, HeldBox, PersistAction,
-    PreparedArchive, ProcessProof, PublicationResult, SavedRing, Snapshot, encode_persist,
-    exact_operation_bytes,
+    PreparedArchive, ProcessCounters, ProcessProof, PublicationResult, SavedRing, Snapshot,
+    encode_persist, exact_operation_bytes,
 };
 use crate::registration::{Ladder, Registrations};
 use crate::ring::{Lookup, NamedLookup, OwnIdWalk, Ring, RingPhase};
@@ -7420,7 +7420,7 @@ impl Node {
         replay: bool,
         expires: WallTime,
         read: &mut ReadBoxBody<'_>,
-    ) -> Result<(Vec<NodeEvent>, Option<BTreeSet<u64>>), StepError> {
+    ) -> Result<(Vec<NodeEvent>, Option<ProcessCounters>), StepError> {
         let wall = self.current_wall();
         let private_live = self.private_receive_is_live();
         let conv_id = scanner.conv_id();
@@ -11556,7 +11556,7 @@ mod observation_tests {
             piece,
             cert: [5; 32],
             stream: [6; 16],
-            counters: BTreeSet::from([0]),
+            counters: Box::new([0]),
             examined: ExaminedScopes::new(),
         };
         node.state
@@ -11590,10 +11590,11 @@ mod observation_tests {
         let new_row = knowledge.writers.pop().unwrap();
         let body = [1; 32];
         let positive = [2; 32];
-        let examined = ExaminedScopes::from([(
+        let mut examined = ExaminedScopes::new();
+        examined.insert(
             knowledge.conv_id,
             ExaminedScope::examined(&knowledge, &(1..=4)),
-        )]);
+        );
         let mut coverage = crate::recovery::ProcessCoverage::default();
         coverage.extend_examined(&body, &examined);
         assert!(!coverage.covers(&body, &knowledge, &(2..=3)));
@@ -11613,7 +11614,7 @@ mod observation_tests {
                 piece,
                 cert: [5; 32],
                 stream: [6; 16],
-                counters: BTreeSet::from([0]),
+                counters: Box::new([0]),
                 examined,
             },
         );
@@ -12570,7 +12571,7 @@ mod observation_tests {
                 .process_coverage
                 .matching(&hash, &reader.knowledge)
                 .expect("this exact body needs its own PROCESS result");
-            assert_eq!(proof.counters, BTreeSet::from([entry.position.counter]));
+            assert_eq!(proof.counters.as_ref(), &[entry.position.counter]);
             assert_eq!(proof.stream, entry.stream_index);
             let receipt = reader
                 .reader
@@ -14055,7 +14056,7 @@ mod observation_tests {
                 .unwrap(),
                 cert: [5; 32],
                 stream: [6; 16],
-                counters: BTreeSet::from([0]),
+                counters: Box::new([0]),
                 examined: ExaminedScopes::new(),
             }
         }

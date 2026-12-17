@@ -1,5 +1,6 @@
 //! Versioned owned state, finite durable processing markers and exact recovery.
 use crate::author::{Author, CommittedEntry, LocalIdentity, WriterIdentity};
+use crate::compact::{SortedMap, sorted_unique};
 use crate::contract::*;
 use crate::emission::EmissionQueue;
 use crate::first_contact::{InboundKnock, OutboundKnock};
@@ -869,15 +870,14 @@ fn burn_roundtrip_keeps_earliest_cut_only_in_the_forked_stream() {
 
 /// Completed, authenticated PROCESS, never a body reference or receipt ACK.
 #[derive(Debug, Default)]
-pub struct ProcessCoverage(
-    BTreeMap<[u8; 32], BTreeMap<[u8; 32], ProcessProof>>,
-    BTreeSet<CoverageKey>,
-);
+pub struct ProcessCoverage(BTreeMap<[u8; 32], BodyProofs>, BTreeSet<CoverageKey>);
 
+type BodyProofs = SortedMap<[u8; 32], ProcessProof>;
 type CoverageKey = ([u8; 32], [u8; 32]);
 
 type ReceiveRow = ([u8; 32], [u8; 16]);
-pub(crate) type ExaminedScopes = BTreeMap<[u8; 32], ExaminedScope>;
+pub(crate) type ExaminedScopes = SortedMap<[u8; 32], ExaminedScope>;
+pub(crate) type ProcessCounters = Box<[u64]>;
 
 /// A conclusive seal miss within one verified bundle, for the eligible rows
 /// and epochs ruled out by placement or a seal trial. Contains no key material.
@@ -886,7 +886,7 @@ pub(crate) struct ExaminedScope {
     generation: u64,
     first: u64,
     last: u64,
-    rows: BTreeSet<ReceiveRow>,
+    rows: Box<[ReceiveRow]>,
 }
 
 impl ExaminedScope {
@@ -910,7 +910,7 @@ impl ExaminedScope {
             generation: knowledge.generation,
             first: *epochs.start(),
             last: *epochs.end(),
-            rows: Self::rows(knowledge).collect(),
+            rows: sorted_unique(Self::rows(knowledge).collect()),
         }
     }
 
@@ -918,7 +918,7 @@ impl ExaminedScope {
         self.generation == knowledge.generation
             && self.first <= *epochs.start()
             && self.last >= *epochs.end()
-            && Self::rows(knowledge).all(|row| self.rows.contains(&row))
+            && Self::rows(knowledge).all(|row| self.rows.binary_search(&row).is_ok())
     }
 
     fn value(&self, conv: &[u8; 32]) -> Value {
@@ -943,14 +943,16 @@ impl ExaminedScope {
         if first > last {
             return Err(WireError::Schema("invalid examined receive epochs"));
         }
-        let rows = row[4]
-            .array()?
-            .iter()
-            .map(|value| {
-                let pair = tuple(value, 2)?;
-                Ok((pair[0].fixed()?, pair[1].fixed()?))
-            })
-            .collect::<Result<BTreeSet<_>, WireError>>()?;
+        let rows = sorted_unique(
+            row[4]
+                .array()?
+                .iter()
+                .map(|value| {
+                    let pair = tuple(value, 2)?;
+                    Ok((pair[0].fixed()?, pair[1].fixed()?))
+                })
+                .collect::<Result<Vec<_>, WireError>>()?,
+        );
         if rows.len() != row[4].array()?.len() {
             return Err(WireError::Schema("duplicate examined receive row"));
         }
@@ -974,8 +976,51 @@ pub(crate) struct ProcessProof {
     pub piece: crate::piece_history::PieceId,
     pub cert: [u8; 32],
     pub stream: [u8; 16],
-    pub counters: BTreeSet<u64>,
+    pub counters: ProcessCounters,
     pub examined: ExaminedScopes,
+}
+
+#[cfg(test)]
+pub(crate) fn ordinary_receive_collections(index: usize) -> impl Sized {
+    use airgraph_wire::schema::{FragHeader, Piece};
+
+    let mut examined = ExaminedScopes::new();
+    examined.insert(
+        [1; 32],
+        ExaminedScope {
+            generation: 1,
+            first: 1,
+            last: 2,
+            rows: [([2; 32], [3; 16]), ([4; 32], [5; 16])]
+                .into_iter()
+                .collect(),
+        },
+    );
+    let piece = Piece {
+        frag: FragHeader {
+            blob_ref: [6; 32],
+            index: 0,
+            count: 1,
+            kind: 0,
+        },
+        payload: Vec::new(),
+        piece_sig: [0; 64],
+    };
+    let mut proofs = BodyProofs::new();
+    proofs.insert(
+        [7; 32],
+        ProcessProof {
+            generation: 1,
+            received: WallTime(Duration::from_secs(10)),
+            epoch: 2,
+            piece: crate::piece_history::PieceId::of([8; 32], &piece),
+            cert: [9; 32],
+            stream: [10; 16],
+            counters: [index as u64].into_iter().collect(),
+            examined,
+        },
+    );
+    proofs
 }
 
 impl ProcessCoverage {
@@ -1013,8 +1058,8 @@ impl ProcessCoverage {
     pub(crate) fn extend_examined(&mut self, body: &[u8; 32], examined: &ExaminedScopes) -> bool {
         let mut changed = false;
         if let Some(proofs) = self.0.get_mut(body) {
-            for (&owner, proof) in proofs {
-                for (&conv, scope) in examined {
+            for (&owner, proof) in proofs.iter_mut() {
+                for (&conv, scope) in examined.iter() {
                     if proof.examined.get(&conv) != Some(scope) {
                         proof.examined.insert(conv, scope.clone());
                         self.1.insert((*body, owner));
@@ -1048,7 +1093,7 @@ impl ProcessCoverage {
             return changed;
         }
         for (&body, proofs) in &mut self.0 {
-            for (&owner, proof) in proofs {
+            for (&owner, proof) in proofs.iter_mut() {
                 let before = proof.examined.len();
                 proof
                     .examined
@@ -1065,7 +1110,7 @@ impl ProcessCoverage {
     fn next_expiry(&self, ttl: Duration) -> Option<WallTime> {
         self.0
             .values()
-            .flat_map(BTreeMap::values)
+            .flat_map(SortedMap::values)
             .map(|proof| {
                 #[cfg(test)]
                 crate::expiry_work::visit(|w| &mut w.proof);
@@ -1099,7 +1144,7 @@ impl ProcessCoverage {
     fn forget_conversation(&mut self, conv_id: [u8; 32]) {
         self.retain(|conv, _| *conv != conv_id);
         for (&body, proofs) in &mut self.0 {
-            for (&owner, proof) in proofs {
+            for (&owner, proof) in proofs.iter_mut() {
                 if proof.examined.remove(&conv_id).is_some() {
                     self.1.insert((body, owner));
                 }
@@ -1117,7 +1162,7 @@ impl ProcessCoverage {
                 || proof.cert != cert
                 || proof.stream != stream
                 || proof.epoch != position.epoch
-                || !proof.counters.contains(&position.counter)
+                || proof.counters.binary_search(&position.counter).is_err()
         });
     }
 
@@ -1160,10 +1205,12 @@ impl ProcessCoverage {
         for row in value.array()? {
             let row = tuple(row, 10)?;
             let counters = row[8].array()?;
-            let unique = counters
-                .iter()
-                .map(Value::uint)
-                .collect::<Result<BTreeSet<_>, _>>()?;
+            let unique = sorted_unique(
+                counters
+                    .iter()
+                    .map(Value::uint)
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
             if unique.is_empty() || unique.len() != counters.len() {
                 return Err(WireError::Schema("invalid PROCESS members"));
             }

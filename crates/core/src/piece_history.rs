@@ -1,4 +1,5 @@
 //! One local piece history for each verified signing key and fragment identity.
+use crate::compact::SortedMap;
 use airgraph_crypto::digest::body_hash;
 use airgraph_wire::codec::{Value, WireError};
 use airgraph_wire::schema::{Piece, b, tuple};
@@ -37,8 +38,22 @@ struct Sighting {
 
 #[derive(Clone, Debug, Default)]
 struct Record {
-    sightings: BTreeMap<(Digest, Digest), Sighting>, // (conversation, signed-content digest)
-    evidence: BTreeMap<Digest, bool>,                // exact archive hash -> body available
+    sightings: SortedMap<(Digest, Digest), Sighting>, // (conversation, signed-content digest)
+    evidence: BTreeMap<Digest, bool>,                 // exact archive hash -> body available
+}
+
+#[cfg(test)]
+pub(crate) fn ordinary_receive_collections(index: usize) -> impl Sized {
+    let mut record = Record::default();
+    record.sightings.insert(
+        ([1; 32], [2; 32]),
+        Sighting {
+            epoch: index as u64,
+            body: [3; 32],
+            completed: true,
+        },
+    );
+    record
 }
 
 #[derive(Debug, Default)]
@@ -168,8 +183,8 @@ impl PieceHistory {
         };
         let Some((_, sighting)) = record
             .sightings
-            .range_mut((conv, [0; 32])..=(conv, [255; 32]))
-            .next()
+            .first_at_or_after_mut(&(conv, [0; 32]))
+            .filter(|(key, _)| key.0 == conv)
         else {
             return false;
         };
@@ -202,21 +217,21 @@ impl Record {
         let conflict = !self.evidence.is_empty() || new_version && !self.sightings.is_empty();
         use std::collections::btree_map::Entry;
 
-        let mut changed = match self.sightings.entry((conv, version)) {
-            Entry::Vacant(slot) => {
-                slot.insert(Sighting {
+        let key = (conv, version);
+        let mut changed = if let Some(old) = self.sightings.get_mut(&key) {
+            let changed = epoch > old.epoch;
+            old.epoch = old.epoch.max(epoch);
+            changed
+        } else {
+            self.sightings.insert(
+                key,
+                Sighting {
                     epoch,
                     body,
                     completed: false,
-                });
-                true
-            }
-            Entry::Occupied(mut slot) => {
-                let old = slot.get_mut();
-                let changed = epoch > old.epoch;
-                old.epoch = old.epoch.max(epoch);
-                changed
-            }
+                },
+            );
+            true
         };
         if conflict {
             for hash in self.sightings.values().map(|s| s.body).chain([body]) {

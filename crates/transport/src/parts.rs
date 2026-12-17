@@ -33,6 +33,12 @@ pub fn retransmission_timeout(rtt: Duration) -> Duration {
         .max(Duration::from_millis(MIN_RTO_MILLIS))
 }
 
+pub(crate) fn shrink_excess_capacity(len: usize, capacity: usize, shrink: impl FnOnce(usize)) {
+    if capacity > len.saturating_mul(4).max(256) {
+        shrink(len.saturating_mul(2).max(64));
+    }
+}
+
 #[derive(Debug)]
 struct Partial {
     path: ValidatedPath,
@@ -105,6 +111,11 @@ impl RetainedRequest {
 }
 
 impl Reassembler {
+    #[cfg(test)]
+    pub(crate) fn replay_capacities(&self) -> (usize, usize) {
+        (self.finished.capacity(), self.used.capacity())
+    }
+
     pub fn reserved_bytes(&self) -> usize {
         self.reserved
     }
@@ -402,6 +413,12 @@ impl Reassembler {
         self.finished.retain(|k, _| k.session != session);
         self.retained_requests.retain(|k, _| k.session != session);
         self.used.retain(|k| k.session != session);
+        shrink_excess_capacity(self.finished.len(), self.finished.capacity(), |target| {
+            self.finished.shrink_to(target);
+        });
+        shrink_excess_capacity(self.used.len(), self.used.capacity(), |target| {
+            self.used.shrink_to(target);
+        });
     }
     pub(crate) fn cancel_request(&mut self, key: MessageKey) {
         // The ingress session can outlive a carried request's reverse path.

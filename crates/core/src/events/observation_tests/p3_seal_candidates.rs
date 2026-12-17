@@ -44,7 +44,7 @@ fn p3_seal_candidates_tries_both_families_sharing_the_paid_prefix() {
         blob: entry.boxed.id(),
         conversation: entry.conv_id,
     }];
-    assert!(work.examined.contains_key(&[1; 32]));
+    assert!(work.examined.get(&[1; 32]).is_some());
     assert_eq!(verify_box_work::take().seals, 2);
 }
 
