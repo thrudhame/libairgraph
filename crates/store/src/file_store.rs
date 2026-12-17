@@ -49,6 +49,20 @@ pub struct ArchiveCheckpoint<'a> {
     pub removals: &'a [BoxKey],
 }
 
+#[derive(Clone, Copy)]
+pub enum CheckpointLimit {
+    /// Logical bytes across the installed store after sweeping.
+    Logical(u64),
+    /// Available bytes for staging the admission and one more image.
+    Staging(u64),
+}
+
+impl From<u64> for CheckpointLimit {
+    fn from(bytes: u64) -> Self {
+        Self::Logical(bytes)
+    }
+}
+
 impl ArchiveCheckpoint<'_> {
     fn without_writes(state: DurableBytes, facts: FactUpdate<'_>) -> ArchiveCheckpoint<'_> {
         ArchiveCheckpoint {
@@ -908,11 +922,17 @@ impl FileStore {
         digest: [u8; 32],
         checkpoint: &ArchiveCheckpoint<'_>,
         candidates: &[BoxKey],
-        line: u64,
+        limit: impl Into<CheckpointLimit>,
     ) -> Result<Option<Vec<BoxKey>>, StoreError> {
         let next =
             self.exact_commit_image(reservation, exact, digest, checkpoint.state.clone(), None)?;
-        self.fit_checkpoint_image(next, checkpoint, Some(exact.as_slice()), candidates, line)
+        self.fit_checkpoint_image(
+            next,
+            checkpoint,
+            Some(exact.as_slice()),
+            candidates,
+            limit.into(),
+        )
     }
 
     /// Price exactly the journal extension installed by the own-commit path.
@@ -923,7 +943,7 @@ impl FileStore {
         digest: [u8; 32],
         checkpoint: &ArchiveCheckpoint<'_>,
         candidates: &[BoxKey],
-        line: u64,
+        limit: impl Into<CheckpointLimit>,
     ) -> Result<Option<Vec<BoxKey>>, StoreError> {
         let next = self.exact_commit_image(
             reservation,
@@ -932,7 +952,13 @@ impl FileStore {
             checkpoint.state.clone(),
             Some(proof),
         )?;
-        self.fit_checkpoint_image(next, checkpoint, Some(exact.as_slice()), candidates, line)
+        self.fit_checkpoint_image(
+            next,
+            checkpoint,
+            Some(exact.as_slice()),
+            candidates,
+            limit.into(),
+        )
     }
 
     /// Compute the exact fitting prefix for an ordinary replacement image.
@@ -940,11 +966,11 @@ impl FileStore {
         &self,
         checkpoint: &ArchiveCheckpoint<'_>,
         candidates: &[BoxKey],
-        line: u64,
+        limit: impl Into<CheckpointLimit>,
     ) -> Result<Option<Vec<BoxKey>>, StoreError> {
         let mut next = self.next_image()?;
         next.current.state = checkpoint.state.clone();
-        self.fit_checkpoint_image(next, checkpoint, None, candidates, line)
+        self.fit_checkpoint_image(next, checkpoint, None, candidates, limit.into())
     }
 
     fn fit_checkpoint_image(
@@ -953,7 +979,7 @@ impl FileStore {
         checkpoint: &ArchiveCheckpoint<'_>,
         exact: Option<&[u8]>,
         candidates: &[BoxKey],
-        line: u64,
+        limit: CheckpointLimit,
     ) -> Result<Option<Vec<BoxKey>>, StoreError> {
         if !checkpoint.removals.is_empty() {
             return Err(invalid("fit selects the eviction prefix"));
@@ -961,6 +987,16 @@ impl FileStore {
         self.check_own_commit_writes(&next, checkpoint.writes)?;
         let facts = self.prepare_facts(&mut next, checkpoint.facts)?;
         let (_, lengths) = journal::encode(&next)?;
+        if let CheckpointLimit::Staging(_) = limit {
+            let image_bytes = lengths
+                .frame
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(self.facts.staging_bytes(facts.as_ref())))
+                .ok_or_else(usage_overflow)?;
+            return self
+                .boxes()?
+                .fitting_prefix(checkpoint.writes, exact, &[], image_bytes, limit);
+        }
         let fact_bytes = self
             .facts
             .bytes_after(facts.as_ref())
@@ -975,7 +1011,7 @@ impl FileStore {
             .and_then(|n| n.checked_add(receipt_bytes))
             .ok_or_else(usage_overflow)?;
         self.boxes()?
-            .fitting_prefix(checkpoint.writes, exact, candidates, other, line)
+            .fitting_prefix(checkpoint.writes, exact, candidates, other, limit)
     }
 
     fn exact_commit_image(

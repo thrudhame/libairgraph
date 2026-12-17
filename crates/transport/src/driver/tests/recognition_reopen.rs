@@ -18,7 +18,7 @@ fn fingerprint(boxes: &[&VerifiedBox]) -> Fingerprint {
     )
 }
 
-fn request(node: &Node, ring: RingKey, verb: Verb, serial: u8) -> NetworkEnvelope {
+pub(super) fn request(node: &Node, ring: RingKey, verb: Verb, serial: u8) -> NetworkEnvelope {
     let request = RequestToken {
         context: node.core.context_for(ring).unwrap(),
         id: RequestId([serial; 32]),
@@ -39,7 +39,13 @@ fn request(node: &Node, ring: RingKey, verb: Verb, serial: u8) -> NetworkEnvelop
     }
 }
 
-fn ask(node: &mut Node, ring: RingKey, shelf: Shelf, fp: Fingerprint, serial: u8) -> Response {
+pub(super) fn ask(
+    node: &mut Node,
+    ring: RingKey,
+    shelf: Shelf,
+    fp: Fingerprint,
+    serial: u8,
+) -> Response {
     let envelope = request(
         node,
         ring,
@@ -52,7 +58,7 @@ fn ask(node: &mut Node, ring: RingKey, shelf: Shelf, fp: Fingerprint, serial: u8
     answer(node, envelope)
 }
 
-fn answer(node: &mut Node, envelope: NetworkEnvelope) -> Response {
+pub(super) fn answer(node: &mut Node, envelope: NetworkEnvelope) -> Response {
     let request = envelope.metadata.request;
     let reply = node
         .step(Input::Network(envelope))

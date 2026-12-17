@@ -16,7 +16,7 @@ use store_worker::StoreWorker;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::future::{pending, poll_fn};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -51,8 +51,9 @@ use airgraph_core::tenant::{Shelf, VerifiedBox};
 use airgraph_crypto::fill_random;
 use airgraph_store::{
     ArchiveCheckpoint, BoxBody, BoxFile, BoxHeader, BoxKey, BoxReference, BoxRole, BoxSequence,
-    BoxWrite, CommittedRef, DurableBytes, DurableReceipt, ErrorKind, FactChange, FactUpdate,
-    FileStore, OpenMode, RecoveryMetadata, Reservation, StoreError, StoreLimits, Transaction,
+    BoxWrite, CheckpointLimit, CommittedRef, DurableBytes, DurableReceipt, ErrorKind, FactChange,
+    FactUpdate, FileStore, OpenMode, RecoveryMetadata, Reservation, StoreError, StoreLimits,
+    Transaction,
 };
 
 use airgraph_core::events::Knocks;
@@ -70,6 +71,34 @@ type LegacyOwners = BTreeMap<HoldingKey, Option<[u8; 32]>>;
 type CensusTrials = BTreeMap<([u8; 32], u64), BTreeSet<u64>>;
 
 const STORE_MEASURING_LINE: u64 = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShelfLimit {
+    Fixed(u64),
+    Disk,
+}
+
+impl Default for ShelfLimit {
+    fn default() -> Self {
+        Self::Fixed(STORE_MEASURING_LINE)
+    }
+}
+
+type AvailableBytes = dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync;
+
+struct DiskSpace {
+    path: PathBuf,
+    available_bytes: Box<AvailableBytes>,
+    last_read: AtomicU64,
+}
+
+impl DiskSpace {
+    fn sample(&self) -> Result<u64, DriverError> {
+        let bytes = (self.available_bytes)(&self.path)?;
+        self.last_read.store(bytes, Ordering::Relaxed);
+        Ok(bytes)
+    }
+}
 
 #[derive(Debug)]
 pub enum DriverError {
@@ -238,6 +267,7 @@ struct DurableCompletion {
     airplane: bool,
     fence: u64,
     data_admitted: Option<usize>,
+    deposit_admitted: Option<bool>,
 }
 
 enum ArchiveExecution {
@@ -255,6 +285,7 @@ struct Durability {
     pending: Option<(TransactionId, Transaction, u64)>,
     archive: bool,
     measuring_line: (u64, u64),
+    disk_space: Option<Arc<DiskSpace>>,
     // Known Processing owners, possibly including references already expired
     // by the store. No catalog scan on writes that leave this set unchanged.
     processing: ProcessingReferences,
@@ -409,7 +440,7 @@ fn plan_retained_boxes<'a>(
     uploads: &'a ArchiveUploads,
     legacy_owners: &LegacyOwners,
     writes: &mut Vec<BoxWrite<'a>>,
-) -> Result<(), DriverError> {
+) -> Result<std::ops::Range<usize>, DriverError> {
     plan_held_boxes(
         store,
         &uploads.held,
@@ -419,6 +450,7 @@ fn plan_retained_boxes<'a>(
     )?;
     use airgraph_wire::schema::encode_placement;
     let span = airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600;
+    let first_deposit = writes.len();
     for deposit in &uploads.deposits {
         let mut ring = [0; 9];
         ring[..8].copy_from_slice(&deposit.ring.connection.0.to_be_bytes());
@@ -439,6 +471,7 @@ fn plan_retained_boxes<'a>(
         };
         writes.push(archive_write(header, &deposit.boxed));
     }
+    let deposits = first_deposit..writes.len();
     for record in &uploads.census {
         let shelf = record
             .read_shelf()
@@ -461,7 +494,7 @@ fn plan_retained_boxes<'a>(
             body: BoxBody::New(record.boxed.bytes()),
         });
     }
-    Ok(())
+    Ok(deposits)
 }
 
 fn plan_held_boxes<'a>(
@@ -1139,6 +1172,7 @@ impl Durability {
             pending: None,
             archive: false,
             measuring_line: (0, 0),
+            disk_space: None,
             processing: BTreeSet::new(),
             removed_boxes: false,
             legacy_compaction: false,
@@ -1362,8 +1396,9 @@ impl Durability {
         let checkpoint = to_store(checkpoint);
         let limit = ByteLimit(checkpoint.as_slice().len());
         let mut writes = Vec::new();
+        let mut deposits = 0..0;
         let processing = if self.archive {
-            plan_retained_boxes(&self.store, &uploads, &legacy_owners, &mut writes)?;
+            deposits = plan_retained_boxes(&self.store, &uploads, &legacy_owners, &mut writes)?;
             self.plan_processing(&uploads.processing, &mut writes)
         } else {
             BTreeSet::new()
@@ -1399,6 +1434,30 @@ impl Durability {
             FactUpdate::Unchanged
         } else {
             FactUpdate::Delta(&changes)
+        };
+        let deposit_admitted = if self.disk_space.is_some() && !deposits.is_empty() {
+            if !data_offers.is_empty() || !matches!(operation, PersistOperation::Replace { .. }) {
+                return Err(DriverError::PersistenceProtocol);
+            }
+            let fit = self
+                .store
+                .fit_replace_checkpoint(
+                    &ArchiveCheckpoint {
+                        state: checkpoint.clone(),
+                        facts: update,
+                        writes: &writes,
+                        removals: &[],
+                    },
+                    &[],
+                    self.checkpoint_limit()?,
+                )?
+                .is_some();
+            if !fit {
+                writes.drain(deposits);
+            }
+            Some(fit)
+        } else {
+            None
         };
         let required = writes.len();
         if !data_offers.is_empty() {
@@ -1483,35 +1542,40 @@ impl Durability {
                 };
                 let removals;
                 if let Some(protected) = protected {
-                    let files = self.retention_candidates(
-                        &holdings,
-                        protected,
-                        &writes,
-                        Some(exact.as_slice()),
-                    )?;
-                    let Some(selected) =
-                        fit_with_evictions(&mut checkpoint, &drops, files, |checkpoint, keys| {
-                            if let Some(proof) = proof {
-                                self.store.fit_own_exact_checkpoint(
-                                    reservation,
-                                    (&exact, proof),
-                                    digest,
-                                    checkpoint,
-                                    keys,
-                                    self.measuring_line.0,
-                                )
-                            } else {
-                                self.store.fit_exact_checkpoint(
-                                    reservation,
-                                    &exact,
-                                    digest,
-                                    checkpoint,
-                                    keys,
-                                    self.measuring_line.0,
-                                )
-                            }
-                        })?
-                    else {
+                    let limit = self.checkpoint_limit()?;
+                    let fit = |checkpoint: &ArchiveCheckpoint<'_>, keys: &[BoxKey]| {
+                        if let Some(proof) = proof {
+                            self.store.fit_own_exact_checkpoint(
+                                reservation,
+                                (&exact, proof),
+                                digest,
+                                checkpoint,
+                                keys,
+                                limit,
+                            )
+                        } else {
+                            self.store.fit_exact_checkpoint(
+                                reservation,
+                                &exact,
+                                digest,
+                                checkpoint,
+                                keys,
+                                limit,
+                            )
+                        }
+                    };
+                    let selected = if let CheckpointLimit::Logical(_) = limit {
+                        let files = self.retention_candidates(
+                            &holdings,
+                            protected,
+                            &writes,
+                            Some(exact.as_slice()),
+                        )?;
+                        fit_with_evictions(&mut checkpoint, &drops, files, fit)?
+                    } else {
+                        fit(&checkpoint, &[])?.map(|_| Vec::new())
+                    };
+                    let Some(selected) = selected else {
                         return Ok(ArchiveExecution::PublishRefused);
                     };
                     evicted = selected;
@@ -1556,12 +1620,15 @@ impl Durability {
             }
             PersistOperation::EnqueueEmission { .. } => {
                 if let Some(protected) = protected {
-                    let line = self.measuring_line.0;
+                    let limit = self.checkpoint_limit()?;
                     if self
                         .store
-                        .fit_replace_checkpoint(&checkpoint, &[], line)?
+                        .fit_replace_checkpoint(&checkpoint, &[], limit)?
                         .is_none()
                     {
+                        if let CheckpointLimit::Staging(_) = limit {
+                            return Ok(ArchiveExecution::PublishRefused);
+                        }
                         let candidates =
                             self.retention_candidates(&holdings, protected, &writes, None)?;
                         let Some(selected) = fit_with_evictions(
@@ -1569,7 +1636,7 @@ impl Durability {
                             &drops,
                             candidates,
                             |checkpoint, keys| {
-                                self.store.fit_replace_checkpoint(checkpoint, keys, line)
+                                self.store.fit_replace_checkpoint(checkpoint, keys, limit)
                             },
                         )?
                         else {
@@ -1612,6 +1679,7 @@ impl Durability {
         self.complete(core, receipt, airplane, fence)
             .map(|mut completion| {
                 completion.data_admitted = data_admitted;
+                completion.deposit_admitted = deposit_admitted;
                 ArchiveExecution::Durable(completion, evicted)
             })
     }
@@ -1627,10 +1695,10 @@ impl Durability {
         holdings: &BTreeSet<HoldingKey>,
         protected: &BTreeSet<[u8; 32]>,
     ) -> Result<Vec<BoxFile>, DriverError> {
-        let line = self.measuring_line.0;
+        let limit = self.checkpoint_limit()?;
         if self
             .store
-            .fit_replace_checkpoint(checkpoint, &[], line)?
+            .fit_replace_checkpoint(checkpoint, &[], limit)?
             .is_some()
         {
             return Ok(Vec::new());
@@ -1643,17 +1711,29 @@ impl Durability {
             if length == required && length != writes.len() {
                 break;
             }
-            let candidates =
-                self.retention_candidates(holdings, protected, checkpoint.writes, None)?;
-            if let Some(selected) =
+            let selected = if let CheckpointLimit::Logical(_) = limit {
+                let candidates =
+                    self.retention_candidates(holdings, protected, checkpoint.writes, None)?;
                 fit_with_evictions(checkpoint, drops, candidates, |checkpoint, keys| {
-                    self.store.fit_replace_checkpoint(checkpoint, keys, line)
+                    self.store.fit_replace_checkpoint(checkpoint, keys, limit)
                 })?
-            {
+            } else {
+                self.store
+                    .fit_replace_checkpoint(checkpoint, &[], limit)?
+                    .map(|_| Vec::new())
+            };
+            if let Some(selected) = selected {
                 return Ok(selected);
             }
         }
         Ok(Vec::new())
+    }
+
+    fn checkpoint_limit(&self) -> Result<CheckpointLimit, DriverError> {
+        match &self.disk_space {
+            Some(space) => Ok(CheckpointLimit::Staging(space.sample()?)),
+            None => Ok(self.measuring_line.0.into()),
+        }
     }
 
     fn retention_candidates(
@@ -1722,6 +1802,7 @@ impl Durability {
             airplane,
             fence,
             data_admitted: None,
+            deposit_admitted: None,
         })
     }
     fn finish_durable(&mut self, completion: &DurableCompletion) -> bool {
@@ -1848,6 +1929,8 @@ pub struct NodeStatus {
 pub struct StoreStatus {
     pub usage: airgraph_store::StoreUsage,
     pub held_for_others: usize,
+    pub shelf_limit: ShelfLimit,
+    pub available_bytes: Option<u64>,
 }
 
 enum DeferredInput {
@@ -1889,6 +1972,7 @@ pub struct Node {
     retired_request_ops: u64,
     finished_ingress: VecDeque<(RingKey, Option<GenerationContext>, MoverOutput)>,
     measuring_line: (u64, u64),
+    disk_space: Option<Arc<DiskSpace>>,
     command_reclaim: Option<bool>,
     movers: HashMap<RingKey, UdpMover>,
     deadlines: Deadlines,
@@ -1928,13 +2012,26 @@ impl Node {
     /// Explicit create never falls back after an existing/corrupt store error.
     /// No network is bound until Start and its recovery/erase commit succeeds.
     pub fn open(options: OpenOptions) -> Result<Self, DriverError> {
-        Self::open_with_measuring_line(options, STORE_MEASURING_LINE)
+        Self::open_with_shelf_limit(options, ShelfLimit::default())
+    }
+
+    pub fn open_with_shelf_limit(
+        options: OpenOptions,
+        shelf_limit: ShelfLimit,
+    ) -> Result<Self, DriverError> {
+        Self::open_with_clock_and_space(
+            options,
+            shelf_limit,
+            SystemClock::default(),
+            Box::new(OsEntropy),
+            airgraph_store::platform::available_bytes,
+        )
     }
 
     /// Override the production measuring line only in verification harnesses.
     #[doc(hidden)]
     pub fn open_with_measuring_line(options: OpenOptions, line: u64) -> Result<Self, DriverError> {
-        Self::open_with_clock(options, line, SystemClock::default(), Box::new(OsEntropy))
+        Self::open_with_shelf_limit(options, ShelfLimit::Fixed(line))
     }
 
     /// Inject only calendar time for the retention harness. UDP retries and
@@ -1957,22 +2054,24 @@ impl Node {
         wall: Arc<AtomicU64>,
         entropy: Box<dyn Entropy + Send>,
     ) -> Result<Self, DriverError> {
-        Self::open_with_clock(
+        Self::open_with_clock_and_space(
             options,
-            line,
+            ShelfLimit::Fixed(line),
             SystemClock {
                 wall_override: Some(wall),
                 ..SystemClock::default()
             },
             entropy,
+            airgraph_store::platform::available_bytes,
         )
     }
 
-    fn open_with_clock(
+    fn open_with_clock_and_space(
         options: OpenOptions,
-        line: u64,
+        shelf_limit: ShelfLimit,
         clock: SystemClock,
         entropy: Box<dyn Entropy + Send>,
+        available_bytes: impl Fn(&Path) -> std::io::Result<u64> + Send + Sync + 'static,
     ) -> Result<Self, DriverError> {
         let sample = clock.sample()?;
         let limit = options.core.state_limit;
@@ -1984,6 +2083,18 @@ impl Node {
             OpenMode::Existing
         };
         let path = options.path;
+        let (line, disk_space) = match shelf_limit {
+            ShelfLimit::Fixed(line) => (line, None),
+            ShelfLimit::Disk => (
+                0,
+                Some(Arc::new(DiskSpace {
+                    path: path.clone(),
+                    available_bytes: Box::new(available_bytes),
+                    last_read: AtomicU64::new(0),
+                })),
+            ),
+        };
+        let worker_space = disk_space.clone();
         let initialize = move || -> Result<_, DriverError> {
             let mut prepared = None;
             let (mut store, mut boxes) = FileStore::open_for_schema_with_box_verifier(
@@ -2030,6 +2141,10 @@ impl Node {
                 line,
                 (geometry.box_bytes + airgraph_store::BOX_FILE_HEADER_BYTES) as u64,
             );
+            durable.disk_space = worker_space;
+            if let Some(space) = &durable.disk_space {
+                space.sample()?;
+            }
             let recognition = verified
                 .then(|| collect_recognition(&mut durable.store, true, None))
                 .transpose()?;
@@ -2084,6 +2199,9 @@ impl Node {
         core.restore_archive(snapshot, sample)?;
         core.enable_exact_data_admission();
         core.enable_committed_serving();
+        if disk_space.is_some() {
+            core.enable_disk_deposit_admission();
+        }
         let mut node = Self {
             core,
             worker,
@@ -2102,6 +2220,7 @@ impl Node {
             retired_request_ops: 0,
             finished_ingress: VecDeque::new(),
             measuring_line,
+            disk_space,
             command_reclaim: None,
             movers,
             deadlines: Deadlines::default(),
@@ -2204,10 +2323,18 @@ impl Node {
     ) -> Result<ProducedEffects, DriverError> {
         self.sync_helper_scopes(clock)?;
         let (line, cost) = self.measuring_line;
-        self.core
-            .set_store_room(line.saturating_sub(self.cut.status.usage.total_bytes), cost);
-        self.core
-            .set_emission_store_usage(self.cut.status.usage.total_bytes);
+        let usage = self.cut.status.usage.total_bytes;
+        let (room, emission_usage) = match &self.disk_space {
+            Some(space) => {
+                let available = space.sample()?;
+                // The emission queue retries when pressure falls. In disk
+                // mode that means free space grew, even without a store edit.
+                (available, u64::MAX - available)
+            }
+            None => (line.saturating_sub(usage), usage),
+        };
+        self.core.set_store_room(room, cost);
+        self.core.set_emission_store_usage(emission_usage);
         if matches!(&input, Input::Command(_))
             && let Some(can_reclaim) = self.command_reclaim.take()
         {
@@ -2557,6 +2684,9 @@ impl Node {
     ) -> Result<ProducedEffects, DriverError> {
         if let Some(count) = completion.data_admitted {
             self.core.confirm_data_admission(completion.core, count)?;
+        }
+        if let Some(accepted) = completion.deposit_admitted {
+            self.core.confirm_disk_deposit(completion.core, accepted)?;
         }
         self.durable_airplane = completion.airplane;
         if completion.fence == self.fence {
@@ -2956,7 +3086,7 @@ impl Node {
     ) -> Result<CommandId, DriverError> {
         self.wait_foreground().await?;
         let line = self.measuring_line.0;
-        if self.cut.status.usage.total_bytes >= line {
+        if self.disk_space.is_none() && self.cut.status.usage.total_bytes >= line {
             let protected = self.core.processing_custody();
             let holdings = self
                 .core
@@ -3383,7 +3513,11 @@ impl Node {
     }
 
     pub fn store_status(&self) -> Result<StoreStatus, DriverError> {
-        Ok(self.cut.status)
+        let mut status = self.cut.status;
+        if let Some(space) = &self.disk_space {
+            status.available_bytes = Some(space.last_read.load(Ordering::Relaxed));
+        }
+        Ok(status)
     }
 
     /// Snapshot the current tables without issuing a core command, touching
@@ -4918,6 +5052,7 @@ mod tests {
             airplane: false,
             fence: 0,
             data_admitted: None,
+            deposit_admitted: None,
         };
         assert!(!durable.finish_durable(&wrong));
         assert_eq!(durable.last_core, TransactionId(0));

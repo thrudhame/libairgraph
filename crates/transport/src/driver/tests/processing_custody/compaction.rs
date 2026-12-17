@@ -111,6 +111,334 @@ fn compaction_box(depth: u16, seed: u8) -> VerifiedBox {
     airgraph_core::census::make_heartbeat(0, depth, &mut SamePaidShelf(Some(seed))).unwrap()
 }
 
+fn open_disk(path: PathBuf, create: bool, free: Arc<AtomicU64>) -> Node {
+    let mut options = options(path, create);
+    options.core.tenant_capacity = usize::MAX;
+    options.core.deposit_capacity = usize::MAX;
+    Node::open_with_clock_and_space(
+        options,
+        ShelfLimit::Disk,
+        SystemClock {
+            wall_override: Some(Arc::new(AtomicU64::new(RECEIVED))),
+            ..SystemClock::default()
+        },
+        Box::new(OsEntropy),
+        move |_| Ok(free.load(Ordering::Relaxed)),
+    )
+    .unwrap()
+}
+
+fn fill_above_fixed_line(node: &mut Node, path: &std::path::Path) -> Vec<[u8; 32]> {
+    let first = compaction_box(1, 0);
+    let total = (STORE_MEASURING_LINE * 2 / first.bytes().len() as u64) as usize + 1;
+    let boxes: Vec<_> = std::iter::once(first)
+        .chain((1..total).map(|_| compaction_box(1, 0)))
+        .collect();
+    let hashes = boxes.iter().map(|boxed| boxed.body_hash()).collect();
+    for batch in boxes.chunks(32) {
+        let (admitted, evicted, _, _) =
+            offer_on_worker(node, path.to_path_buf(), batch.to_vec(), RECEIVED);
+        assert_eq!(admitted, batch.len());
+        assert!(evicted.is_empty());
+    }
+    assert!(node.store_status().unwrap().usage.total_bytes > STORE_MEASURING_LINE * 2);
+    hashes
+}
+
+fn assert_reopened_bodies(path: PathBuf, free: Arc<AtomicU64>, hashes: &[[u8; 32]]) {
+    let reopened = open_disk(path, false, free);
+    assert_eq!(
+        reopened.store_status().unwrap().usage.reference_count,
+        hashes.len() as u64
+    );
+    for hash in hashes {
+        assert_eq!(
+            airgraph_store::box_body_hash(&reopened.cut.reader.read(*hash).unwrap()),
+            *hash
+        );
+    }
+}
+
+async fn assert_reopened_serving(node: &mut Node, hashes: &[[u8; 32]]) {
+    use crate::driver::tests::recognition_reopen::{answer, ask, request, start_history_node};
+    use airgraph_wire::recognition::{Bloom, Recognition};
+    use airgraph_wire::v0;
+
+    let ring = context(0).ring;
+    start_history_node(node, &[ring]).await;
+    let shelf = Shelf::cut(0, [0; 32]).unwrap();
+    let fingerprint = [200; v0::FINGERPRINT_BYTES];
+    let serial = 245;
+    let Response::RecognitionChallenge { salt } = ask(node, ring, shelf, fingerprint, serial)
+    else {
+        panic!("expected a challenge for an unknown fingerprint");
+    };
+    let recognition = Recognition::Bloom {
+        fingerprint,
+        bloom: Box::new(Bloom::from_bits(salt, [255; v0::BLOOM_BYTES])),
+    };
+    let mut replies = BTreeSet::new();
+    for round in 0..=hashes.len().div_ceil(v0::BATCH) {
+        let mut envelope = request(
+            node,
+            ring,
+            Verb::Get {
+                shelf: shelf.placement(),
+                recognition: recognition.clone(),
+            },
+            serial,
+        );
+        let mut reverse = [0; 32];
+        reverse[..8].copy_from_slice(&(round as u64).to_be_bytes());
+        envelope.metadata.reverse_path = Some(ReversePathToken(reverse));
+        let Response::Data(Verb::Data { boxes, .. }) = answer(node, envelope) else {
+            panic!("expected DATA on page {round}");
+        };
+        if boxes.is_empty() {
+            assert_eq!(replies, hashes.iter().copied().collect());
+            node.stop().await.unwrap();
+            return;
+        }
+        for body in boxes {
+            assert!(replies.insert(airgraph_store::box_body_hash(&body)));
+        }
+    }
+    panic!("no empty DATA at inventory completion");
+}
+
+#[test]
+fn disk_shelf_admits_well_above_the_default_without_eviction() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("node");
+    let available = 32 * 1024 * 1024;
+    let mut node = open_disk(path.clone(), true, Arc::new(AtomicU64::new(available)));
+    fill_above_fixed_line(&mut node, &path);
+    let status = node.store_status().unwrap();
+    assert_eq!(status.shelf_limit, ShelfLimit::Disk);
+    assert_eq!(status.available_bytes, Some(available));
+}
+
+#[test]
+fn disk_shelf_refuses_without_eviction_and_retries_when_space_returns() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("node");
+    let free = Arc::new(AtomicU64::new(u64::MAX));
+    let mut node = open_disk(path.clone(), true, Arc::clone(&free));
+    let first = compaction_box(1, 0);
+    let first_hash = first.body_hash();
+    assert_eq!(
+        offer_on_worker(&mut node, path.clone(), vec![first], RECEIVED).0,
+        1
+    );
+
+    let next = compaction_box(1, 0);
+    let before = node.store_status().unwrap().usage;
+    let transaction = node.store_fixture(|durable| durable.last_store);
+    let frame_bytes = before.image_bytes + before.journal_bytes;
+    let reference_bytes = node.store_fixture(|durable| {
+        let file = durable.store.box_files().unwrap().next().unwrap();
+        file.file_bytes - durable.store.read_box_body(file.body).unwrap().len() as u64
+    });
+    // At these small transaction numbers the new encoded frame has the
+    // same width. The body, reference and image fit, but a second image does not.
+    let available = next.bytes().len() as u64 + reference_bytes + frame_bytes;
+    free.store(available, Ordering::Relaxed);
+    let (admitted, evicted, tombstones, _) =
+        offer_on_worker(&mut node, path.clone(), vec![next.clone()], RECEIVED);
+    assert_eq!((admitted, evicted.len(), tombstones), (0, 0, 0));
+    let after = node.store_status().unwrap();
+    assert_eq!(after.available_bytes, Some(available));
+    assert_eq!(after.usage, before);
+    assert!(node.cut.reader.read(next.body_hash()).is_err());
+    assert_eq!(
+        node.store_fixture(|durable| durable.last_store).0,
+        transaction.0 + 1
+    );
+    drop(node);
+    assert_reopened_bodies(path.clone(), Arc::clone(&free), &[first_hash]);
+    free.store(u64::MAX, Ordering::Relaxed);
+    let mut node = open_disk(path.clone(), false, free);
+    assert_eq!(offer_on_worker(&mut node, path, vec![next], RECEIVED).0, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn disk_shelf_reopens_a_store_larger_than_the_default() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("node");
+    let free = Arc::new(AtomicU64::new(u64::MAX));
+    let mut node = open_disk(path.clone(), true, Arc::clone(&free));
+    let hashes = fill_above_fixed_line(&mut node, &path);
+    drop(node);
+    let mut reopened = open_disk(path, false, free);
+    assert_reopened_serving(&mut reopened, &hashes).await;
+}
+
+#[test]
+fn disk_shelf_keeps_the_last_image_on_a_required_checkpoint_write_error() {
+    use airgraph_store::{Boundary, CutPoint, Operation};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("node");
+    let free = Arc::new(AtomicU64::new(u64::MAX));
+    let mut node = open_disk(path.clone(), true, Arc::clone(&free));
+    let first = compaction_box(1, 0);
+    let first_hash = first.body_hash();
+    assert_eq!(
+        offer_on_worker(&mut node, path.clone(), vec![first], RECEIVED).0,
+        1
+    );
+    let installed = std::fs::read(path.join("current.agstore")).unwrap();
+    free.store(0, Ordering::Relaxed);
+    let before = Arc::clone(&node.cut);
+    let staged_box = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed_box = Arc::clone(&staged_box);
+    let error = node.store_fixture(move |durable| {
+        // Availability is only a query. The fault represents external disk
+        // pressure actually preventing the required checkpoint write.
+        durable
+            .store
+            .set_test_faults(Box::new(move |point: CutPoint| {
+                if point.operation == Operation::BoxBody {
+                    observed_box.store(true, Ordering::Relaxed);
+                }
+                if point
+                    == (CutPoint {
+                        operation: Operation::Write,
+                        boundary: Boundary::During,
+                    })
+                {
+                    return Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
+                }
+                Ok(())
+            }));
+        let work = data_offer(durable, vec![compaction_box(1, 0)], RECEIVED);
+        execute_commit(durable, work, 0, before, false, None)
+            .err()
+            .unwrap()
+    });
+    assert!(!staged_box.load(Ordering::Relaxed));
+    let DriverError::Store(error) = error else {
+        panic!("expected the store's existing IO error, got {error:?}");
+    };
+    assert_eq!(error.kind(), ErrorKind::Io);
+    assert_eq!(
+        std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::StorageFull
+    );
+    drop(node);
+    assert_eq!(
+        std::fs::read(path.join("current.agstore")).unwrap(),
+        installed
+    );
+    assert_reopened_bodies(path, free, &[first_hash]);
+}
+
+fn deposit_on_worker(node: &mut Node, boxes: &[VerifiedBox], sequence: u64) -> Response {
+    use crate::driver::tests::recognition_reopen::request;
+
+    let ring = context(0).ring;
+    let mut envelope = request(node, ring, Verb::Ping, 1);
+    envelope.metadata.request.id.0[..8].copy_from_slice(&sequence.to_be_bytes());
+    envelope.body = BoundedBytes::new(
+        Verb::Deposit {
+            shelf: boxes[0].placement().placement(),
+            snapshot: retention_fingerprint(boxes.iter().map(VerifiedBox::id)),
+            epoch: 0,
+            boxes: boxes.iter().map(|boxed| boxed.bytes().to_vec()).collect(),
+        }
+        .encode()
+        .unwrap(),
+        ByteLimit(airgraph_wire::v0::REASSEMBLY_BYTES),
+    )
+    .unwrap();
+    let request = envelope.metadata.request;
+    let step = node.step(Input::Network(envelope)).unwrap();
+    let transaction = step.effects.iter().find_map(|effect| match effect {
+        Effect::Persist(persist) => Some(persist.transaction),
+        _ => None,
+    });
+    let effects = if let Some(transaction) = transaction {
+        let ArchiveExecution::Durable(completion, evictions) =
+            node.execute_fixture_archive(transaction, |_| {}).unwrap()
+        else {
+            panic!("DEPOSIT must complete through its ordinary checkpoint");
+        };
+        assert!(evictions.is_empty());
+        node.finish_fixture_receipt(completion)
+            .unwrap()
+            .unwrap()
+            .effects
+    } else {
+        step.effects
+    };
+    effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Send(reply) if reply.metadata.request == request => {
+                Some(Response::decode(reply.body.as_slice()).unwrap())
+            }
+            _ => None,
+        })
+        .expect("DEPOSIT response")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn disk_shelf_admits_orphan_deposits_past_default_and_refuses_when_staging_will_not_fit() {
+    use crate::driver::tests::recognition_reopen::start_history_node;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("node");
+    let free = Arc::new(AtomicU64::new(64 * 1024 * 1024));
+    let mut node = open_disk(path, true, Arc::clone(&free));
+    start_history_node(&mut node, &[context(0).ring]).await;
+    let first = compaction_box(1, 0);
+    let box_bytes = first.bytes().len() as u64;
+    let count = (STORE_MEASURING_LINE / box_bytes) as usize + 1;
+    let boxes: Vec<_> = std::iter::once(first)
+        .chain((1..count).map(|_| compaction_box(1, 0)))
+        .collect();
+    for (round, batch) in boxes.chunks(airgraph_wire::v0::BATCH).enumerate() {
+        assert_eq!(
+            deposit_on_worker(&mut node, batch, round as u64),
+            Response::Accepted
+        );
+    }
+    let before = node.store_status().unwrap().usage;
+    assert!(before.body_bytes > STORE_MEASURING_LINE);
+    assert_eq!(before.reference_count, count as u64);
+    let reference_bytes = node.store_fixture(move |durable| {
+        let file = durable.store.box_files().unwrap().next().unwrap();
+        assert_eq!(file.header.role, BoxRole::Indexer);
+        file.file_bytes - box_bytes
+    });
+
+    let next = compaction_box(1, 0);
+    let available = box_bytes + reference_bytes + before.image_bytes + before.journal_bytes;
+    free.store(available, Ordering::Relaxed);
+    assert_eq!(
+        deposit_on_worker(&mut node, std::slice::from_ref(&next), u64::MAX - 1),
+        Response::Refused { closer: Vec::new() }
+    );
+    let after = node.store_status().unwrap();
+    assert_eq!(after.available_bytes, Some(available));
+    assert_eq!(after.usage, before);
+    assert!(node.cut.reader.read(next.body_hash()).is_err());
+    free.store(64 * 1024 * 1024, Ordering::Relaxed);
+    assert_eq!(
+        deposit_on_worker(&mut node, &[next], u64::MAX),
+        Response::Accepted
+    );
+    assert_eq!(
+        node.store_status().unwrap().usage.reference_count,
+        count as u64 + 1
+    );
+    node.stop().await.unwrap();
+}
+
 #[test]
 fn f1_compaction_keeps_removal_files_bounded_across_200_evictions() {
     let root = tempfile::tempdir().unwrap();

@@ -1484,10 +1484,21 @@ enum AfterDurable {
     AppAck([u8; 32]),
     KnockQueued,
     ReaderData(Box<ReaderDataPage>),
+    DiskDeposit(Box<PendingDiskDeposit>),
     Effects(Effects),
     BatchSealed(Effects),
     BatchMarker,
     Scrub(Effects),
+}
+
+#[derive(Debug)]
+struct PendingDiskDeposit {
+    metadata: NetworkMetadata,
+    shelf: Shelf,
+    epoch: u64,
+    boxes: Vec<VerifiedBox>,
+    accepted: Option<bool>,
+    effects: Effects,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1948,6 +1959,7 @@ pub struct Node {
     reference_fact_mode: bool,
     archive_checkpoint: Option<PendingArchive>,
     store_room: Option<(u64, u64)>,
+    disk_deposit_admission: bool,
     store_can_reclaim: bool,
     exact_data_admission: bool,
     validated_sessions: HashMap<(GenerationContext, Peer), [u8; 16]>,
@@ -2049,6 +2061,7 @@ impl Node {
             reference_fact_mode: false,
             archive_checkpoint: None,
             store_room: None,
+            disk_deposit_admission: false,
             store_can_reclaim: false,
             exact_data_admission: false,
             validated_sessions: HashMap::new(),
@@ -2478,6 +2491,26 @@ impl Node {
         self.exact_data_admission = true;
     }
 
+    pub fn enable_disk_deposit_admission(&mut self) {
+        self.disk_deposit_admission = true;
+    }
+
+    /// Publish the admission verdict only for the image selected by the store.
+    pub fn confirm_disk_deposit(
+        &mut self,
+        transaction: TransactionId,
+        accepted: bool,
+    ) -> Result<(), StepError> {
+        let Some((token, AfterDurable::DiskDeposit(deposit))) = &mut self.pending else {
+            return Err(StepError::InvalidInput);
+        };
+        if *token != transaction || deposit.accepted.is_some() {
+            return Err(StepError::InvalidInput);
+        }
+        deposit.accepted = Some(accepted);
+        Ok(())
+    }
+
     /// The adapter reports the outcome only for the matching durable image.
     pub fn confirm_data_admission(
         &mut self,
@@ -2865,6 +2898,23 @@ impl Node {
         id: NodeId,
         body: [u8; 32],
     ) {
+        self.retire_live_deposit(ring, shelf, epoch, id, body);
+        if let Some(cut) = &mut self.committed_serving
+            && cut.epoch == epoch
+            && let Some(owner) = cut.rings.get_mut(&ring)
+        {
+            Arc::make_mut(&mut owner.mailbox).retire_reference(shelf, id, body);
+        }
+    }
+
+    fn retire_live_deposit(
+        &mut self,
+        ring: RingKey,
+        shelf: Shelf,
+        epoch: u64,
+        id: NodeId,
+        body: [u8; 32],
+    ) {
         if let Some(work) = self.rings.get_mut(&ring)
             && work.directory.retire_deposit(shelf, epoch, id, body)
             && let Some(observer) = work.histories.get_mut(&shelf)
@@ -2874,12 +2924,6 @@ impl Node {
                     .values()
                     .any(|t| t.visible_member(shelf, &id).is_some())
             });
-        }
-        if let Some(cut) = &mut self.committed_serving
-            && cut.epoch == epoch
-            && let Some(owner) = cut.rings.get_mut(&ring)
-        {
-            Arc::make_mut(&mut owner.mailbox).retire_reference(shelf, id, body);
         }
     }
 
@@ -5637,7 +5681,9 @@ impl Node {
                                 epoch,
                             });
                     }
-                    self.begin_ancestor_copies(key, depositor, shelf, epoch, holding)?;
+                    if !self.disk_deposit_admission {
+                        self.begin_ancestor_copies(key, depositor, shelf, epoch, holding)?;
+                    }
                     response.get_or_insert(Response::Accepted);
                 }
                 Admission::Duplicate => {
@@ -5668,6 +5714,40 @@ impl Node {
             observer.invalidate_if_changed(id, || true);
         }
         admission
+    }
+
+    fn finish_disk_deposit(
+        &mut self,
+        deposit: PendingDiskDeposit,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let PendingDiskDeposit {
+            metadata,
+            shelf,
+            epoch,
+            boxes,
+            accepted,
+            mut effects,
+        } = deposit;
+        let key = metadata.request.context.ring;
+        if accepted.ok_or(StepError::InvalidInput)? {
+            effects.push(self.reply(metadata, Response::Accepted)?);
+            if self.context_for(key) == Some(metadata.request.context)
+                && Self::network_epoch(self.last_clock) == epoch
+            {
+                for boxed in boxes {
+                    self.begin_ancestor_copies(key, metadata.origin.id, shelf, epoch, boxed)?;
+                }
+                effects.extend(self.advance_copies(key, entropy)?);
+            }
+        } else {
+            for boxed in boxes {
+                self.retire_live_deposit(key, shelf, epoch, boxed.id(), boxed.body_hash());
+            }
+            // The original admission already passed the proximity check.
+            effects.push(self.reply(metadata, Response::Refused { closer: Vec::new() })?);
+        }
+        Ok(effects)
     }
 
     /// Apply the same book observation after the owner resumes normal input.
@@ -5863,13 +5943,24 @@ impl Node {
                 boxes,
                 ..
             } => {
-                let (response, changed) = self.admit_deposit_batch(
-                    key,
-                    metadata.origin.id,
-                    Shelf::from_placement(shelf),
-                    epoch,
-                    boxes,
-                )?;
+                let shelf = Shelf::from_placement(shelf);
+                let (response, changed) =
+                    self.admit_deposit_batch(key, metadata.origin.id, shelf, epoch, boxes)?;
+                if changed && self.disk_deposit_admission {
+                    return self.persist(AfterDurable::DiskDeposit(Box::new(PendingDiskDeposit {
+                        metadata,
+                        shelf,
+                        epoch,
+                        boxes: self
+                            .state
+                            .deposit_uploads
+                            .iter()
+                            .map(|deposit| deposit.boxed.archive_descriptor())
+                            .collect(),
+                        accepted: None,
+                        effects,
+                    })));
+                }
                 if let Some(response) = response {
                     effects.push(self.reply(metadata, response)?);
                 }
@@ -9611,6 +9702,7 @@ impl Node {
                 effects
             }
             AfterDurable::ReaderData(page) => self.finish_admitted_data(*page, entropy, read)?,
+            AfterDurable::DiskDeposit(deposit) => self.finish_disk_deposit(*deposit, entropy)?,
             AfterDurable::Effects(effects) | AfterDurable::BatchSealed(effects) => effects,
             AfterDurable::BatchMarker => {
                 self.recovery_batch = false;

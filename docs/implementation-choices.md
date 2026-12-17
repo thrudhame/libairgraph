@@ -383,6 +383,22 @@ and closes only deliberate gaps; damage still disables exact archive history.
 Supported older frames read gap-free history without compaction or migration.
 Older Nodes refuse format 6 before repair. No admission write or wire change.
 
+## Shelf capacity
+
+The fixed measuring line still defaults to 8 MiB and evicts the oldest
+droppable holdings when necessary. The disk setting instead checks available
+filesystem space against the new files and replacement image, and keeps room
+for one more checkpoint of that image's size. A peer merge that does not fit
+is dropped silently; a local publish uses the existing full-store result.
+An orphan deposit that does not fit gets the existing refusal reply and
+does not start ancestor copies. The fixed mode keeps its separate directory budget.
+Required checkpoints still report a write error if something else fills the disk.
+
+Disk mode does not evict. The existing atomic admission writes its staged
+files before releasing any victim bytes. Dropping the oldest holdings to
+make room on a full filesystem would require a separate, earlier eviction.
+Ordinary expiry and cleanup still reclaim space for later admissions.
+
 ## Runtime schema 17: image-owned archive publication
 
 Fresh Nodes keep outer format 6 and compact ACK/ordinal proof semantics.

@@ -125,6 +125,26 @@ pub(crate) use native::{
     sync_publication,
 };
 
+/// Bytes available to the current caller on the filesystem containing `path`.
+#[cfg(unix)]
+pub fn available_bytes(path: &Path) -> io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: path is NUL-terminated and stat points to writable storage.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: statvfs initialized the output on success.
+    let stat = unsafe { stat.assume_init() };
+    u64::try_from(u128::from(stat.f_bavail) * u128::from(stat.f_frsize))
+        .map_err(|_| io::Error::other("available filesystem bytes overflow"))
+}
+
+#[cfg(windows)]
+pub use native::available_bytes;
+
 /// Create a new owner-only directory and write its first private file.
 /// Neither an existing directory nor an existing file is replaced.
 pub fn write_private_file_in_new_directory(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -216,6 +236,18 @@ impl Drop for StoreLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn available_bytes_measures_the_containing_filesystem() {
+        let scratch = tempfile::tempdir().unwrap();
+        assert!(available_bytes(scratch.path()).unwrap() > 0);
+        assert_eq!(
+            available_bytes(&scratch.path().join("missing"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
 
     #[test]
     fn private_files_replace_and_lock_release_on_drop() {

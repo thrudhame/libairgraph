@@ -59,6 +59,22 @@ struct PreparedGroup<'a> {
     journal: Option<[u8; 32]>,
 }
 
+impl PreparedGroup<'_> {
+    fn staging_bytes(&self) -> i128 {
+        let references = self
+            .references
+            .iter()
+            .map(|file| Record::group_width(file.header) as i128)
+            .sum::<i128>();
+        let bodies = self
+            .new_bodies
+            .iter()
+            .map(|(_, body)| body.len() as i128)
+            .sum::<i128>();
+        references + bodies
+    }
+}
+
 impl BoxFiles {
     /// Price the same prepared unique bodies and references as publication,
     /// then test oldest-first prefixes against the replacement image charge.
@@ -68,23 +84,23 @@ impl BoxFiles {
         exact: Option<&[u8]>,
         candidates: &[BoxKey],
         other_bytes: u64,
-        line: u64,
+        limit: crate::CheckpointLimit,
     ) -> Result<Option<Vec<BoxKey>>, StoreError> {
         let prepared = self.prepare_group(writes, exact, self.high_water, &[])?;
+        let staged = prepared.staging_bytes();
+        let line = match limit {
+            crate::CheckpointLimit::Logical(line) => line,
+            crate::CheckpointLimit::Staging(available) => {
+                return Ok(
+                    (i128::from(other_bytes) + staged <= i128::from(available)).then(Vec::new)
+                );
+            }
+        };
         let (_, _, _, reference_bytes) = self.counts()?;
         let mut bytes = i128::from(other_bytes)
             + i128::from(reference_bytes)
             + i128::from(self.body_bytes)
-            + prepared
-                .references
-                .iter()
-                .map(|file| Record::group_width(file.header) as i128)
-                .sum::<i128>()
-            + prepared
-                .new_bodies
-                .iter()
-                .map(|(_, body)| body.len() as i128)
-                .sum::<i128>();
+            + staged;
         let threshold = i128::from(line);
         if bytes <= threshold {
             return Ok(Some(Vec::new()));
