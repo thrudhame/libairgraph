@@ -1906,6 +1906,58 @@ fn c19_keyed_result_survives_exact_commit_cut_and_outbox_retirement() {
 }
 
 #[test]
+fn expired_keyed_publications_retire_at_the_family_floor_and_stay_retired_on_reopen() {
+    use kernel::Kernel;
+
+    let now = wall(72000);
+    let conv = [12; 32];
+    let (state, _) = established_pair(12, 2, &fixture_identity(10), &fixture_identity(20), now);
+    let root = tempfile::tempdir().unwrap();
+    let config = || network_config(1, vec![]);
+    let mut kernel = Kernel::new(root.path(), vec![config()], vec![state], now);
+    kernel.input(0, keyed(conv, 1, b"old message", 1));
+    kernel.drain();
+    let old = kernel.recovered(0).conversations[&conv]
+        .publication_result(1)
+        .unwrap();
+    assert_eq!(old.position.epoch, 10);
+
+    kernel.clock.wall = wall(79200);
+    kernel.input(0, Input::ClockAdvanced);
+    kernel.drain();
+    kernel.input(0, keyed(conv, 2, b"boundary message", 2));
+    kernel.drain();
+    let recent = kernel.recovered(0).conversations[&conv]
+        .publication_result(2)
+        .unwrap();
+    assert_eq!(recent.position.epoch, 11);
+
+    kernel.clock.wall = wall(79200 + airgraph_core::clock::TENANT_TTL.as_secs() - 1);
+    kernel.input(0, Input::ClockAdvanced);
+    kernel.drain();
+    assert_eq!(
+        kernel.recovered(0).conversations[&conv].publication_result(1),
+        Some(old)
+    );
+
+    kernel.clock.wall = wall(79200 + airgraph_core::clock::TENANT_TTL.as_secs());
+    kernel.input(0, Input::ClockAdvanced);
+    kernel.drain();
+    for reopen in [false, true] {
+        if reopen {
+            kernel.restart(0, config());
+            kernel.drain();
+        }
+        let saved = kernel.recovered(0);
+        assert_eq!(saved.conversations[&conv].publication_result(1), None);
+        assert_eq!(
+            saved.conversations[&conv].publication_result(2),
+            Some(recent)
+        );
+    }
+}
+
+#[test]
 fn late_durable_author_entry_uses_open_covering_pull() {
     late_durable_write(false);
 }

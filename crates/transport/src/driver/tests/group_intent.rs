@@ -77,7 +77,7 @@ async fn ea4_admission_refusal_does_not_queue_or_reserve() {
         .await
         .unwrap();
     ea4_pin_non_evictable_body(&mut node);
-    node.measuring_line_fixture(node.cut.status.usage.total_bytes);
+    node.measuring_line_fixture(node.cut.status.usage.shelf_bytes - 1);
     let before = node.store_fixture(|durable| durable.store.recover_metadata().unwrap());
     let id = node.publish(conv_id, vec![1; 200]).await.unwrap();
     assert!(node.publish_was_rejected(id));
@@ -94,7 +94,7 @@ async fn ea4_exact_refusal_keeps_keys_and_fifo_until_capacity_frees() {
     let path = root.path().join("node");
     let (mut node, conv_id) = author_node(path.clone());
     let expires = ea4_pin_non_evictable_body(&mut node);
-    let line = node.cut.status.usage.total_bytes + 1000;
+    let line = node.cut.status.usage.shelf_bytes + 1000;
     node.measuring_line_fixture(line);
     node.set_emission_policy(
         conv_id,

@@ -169,10 +169,6 @@ pub(crate) struct ReceiptFiles {
 }
 
 impl ReceiptFiles {
-    pub(crate) fn bytes_after_image(&self) -> u64 {
-        HEAD_BYTES as u64
-    }
-
     pub(crate) fn live_bytes(&self) -> u64 {
         self.live_bytes
     }

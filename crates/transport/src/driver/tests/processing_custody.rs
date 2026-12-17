@@ -525,7 +525,7 @@ impl RetentionPage {
         node.start().await.unwrap();
         let ask = initial_get(&mut node, self.peer, self.shelf);
         assert_eq!(retention_holdings(&node), self.ids()[..3]);
-        let line = node.store_fixture(|d| d.store.usage().unwrap().total_bytes);
+        let line = node.store_fixture(|d| d.store.usage().unwrap().shelf_bytes);
         node.measuring_line_fixture(line);
         (node, ask)
     }
@@ -703,7 +703,7 @@ async fn f1_retention_admits_then_reopens_without_the_oldest_droppable_holding()
         output,
         Output::Observation(Trace::EvictedHoldings { count }) if *count == (4 - live.len()) as u64
     )));
-    assert!(node.store_status().unwrap().usage.total_bytes <= node.measuring_line.0);
+    assert!(node.store_status().unwrap().usage.shelf_bytes <= node.measuring_line.0);
     assert_retention_serves_new_or_challenges(
         retention_serve_cut(&mut node, &page, 92),
         &page.boxes[3].boxed,
@@ -847,7 +847,7 @@ async fn f1_retention_processing_only_reclaims_eligible_holdings_at_seal() {
             .any(|file| file.header.protocol_id == incoming
                 && file.header.role == BoxRole::Processing)
     );
-    assert!(node.store_status().unwrap().usage.total_bytes <= line);
+    assert!(node.store_status().unwrap().usage.shelf_bytes <= line);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1136,7 +1136,7 @@ async fn f1_retention_image_cut_child() {
     let mut node = open_retention_node(path.clone(), peer);
     node.start().await.unwrap();
     let ask = initial_get(&mut node, peer, shelf);
-    let line = node.store_fixture(|d| d.store.usage().unwrap().total_bytes);
+    let line = node.store_fixture(|d| d.store.usage().unwrap().shelf_bytes);
     node.measuring_line_fixture(line);
     retention_install_cut(&mut node, &path, cut, true);
     let batch = pull_reply(
@@ -1259,7 +1259,7 @@ async fn f1_retention_full_of_unplaced_own_bytes_refuses_publish_nonfatally() {
     let old = node.store_fixture(|d| d.store.recover_current().unwrap());
     assert_eq!(old.outbox.len(), 1);
     assert!(retention_holdings(&node).is_empty());
-    let line = node.store_fixture(|d| d.store.usage().unwrap().total_bytes);
+    let line = node.store_fixture(|d| d.store.usage().unwrap().shelf_bytes);
     node.measuring_line_fixture(line);
     let refused = node
         .publish_keyed(conv_id, 2, b"cannot drop exact bytes".to_vec())
@@ -1292,7 +1292,7 @@ async fn f1_retention_own_publish_displaces_oldest_only_with_exact_commit() {
     let conv_id = make_retention_writer(&page);
     let mut node = page.open();
     node.start().await.unwrap();
-    let line = node.store_fixture(|d| d.store.usage().unwrap()).total_bytes;
+    let line = node.store_fixture(|d| d.store.usage().unwrap()).shelf_bytes;
     node.measuring_line_fixture(line);
     let published = node
         .publish_keyed(conv_id, 1, b"retention funds an exact commit".to_vec())
@@ -1312,7 +1312,7 @@ async fn f1_retention_own_publish_displaces_oldest_only_with_exact_commit() {
         node.status().await.unwrap().evicted_holdings as usize,
         3 - live.len()
     );
-    assert!(node.store_fixture(|d| d.store.usage().unwrap()).total_bytes <= line);
+    assert!(node.store_fixture(|d| d.store.usage().unwrap()).shelf_bytes <= line);
     drop(node);
     let reopened = page.open();
     assert_eq!(retention_holdings(&reopened), live);
@@ -1372,7 +1372,7 @@ fn make_retention_writer(page: &RetentionPage) -> [u8; 32] {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn f1_retention_metadata_no_fit_abandons_position_without_exposing_or_evicting() {
+async fn f1_retention_shelf_no_fit_abandons_position_without_exposing_or_evicting() {
     let root = tempfile::tempdir().unwrap();
     let page = RetentionPage::new(root.path().join("node"));
     page.seed().await;
@@ -1405,8 +1405,8 @@ async fn f1_retention_metadata_no_fit_abandons_position_without_exposing_or_evic
                 .unwrap()
         });
     }
-    // Opaque temporary occupancy only: the ordinary body costs are identical,
-    // but the metadata charge means reclaiming this one eligible body cannot fit.
+    // A temporary nondroppable body fills the shelf. The one reclaimable
+    // body cannot leave enough shelf space for the replacement.
     let fixed_width = page.boxes[0].boxed.bytes().len();
     let filler = node.edit_store_fixture(move |d| {
         d.store
@@ -1425,10 +1425,14 @@ async fn f1_retention_metadata_no_fit_abandons_position_without_exposing_or_evic
             )
             .unwrap()
     });
-    let line = node.store_fixture(|d| d.store.usage().unwrap()).total_bytes;
+    let line = node.store_fixture(|d| d.store.usage().unwrap()).shelf_bytes - 1;
     node.measuring_line_fixture(line);
     let refused = node
-        .publish_keyed(conv_id, 1, b"body fits; metadata does not".to_vec())
+        .publish_keyed(
+            conv_id,
+            1,
+            b"eligible body cannot fund replacement".to_vec(),
+        )
         .await
         .unwrap();
     assert_eq!(

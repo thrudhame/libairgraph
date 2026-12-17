@@ -77,7 +77,7 @@ impl PreparedGroup<'_> {
 
 impl BoxFiles {
     /// Price the same prepared unique bodies and references as publication,
-    /// then test oldest-first prefixes against the replacement image charge.
+    /// then test oldest-first prefixes against the shelf limit.
     pub(crate) fn fitting_prefix(
         &self,
         writes: &[BoxWrite<'_>],
@@ -97,10 +97,7 @@ impl BoxFiles {
             }
         };
         let (_, _, _, reference_bytes) = self.counts()?;
-        let mut bytes = i128::from(other_bytes)
-            + i128::from(reference_bytes)
-            + i128::from(self.body_bytes)
-            + staged;
+        let mut bytes = i128::from(reference_bytes) + i128::from(self.body_bytes) + staged;
         let threshold = i128::from(line);
         if bytes <= threshold {
             return Ok(Some(Vec::new()));

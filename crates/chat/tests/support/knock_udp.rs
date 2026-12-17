@@ -1,6 +1,6 @@
 use super::*;
 
-struct LiveParticipant {
+pub(super) struct LiveParticipant {
     child: std::process::Child,
     lines: std::sync::mpsc::Receiver<String>,
     transcript: Vec<String>,
@@ -8,6 +8,10 @@ struct LiveParticipant {
 
 impl LiveParticipant {
     fn start(data: &Path, seed: &str) -> Self {
+        Self::with_options(data, seed, &[], Stdio::inherit())
+    }
+
+    pub(super) fn with_options(data: &Path, seed: &str, flags: &[&str], stderr: Stdio) -> Self {
         use std::io::{BufRead, BufReader};
         let port = local_socket().local_addr().unwrap().port();
         let mut child = Command::new(env!("CARGO_BIN_EXE_airgraph-chat"))
@@ -22,8 +26,10 @@ impl LiveParticipant {
                 "--seed",
                 seed,
             ])
+            .args(flags)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(stderr)
             .spawn()
             .unwrap();
         let stdout = child.stdout.take().unwrap();
@@ -42,13 +48,13 @@ impl LiveParticipant {
         }
     }
 
-    fn command(&mut self, text: &str) {
+    pub(super) fn command(&mut self, text: &str) {
         let stdin = self.child.stdin.as_mut().unwrap();
         writeln!(stdin, "{text}").unwrap();
         stdin.flush().unwrap();
     }
 
-    fn wait_for(
+    pub(super) fn wait_for(
         &mut self,
         seed: &mut airgraph_transport::blocking::BlockingNode,
         matches: impl Fn(&str) -> bool,
@@ -73,7 +79,7 @@ impl LiveParticipant {
         panic!("no matching chat output: {:?}", self.transcript);
     }
 
-    fn stop(&mut self) {
+    pub(super) fn stop(&mut self) {
         self.command("/quit");
         assert!(self.child.wait().unwrap().success());
     }

@@ -161,3 +161,123 @@ fn partial_kit_is_left_untouched() {
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
     }
 }
+
+#[test]
+fn fixed_shelf_overflow_preserves_both_directions_of_chat_history_on_restart() {
+    use airgraph_transport::blocking::{BlockingNode, BlockingOptions, BlockingRing, ReaderLevers};
+    use airgraph_transport::driver::SystemClock;
+    use knock_udp::LiveParticipant;
+
+    let root = tempfile::tempdir().unwrap();
+    let bob_data = root.path().join("Bob");
+    let charlie_data = root.path().join("Charlie");
+    fs::create_dir(&bob_data).unwrap();
+    fs::create_dir(&charlie_data).unwrap();
+    airgraph_m1_fixture::write_chat_pair_fixtures(
+        &bob_data.join("state"),
+        &[charlie_data.join("state")],
+        SystemClock::default().sample().unwrap().wall,
+    )
+    .unwrap();
+
+    let seed_addr = local_socket().local_addr().unwrap();
+    let mut seed = BlockingNode::open(BlockingOptions {
+        path: root.path().join("seed"),
+        create: true,
+        ring: Some(BlockingRing {
+            bind: seed_addr,
+            seeds: vec![],
+        }),
+        levers: ReaderLevers {
+            ask_while_discovering: true,
+            withhold: false,
+        },
+        read_depth: 4,
+        minimum_depth: 4,
+    })
+    .unwrap();
+    seed.start().unwrap();
+    let seed_address = seed_addr.to_string();
+    let box_bytes = airgraph_wire::derive_box_geometry().unwrap().box_bytes;
+    let limit = (2 * (box_bytes + 320) + 1024).to_string();
+    let trace = root.path().join("bob-trace");
+    let mut bob = LiveParticipant::with_options(
+        &bob_data,
+        &seed_address,
+        &["--shelf-limit", &limit, "--trace"],
+        Stdio::from(fs::File::create(&trace).unwrap()),
+    );
+    let mut charlie =
+        LiveParticipant::with_options(&charlie_data, &seed_address, &[], Stdio::inherit());
+    bob.wait_for(&mut seed, |line| line == "ready");
+    charlie.wait_for(&mut seed, |line| line == "ready");
+    let mut expected = std::collections::BTreeSet::new();
+    for index in 0..12 {
+        let sent = format!("message from Bob {index:02}");
+        bob.command(&format!("/send Charlie {sent}"));
+        charlie.wait_for(&mut seed, |line| line.ends_with(&sent));
+        expected.insert(("out".to_owned(), sent));
+        let received = format!("reply from Charlie {index:02}");
+        charlie.command(&format!("/send Bob {received}"));
+        bob.wait_for(&mut seed, |line| line.ends_with(&received));
+        expected.insert(("in".to_owned(), received));
+    }
+    bob.stop();
+    charlie.stop();
+    seed.stop().unwrap();
+    assert!(
+        fs::read_to_string(trace)
+            .unwrap()
+            .contains("EvictedHoldings")
+    );
+
+    let mut logs = fs::read_dir(bob_data.join("history"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"));
+    let log = logs.next().unwrap();
+    assert!(logs.next().is_none());
+    assert_eq!(log.file_stem().unwrap().len(), 64);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let before = fs::read_to_string(&log).unwrap();
+    let rows: Vec<serde_json::Value> = before
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), expected.len());
+    let actual = rows
+        .iter()
+        .map(|row| {
+            (
+                row["dir"].as_str().unwrap().to_owned(),
+                row["text"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(expected, actual);
+
+    let reopened = successful_text(session(&bob_data, "--plain", &[], "/history 100\n/quit\n"));
+    assert_eq!(
+        reopened
+            .lines()
+            .filter(|line| line.starts_with("history ["))
+            .count(),
+        expected.len()
+    );
+    for (direction, text) in expected {
+        let suffix = format!("] {direction}: {text}");
+        assert!(
+            reopened
+                .lines()
+                .any(|line| line.starts_with("history [") && line.ends_with(&suffix))
+        );
+    }
+    assert_eq!(fs::read_to_string(log).unwrap(), before);
+}

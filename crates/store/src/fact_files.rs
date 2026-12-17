@@ -56,6 +56,7 @@ pub(crate) struct PreparedFacts<'a> {
     frame: Vec<u8>,
     pub compact: bool,
     changes: Rows<'a>,
+    projection_row_bytes: usize,
 }
 
 pub(crate) struct FactFiles {
@@ -67,6 +68,7 @@ pub(crate) struct FactFiles {
     obsolete: BTreeMap<FactRoot, u64>,
     reachable_bytes: u64,
     projection: BTreeMap<Vec<u8>, Vec<u8>>,
+    projection_row_bytes: usize,
     receipt_dirty: BTreeSet<Vec<u8>>,
     pub bytes: u64,
 }
@@ -78,13 +80,8 @@ impl FactFiles {
             .map_or(0, |facts| facts.frame.len() as u64)
     }
 
-    pub(crate) fn bytes_after(&self, prepared: Option<&PreparedFacts<'_>>) -> Option<u64> {
-        match prepared {
-            None => Some(self.reachable_bytes),
-            Some(facts) if facts.compact => Some(facts.frame.len() as u64),
-            Some(facts) if self.reachable.contains_key(&facts.root) => Some(self.reachable_bytes),
-            Some(facts) => self.reachable_bytes.checked_add(facts.frame.len() as u64),
-        }
+    pub(crate) fn reachable_bytes(&self) -> u64 {
+        self.reachable_bytes
     }
 
     /// Validate required data and inventory pending files before any repair.
@@ -100,6 +97,7 @@ impl FactFiles {
             obsolete: BTreeMap::new(),
             reachable_bytes: 0,
             projection: BTreeMap::new(),
+            projection_row_bytes: 0,
             receipt_dirty: BTreeSet::new(),
             bytes: 0,
         };
@@ -144,6 +142,10 @@ impl FactFiles {
             .into_iter()
             .filter_map(|(key, value)| Some((key, value?)))
             .collect();
+        self.projection_row_bytes = self
+            .rows()
+            .map(|(key, value)| encoded_row_bytes(key, value))
+            .sum();
         Ok(())
     }
 
@@ -237,7 +239,26 @@ impl FactFiles {
         if !compact && rows.is_empty() && self.receipt_dirty.is_empty() {
             return Ok(None);
         }
-        let frame = if compact {
+        let (count, projection_row_bytes) = self.projection_after(&rows);
+        let mut compact = compact;
+        let mut frame = Vec::new();
+        if !compact {
+            // A first delta has no parent; with an empty projection only
+            // replacements survived the no-op filtering above.
+            let mut folded = rows.clone();
+            for key in &self.receipt_dirty {
+                folded.entry(key).or_insert_with(|| self.row(key));
+            }
+            frame = encode(previous, &folded);
+            let projected_bytes =
+                MAGIC.len() + 2 + minicbor::len(count as u64) + projection_row_bytes;
+            compact = should_compact_facts(
+                self.reachable.len() + 1,
+                self.reachable_bytes.saturating_add(frame.len() as u64),
+                projected_bytes as u64,
+            );
+        }
+        if compact {
             let mut complete: Rows<'_> = self.rows().map(|(k, v)| (k, Some(v))).collect();
             for (&key, &value) in &rows {
                 if value.is_some() {
@@ -246,22 +267,35 @@ impl FactFiles {
                     complete.remove(key);
                 }
             }
-            encode(None, &complete)
-        } else {
-            // A first delta has no parent; with an empty projection only
-            // replacements survived the no-op filtering above.
-            let mut folded = rows.clone();
-            for key in &self.receipt_dirty {
-                folded.entry(key).or_insert_with(|| self.row(key));
-            }
-            encode(previous, &folded)
-        };
+            frame = encode(None, &complete);
+            debug_assert_eq!(
+                frame.len(),
+                MAGIC.len() + 2 + minicbor::len(count as u64) + projection_row_bytes
+            );
+        }
         Ok(Some(PreparedFacts {
             root: FactRoot(box_body_hash(&frame)),
             frame,
             compact,
             changes: rows,
+            projection_row_bytes,
         }))
+    }
+
+    fn projection_after(&self, changes: &Rows<'_>) -> (usize, usize) {
+        let mut count = self.projection.len();
+        let mut bytes = self.projection_row_bytes;
+        for (&key, &value) in changes {
+            if let Some(previous) = self.row(key) {
+                count -= 1;
+                bytes -= encoded_row_bytes(key, previous);
+            }
+            if let Some(value) = value {
+                count += 1;
+                bytes += encoded_row_bytes(key, value);
+            }
+        }
+        (count, bytes)
     }
 
     pub(crate) fn publish(
@@ -313,6 +347,7 @@ impl FactFiles {
 
     pub(crate) fn install(&mut self, prepared: PreparedFacts<'_>) {
         self.receipt_dirty.clear();
+        self.projection_row_bytes = prepared.projection_row_bytes;
         if prepared.compact {
             self.obsolete.append(&mut self.reachable);
             self.reachable_bytes = 0;
@@ -350,6 +385,22 @@ impl FactFiles {
     pub(crate) fn has_cleanup(&self) -> bool {
         !self.obsolete.is_empty()
     }
+}
+
+fn should_compact_facts(
+    reachable_groups: usize,
+    reachable_bytes: u64,
+    projected_bytes: u64,
+) -> bool {
+    reachable_groups >= 64
+        || (reachable_groups >= 16 && reachable_bytes > projected_bytes.saturating_mul(2))
+}
+
+fn encoded_row_bytes(key: &[u8], value: &[u8]) -> usize {
+    1 + minicbor::len(key.len() as u64)
+        + key.len()
+        + minicbor::len(value.len() as u64)
+        + value.len()
 }
 
 fn verify_exact(path: &Path, prepared: &PreparedFacts<'_>) -> Result<(), StoreError> {
@@ -450,6 +501,15 @@ fn io(operation: &'static str, error: std::io::Error) -> StoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_compaction_observes_both_thresholds() {
+        assert!(!should_compact_facts(63, 200, 100));
+        assert!(should_compact_facts(64, 200, 100));
+        assert!(!should_compact_facts(15, 201, 100));
+        assert!(!should_compact_facts(16, 200, 100));
+        assert!(should_compact_facts(16, 201, 100));
+    }
 
     #[test]
     fn c15_group_codec_distinguishes_empty_values_from_deletions() {
