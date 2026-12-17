@@ -5,6 +5,7 @@ pub mod book;
 pub mod census;
 pub mod clock;
 pub mod contract;
+pub mod dial;
 pub mod directory;
 mod emission;
 pub mod events;
