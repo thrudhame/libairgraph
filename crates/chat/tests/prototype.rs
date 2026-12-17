@@ -113,16 +113,25 @@ fn fresh_session_can_read_seeds_from_an_existing_file() {
 }
 
 #[test]
-fn missing_and_invalid_seeds_are_reported_before_initialization() {
+fn failed_discovery_and_invalid_seeds_are_reported_before_initialization() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("missing");
-    let missing = session(&data, "--plain", &[], "/quit\n");
+    // Give discovery a DNS server that cannot answer. Do not use the host
+    // resolver or assume that the absence of seeds.txt precludes discovery.
+    let dns = local_socket();
+    let missing = Command::new(env!("CARGO_BIN_EXE_airgraph-chat"))
+        .arg("--data")
+        .arg(&data)
+        .args(["--dns", &dns.local_addr().unwrap().to_string()])
+        .output()
+        .unwrap();
     assert!(!missing.status.success());
     let error = String::from_utf8(missing.stderr).unwrap();
     assert!(
         error.contains("--seed") && error.contains("seeds.txt"),
         "{error}"
     );
+    assert!(!data.exists());
     for invalid in ["127.0.0.1:0", "0.0.0.0:1", "[::]:1", "localhost"] {
         let output = session(&data, "--plain", &[invalid], "/quit\n");
         assert!(!output.status.success());
