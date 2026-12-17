@@ -301,14 +301,14 @@ def publish(args):
     return int(failed)
 
 
-def parse_args(argv, environ):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--zone", action="append", help="dynv6 zone; repeat for more zones")
+def parse_args(argv, environ, *, provider="dynv6", description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--zone", action="append", help=f"{provider} zone; repeat for more zones")
     parser.add_argument("--port", type=int, default=environ.get("AIRGRAPH_DIAL_PORT", "1700"))
     parser.add_argument("--ip", default=environ.get("AIRGRAPH_DIAL_IP"))
     parser.add_argument(
         "--token-file",
-        default=environ.get("AIRGRAPH_DIAL_TOKEN_FILE", "/etc/airgraph-dial/dynv6.token"),
+        default=environ.get("AIRGRAPH_DIAL_TOKEN_FILE", f"/etc/airgraph-dial/{provider}.token"),
     )
     parser.add_argument("--dns", default=DEFAULT_DNS, help="comma-separated public DNS resolver IPs")
     args = parser.parse_args(argv)
