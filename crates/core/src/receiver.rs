@@ -1,4 +1,5 @@
 //! The full verification chain ends here, before any application content event.
+use crate::compact::SortedMap;
 use crate::contract::WallTime;
 use crate::identity::{
     Knowledge, WriterRow, cert_digest, check_device_cert, check_device_signing_key,
@@ -76,8 +77,9 @@ pub(crate) enum EntryAdmission {
     EvidenceOnly,
 }
 
-type EntryBranches = BTreeMap<[u8; 32], EntryBranch>;
+type EntryBranches = SortedMap<[u8; 32], EntryBranch>;
 pub(crate) type EntryPosition = ([u8; 32], [u8; 16], Position);
+type InstalledPositions = SortedMap<EntryPosition, ()>;
 
 fn mark_fork_branches(branches: &mut EntryBranches) {
     for branch in branches.values_mut() {
@@ -196,8 +198,37 @@ pub struct Reader {
     tips: BTreeMap<([u8; 32], [u8; 16]), StreamTip>,
     missing_parents: BTreeMap<[u8; 32], MissingParent>,
     dirty: BTreeSet<EntryPosition>,
-    installed: BTreeMap<[u8; 32], BTreeSet<EntryPosition>>,
+    installed: BTreeMap<[u8; 32], InstalledPositions>,
     last_attestations: BTreeMap<([u8; 32], [u8; 16]), (Position, u16)>,
+}
+
+#[cfg(test)]
+pub(crate) fn ordinary_receive_collections(index: usize) -> impl Sized {
+    let mut branches = EntryBranches::new();
+    branches.insert(
+        [1; 32],
+        EntryBranch {
+            entry_id: [2; 32],
+            body: Some([3; 32]),
+            installed: true,
+            flagged_receipt: false,
+            receipt_until: Some(WallTime(std::time::Duration::from_secs(100))),
+            evidence: BranchEvidence::Ordinary,
+        },
+    );
+    let mut installed = InstalledPositions::new();
+    installed.insert(
+        (
+            [4; 32],
+            [5; 16],
+            Position {
+                epoch: 1,
+                counter: index as u64,
+            },
+        ),
+        (),
+    );
+    (branches, installed)
 }
 
 /// Authenticated positions seen by the first-write verifier. Only the actual
@@ -318,12 +349,12 @@ impl Reader {
         let branches = self.entries.entry(position).or_default();
         let mut changed = false;
         for (&digest, duplicates) in observed {
-            if let std::collections::btree_map::Entry::Vacant(branch) = branches.entry(digest) {
+            if branches.get(&digest).is_none() {
                 let first = duplicates
                     .iter()
                     .find(|candidate| available(candidate.body))
                     .unwrap_or(&duplicates[0]);
-                branch.insert(first.evidence());
+                branches.insert(digest, first.evidence());
                 changed = true;
             }
         }
@@ -348,7 +379,7 @@ impl Reader {
         position: Position,
     ) -> Option<ReceiptMember> {
         let branches = self.entries.get(&(cert, stream, position))?;
-        let (&signed_content, branch) = branches.first_key_value()?;
+        let (&signed_content, branch) = branches.iter().next()?;
         (branches.len() == 1 && branch.installed && branch.body == Some(body)).then_some(
             ReceiptMember {
                 position,
@@ -450,7 +481,7 @@ impl Reader {
         self.installed
             .entry(entry.entry_id)
             .or_default()
-            .insert(position);
+            .insert(position, ());
         self.missing_parents.remove(&entry.entry_id);
         let stream = (entry.author_cert, entry.stream_index);
         if self
@@ -526,7 +557,7 @@ impl Reader {
                 && row.stream_index == stream
                 && epochs.contains(&entry_position.epoch)
         });
-        for (&content, branch) in branches {
+        for (&content, branch) in branches.iter_mut() {
             if !matches!(branch.evidence, BranchEvidence::Missing) {
                 continue;
             }
@@ -595,7 +626,7 @@ impl Reader {
     pub(crate) fn next_expiry(&self) -> Option<WallTime> {
         self.entries
             .values()
-            .flat_map(BTreeMap::values)
+            .flat_map(SortedMap::values)
             .filter_map(|branch| {
                 #[cfg(test)]
                 crate::expiry_work::visit(|w| &mut w.receipt);
@@ -821,18 +852,27 @@ impl Reader {
         epochs: &std::ops::RangeInclusive<u64>,
         now: WallTime,
     ) -> bool {
-        self.installed.get(id).into_iter().flatten().any(|key| {
-            epochs.contains(&key.2.epoch)
-                && self.entries[key].values().any(|branch| {
-                    &branch.entry_id == id
-                        && branch.receipt_until.is_some_and(|expiry| now < expiry)
-                })
-        })
+        self.installed
+            .get(id)
+            .into_iter()
+            .flat_map(SortedMap::keys)
+            .any(|key| {
+                epochs.contains(&key.2.epoch)
+                    && self.entries[key].values().any(|branch| {
+                        &branch.entry_id == id
+                            && branch.receipt_until.is_some_and(|expiry| now < expiry)
+                    })
+            })
     }
 
     pub(crate) fn dirty_receipt(&mut self, id: &[u8; 32]) {
-        self.dirty
-            .extend(self.installed.get(id).into_iter().flatten().copied());
+        self.dirty.extend(
+            self.installed
+                .get(id)
+                .into_iter()
+                .flat_map(SortedMap::keys)
+                .copied(),
+        );
     }
     pub fn restore(value: &Value) -> Result<Self, ReceiveError> {
         Self::restore_in(value, None)
@@ -958,7 +998,7 @@ impl Reader {
                     .installed
                     .entry(branch.entry_id)
                     .or_default()
-                    .insert((cert, stream_index, position));
+                    .insert((cert, stream_index, position), ());
             }
             if reader
                 .entries

@@ -789,6 +789,7 @@ mod ingress {
     use super::{
         HashMap, Incoming, MessageKey, MoverError, NetworkMetadata, RequestToken, ReversePathToken,
     };
+    use crate::parts::shrink_excess_capacity;
     use std::sync::{Arc, Mutex};
 
     type Handle = (RequestToken, ReversePathToken);
@@ -830,6 +831,11 @@ mod ingress {
     }
 
     impl Ingress {
+        #[cfg(test)]
+        pub(super) fn index_capacities(&self) -> (usize, usize) {
+            (self.by_key.capacity(), self.by_reverse.capacity())
+        }
+
         pub(super) fn retain_work(&self, metadata: NetworkMetadata) -> Option<RequestWork> {
             let token = metadata.reverse_path?;
             let handle = (metadata.request, token);
@@ -932,6 +938,19 @@ mod ingress {
         pub(super) fn clear(&mut self) {
             self.by_key.clear();
             self.by_reverse.clear();
+        }
+
+        pub(super) fn release_excess_capacity(&mut self) {
+            shrink_excess_capacity(self.by_key.len(), self.by_key.capacity(), |target| {
+                self.by_key.shrink_to(target);
+            });
+            shrink_excess_capacity(
+                self.by_reverse.len(),
+                self.by_reverse.capacity(),
+                |target| {
+                    self.by_reverse.shrink_to(target);
+                },
+            );
         }
 
         pub(super) fn get(&self, key: &MessageKey) -> Option<&Incoming> {
@@ -4016,6 +4035,7 @@ impl UdpMover {
                 self.retired_completions.push(completion);
             }
         }
+        self.incoming.release_excess_capacity();
         self.pending_origins.retain(|key, _| key.session != id);
         let keys = self
             .outgoing
@@ -5049,6 +5069,7 @@ pub(crate) mod tests {
     use crate::provenance::CoreInput;
 
     mod outbound_waiting;
+    mod session_capacity;
 
     const NOW: Duration = Duration::from_secs(1);
 

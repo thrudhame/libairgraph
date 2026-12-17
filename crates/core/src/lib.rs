@@ -4,6 +4,7 @@ pub mod author;
 pub mod book;
 pub mod census;
 pub mod clock;
+mod compact;
 pub mod contract;
 pub mod dial;
 pub mod directory;
@@ -26,6 +27,9 @@ pub mod seats;
 pub mod stream;
 pub mod tenant;
 pub mod wake;
+
+#[cfg(test)]
+mod receive_allocations;
 
 #[cfg(test)]
 mod expiry_work {
