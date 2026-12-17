@@ -1825,8 +1825,7 @@ fn eviction_identity(file: &BoxFile) -> Result<(Shelf, [u8; 32], WallTime), Driv
     ))
 }
 
-/// Price the actual image and victim prefix together. Adding more dropped
-/// IDs can only increase the image charge, so each retry grows the prefix.
+/// Fit archive custody, then record that exact victim prefix in the image.
 fn fit_with_evictions(
     checkpoint: &mut ArchiveCheckpoint<'_>,
     drops: &ReferenceDrops,
@@ -1834,31 +1833,20 @@ fn fit_with_evictions(
     fit: impl Fn(&ArchiveCheckpoint<'_>, &[BoxKey]) -> Result<Option<Vec<BoxKey>>, StoreError>,
 ) -> Result<Option<Vec<BoxFile>>, DriverError> {
     let keys: Vec<_> = candidates.iter().map(|file| file.key).collect();
-    let mut priced = 0;
-    let mut projection = None;
-    while let Some(fitting) = fit(projection.as_ref().unwrap_or(checkpoint), &keys)? {
-        if fitting.len() == priced {
-            if let Some(image) = projection {
-                checkpoint.state = image.state;
-            }
-            return Ok(Some(candidates.into_iter().take(priced).collect()));
-        }
-        priced = fitting.len();
-        let evictions = candidates[..priced]
+    let Some(fitting) = fit(checkpoint, &keys)? else {
+        return Ok(None);
+    };
+    if !fitting.is_empty() {
+        let evictions = candidates[..fitting.len()]
             .iter()
             .map(eviction_identity)
             .collect::<Result<Vec<_>, _>>()?;
         let Some(state) = drops.with_evictions(checkpoint.state.as_slice(), evictions) else {
             return Ok(None);
         };
-        projection = Some(ArchiveCheckpoint {
-            state: to_store(state),
-            facts: checkpoint.facts,
-            writes: checkpoint.writes,
-            removals: checkpoint.removals,
-        });
+        checkpoint.state = to_store(state);
     }
-    Ok(None)
+    Ok(Some(candidates.into_iter().take(fitting.len()).collect()))
 }
 
 #[derive(Debug)]
@@ -2323,7 +2311,7 @@ impl Node {
     ) -> Result<ProducedEffects, DriverError> {
         self.sync_helper_scopes(clock)?;
         let (line, cost) = self.measuring_line;
-        let usage = self.cut.status.usage.total_bytes;
+        let usage = self.cut.status.usage.shelf_bytes;
         let (room, emission_usage) = match &self.disk_space {
             Some(space) => {
                 let available = space.sample()?;
@@ -3086,7 +3074,7 @@ impl Node {
     ) -> Result<CommandId, DriverError> {
         self.wait_foreground().await?;
         let line = self.measuring_line.0;
-        if self.disk_space.is_none() && self.cut.status.usage.total_bytes >= line {
+        if self.disk_space.is_none() && self.cut.status.usage.shelf_bytes >= line {
             let protected = self.core.processing_custody();
             let holdings = self
                 .core

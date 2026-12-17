@@ -343,9 +343,12 @@ outer format 5, a first ACK used the existing image replacement with a new
 immutable group. On open, the single owner hydrates the
 typed facts selected by the installed root before restoring core; the offline
 acceptance audit uses the same typed view. Fact replacements/deletions are
-published before the dependent image. Existing expiry can publish a compact
-base and retire unreachable groups after the authoritative switch. Ordinary
-facts establish neither serving eligibility nor ciphertext/key custody.
+published before the dependent image. Expiry and ordinary checkpoint writes
+can publish a compact base and retire unreachable groups after the
+authoritative switch. A delta compacts if the chain would reach 64 groups, or
+at least 16 groups and more than twice the encoded size of the new projection.
+Ordinary facts establish neither serving eligibility nor ciphertext/key custody.
+Keyed publication results expire below their conversation's family recovery floor.
 
 Previous schemas are rejected before archive repair with
 `unsupported store schema, re-provision`. There is no runtime migration or wire
@@ -385,8 +388,12 @@ Older Nodes refuse format 6 before repair. No admission write or wire change.
 
 ## Shelf capacity
 
-The fixed measuring line still defaults to 8 MiB and evicts the oldest
-droppable holdings when necessary. The disk setting instead checks available
+The fixed measuring line defaults to 8 MiB and counts shelf custody: exact
+bodies, archive references, and their removal history and ordinal proofs.
+Local facts, receipts, and the image are outside the line. When necessary the
+node evicts the oldest droppable holdings. A chat participant keeps its own
+sent and received text separately in its conversation history.
+The disk setting instead checks available
 filesystem space against the new files and replacement image, and keeps room
 for one more checkpoint of that image's size. A peer merge that does not fit
 is dropped silently; a local publish uses the existing full-store result.

@@ -539,10 +539,10 @@ Calendar steps check the next wall expiry before walking snapshot rows. Tenant
 custody retires in due-time order, and family recovery floors independently
 retire reader evidence. Neither waits for a PROCESS batch marker.
 The fixed measuring line defaults to 8 MiB and
-counts logical on-disk bytes in the image (including the journal), bodies and
-holding references, including orphan deposits, without double-counting the
-journal. To fit a new tenant holding or exact own commit, the store projects
-all post-sweep bytes and selects the oldest fitting prefix of droppable
+counts logical shelf custody in bodies, holding references (including orphan
+deposits), and archive reference history. The image, receipt files and fact
+groups have separate accounting. To fit a new tenant holding or exact own
+commit, the store projects shelf bytes and selects the oldest fitting prefix of droppable
 verified tenant references. The own journal, fork evidence and unfinished
 PROCESS (including the open reconnect inventory) protect their dependencies.
 The same image commits removals and admission, plus one compact per-shelf

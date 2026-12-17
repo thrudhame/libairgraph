@@ -51,7 +51,7 @@ pub struct ArchiveCheckpoint<'a> {
 
 #[derive(Clone, Copy)]
 pub enum CheckpointLimit {
-    /// Logical bytes across the installed store after sweeping.
+    /// Logical shelf custody bytes across bodies and archive metadata.
     Logical(u64),
     /// Available bytes for staging the admission and one more image.
     Staging(u64),
@@ -457,17 +457,20 @@ impl FileStore {
         )
     }
 
-    /// The exact measuring line excludes already unreachable files. Their
-    /// deletion may take later service turns and cannot change an admission.
+    /// Logical usage excluding unreachable fact and receipt groups.
     pub fn post_sweep_usage(&self) -> Result<StoreUsage, StoreError> {
-        let facts = self.facts.bytes_after(None).ok_or_else(usage_overflow)?;
+        let facts = self.facts.reachable_bytes();
         let receipts = self.receipts.as_ref().map_or(0, ReceiptFiles::live_bytes);
         self.usage_with_group_bytes(facts, receipts)
     }
 
     fn usage_with_group_bytes(&self, facts: u64, receipts: u64) -> Result<StoreUsage, StoreError> {
-        let (body_bytes, body_count, reference_count, reference_bytes) = self.boxes()?.counts()?;
-        let reference_bytes = reference_bytes
+        let (body_bytes, body_count, reference_count, box_reference_bytes) =
+            self.boxes()?.counts()?;
+        let shelf_bytes = body_bytes
+            .checked_add(box_reference_bytes)
+            .ok_or_else(usage_overflow)?;
+        let reference_bytes = box_reference_bytes
             .checked_add(facts)
             .and_then(|n| n.checked_add(receipts))
             .ok_or_else(usage_overflow)?;
@@ -482,6 +485,8 @@ impl FileStore {
             journal_bytes: self.lengths.journal,
             body_bytes,
             body_count,
+            shelf_bytes,
+            facts_bytes: facts,
             reference_bytes,
             reference_count,
             total_bytes,
@@ -985,9 +990,9 @@ impl FileStore {
             return Err(invalid("fit selects the eviction prefix"));
         }
         self.check_own_commit_writes(&next, checkpoint.writes)?;
-        let facts = self.prepare_facts(&mut next, checkpoint.facts)?;
-        let (_, lengths) = journal::encode(&next)?;
         if let CheckpointLimit::Staging(_) = limit {
+            let facts = self.prepare_facts(&mut next, checkpoint.facts)?;
+            let (_, lengths) = journal::encode(&next)?;
             let image_bytes = lengths
                 .frame
                 .checked_mul(2)
@@ -997,21 +1002,8 @@ impl FileStore {
                 .boxes()?
                 .fitting_prefix(checkpoint.writes, exact, &[], image_bytes, limit);
         }
-        let fact_bytes = self
-            .facts
-            .bytes_after(facts.as_ref())
-            .ok_or_else(usage_overflow)?;
-        let receipt_bytes = self
-            .receipts
-            .as_ref()
-            .map_or(0, ReceiptFiles::bytes_after_image);
-        let other = lengths
-            .frame
-            .checked_add(fact_bytes)
-            .and_then(|n| n.checked_add(receipt_bytes))
-            .ok_or_else(usage_overflow)?;
         self.boxes()?
-            .fitting_prefix(checkpoint.writes, exact, candidates, other, limit)
+            .fitting_prefix(checkpoint.writes, exact, candidates, 0, limit)
     }
 
     fn exact_commit_image(

@@ -706,6 +706,13 @@ impl Conversation {
         self.publications.remove(&key);
     }
 
+    fn prune_expired_publications(&mut self, floor: u64) -> bool {
+        let before = self.publications.len();
+        self.publications
+            .retain(|_, result| result.position.epoch >= floor);
+        self.publications.len() != before
+    }
+
     fn value(&self, reference_facts: bool) -> Value {
         Value::Array(vec![
             self.knowledge.runtime_value(),
@@ -2062,6 +2069,7 @@ impl Snapshot {
             });
         }
         let mut evidence_changed = false;
+        let mut publications_changed = false;
         let mut expired_receipts = Vec::new();
         for conv in self.conversations.values_mut() {
             let first = *conv.knowledge.clock.recovery_epochs(now).start();
@@ -2074,6 +2082,7 @@ impl Snapshot {
                 .expire_missing_parents(wall_due.then_some(now), epoch_due.then_some(first));
             expired_receipts.extend(expired);
             if epoch_due {
+                publications_changed |= conv.prune_expired_publications(first);
                 let (changed, erased) = conv.reader.erase_before(first);
                 evidence_changed |= changed;
                 for id in erased {
@@ -2100,6 +2109,7 @@ impl Snapshot {
         self.compact_reference_facts |= fact_expiry;
         (wall_due && (self.batch.erase_expired(now, ttl) | self.dropped_boxes.prune_dropped(now)))
             | fact_expiry
+            | publications_changed
     }
 
     pub(crate) fn retire_placed(&mut self, placed: &BTreeSet<TransactionId>) {

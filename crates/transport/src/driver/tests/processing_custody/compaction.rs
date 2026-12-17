@@ -88,7 +88,7 @@ fn offer_on_worker(
         receipt.data_admitted.unwrap(),
         evictions,
         files,
-        usage.total_bytes,
+        usage.shelf_bytes,
     )
 }
 
@@ -141,7 +141,7 @@ fn fill_above_fixed_line(node: &mut Node, path: &std::path::Path) -> Vec<[u8; 32
         assert_eq!(admitted, batch.len());
         assert!(evicted.is_empty());
     }
-    assert!(node.store_status().unwrap().usage.total_bytes > STORE_MEASURING_LINE * 2);
+    assert!(node.store_status().unwrap().usage.shelf_bytes > STORE_MEASURING_LINE * 2);
     hashes
 }
 
@@ -439,6 +439,114 @@ async fn disk_shelf_admits_orphan_deposits_past_default_and_refuses_when_staging
     node.stop().await.unwrap();
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn fixed_shelf_stays_full_with_keyed_publications_and_receive_facts() {
+    use airgraph_wire::schema::{FragHeader, Piece};
+
+    const CHECKPOINTS: u8 = 104;
+    let root = tempfile::tempdir().unwrap();
+    let sender_path = root.path().join("sender");
+    let (knowledge, author) = receipt_author();
+    let conv = knowledge.conv_id;
+    let now = RECEIVED + 10;
+    let epoch = knowledge.clock.epoch(WallTime(Duration::from_secs(now)));
+    let mut snapshot = Snapshot::with_conversation(knowledge, Some(author));
+    snapshot.airplane = true;
+    drop(
+        FileStore::open(
+            &sender_path,
+            OpenMode::CreateWithOrdinalProof(to_store(
+                snapshot.encode_reference_state(STATE_LIMIT).unwrap(),
+            )),
+        )
+        .unwrap(),
+    );
+    let mut sender = Node::open_with_wall_clock(
+        options(sender_path, false),
+        STORE_MEASURING_LINE,
+        Arc::new(AtomicU64::new(now)),
+    )
+    .unwrap();
+    sender.start().await.unwrap();
+    for key in 1..=u64::from(CHECKPOINTS) {
+        let command = sender.publish_keyed(conv, key, vec![42]).await.unwrap();
+        assert!(matches!(
+            sender.wait_for_publish(command, conv, key).await.unwrap(),
+            PublishOutcome::Committed(_)
+        ));
+    }
+    let mut snapshot = recovered(&sender);
+    drop(sender);
+    // Use the authored checkpoint after placement, with no journal bodies
+    // carried into this shelf-admission fixture.
+    snapshot.outbox.clear();
+    let path = root.path().join("node");
+    drop(
+        FileStore::open(
+            &path,
+            OpenMode::CreateWithOrdinalProof(to_store(
+                snapshot.encode_reference_state(STATE_LIMIT).unwrap(),
+            )),
+        )
+        .unwrap(),
+    );
+    let mut node = open(path.clone(), false, now).unwrap();
+    let initial: Vec<_> = (0..20).map(|_| compaction_box(1, 0)).collect();
+    let line = 20 * (initial[0].bytes().len() as u64 + 232) + 1024;
+    node.measuring_line_fixture(line);
+    let _ = offer_on_worker(&mut node, path.clone(), initial, RECEIVED);
+    for generation in 1..=CHECKPOINTS {
+        let incoming = compaction_box(1, 0);
+        let before = Arc::clone(&node.cut);
+        let proof = node.removal_proof.take();
+        let verified = node.recognition_verified;
+        let result = node.store_fixture(move |durable| {
+            let mut fact = Snapshot::default();
+            fact.piece_history
+                .observe(
+                    [11; 32],
+                    conv,
+                    epoch,
+                    &Piece {
+                        frag: FragHeader {
+                            blob_ref: [generation; 32],
+                            index: 0,
+                            count: 1,
+                            kind: 0,
+                        },
+                        payload: vec![generation],
+                        piece_sig: [0; 64],
+                    },
+                    [generation; 32],
+                    |_| false,
+                )
+                .unwrap();
+            let mut work = data_offer(durable, vec![incoming], now);
+            work.prepared.facts = fact.fixture_reference_facts();
+            execute_commit(durable, work, 0, before, verified, proof).unwrap()
+        });
+        if let Some(reclaimed) = result.reclaimed {
+            node.apply_cleanup_result(*reclaimed).unwrap();
+        }
+        node.install_cut(result.update.unwrap()).unwrap();
+        node.reap_cleanup();
+    }
+    let usage = node.store_status().unwrap().usage;
+    assert!(usage.total_bytes > line);
+    assert!(
+        usage.body_count >= 19,
+        "{} bodies at a 20-box line",
+        usage.body_count
+    );
+    assert_eq!(fact_rows(&node).len(), CHECKPOINTS as usize);
+    let reopened = recovered(&node);
+    assert!((1..=u64::from(CHECKPOINTS)).all(|key| {
+        reopened.conversations[&conv]
+            .publication_result(key)
+            .is_some()
+    }));
+}
+
 #[test]
 fn f1_compaction_keeps_removal_files_bounded_across_200_evictions() {
     let root = tempfile::tempdir().unwrap();
@@ -556,8 +664,8 @@ fn f1_compaction_keeps_format_six_removals_bounded_across_ten_paid_placements() 
     assert!(peak <= window + largest_batch, "peak removal count {peak}");
     assert!(settled <= window, "settled removal count {settled}");
     // The final cleanup may free space for another box after the last
-    // admission. Charge both proof history and the image's dropped IDs.
-    let metadata_bytes = usage.total_bytes - usage.body_count * box_bytes;
+    // admission. Charge the archive history still on the shelf.
+    let metadata_bytes = usage.shelf_bytes - usage.body_count * box_bytes;
     assert!(
         usage.body_count + metadata_bytes.div_ceil(box_bytes) + 1 >= boxes_full,
         "settled live boxes no longer fill the measuring line"
@@ -724,7 +832,7 @@ async fn check_reclaim_before_admission(ordinary_reply_pending: bool) {
         durable
             .remove_archive_boxes(|store| Ok(store.expire_boxes(RECEIVED)?))
             .unwrap();
-        durable.store.post_sweep_usage().unwrap().total_bytes
+        durable.store.post_sweep_usage().unwrap().shelf_bytes
     });
     // The incoming body and reference are 100 bytes over the line until the
     // proved tombstone is replaced by its smaller ordinal proof.
@@ -736,5 +844,5 @@ async fn check_reclaim_before_admission(ordinary_reply_pending: bool) {
     assert_eq!(retention_holdings(&node), page.ids());
     assert_eq!(node.status().await.unwrap().evicted_holdings, 0);
     assert_eq!(removal_files(&page.path), 0);
-    assert!(node.store_status().unwrap().usage.total_bytes <= line);
+    assert!(node.store_status().unwrap().usage.shelf_bytes <= line);
 }

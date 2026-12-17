@@ -182,12 +182,17 @@ pub struct StoreUsage {
     pub journal_bytes: u64,
     pub body_bytes: u64,
     pub body_count: u64,
+    /// Bytes charged to a fixed shelf limit: bodies and archive reference
+    /// metadata, including removal history and retired ordinal proofs.
+    pub shelf_bytes: u64,
+    /// Fact group bytes, included in `reference_bytes` but outside the shelf.
+    pub facts_bytes: u64,
     /// All reference metadata, including retained removals, watermarks and
     /// published fact groups, receipt records, and receipt head (reachable or not yet pruned).
     pub reference_bytes: u64,
     /// Live references only. Historical metadata is not a body owner.
     pub reference_count: u64,
-    /// Sum of the four byte fields, without double counting the journal.
+    /// Sum of image, journal, body and reference bytes.
     pub total_bytes: u64,
 }
 

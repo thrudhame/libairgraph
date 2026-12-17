@@ -1007,15 +1007,15 @@ async fn actual_author_reserve_commit_and_restart_preserve_exact_ciphertext() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn whole_store_line_reports_publish_failure_without_stopping_node() {
+async fn full_shelf_reports_publish_failure_without_stopping_node() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("writer");
     writer_fixture(&path);
-    // Fill the actual logical store, not the node's measuring-line override.
+    // Fill the actual shelf, without overriding the node's measuring line.
     // Opaque filler is a holding only; it cannot manufacture protocol traffic.
     let line = 8 * 1024 * 1024;
     let mut store = FileStore::open(&path, OpenMode::Existing).unwrap();
-    let setup_size = store.usage().unwrap().total_bytes;
+    let setup_size = store.usage().unwrap().shelf_bytes;
     let padding = line - setup_size + 1;
     store
         .write_box(
@@ -1032,7 +1032,7 @@ async fn whole_store_line_reports_publish_failure_without_stopping_node() {
             &vec![1; padding as usize],
         )
         .unwrap();
-    assert!(store.usage().unwrap().total_bytes > line);
+    assert!(store.usage().unwrap().shelf_bytes > line);
     drop(store);
     let mut node = Node::open(options(&path, pointer(), false)).unwrap();
     node.start().await.unwrap();
@@ -1051,7 +1051,7 @@ async fn whole_store_line_reports_publish_failure_without_stopping_node() {
     .unwrap();
     assert_eq!(event, NodeEvent::PublishFull { conv_id });
     assert!(node.status().await.unwrap().online);
-    assert!(node.store_status().unwrap().usage.total_bytes > line);
+    assert!(node.store_status().unwrap().usage.shelf_bytes > line);
     assert_eq!(node.list_conversations().await.unwrap()[0].conv_id, conv_id);
     node.stop().await.unwrap();
     drop(node);

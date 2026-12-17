@@ -52,15 +52,69 @@ fn groups(path: &Path) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+#[test]
+fn overlapping_fact_deltas_compact_by_count_then_by_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = FileStore::open(&path, OpenMode::Create(bytes(0))).unwrap();
+    let large = [7; 8192];
+    for generation in 1..=100u8 {
+        let mut changes = vec![FactChange {
+            key: b"changing",
+            value: Some(std::slice::from_ref(&generation)),
+        }];
+        if generation == 1 || generation == 100 {
+            changes.push(FactChange {
+                key: b"large",
+                value: (generation == 1).then_some(large.as_slice()),
+            });
+        }
+        store
+            .replace_with_facts(bytes(generation), FactUpdate::Delta(&changes))
+            .unwrap();
+        while store.has_cleanup() {
+            store.service_cleanup().unwrap();
+        }
+        if generation == 63 {
+            assert_eq!(groups(&path).len(), 63);
+        }
+        if generation == 64 || generation == 100 {
+            assert_eq!(groups(&path).len(), 1, "checkpoint {generation}");
+        }
+    }
+    let root = store.reference_fact_root().unwrap().unwrap();
+    let expected = [(b"changing".as_slice(), [100].as_slice())];
+    assert_eq!(
+        store.reference_facts().unwrap().collect::<Vec<_>>(),
+        expected
+    );
+    drop(store);
+    let reopened = FileStore::open(&path, OpenMode::Existing).unwrap();
+    assert_eq!(reopened.reference_fact_root().unwrap(), Some(root));
+    assert_eq!(
+        reopened.reference_facts().unwrap().collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(reopened.recover_metadata().unwrap().state, bytes(100));
+    assert_eq!(groups(&path).len(), 1);
+}
+
 fn seed_obsolete_groups(path: &Path) -> FileStore {
     let mut store = seed(path);
+    let large = [7; 8192];
     for generation in 1..48u8 {
-        let change = [FactChange {
+        let mut changes = vec![FactChange {
             key: b"expires",
             value: Some(std::slice::from_ref(&generation)),
         }];
+        if generation == 1 {
+            changes.push(FactChange {
+                key: b"receipt",
+                value: Some(&large),
+            });
+        }
         store
-            .replace_with_facts(bytes(1), FactUpdate::Delta(&change))
+            .replace_with_facts(bytes(1), FactUpdate::Delta(&changes))
             .unwrap();
     }
     assert_eq!(groups(path).len(), 48);
@@ -439,6 +493,7 @@ fn c15_image_is_flat_and_fact_bytes_do_not_pin_or_enter_journal() {
     let initial = store.usage().unwrap();
     let mut size = None;
     let value = vec![7; 1200];
+    let mut base_checkpoints = Vec::new();
     for i in 0..128u16 {
         let key = i.to_be_bytes();
         let update = [FactChange {
@@ -452,22 +507,40 @@ fn c15_image_is_flat_and_fact_bytes_do_not_pin_or_enter_journal() {
         assert_eq!(usage.image_bytes, *size.get_or_insert(usage.image_bytes));
         assert_eq!(usage.journal_bytes, initial.journal_bytes);
         assert_eq!(usage.body_bytes, initial.body_bytes);
+        assert_eq!(usage.shelf_bytes, initial.shelf_bytes);
         assert_eq!(usage.reference_count, initial.reference_count);
         assert_eq!(
             usage.total_bytes,
             usage.image_bytes + usage.journal_bytes + usage.body_bytes + usage.reference_bytes
         );
+        let root = store.reference_fact_root().unwrap().unwrap();
+        let name: String = root
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let length = fs::metadata(path.join("boxes/facts").join(name))
+            .unwrap()
+            .len();
+        if length > (value.len() + 80) as u64 {
+            base_checkpoints.push(i + 1);
+        }
     }
     let lengths: Vec<u64> = groups(&path)
         .iter()
         .map(|f| f.metadata().unwrap().len())
         .collect();
-    assert_eq!(lengths.len(), 128, "one group per mutation, no table copy");
-    assert!(lengths.iter().all(|n| *n <= (value.len() + 80) as u64));
+    assert_eq!(lengths.len(), 128, "one group per mutation before cleanup");
+    assert_eq!(
+        base_checkpoints,
+        [64, 127],
+        "only automatic bases copy the projection"
+    );
     let usage = store.usage().unwrap();
+    assert_eq!(usage.facts_bytes, lengths.iter().sum::<u64>());
     assert_eq!(
         usage.reference_bytes - initial.reference_bytes,
-        lengths.iter().sum::<u64>()
+        usage.facts_bytes
     );
     assert_eq!(
         fs::metadata(path.join("current.agstore")).unwrap().len(),

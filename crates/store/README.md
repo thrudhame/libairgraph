@@ -137,8 +137,11 @@ in `box_files()`. `box_reference_history()` returns retained facts ordered by
 admission. For legacy formats, `compact_box_references(oldest_cut)` can discard facts whose removal
 is at or before that caller-proven cut. If discarding the newest fact, the
 store first replaces its record with a checksummed high-water-only marker.
-`usage().reference_bytes` includes history and markers; `reference_count`
-counts only live references. Neither the store nor its metadata decides shelf
+`usage().shelf_bytes` counts bodies, archive reference bytes, and retired
+ordinal proofs against the fixed shelf limit. `facts_bytes` counts fact
+groups separately. The aggregate `reference_bytes` includes archive metadata,
+fact groups, and receipts; `reference_count` counts only live references.
+Neither the store nor its metadata decides shelf
 visibility. Older images and references are rejected before recovery cleanup;
 there is no in-place migration.
 
