@@ -1,4 +1,4 @@
-//! Current-edition card mailbox and the first phase of anonymous first contact.
+//! Current-edition card mailbox and anonymous first contact.
 
 use crate::clock::FamilyClock;
 use crate::contract::Entropy;
@@ -25,6 +25,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod wal;
 pub use wal::{InboundKnock, OutboundKnock};
+
+pub mod accept;
 
 /// Fixed contact-card profile rung; independent of conversation k-control.
 pub(crate) const M1_CARD_DEPTH: u16 = 12;
@@ -73,6 +75,12 @@ pub struct KnockOffer {
 }
 
 impl KnockOffer {
+    fn transcript_1(&self, card_hash: [u8; 32], ct_1: &[u8; 1088]) -> Value {
+        let mut transcript = vec![b(&card_hash), b(ct_1)];
+        transcript.extend(self.fields());
+        Value::Array(transcript)
+    }
+
     fn fields(&self) -> Vec<Value> {
         vec![
             self.sender.value(),
@@ -148,9 +156,7 @@ impl KnockKeys {
         ]);
         let thread_id = hash_canonical(&thread);
         erase_value(&mut thread);
-        let mut transcript = vec![b(&card_hash), b(ct_1)];
-        transcript.extend(offer.fields());
-        let transcript = Value::Array(transcript);
+        let transcript = offer.transcript_1(card_hash, ct_1);
         let transcript_hash = hash_canonical(&transcript);
         let knock = derive_secret(
             "airgraph:knock:v0",
@@ -461,6 +467,14 @@ fn wrap_container(
     let mut wire_piece = Vec::with_capacity(target);
     wire_piece.extend(enc);
     wire_piece.extend(ciphertext);
+    pay_contact_box(wire_piece, placement, entropy)
+}
+
+fn pay_contact_box(
+    wire_piece: Vec<u8>,
+    placement: Shelf,
+    entropy: &mut dyn Entropy,
+) -> Result<VerifiedBox, CryptoError> {
     let seed = draw_secret(entropy)?;
     let mut frame = BoxFrame {
         outer_key: public_key(&seed),
@@ -552,10 +566,10 @@ mod tests {
     use airgraph_wire::codec::Value;
     use std::sync::OnceLock;
 
-    const EPOCH: u64 = 42;
-    const DEPTH: u16 = 12;
+    pub(super) const EPOCH: u64 = 42;
+    pub(super) const DEPTH: u16 = 12;
 
-    struct TestEntropy(u64);
+    pub(super) struct TestEntropy(pub(super) u64);
 
     impl Entropy for TestEntropy {
         fn fill(&mut self, destination: &mut [u8]) -> Result<(), EntropyError> {
@@ -569,11 +583,11 @@ mod tests {
         }
     }
 
-    fn identity(n: u8) -> SelfIdentity {
+    pub(super) fn identity(n: u8) -> SelfIdentity {
         provision_fresh_identity(&Secret::new([n; 32]), Secret::new([n + 1; 32])).unwrap()
     }
 
-    fn terms() -> KnockTerms {
+    pub(super) fn terms() -> KnockTerms {
         KnockTerms {
             epoch_hours: 8,
             window_hours: 96,
@@ -581,18 +595,18 @@ mod tests {
         }
     }
 
-    fn target(identity: &SelfIdentity) -> (Card, [u8; 1184]) {
+    pub(super) fn target(identity: &SelfIdentity) -> (Card, [u8; 1184]) {
         decode_shareable_card(&identity.export_card().unwrap()).unwrap()
     }
 
-    struct Fixture {
-        alice: SelfIdentity,
-        bob: SelfIdentity,
-        thread: KnockThread,
-        first: VerifiedBox,
+    pub(super) struct Fixture {
+        pub(super) alice: SelfIdentity,
+        pub(super) bob: SelfIdentity,
+        pub(super) thread: KnockThread,
+        pub(super) first: VerifiedBox,
     }
 
-    fn fixture() -> &'static Fixture {
+    pub(super) fn fixture() -> &'static Fixture {
         static FIXTURE: OnceLock<Fixture> = OnceLock::new();
         FIXTURE.get_or_init(|| {
             let alice = identity(1);
