@@ -483,6 +483,17 @@ An already durable sighting is not signaled again on reopen while it remains
 in PieceHistory, even if the previous signal never reached the app. This is
 an at-most-once indicator, not an acknowledged receipt or PROCESS coverage.
 Own-history and original receipt replay do not produce arrival signals.
+First-contact acceptance ends at two durable records: B's acceptance journal
+and A's authenticated candidate. B stores the exact reply privately before
+placing a separate, evictable tenant reference through an ordinary pull.
+Only the serving reference authorizes registration and GET. A uses its
+ordinary reply-shelf pulls and records the first result for each thread and
+B ephemeral public key before signaling `AcceptanceCandidate`. Reopening
+does not repeat the signal. The live UDP proof covers fresh, unfrozen
+generation-1 identities. Forwarding sweeps, succession, estate freeze, and
+duplicity evidence are not implemented at this stage. A second B device
+produces a separate candidate; no conversation is created here.
+
 An ENTRIES scan commits each newly verified member in position order without
 waiting for other slots. The matching progress receipt releases its Message.
 Pending slots keep the exact Processing body and withhold both completion
