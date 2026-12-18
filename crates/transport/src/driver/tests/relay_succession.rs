@@ -207,6 +207,7 @@ async fn r2_cleanup_expiry_serves_real_get_and_publishes_before_body_sweep_finis
                 },
                 read_depth: 4,
                 minimum_depth: 4,
+                distribution_centre: false,
                 tenant_capacity: 16 * 1024 * 1024,
                 deposit_capacity: 1024 * 1024,
                 registration_capacity: 64,

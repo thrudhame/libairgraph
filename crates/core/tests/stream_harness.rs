@@ -29,6 +29,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use support::*;
 
+#[path = "support/distribution_centre.rs"]
+mod distribution_centre;
 #[path = "support/emission_harness.rs"]
 mod emission_harness;
 #[path = "support/pull_progress.rs"]
@@ -760,6 +762,7 @@ fn config() -> NodeConfig {
         },
         read_depth: 4,
         minimum_depth: 4,
+        distribution_centre: false,
         tenant_capacity: 1024 * 1024,
         deposit_capacity: 1024 * 1024,
         registration_capacity: 128,

@@ -54,6 +54,7 @@ fn config(pointer: std::net::SocketAddr) -> NodeConfig {
         registration_capacity: 1024,
         state_limit: ByteLimit(8 * 1024 * 1024),
         max_derive_ahead_epochs: 128,
+        distribution_centre: false,
         max_counter_trials: 1024,
     }
 }

@@ -4,7 +4,7 @@ const BACKGROUND: usize = 21;
 const TOTAL: usize = 24;
 
 #[derive(Default)]
-struct PaceEntropy(u64);
+pub(super) struct PaceEntropy(u64);
 
 impl Entropy for PaceEntropy {
     fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
@@ -45,7 +45,7 @@ fn remote(serial: u8) -> Peer {
     }
 }
 
-fn answer(
+pub(super) fn answer(
     node: &mut Node,
     sent: NetworkMetadata,
     response: Response,

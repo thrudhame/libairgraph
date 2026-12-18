@@ -27,6 +27,7 @@ fn options(path: PathBuf, create: bool) -> OpenOptions {
             },
             read_depth: 4,
             minimum_depth: 4,
+            distribution_centre: false,
             tenant_capacity: 1024 * 1024,
             deposit_capacity: 1024 * 1024,
             registration_capacity: 1024,

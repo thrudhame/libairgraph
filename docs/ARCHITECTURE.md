@@ -699,6 +699,17 @@ Only missing registration obligations for the placement are started when
 custody is established. Rejoin completes registration discovery before starting
 its reader sweep. Cadence, import and depth changes still refresh the full ring.
 
+An opt-in distribution centre tenants every prefix at the configured floor,
+which must be shallower than the contact-card rung. Its extra shelves use the
+ordinary reader budget, wake path, tenant capacity and receipt TTL. Each floor
+shelf is registered in the current edition with a write depth one rung deeper
+so peers infer the held floor; this alone creates no child registration.
+Reads added solely by the option do not gate conversation reconnect or
+contribute depth samples. Directory admission still uses its ordinary limits.
+Enabling the option adds network and storage load and exposes broad shelf
+coverage to peers. The option is supplied on open; restarting without it keeps
+existing holdings under their ordinary lifetimes.
+
 Wire choices live only in `wire::v0` when C02 implements them; they are
 working M1 formats, not an interop freeze. SPEC's current BATCH is 32 and
 carrying allows six helpers, with final receipt still allowed at zero.

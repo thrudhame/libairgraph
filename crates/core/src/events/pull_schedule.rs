@@ -1,6 +1,6 @@
 //! Start reader and registration discovery only for the triggering scope.
 use super::*;
-use crate::first_contact::{M1_CARD_DEPTH, card_shelf};
+use crate::first_contact::card_shelf;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum PullPriority {
@@ -29,6 +29,27 @@ pub(super) fn covering_read_shelf(placement: Shelf) -> Result<Shelf, StepError> 
 }
 
 impl Node {
+    /// The size of the configured floor tenancy; zero when the option is off.
+    pub fn distribution_centre_shelf_count(&self) -> usize {
+        if self.config.distribution_centre {
+            1 << self.kcontrol.minimum_depth()
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn distribution_centre_shelves(&self) -> impl Iterator<Item = Shelf> + use<> {
+        let depth = self.kcontrol.minimum_depth();
+        (0..self.distribution_centre_shelf_count()).map(move |prefix| {
+            // Move the prefix into the high bits of the padded key. The
+            // shallow-floor check keeps every prefix inside these two bytes.
+            let prefix = (prefix as u16).rotate_right(u32::from(depth));
+            let mut key = [0; 32];
+            key[..2].copy_from_slice(&prefix.to_be_bytes());
+            Shelf::new(depth, key).expect("padded floor shelf")
+        })
+    }
+
     pub(super) fn schedule_pulls(
         &mut self,
         key: RingKey,
@@ -175,12 +196,26 @@ impl Node {
             }
         }
         // Recovery-only shelves use the current directory edition without
-        // creating tenancy. Already active work proceeds in advance_pulls.
+        // creating tenancy unless also covered by the configured floor.
         historical.retain(|shelf| !shelves.contains(shelf));
-        for (shelf, tenant) in shelves
+        let centre = self
+            .distribution_centre_shelves()
+            .filter(|shelf| !shelves.contains(shelf) && !historical.contains(shelf))
+            .collect::<Vec<_>>();
+        let centre_floor = self
+            .config
+            .distribution_centre
+            .then_some(self.kcontrol.minimum_depth());
+        for (shelf, tenant, reconnect) in shelves
             .into_iter()
-            .map(|shelf| (shelf, true))
-            .chain(historical.into_iter().map(|shelf| (shelf, false)))
+            .map(|shelf| (shelf, true, reconnect))
+            .chain(
+                historical
+                    .into_iter()
+                    .map(|shelf| (shelf, Some(shelf.depth()) == centre_floor, reconnect)),
+            )
+            // Extra tenancies do not gate the conversation reconnect batch.
+            .chain(centre.into_iter().map(|shelf| (shelf, true, false)))
         {
             let owners = own_shelves.remove(&shelf).unwrap_or_default();
             let id = self.ensure_reader_pull(

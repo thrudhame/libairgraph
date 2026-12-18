@@ -737,7 +737,7 @@ impl Kernel {
         }
     }
 
-    fn fire_next_index_burst(&mut self) -> bool {
+    pub fn fire_next_index_burst(&mut self) -> bool {
         // The fixture only advances the existing monotonic INDEX pace here,
         // never a wall-clock pull, registration jitter, or wake opportunity.
         let next = self

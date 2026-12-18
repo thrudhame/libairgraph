@@ -414,6 +414,7 @@ impl std::error::Error for CommandRejection {}
 pub enum StepError {
     Entropy(EntropyError),
     InvalidInput,
+    DistributionCentreFloor { floor: u16, card_rung: u16 },
     UnsupportedStoreSchema,
     CommandRejected(CommandRejection),
 }
@@ -423,6 +424,10 @@ impl fmt::Display for StepError {
         match self {
             Self::Entropy(error) => write!(formatter, "core step failed: {error}"),
             Self::InvalidInput => formatter.write_str("invalid core input"),
+            Self::DistributionCentreFloor { floor, card_rung } => write!(
+                formatter,
+                "distribution centre requires a floor shallower than the contact-card rung: floor {floor}, card rung {card_rung}"
+            ),
             Self::UnsupportedStoreSchema => {
                 formatter.write_str("unsupported store schema, re-provision")
             }
@@ -435,7 +440,9 @@ impl std::error::Error for StepError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Entropy(error) => Some(error),
-            Self::InvalidInput | Self::UnsupportedStoreSchema => None,
+            Self::InvalidInput
+            | Self::DistributionCentreFloor { .. }
+            | Self::UnsupportedStoreSchema => None,
             Self::CommandRejected(rejection) => Some(rejection),
         }
     }

@@ -10,6 +10,7 @@ use crate::directory::{
 };
 pub use crate::emission::EmissionPolicy;
 use crate::emission::QueuedEmission;
+use crate::first_contact::M1_CARD_DEPTH;
 use crate::helper::{Helper, RequesterSession, ScopeOffer, ScopeOwner};
 use crate::identity::{IdentityError, verify_import_bundle};
 use crate::inventory_selection::InventoryCursor;
@@ -141,6 +142,8 @@ pub struct NodeConfig {
     /// Initial conversation read depth; live depth belongs to k-control.
     pub read_depth: u16,
     pub minimum_depth: u16,
+    /// Tenant every shelf at the configured floor, independently of conversations.
+    pub distribution_centre: bool,
     pub tenant_capacity: usize,
     pub deposit_capacity: usize,
     pub registration_capacity: usize,
@@ -2077,6 +2080,12 @@ pub struct Node {
 
 impl Node {
     pub fn new(config: NodeConfig) -> Result<Self, StepError> {
+        if config.distribution_centre && config.minimum_depth >= M1_CARD_DEPTH {
+            return Err(StepError::DistributionCentreFloor {
+                floor: config.minimum_depth,
+                card_rung: M1_CARD_DEPTH,
+            });
+        }
         if config.minimum_depth > config.read_depth
             || config.read_depth > MAX_READ_DEPTH
             || config.max_counter_trials == 0
@@ -2270,6 +2279,7 @@ impl Node {
             events.push(build());
         }
     }
+
     pub fn context_for(&self, key: RingKey) -> Option<GenerationContext> {
         self.rings.get(&key).map(|work| work.ring.context())
     }
@@ -4755,6 +4765,12 @@ impl Node {
         for (_, boxed, _) in &self.state.held {
             hold(boxed.placement())?;
         }
+        // A floor tenant declares the write rung readers use to infer its
+        // held rung. It does not claim either child shelf without custody.
+        ladders.extend(
+            self.distribution_centre_shelves()
+                .map(|shelf| (shelf, shelf.depth() + 1)),
+        );
         Ok(ladders)
     }
 
@@ -11205,6 +11221,7 @@ mod observation_tests {
     use crate::recovery::{PersistOperation, decode_persist};
 
     mod directory_pacing;
+    mod distribution_centre;
     mod field_scope_requester;
     mod p3_bundle_generation;
     mod p3_directory_discovery_reuse;
@@ -14084,6 +14101,7 @@ mod observation_tests {
             levers,
             read_depth: 4,
             minimum_depth: 4,
+            distribution_centre: false,
             tenant_capacity: 1024,
             deposit_capacity: 1024,
             registration_capacity: 32,
@@ -15415,7 +15433,7 @@ mod observation_tests {
         assert!(!node.attempts.contains_key(&metadata.request));
     }
 
-    fn wake_deliver(node: &mut Node, entropy: &mut Sequence, send: &NetworkEnvelope) -> Effects {
+    fn wake_deliver(node: &mut Node, entropy: &mut dyn Entropy, send: &NetworkEnvelope) -> Effects {
         let mut metadata = send.metadata;
         metadata.request.context = node.context_for(metadata.request.context.ring).unwrap();
         metadata.origin_validation = OriginValidation::ReturnRoutable;
