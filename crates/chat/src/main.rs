@@ -2,7 +2,7 @@ use airgraph_chat_contacts::{Contacts, FILE_NAME, Id, hex};
 use airgraph_core::contract::CommandId;
 use airgraph_core::identity::{author_fingerprint, decode_shareable_card};
 use airgraph_transport::blocking::{
-    BlockingNode, BlockingOptions, BlockingRing, ReaderLevers, ShelfLimit,
+    BlockingError, BlockingNode, BlockingOptions, BlockingRing, ReaderLevers, ShelfLimit,
 };
 use airgraph_transport::driver::{Output, OwnedEvent, SystemClock};
 use airgraph_transport::provision::provision_fresh_kit;
@@ -38,7 +38,7 @@ const DEFAULT_HISTORY_COUNT: usize = 20;
 const HELP: &str = "/list | /card | /connect <airgraph1:...> [intro...] | /knocks | /open <target> | /send <target> <text> | /history [n] | /name <ID prefix> <nickname> | /probe [n] | /help | /quit";
 const HUB_HELP: &str =
     "Startup options: --shelf-limit <BYTES|disk> | --no-input (plain output until interrupted)";
-const CONTACT_WINDOW_HOURS: u64 = 72;
+const CONTACT_WINDOW_HOURS: u64 = airgraph_wire::v0::NETWORK_EPOCH_HOURS;
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -969,15 +969,9 @@ fn run_command(
         Input::List => chat.list(mode, out)?,
         Input::Card => show_card(node, mode, out)?,
         Input::Connect(card, intro) => {
-            let terms = KnockTerms {
-                epoch_hours: airgraph_wire::v0::MIN_EPOCH_HOURS,
-                window_hours: CONTACT_WINDOW_HOURS,
-                intro: intro.map(|text| text.as_bytes().to_vec()),
-            };
-            match node.send_knock(card.to_owned(), terms) {
-                Ok(_) => writeln!(out, "Knock queued.")?,
-                Err(error) => render::error(out, mode, error)?,
-            }
+            send_contact_knock(card, intro, mode, out, |card, terms| {
+                node.send_knock(card, terms)
+            })?
         }
         Input::Knocks => render::knocks(out, node.list_knocks()?)?,
         Input::Open(selector) => match chat.select(selector) {
@@ -1007,6 +1001,25 @@ fn run_command(
         Input::Publish(text) => send_text(chat, node, mode, out, None, text)?,
         Input::Help => writeln!(out, "{HELP}\n{HUB_HELP}")?,
         Input::Ignore | Input::Quit => {}
+    }
+    Ok(())
+}
+
+fn send_contact_knock(
+    card: &str,
+    intro: Option<&str>,
+    mode: Mode,
+    out: &mut impl Write,
+    send: impl FnOnce(String, KnockTerms) -> std::result::Result<u64, BlockingError>,
+) -> Result<()> {
+    let terms = KnockTerms {
+        epoch_hours: airgraph_wire::v0::MIN_EPOCH_HOURS,
+        window_hours: CONTACT_WINDOW_HOURS,
+        intro: intro.map(|text| text.as_bytes().to_vec()),
+    };
+    match send(card.to_owned(), terms) {
+        Ok(_) => writeln!(out, "Knock queued.")?,
+        Err(error) => render::error(out, mode, error)?,
     }
     Ok(())
 }
@@ -1185,6 +1198,23 @@ mod tests {
         assert!(input("/connect").is_err());
         assert_eq!(input("/knocks"), Ok(Input::Knocks));
         assert!(input("/knocks extra").is_err());
+    }
+
+    #[test]
+    fn connect_sends_a_64_hour_invitation() {
+        let Input::Connect(card, intro) = input("/connect airgraph1:example hello bob").unwrap()
+        else {
+            panic!("expected /connect input");
+        };
+        let mut output = Vec::new();
+        send_contact_knock(card, intro, Mode::Plain, &mut output, |sent_card, terms| {
+            assert_eq!(sent_card, "airgraph1:example");
+            assert_eq!(terms.window_hours, 64);
+            assert_eq!(terms.intro.as_deref(), Some(b"hello bob".as_slice()));
+            Ok(1)
+        })
+        .unwrap();
+        assert_eq!(output, b"Knock queued.\n");
     }
 
     #[test]
