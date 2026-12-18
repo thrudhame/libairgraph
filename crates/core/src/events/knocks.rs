@@ -117,10 +117,10 @@ impl Node {
         {
             return Err(StepError::Entropy(EntropyError::Unavailable));
         }
-        self.state.outbound_knocks.push(OutboundKnock {
-            started: WallTime(Duration::from_secs(self.current_wall().0.as_secs())),
-            thread,
-        });
+        let started = WallTime(Duration::from_secs(self.current_wall().0.as_secs()));
+        self.state
+            .outbound_knocks
+            .push(OutboundKnock::queued(started, thread));
         self.persist(AfterDurable::KnockQueued)
     }
 
@@ -268,6 +268,7 @@ impl Node {
             )?;
             self.state.inbound_knocks.push(InboundKnock {
                 received: now,
+                latest_admitted_epoch: epoch,
                 opened,
             });
             effects.push(Self::emit(

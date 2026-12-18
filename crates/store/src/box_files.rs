@@ -50,6 +50,8 @@ pub enum BoxRole {
     Fork = 5,
     /// Temporary custody for reader work, not a serving holding.
     Processing = 6,
+    /// Exact first-contact reply kept by its author outside the serving shelf.
+    Acceptance = 7,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +95,7 @@ impl BoxHeader {
             4 => BoxRole::Census,
             5 => BoxRole::Fork,
             6 => BoxRole::Processing,
+            7 => BoxRole::Acceptance,
             _ => return None,
         };
         let conversation = match bytes[2] {
@@ -521,6 +524,7 @@ pub(crate) struct BoxFiles {
     bodies: PathBuf,
     body_bytes: u64,
     live_reference_bytes: u64,
+    acceptance_overflow_bytes: u64,
     index: BTreeMap<BoxKey, BoxFile>,
     semantic: BTreeMap<[u8; 32], BoxKey>,
     removed: BTreeMap<BoxSequence, BoxReference>,
@@ -580,10 +584,19 @@ struct BodyUse {
     refs: usize,
     own_refs: usize,
     external_refs: usize,
+    acceptance_refs: usize,
     journal: bool,
 }
 
 impl BodyUse {
+    fn acceptance_only_bytes(&self) -> u64 {
+        if !self.journal && self.acceptance_refs != 0 && self.refs == self.acceptance_refs {
+            self.len
+        } else {
+            0
+        }
+    }
+
     fn external_only(&self) -> usize {
         usize::from(self.external_refs != 0 && self.own_refs == 0)
     }
@@ -592,7 +605,7 @@ impl BodyUse {
         match role {
             BoxRole::Own | BoxRole::Census => Some(&mut self.own_refs),
             BoxRole::Tenant | BoxRole::Indexer => Some(&mut self.external_refs),
-            BoxRole::Fork | BoxRole::Processing => None,
+            BoxRole::Fork | BoxRole::Processing | BoxRole::Acceptance => None,
         }
     }
 }
@@ -646,6 +659,7 @@ impl BoxFiles {
             bodies,
             body_bytes: 0,
             live_reference_bytes: 0,
+            acceptance_overflow_bytes: 0,
             index: BTreeMap::new(),
             semantic: BTreeMap::new(),
             removed: BTreeMap::new(),
@@ -1091,6 +1105,7 @@ impl BoxFiles {
             self.track_body(meta.body, meta.file_bytes - width as u64)?;
         }
         let body = self.bodies_live.get_mut(&meta.body).expect("tracked body");
+        let before = body.acceptance_only_bytes();
         self.live_reference_bytes = self
             .live_reference_bytes
             .checked_add(width as u64)
@@ -1103,6 +1118,12 @@ impl BoxFiles {
         if let Some(count) = body.ownership_count(meta.header.role) {
             *count += 1;
         }
+        if meta.header.role == BoxRole::Acceptance {
+            body.acceptance_refs += 1;
+            self.acceptance_overflow_bytes += width as u64;
+        }
+        self.acceptance_overflow_bytes =
+            self.acceptance_overflow_bytes - before + body.acceptance_only_bytes();
         self.external_only_bodies = self.external_only_bodies - previous + body.external_only();
         self.index.insert(meta.key, meta);
         if let Some(delta) = &mut self.reference_delta {
@@ -1228,6 +1249,14 @@ impl BoxFiles {
         ))
     }
 
+    pub(crate) fn shelf_bytes(&self) -> Result<u64, StoreError> {
+        let (_, _, _, reference_bytes) = self.counts()?;
+        self.body_bytes
+            .checked_add(reference_bytes)
+            .and_then(|total| total.checked_sub(self.acceptance_overflow_bytes))
+            .ok_or_else(|| corrupt("shelf byte count"))
+    }
+
     fn track_body(&mut self, hash: [u8; 32], len: u64) -> Result<(), StoreError> {
         self.body_bytes = self
             .body_bytes
@@ -1240,6 +1269,7 @@ impl BoxFiles {
                 refs: 0,
                 own_refs: 0,
                 external_refs: 0,
+                acceptance_refs: 0,
                 journal: false,
             },
         );
@@ -1260,17 +1290,23 @@ impl BoxFiles {
     }
 
     pub(crate) fn pin_journal(&mut self, hash: [u8; 32]) {
-        self.bodies_live
+        let body = self
+            .bodies_live
             .get_mut(&hash)
-            .expect("published journal body")
-            .journal = true;
+            .expect("published journal body");
+        self.acceptance_overflow_bytes -= body.acceptance_only_bytes();
+        body.journal = true;
     }
 
     pub(crate) fn unpin_journal(&mut self, hash: [u8; 32]) {
-        self.bodies_live
+        let body = self
+            .bodies_live
             .get_mut(&hash)
-            .expect("pinned journal body")
-            .journal = false;
+            .expect("pinned journal body");
+        let before = body.acceptance_only_bytes();
+        body.journal = false;
+        self.acceptance_overflow_bytes =
+            self.acceptance_overflow_bytes - before + body.acceptance_only_bytes();
         self.queue_unused_body(hash, false);
     }
 
@@ -1367,11 +1403,13 @@ impl BoxFiles {
         &mut self,
         forks: &BTreeSet<[u8; 32]>,
         census: &BTreeSet<([u8; 32], u64)>,
+        acceptances: &BTreeSet<([u8; 32], u64)>,
         faults: &mut dyn FaultInjector,
     ) -> Result<(), StoreError> {
         self.prune_references(faults, |file| match file.header.role {
             BoxRole::Fork => !forks.contains(&file.body),
             BoxRole::Census => !census.contains(&(file.body, file.key.expires)),
+            BoxRole::Acceptance => !acceptances.contains(&(file.body, file.key.expires)),
             _ => false,
         })
     }
@@ -1446,12 +1484,19 @@ impl BoxFiles {
             .bodies_live
             .get_mut(&file.body)
             .expect("reference owns body");
+        let before = body.acceptance_only_bytes();
         self.live_reference_bytes -= file.file_bytes - body.len;
         body.refs -= 1;
         let previous = body.external_only();
         if let Some(count) = body.ownership_count(file.header.role) {
             *count -= 1;
         }
+        if file.header.role == BoxRole::Acceptance {
+            body.acceptance_refs -= 1;
+            self.acceptance_overflow_bytes -= file.file_bytes - body.len;
+        }
+        self.acceptance_overflow_bytes =
+            self.acceptance_overflow_bytes - before + body.acceptance_only_bytes();
         self.external_only_bodies = self.external_only_bodies - previous + body.external_only();
     }
 

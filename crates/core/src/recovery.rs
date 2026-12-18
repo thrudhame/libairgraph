@@ -3,7 +3,7 @@ use crate::author::{Author, CommittedEntry, LocalIdentity, WriterIdentity};
 use crate::compact::{SortedMap, sorted_unique};
 use crate::contract::*;
 use crate::emission::EmissionQueue;
-use crate::first_contact::{InboundKnock, OutboundKnock};
+use crate::first_contact::{AcceptanceCandidate, AcceptedKnock, InboundKnock, OutboundKnock};
 use crate::identity::{Knowledge, SelfIdentity};
 use crate::piece_history::PieceHistory;
 use crate::receiver::Reader;
@@ -59,6 +59,7 @@ pub struct ArchiveUploads {
     pub fork: Vec<VerifiedBox>,
     pub processing: Vec<(VerifiedBox, WallTime)>,
     pub census: Vec<crate::census::HeartbeatRecord>,
+    pub acceptances: Vec<(VerifiedBox, WallTime)>,
     pub held_owners: BTreeMap<[u8; 32], [u8; 32]>,
     pub own_commit_blob_ref: Option<[u8; 32]>,
 }
@@ -189,8 +190,8 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(27);
-const SNAPSHOT_FIELDS: usize = 23;
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(28);
+const SNAPSHOT_FIELDS: usize = 25;
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1252,6 +1253,8 @@ pub struct Snapshot {
     pub self_identity: Option<SelfIdentity>,
     pub outbound_knocks: Vec<OutboundKnock>,
     pub inbound_knocks: Vec<InboundKnock>,
+    pub accepted_knocks: Vec<AcceptedKnock>,
+    pub acceptance_candidates: Vec<AcceptanceCandidate>,
     pub conversations: BTreeMap<[u8; 32], Conversation>,
     pub rings: Vec<SavedRing>,
     pub held: Vec<HeldBox>,
@@ -1284,6 +1287,8 @@ impl Default for Snapshot {
             self_identity: None,
             outbound_knocks: Vec::new(),
             inbound_knocks: Vec::new(),
+            accepted_knocks: Vec::new(),
+            acceptance_candidates: Vec::new(),
             conversations: BTreeMap::new(),
             rings: Vec::new(),
             held: Vec::new(),
@@ -1669,6 +1674,16 @@ impl Snapshot {
                 .filter(|record| !record.boxed.is_archived())
                 .cloned()
                 .collect(),
+            acceptances: self
+                .accepted_knocks
+                .iter()
+                .flat_map(|row| {
+                    row.drops()
+                        .values()
+                        .filter(|drop| !drop.boxed.is_archived())
+                        .map(|drop| (drop.boxed.clone(), row.reanswer_until))
+                })
+                .collect(),
         }
     }
 
@@ -1808,6 +1823,18 @@ impl Snapshot {
                     .map(InboundKnock::value)
                     .collect(),
             ),
+            Value::Array(
+                self.accepted_knocks
+                    .iter()
+                    .map(|row| row.value(journal_references))
+                    .collect(),
+            ),
+            Value::Array(
+                self.acceptance_candidates
+                    .iter()
+                    .map(AcceptanceCandidate::value)
+                    .collect(),
+            ),
             Value::Array(Vec::new()),
         ]);
         let mut bytes = encode_canonical(&value);
@@ -1875,6 +1902,41 @@ impl Snapshot {
         mut resolve: impl FnMut([u8; 32]) -> Option<Vec<u8>>,
     ) -> Result<Self, StepError> {
         Self::decode_state(state, Some(&mut resolve))
+    }
+
+    /// Exact non-serving archive pins selected by the installed image.
+    pub fn acceptance_references(&self) -> BTreeSet<([u8; 32], u64)> {
+        self.live_acceptance_references(WallTime(Duration::ZERO))
+    }
+
+    pub fn live_acceptance_references(&self, now: WallTime) -> BTreeSet<([u8; 32], u64)> {
+        self.accepted_knocks
+            .iter()
+            .filter(|row| row.reanswer_until > now)
+            .flat_map(|row| {
+                row.drops()
+                    .values()
+                    .map(|drop| (drop.boxed.body_hash(), row.reanswer_until.0.as_secs()))
+            })
+            .collect()
+    }
+
+    /// Check the original reply while the archive lends its already verified
+    /// body. A placed tenant copy does not substitute for a missing cache pin.
+    pub fn validate_acceptance_body(&self, body: &VerifiedBox, expiry: u64) -> bool {
+        let descriptor = body.archive_descriptor();
+        self.accepted_knocks.iter().any(|row| {
+            row.reanswer_until.0.as_secs() == expiry
+                && row
+                    .drops()
+                    .values()
+                    .any(|drop| drop.boxed.archive_descriptor() == descriptor)
+                && self
+                    .inbound_knocks
+                    .iter()
+                    .find(|knock| knock.opened.keys.thread_id == row.thread_id)
+                    .is_some_and(|inbound| row.validate_body(inbound, body).is_ok())
+        })
     }
 
     /// Hydrate precisely the fact projection selected by the same installed
@@ -2059,6 +2121,12 @@ impl Snapshot {
                 self.outbox_expiry(entry, now)
             }))
             .chain(
+                self.accepted_knocks
+                    .iter()
+                    .filter(|row| row.cached())
+                    .map(|row| row.reanswer_until),
+            )
+            .chain(
                 self.conversations
                     .values()
                     .filter_map(|conv| conv.reader.next_expiry()),
@@ -2108,12 +2176,16 @@ impl Snapshot {
                 now.0 < received.0.saturating_add(ttl)
             });
         }
+        let mut acceptance_changed = false;
         if wall_due {
             self.census.records.retain(|record| {
                 #[cfg(test)]
                 crate::expiry_work::visit(|w| &mut w.census);
                 now.0 < record.received.0.saturating_add(ttl)
             });
+            for row in &mut self.accepted_knocks {
+                acceptance_changed |= row.expire(now);
+            }
         }
         let mut evidence_changed = false;
         let mut publications_changed = false;
@@ -2157,6 +2229,7 @@ impl Snapshot {
         (wall_due && (self.batch.erase_expired(now, ttl) | self.dropped_boxes.prune_dropped(now)))
             | fact_expiry
             | publications_changed
+            | acceptance_changed
     }
 
     pub(crate) fn retire_placed(&mut self, placed: &BTreeSet<TransactionId>) {
@@ -2397,6 +2470,10 @@ fn parse_snapshot(
     if outbound_ids.len() != outbound_knocks.len() || inbound_ids.len() != inbound_knocks.len() {
         return Err(WireError::Schema("duplicate knock thread"));
     }
+    let accepted_knocks =
+        restore_accepted_knocks(&fields[22], &inbound_knocks, self_identity.as_ref())?;
+    let acceptance_candidates =
+        restore_acceptance_candidates(&fields[23], &outbound_knocks, self_identity.as_ref())?;
     let mut conversations = BTreeMap::new();
     for value in fields[3].array()? {
         let conversation = Conversation::restore(value, local.as_ref())?;
@@ -2539,10 +2616,12 @@ fn parse_snapshot(
         self_identity,
         outbound_knocks,
         inbound_knocks,
+        accepted_knocks,
+        acceptance_candidates,
         conversations,
         rings,
         held,
-        dropped_boxes: DroppedBoxes::restore(&fields[22])?,
+        dropped_boxes: DroppedBoxes::restore(&fields[24])?,
         outbox,
         acknowledged: fields[7]
             .array()?
@@ -2582,9 +2661,95 @@ fn parse_snapshot(
     })
 }
 
+fn restore_accepted_knocks(
+    value: &Value,
+    threads: &[InboundKnock],
+    identity: Option<&SelfIdentity>,
+) -> Result<Vec<AcceptedKnock>, WireError> {
+    let mut seen = BTreeSet::new();
+    value
+        .array()?
+        .iter()
+        .map(|row| {
+            let id = tuple(row, 6)?[0].fixed()?;
+            if !seen.insert(id) {
+                return Err(WireError::Schema("duplicate accepted knock"));
+            }
+            let bad = WireError::Schema("accepted knock owner");
+            let thread = threads
+                .iter()
+                .find(|thread| thread.opened.keys.thread_id == id)
+                .ok_or(bad)?;
+            AcceptedKnock::restore(row, identity.ok_or(bad)?, thread)
+        })
+        .collect()
+}
+
+fn restore_acceptance_candidates(
+    value: &Value,
+    threads: &[OutboundKnock],
+    identity: Option<&SelfIdentity>,
+) -> Result<Vec<AcceptanceCandidate>, WireError> {
+    let mut candidates: Vec<AcceptanceCandidate> = Vec::new();
+    for row in value.array()? {
+        let id = tuple(row, 3)?[0].fixed()?;
+        let bad = WireError::Schema("candidate knock owner");
+        let thread = threads
+            .iter()
+            .find(|thread| thread.thread.keys.thread_id == id)
+            .ok_or(bad)?;
+        let candidate = AcceptanceCandidate::restore(row, identity.ok_or(bad)?, thread)?;
+        if candidates
+            .iter()
+            .any(|old| same_acceptance_candidate(old, &candidate))
+        {
+            return Err(WireError::Schema("duplicate acceptance candidate"));
+        }
+        candidates.push(candidate);
+    }
+    Ok(candidates)
+}
+
+pub(crate) fn same_acceptance_candidate(a: &AcceptanceCandidate, b: &AcceptanceCandidate) -> bool {
+    let a = &a.accepted.binding;
+    let b = &b.accepted.binding;
+    a.ephemeral_public == b.ephemeral_public
+        && airgraph_crypto::constant_time_eq(a.reply_entropy.as_bytes(), b.reply_entropy.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_journey_uses_schema_28_and_refuses_schema_27() {
+        let limit = ByteLimit(4096);
+        let empty = Snapshot::default();
+        for image in [
+            empty.encode(limit).unwrap(),
+            empty.encode_reference_state(limit).unwrap(),
+        ] {
+            // Include the old encoder's actual bytes in the red-run output.
+            assert_eq!(
+                image.version,
+                SchemaVersion(28),
+                "{:02x?}",
+                image.bytes.as_slice()
+            );
+            let value = decode_strict(image.bytes.as_slice()).unwrap();
+            let rows = tuple(&value, 25).unwrap();
+            assert_eq!(rows[0], Value::Uint(28));
+            for row in &rows[22..] {
+                assert_eq!(row, &Value::Array(Vec::new()));
+            }
+        }
+        let mut old = empty.encode(limit).unwrap();
+        old.version = SchemaVersion(27);
+        assert!(matches!(
+            Snapshot::decode(old),
+            Err(StepError::UnsupportedStoreSchema)
+        ));
+    }
 
     #[test]
     fn phase2_refuses_schema_26_before_decoding_its_contents() {

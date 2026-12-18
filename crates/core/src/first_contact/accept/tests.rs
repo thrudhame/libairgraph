@@ -99,6 +99,111 @@ fn round_trip() {
     );
 }
 
+#[test]
+fn acceptance_records_round_trip_exact_body_and_rederive_the_candidate() {
+    use crate::clock::TENANT_TTL;
+    use crate::contract::{ByteLimit, WallTime};
+    use crate::first_contact::{AcceptanceCandidate, AcceptedKnock, InboundKnock, OutboundKnock};
+    use crate::recovery::Snapshot;
+    use airgraph_wire::v0::NETWORK_EPOCH_HOURS;
+    use std::time::Duration;
+
+    let f = fixture();
+    let clock = |epoch| WallTime(Duration::from_secs(epoch * NETWORK_EPOCH_HOURS * 3600));
+    let admitted = open_knock_drop(&f.bob, EPOCH, DEPTH, &f.first).unwrap();
+    let built = built();
+    // The act can occur one edition after the latest admission.
+    let reply = seal(built.recordable(), EPOCH + 1, 91);
+    let inbound = InboundKnock {
+        received: WallTime(clock(EPOCH + 1).0 - Duration::from_secs(1)),
+        latest_admitted_epoch: EPOCH,
+        opened: admitted,
+    };
+    let journal = AcceptedKnock::new(
+        &inbound,
+        &f.bob,
+        built.recordable(),
+        clock(EPOCH + 1),
+        reply.clone(),
+    )
+    .unwrap();
+    let mut b = Snapshot {
+        self_identity: Some(SelfIdentity::restore(f.bob.card(), f.bob.local().clone()).unwrap()),
+        inbound_knocks: vec![inbound],
+        accepted_knocks: vec![journal],
+        ..Snapshot::default()
+    };
+    let state_limit = ByteLimit(64 * 1024);
+    let inline = b.encode(state_limit).unwrap();
+    let private = built.ephemeral.as_bytes();
+    assert!(
+        !inline
+            .bytes
+            .as_slice()
+            .windows(private.len())
+            .any(|part| part == private)
+    );
+    let restored = Snapshot::decode(inline).unwrap();
+    let journal = &restored.accepted_knocks[0];
+    assert_eq!(journal.accept_epoch, EPOCH + 1);
+    assert_eq!(
+        journal.drops()[&journal.accept_epoch].boxed.bytes(),
+        reply.bytes()
+    );
+    assert_keys(&journal.accepted.keys, &built.recordable().keys);
+    let image = b.encode_reference_state(state_limit).unwrap();
+    let mut reopened = Snapshot::decode(image).unwrap();
+    let cut = reopened.accepted_knocks[0].reanswer_until;
+    assert!(!reopened.validate_acceptance_body(&reply, cut.0.as_secs() - 1));
+    assert!(reopened.validate_acceptance_body(&reply, cut.0.as_secs()));
+    assert!(reopened.erase_expired(cut, TENANT_TTL));
+    assert!(reopened.accepted_knocks[0].drops().is_empty());
+    assert_keys(
+        &reopened.accepted_knocks[0].accepted.keys,
+        &built.recordable().keys,
+    );
+    b.inbound_knocks.clear();
+    assert!(Snapshot::decode(b.encode(state_limit).unwrap()).is_err());
+
+    let mut entropy = TestEntropy(15);
+    let (card, pq) = target(&f.bob);
+    let thread = build_knock_thread(&f.alice, card, &pq, terms(), &mut entropy).unwrap();
+    let thread_id = thread.keys.thread_id;
+    let knock = crate::first_contact::seal_knock_drop(&thread, EPOCH, DEPTH, &mut entropy).unwrap();
+    let admitted = open_knock_drop(&f.bob, EPOCH, DEPTH, &knock).unwrap();
+    let built = build_acceptance(&f.bob, &admitted, |i| vec![own_row(i)], &mut entropy).unwrap();
+    let reply = built
+        .recordable()
+        .seal_drop(&thread.keys, EPOCH, DEPTH, &mut entropy)
+        .unwrap();
+    let opened = open_acceptance(&f.alice, &thread, EPOCH, &reply).unwrap();
+    let mut a = Snapshot {
+        self_identity: Some(
+            SelfIdentity::restore(f.alice.card(), f.alice.local().clone()).unwrap(),
+        ),
+        outbound_knocks: vec![OutboundKnock {
+            started: clock(EPOCH),
+            first_drop: Some(clock(EPOCH)),
+            posted_epochs: [EPOCH].into(),
+            window_closed: false,
+            thread,
+        }],
+        acceptance_candidates: vec![AcceptanceCandidate {
+            thread_id,
+            found_epoch: EPOCH,
+            accepted: opened,
+        }],
+        ..Snapshot::default()
+    };
+    let restored = Snapshot::decode(a.encode_reference_state(state_limit).unwrap()).unwrap();
+    assert_keys(
+        &restored.acceptance_candidates[0].accepted.keys,
+        &built.recordable().keys,
+    );
+    a.acceptance_candidates[0].accepted.transcript_hash[0] ^= 1;
+    assert!(Snapshot::decode(a.encode(state_limit).unwrap()).is_err());
+}
+
 fn reference_kdf(label: &str, fields: Vec<Value>) -> Secret<32> {
     let mut value = Value::Array(fields);
     let bytes = Zeroizing::new(encode_canonical(&value));
@@ -527,6 +632,7 @@ fn only_the_kept_form_survives_the_erasure_boundary() {
         binding: _,
         ct_2: _,
         keys: _,
+        transcript_hash: _,
         plaintext: _,
     } = &kept;
     let after = open(EPOCH + 1, &seal(&kept, EPOCH + 1, 67)).unwrap();

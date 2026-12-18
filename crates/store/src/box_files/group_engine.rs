@@ -97,6 +97,68 @@ fn private_store(temp: &tempfile::TempDir) -> PathBuf {
     root
 }
 
+#[test]
+fn reply_pin_is_outside_the_shelf_line_until_promoted() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = private_store(&temp);
+    let mut boxes = reopen(&root, Transaction(1));
+    let exact = b"exact sealed reply";
+    let hash = box_body_hash(exact);
+    // Tags 1-6 predate acceptance cache custody. Start at its durable tag
+    // so this test can also run against the previous decoder.
+    let mut encoded = header(BoxRole::Census, 1, 40).encode(hash);
+    encoded[1] = 7;
+    let pin = BoxHeader::decode(&encoded).expect("typed acceptance cache");
+    let write = new(pin, exact);
+    let baseline = boxes.counts().unwrap().3;
+    assert_eq!(
+        boxes
+            .fitting_prefix(
+                &[write],
+                None,
+                &[],
+                0,
+                crate::CheckpointLimit::Logical(baseline)
+            )
+            .unwrap(),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        boxes
+            .fitting_prefix(&[write], None, &[], 0, crate::CheckpointLimit::Staging(0))
+            .unwrap(),
+        None
+    );
+    publish(&mut boxes, Transaction(2), &[(pin, exact)]);
+    let boxes = reopen(&root, Transaction(2));
+    let tenant = new(header(BoxRole::Tenant, 1, 120), exact);
+    let tenant_cost = baseline + (GROUP_BYTES + exact.len()) as u64;
+    assert_eq!(
+        boxes
+            .fitting_prefix(
+                &[tenant],
+                None,
+                &[],
+                0,
+                crate::CheckpointLimit::Logical(tenant_cost - 1)
+            )
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        boxes
+            .fitting_prefix(
+                &[tenant],
+                None,
+                &[],
+                0,
+                crate::CheckpointLimit::Logical(tenant_cost)
+            )
+            .unwrap(),
+        Some(Vec::new())
+    );
+}
+
 fn new(header: BoxHeader, bytes: &[u8]) -> BoxWrite<'_> {
     BoxWrite {
         header,

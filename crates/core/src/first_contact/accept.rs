@@ -16,7 +16,7 @@ use airgraph_crypto::kem::{CheckedEncapsulationKey, PqCompanion, decapsulate_aut
 use airgraph_crypto::persona::{PersonaPublic, agree_persona_ephemeral};
 use airgraph_crypto::{CryptoError, Secret, SecretBytes};
 use airgraph_wire::codec::{Value, WireError, decode_padded_one, decode_strict, encode_canonical};
-use airgraph_wire::schema::{Card, DeviceCert, b, derive_box_geometry, u, validate_object};
+use airgraph_wire::schema::{Card, DeviceCert, b, derive_box_geometry, tuple, u, validate_object};
 use airgraph_wire::v0::{AEAD_TAG_BYTES, NONCE_BYTES, TYPE_ACCEPT_INNER, TYPE_ACCEPT_OUTER};
 use zeroize::Zeroizing;
 
@@ -89,11 +89,14 @@ pub struct KeptAcceptance {
     pub binding: AcceptBinding,
     pub ct_2: [u8; 1088],
     pub keys: AcceptKeys,
+    pub transcript_hash: [u8; 32],
     plaintext: SecretBytes,
 }
 
 pub struct OpenedAcceptance {
     pub binding: AcceptBinding,
+    pub ct_2: [u8; 1088],
+    pub transcript_hash: [u8; 32],
     pub keys: AcceptKeys,
     pub stream_index: [u8; 16],
     pub cert: DeviceCert,
@@ -115,6 +118,40 @@ impl BuiltAcceptance {
 impl KeptAcceptance {
     pub fn inner_plaintext(&self) -> &[u8] {
         self.plaintext.as_slice()
+    }
+
+    pub(super) fn from_record(
+        record: &OpenedAcceptance,
+        plaintext: &[u8],
+    ) -> Result<Self, CryptoError> {
+        Ok(Self {
+            binding: AcceptBinding {
+                reply_entropy: Secret::new(*record.binding.reply_entropy.as_bytes()),
+                ephemeral_public: record.binding.ephemeral_public,
+            },
+            ct_2: record.ct_2,
+            keys: keys_from_master(Secret::new(*record.keys.master.as_bytes()))?,
+            transcript_hash: record.transcript_hash,
+            plaintext: SecretBytes::new(plaintext.to_vec()),
+        })
+    }
+
+    pub(super) fn open_record(&self, card: &Card) -> Result<OpenedAcceptance, AcceptError> {
+        let keys = keys_from_master(Secret::new(*self.keys.master.as_bytes()))?;
+        let mut value = decode_strict(self.inner_plaintext())?;
+        let opened = authenticate_inner(
+            &value,
+            card,
+            AcceptBinding {
+                reply_entropy: Secret::new(*self.binding.reply_entropy.as_bytes()),
+                ephemeral_public: self.binding.ephemeral_public,
+            },
+            self.ct_2,
+            self.transcript_hash,
+            keys,
+        );
+        erase_value(&mut value);
+        opened
     }
 
     pub fn seal_drop(
@@ -171,6 +208,7 @@ pub fn build_acceptance(
     let kem = pq_key.encapsulate_with_entropy(&draw_secret(entropy)?);
     let transcript = checked_transcript_1(&knock.offer, &card, &knock.ct_1, &knock.keys)?;
     let transcript_2 = transcript_2(transcript, &ephemeral_public, &kem.ciphertext);
+    let transcript_hash = hash_canonical(&transcript_2)?;
     let keys = derive_keys(&es, &se, &ee, transcript_2, &knock.pq_1, &kem.shared_secret)?;
     let plaintext = encode_inner(&stream_index, &card, &cert, &rows, &keys.mac)?;
     let binding = AcceptBinding {
@@ -182,6 +220,7 @@ pub fn build_acceptance(
             binding,
             ct_2: kem.ciphertext,
             keys,
+            transcript_hash,
             plaintext,
         },
         ephemeral,
@@ -218,31 +257,70 @@ pub fn open_acceptance(
         return Err(auth.into());
     }
 
+    derive_at_a(
+        sender,
+        thread,
+        &ephemeral_public,
+        &ct_2,
+        |keys, transcript_hash| {
+            let plaintext = aead_open(&keys.inner, &[], inner_ct)?;
+            let (mut value, _) = decode_padded_one(plaintext.as_slice()).map_err(|_| auth)?;
+            let binding = AcceptBinding {
+                reply_entropy: Secret::new(*thread.offer.reply_entropy.as_bytes()),
+                ephemeral_public,
+            };
+            let opened = authenticate_inner(
+                &value,
+                &thread.recipient,
+                binding,
+                ct_2,
+                transcript_hash,
+                keys,
+            );
+            erase_value(&mut value);
+            opened.map_err(|_| auth)
+        },
+    )
+    .map_err(Into::into)
+}
+
+pub(super) fn derive_at_a<T>(
+    sender: &SelfIdentity,
+    thread: &KnockThread,
+    ephemeral_public: &[u8; 32],
+    ct_2: &[u8; 1088],
+    authenticated: impl FnOnce(AcceptKeys, [u8; 32]) -> Result<T, CryptoError>,
+) -> Result<T, CryptoError> {
     let pq = PqCompanion::from_seed(Secret::new(*thread.pq_seed.as_bytes()));
-    let mut accept_keys = None;
-    let plaintext = decapsulate_authenticated_open(&pq, &ct_2, |pq_2| {
-        let e_b = EphemeralPublic::from_bytes(ephemeral_public);
+    let mut verified = None;
+    decapsulate_authenticated_open(&pq, ct_2, |pq_2| {
+        let e_b = EphemeralPublic::from_bytes(*ephemeral_public);
         let s_b = PersonaPublic::from_ed25519(&thread.recipient.persona_pub)?;
         let es = thread.ephemeral.agree_persona(&s_b)?;
         let se = agree_persona_ephemeral(&sender.local().persona_seed, &e_b)?;
         let ee = thread.ephemeral.agree_ephemeral(&e_b)?;
         let transcript =
             checked_transcript_1(&thread.offer, &thread.recipient, &thread.ct_1, &thread.keys)?;
-        let transcript_2 = transcript_2(transcript, &ephemeral_public, &ct_2);
+        let transcript_2 = transcript_2(transcript, ephemeral_public, ct_2);
+        let transcript_hash = hash_canonical(&transcript_2)?;
         let keys = derive_keys(&es, &se, &ee, transcript_2, &thread.pq_1, pq_2)?;
-        let plaintext = aead_open(&keys.inner, &[], inner_ct)?;
-        accept_keys = Some(keys);
-        Ok(plaintext)
+        verified = Some(authenticated(keys, transcript_hash)?);
+        Ok(SecretBytes::new(Vec::new()))
     })?;
-    let keys = accept_keys.ok_or(auth)?;
-    let binding = AcceptBinding {
-        reply_entropy: Secret::new(*thread.offer.reply_entropy.as_bytes()),
-        ephemeral_public,
-    };
-    let (mut value, _) = decode_padded_one(plaintext.as_slice()).map_err(|_| auth)?;
-    let opened = authenticate_inner(&value, &thread.recipient, binding, keys);
-    erase_value(&mut value);
-    opened.map_err(|_| auth.into())
+    verified.ok_or(CryptoError::Authentication)
+}
+
+pub(super) fn acceptance_transcript_hash(
+    knock: &OpenedKnock,
+    card: &Card,
+    e_b: &[u8; 32],
+    ct_2: &[u8; 1088],
+) -> Result<[u8; 32], CryptoError> {
+    let t1 = checked_transcript_1(&knock.offer, card, &knock.ct_1, &knock.keys)?;
+    let mut t2 = transcript_2(t1, e_b, ct_2);
+    let result = hash_canonical(&t2);
+    erase_value(&mut t2);
+    result
 }
 
 fn checked_transcript_1(
@@ -282,6 +360,10 @@ fn derive_keys(
             b(pq_2.as_bytes()),
         ],
     )?;
+    keys_from_master(master)
+}
+
+pub(super) fn keys_from_master(master: Secret<32>) -> Result<AcceptKeys, CryptoError> {
     let mut id_input = Value::Array(vec![
         Value::Text("airgraph:conv-id:v0".into()),
         b(master.as_bytes()),
@@ -374,6 +456,8 @@ fn authenticate_inner(
     value: &Value,
     card: &Card,
     binding: AcceptBinding,
+    ct_2: [u8; 1088],
+    transcript_hash: [u8; 32],
     keys: AcceptKeys,
 ) -> Result<OpenedAcceptance, AcceptError> {
     let auth = CryptoError::Authentication;
@@ -399,6 +483,8 @@ fn authenticate_inner(
     validate_roster(&mut roster, card, &cert, &stream_index)?;
     Ok(OpenedAcceptance {
         binding,
+        ct_2,
+        transcript_hash,
         keys,
         stream_index,
         cert,
@@ -406,8 +492,8 @@ fn authenticate_inner(
     })
 }
 
-fn parse_row(value: &Value) -> Result<WriterRow, WireError> {
-    let fields = value.array()?;
+pub(super) fn parse_row(value: &Value) -> Result<WriterRow, WireError> {
+    let fields = tuple(value, 8)?;
     Ok(WriterRow {
         card: Card {
             persona_pub: fields[0].fixed()?,
@@ -425,7 +511,7 @@ fn parse_row(value: &Value) -> Result<WriterRow, WireError> {
     })
 }
 
-fn validate_roster(
+pub(super) fn validate_roster(
     roster: &mut [WriterRow],
     own_card: &Card,
     own_cert: &DeviceCert,
@@ -455,6 +541,33 @@ fn validate_roster(
     }
     if !found_own_row {
         return Err(auth);
+    }
+    Ok(())
+}
+
+pub(super) fn validate_record_box(
+    boxed: &VerifiedBox,
+    accepted: &OpenedAcceptance,
+    knock: &KnockKeys,
+    canonical_inner: &[u8],
+) -> Result<(), AcceptError> {
+    let auth = CryptoError::Authentication;
+    let frame = boxed.checked_frame().map_err(|_| auth)?;
+    let outer = open_outer(knock, frame.wire_piece())?;
+    let fields = tuple(&outer, 4)?;
+    let frag = tuple(&fields[1], 3)?;
+    let head = tuple(&fields[2], 2)?;
+    if frag[1].uint()? != 0
+        || frag[2].uint()? != 1
+        || head[0].fixed::<32>()? != accepted.binding.ephemeral_public
+        || head[1].fixed::<1088>()? != accepted.ct_2
+        || fields[3].bytes()?.len() != one_box_inner_capacity()? + SEAL_OVERHEAD
+    {
+        return Err(auth.into());
+    }
+    let plaintext = aead_open(&accepted.keys.inner, &[], fields[3].bytes()?)?;
+    if !plaintext.as_slice().starts_with(canonical_inner) {
+        return Err(auth.into());
     }
     Ok(())
 }

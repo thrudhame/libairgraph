@@ -1,15 +1,36 @@
 //! Private snapshot rows. Rebuild the derived keys from their stable inputs.
 use super::*;
 use crate::contract::WallTime;
+use std::collections::BTreeSet;
 use std::time::Duration;
+
+mod acceptance;
+pub use acceptance::{AcceptanceCandidate, AcceptedKnock, ReplyDrop};
+
+pub(crate) fn wall_epoch(wall: WallTime) -> u64 {
+    wall.0.as_secs() / (airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600)
+}
 
 #[derive(Debug)]
 pub struct OutboundKnock {
     pub started: WallTime,
+    pub first_drop: Option<WallTime>,
+    pub posted_epochs: BTreeSet<u64>,
+    pub window_closed: bool,
     pub thread: KnockThread,
 }
 
 impl OutboundKnock {
+    pub fn queued(started: WallTime, thread: KnockThread) -> Self {
+        Self {
+            started,
+            first_drop: None,
+            posted_epochs: BTreeSet::new(),
+            window_closed: false,
+            thread,
+        }
+    }
+
     pub(crate) fn in_window(&self, now: WallTime) -> bool {
         now >= self.started && now < self.post_until()
     }
@@ -29,11 +50,21 @@ impl OutboundKnock {
             b(thread.pq_seed.as_bytes()),
             b(&thread.ct_1),
             b(thread.pq_1.as_bytes()),
+            self.first_drop
+                .map_or(Value::Null, |wall| Value::Uint(wall.0.as_secs())),
+            Value::Array(
+                self.posted_epochs
+                    .iter()
+                    .copied()
+                    .map(Value::Uint)
+                    .collect(),
+            ),
+            Value::Bool(self.window_closed),
         ])
     }
 
     pub(crate) fn restore(value: &Value, local: &SelfIdentity) -> Result<Self, WireError> {
-        let a = tuple(value, 7)?;
+        let a = tuple(value, 10)?;
         let bad = |_| WireError::Schema("outbound knock authority");
         let recipient = Card::from_value(&a[1])?;
         let offer = KnockOffer::from_fields(tuple(&a[2], 10)?)?;
@@ -60,8 +91,42 @@ impl OutboundKnock {
             &pq_1,
         )
         .map_err(bad)?;
+        let started = WallTime(Duration::from_secs(a[0].uint()?));
+        let first_drop = match &a[7] {
+            Value::Null => None,
+            wall => Some(WallTime(Duration::from_secs(wall.uint()?))),
+        };
+        let mut posted_epochs = BTreeSet::new();
+        for epoch in a[8].array()? {
+            let epoch = epoch.uint()?;
+            if posted_epochs.last().is_some_and(|&last| last >= epoch) {
+                return Err(WireError::Schema("posted knock order"));
+            }
+            posted_epochs.insert(epoch);
+        }
+        let Value::Bool(window_closed) = a[9] else {
+            return Err(WireError::Schema("posted knock lifetime"));
+        };
+        let window_seconds = offer.terms.window_hours.saturating_mul(3600);
+        let valid = match first_drop {
+            None => posted_epochs.is_empty() && !window_closed,
+            Some(first) => {
+                let end = first.0.saturating_add(Duration::from_secs(window_seconds));
+                posted_epochs.first() == Some(&wall_epoch(first))
+                    && posted_epochs.last().is_some_and(|epoch| {
+                        epoch.saturating_mul(airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600)
+                            < end.as_secs()
+                    })
+            }
+        };
+        if !valid {
+            return Err(WireError::Schema("posted knock lifetime"));
+        }
         Ok(Self {
-            started: WallTime(Duration::from_secs(a[0].uint()?)),
+            started,
+            first_drop,
+            posted_epochs,
+            window_closed,
             thread: KnockThread {
                 recipient,
                 offer,
@@ -78,6 +143,7 @@ impl OutboundKnock {
 #[derive(Debug)]
 pub struct InboundKnock {
     pub received: WallTime,
+    pub latest_admitted_epoch: u64,
     pub opened: OpenedKnock,
 }
 
@@ -89,13 +155,18 @@ impl InboundKnock {
             Value::Array(self.opened.offer.fields()),
             b(&self.opened.ct_1),
             b(self.opened.pq_1.as_bytes()),
+            Value::Uint(self.latest_admitted_epoch),
         ])
     }
 
     pub(crate) fn restore(value: &Value, local: &SelfIdentity) -> Result<Self, WireError> {
-        let a = tuple(value, 5)?;
+        let a = tuple(value, 6)?;
         let received = WallTime(Duration::from_secs(a[0].uint()?));
         let posted_epoch = a[1].uint()?;
+        let latest_admitted_epoch = a[5].uint()?;
+        if latest_admitted_epoch < posted_epoch || wall_epoch(received) != posted_epoch {
+            return Err(WireError::Schema("admitted knock epoch"));
+        }
         let offer = KnockOffer::from_fields(tuple(&a[2], 10)?)?;
         let ct_1 = a[3].fixed()?;
         let pq_1 = Secret::new(a[4].fixed()?);
@@ -116,6 +187,7 @@ impl InboundKnock {
         .map_err(bad)?;
         Ok(Self {
             received,
+            latest_admitted_epoch,
             opened: OpenedKnock {
                 offer,
                 posted_epoch,

@@ -76,6 +76,44 @@ impl PreparedGroup<'_> {
 }
 
 impl BoxFiles {
+    fn shelf_additions(&self, prepared: &PreparedGroup<'_>) -> i128 {
+        let mut bodies = BTreeMap::new();
+        let mut references = 0;
+        for file in &prepared.references {
+            if file.header.role != BoxRole::Acceptance {
+                let width = Record::group_width(file.header);
+                references += width as i128;
+                bodies.insert(file.body, file.file_bytes - width as u64);
+            }
+        }
+        if let Some(hash) = prepared.journal {
+            let len = self
+                .bodies_live
+                .get(&hash)
+                .map(|body| body.len)
+                .unwrap_or_else(|| {
+                    prepared
+                        .new_bodies
+                        .iter()
+                        .find(|(key, _)| *key == hash)
+                        .expect("new journal body")
+                        .1
+                        .len() as u64
+                });
+            bodies.insert(hash, len);
+        }
+        references
+            + bodies
+                .into_iter()
+                .filter_map(|(hash, len)| {
+                    self.bodies_live
+                        .get(&hash)
+                        .is_none_or(|body| body.acceptance_only_bytes() != 0)
+                        .then_some(i128::from(len))
+                })
+                .sum::<i128>()
+    }
+
     /// Price the same prepared unique bodies and references as publication,
     /// then test oldest-first prefixes against the shelf limit.
     pub(crate) fn fitting_prefix(
@@ -96,8 +134,7 @@ impl BoxFiles {
                 );
             }
         };
-        let (_, _, _, reference_bytes) = self.counts()?;
-        let mut bytes = i128::from(reference_bytes) + i128::from(self.body_bytes) + staged;
+        let mut bytes = i128::from(self.shelf_bytes()?) + self.shelf_additions(&prepared);
         let threshold = i128::from(line);
         if bytes <= threshold {
             return Ok(Some(Vec::new()));
@@ -129,7 +166,7 @@ impl BoxFiles {
             bytes += REMOVAL_BYTES as i128 - i128::from(file.file_bytes - body.len);
             let count = removed.entry(file.body).or_default();
             *count += 1;
-            if !body.journal && *count == body.refs {
+            if !body.journal && *count == body.refs - body.acceptance_refs {
                 bytes -= i128::from(body.len);
             }
             if bytes <= threshold {
