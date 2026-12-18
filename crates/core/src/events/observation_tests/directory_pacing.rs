@@ -431,6 +431,86 @@ fn saturated_b26_flight_holds_its_slot_from_delivery_through_second_carrier() {
 }
 
 #[test]
+fn terminal_b26_carried_completion_fails_both_ladders_and_releases_its_token() {
+    for outcome in [NetworkOutcome::GaveUp, NetworkOutcome::Refused] {
+        let (mut node, mut entropy, key) = wake_node(1);
+        let [peer, first, second] = [61, 62, 63].map(remote);
+        wake_contact(&mut node, key, peer);
+        let shared = placement(31);
+        let ladders = [(shared, 17), (shared, 18)];
+        for (ladder, namer) in ladders.into_iter().zip([first, second]) {
+            node.registration_discovery(key, ladder)
+                .walk
+                .learn(&[peer], namer);
+        }
+        for serial in 1..=20 {
+            node.registration_discovery(key, (placement(serial), 17));
+        }
+        let effects = node.advance_registrations(key, &mut entropy).unwrap();
+        let direct = fixture_directory_query(&effects, shared, peer).metadata;
+        assert_eq!(node.directory_flights.len(), BACKGROUND);
+        let forwarded = complete(
+            &mut node,
+            direct,
+            NetworkOutcome::DirectUnreachable,
+            &mut entropy,
+        );
+        assert!(wake_requests(&forwarded).any(|(send, verb)| {
+            matches!(verb, Verb::Forward { .. })
+                && send.metadata.recipient == first
+                && send.metadata.request == direct.request
+        }));
+
+        let extra = placement(32);
+        node.registration_discovery(key, (extra, 17));
+        assert!(
+            node.advance_registrations(key, &mut entropy)
+                .unwrap()
+                .is_empty()
+        );
+        let ended = complete(
+            &mut node,
+            NetworkMetadata {
+                path: NetworkPath::Carried { carrier: first },
+                ..direct
+            },
+            outcome,
+            &mut entropy,
+        );
+        assert!(
+            !ended.iter().any(|effect| matches!(effect,
+                Effect::Send(send) if send.metadata.request == direct.request)),
+            "{outcome:?} must end every send under the old token"
+        );
+        assert!(!node.attempts.contains_key(&direct.request));
+        assert!(!node.directory_flights.contains_key(&(
+            direct.request.context,
+            peer,
+            shared.key()
+        )));
+        for ladder in ladders {
+            assert!(!node.registration_lookups.contains_key(&(key, ladder)));
+        }
+        assert!(
+            node.registrations
+                .jobs()
+                .iter()
+                .all(|job| job.shelf != shared || job.member != peer)
+        );
+        let admitted = fixture_directory_query(&ended, extra, peer).metadata;
+        answer(&mut node, admitted, Response::Nodes(vec![]), &mut entropy);
+        node.registration_discovery(key, (shared, 19));
+        let retried = node.advance_registrations(key, &mut entropy).unwrap();
+        assert_ne!(
+            fixture_directory_query(&retried, shared, peer)
+                .metadata
+                .request,
+            direct.request
+        );
+    }
+}
+
+#[test]
 fn unissued_b26_replacement_does_not_leave_an_ownerless_slot() {
     struct NoEntropy;
 

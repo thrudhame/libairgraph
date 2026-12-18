@@ -10154,6 +10154,11 @@ impl Node {
                     }
                 });
             }
+            if matches!(outcome, NetworkOutcome::GaveUp | NetworkOutcome::Refused) {
+                // A terminal result closes the token, including the named
+                // fallbacks that still depend on its original mover owner.
+                flight.active.append(&mut flight.fallbacks);
+            }
             let (_, registration) = self.apply_directory_result(flight.query, &flight.active, None);
             effects.extend(self.continue_directory_attempt(attempt, *flight, entropy)?);
             effects.extend(self.refill_directory(entropy)?);
