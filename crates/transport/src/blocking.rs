@@ -121,6 +121,7 @@ fn node_options(options: BlockingOptions) -> Result<OpenOptions, BlockingError> 
             levers: options.levers,
             read_depth: options.read_depth,
             minimum_depth: options.minimum_depth,
+            distribution_centre: false,
             tenant_capacity: usize::MAX,
             deposit_capacity: usize::MAX,
             registration_capacity: 1024,
@@ -194,7 +195,24 @@ impl BlockingNode {
         options: BlockingOptions,
         shelf_limit: ShelfLimit,
     ) -> Result<Self, BlockingError> {
-        let options = node_options(options)?;
+        Self::open_with_tenancy(options, shelf_limit, false)
+    }
+
+    /// Open a node that tenants every shelf at its configured floor.
+    pub fn open_distribution_centre(
+        options: BlockingOptions,
+        shelf_limit: ShelfLimit,
+    ) -> Result<Self, BlockingError> {
+        Self::open_with_tenancy(options, shelf_limit, true)
+    }
+
+    fn open_with_tenancy(
+        options: BlockingOptions,
+        shelf_limit: ShelfLimit,
+        distribution_centre: bool,
+    ) -> Result<Self, BlockingError> {
+        let mut options = node_options(options)?;
+        options.core.distribution_centre = distribution_centre;
         let (send, receive) = sync_channel(0);
         let (ready, opened) = sync_channel(1);
         let worker = thread::Builder::new()
@@ -402,6 +420,26 @@ mod tests {
             read_depth: 4,
             minimum_depth: 4,
         }
+    }
+
+    #[test]
+    fn distribution_centre_status_follows_open_options() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state");
+        let mut first = options(path.clone(), true);
+        first.minimum_depth = 2;
+        let mut centre = BlockingNode::open_distribution_centre(first, ShelfLimit::Disk).unwrap();
+        let status = centre.status().unwrap();
+        assert!(status.distribution_centre);
+        assert_eq!(status.distribution_centre_shelves, 4);
+        centre.start().unwrap();
+        centre.stop().unwrap();
+        drop(centre);
+
+        let mut reopened = BlockingNode::open(options(path, false)).unwrap();
+        let status = reopened.status().unwrap();
+        assert!(!status.distribution_centre);
+        assert_eq!(status.distribution_centre_shelves, 0);
     }
 
     #[test]

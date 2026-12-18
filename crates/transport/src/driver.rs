@@ -1909,6 +1909,8 @@ pub struct NodeStatus {
     pub held_boxes: usize,
     pub evicted_holdings: u64,
     pub open_foreground: usize,
+    pub distribution_centre: bool,
+    pub distribution_centre_shelves: usize,
     pub peers: Vec<(RingKey, Peer)>,
     pub bound: Vec<(RingKey, std::net::SocketAddr)>,
 }
@@ -2063,6 +2065,13 @@ impl Node {
     ) -> Result<Self, DriverError> {
         let sample = clock.sample()?;
         let limit = options.core.state_limit;
+        let movers = options
+            .core
+            .rings
+            .iter()
+            .map(|ring| Ok((ring.key, UdpMover::offline(ring.pointer)?)))
+            .collect::<Result<HashMap<_, _>, MoverError>>()?;
+        let mut core = CoreNode::new(options.core)?;
         let mode = if options.create {
             OpenMode::CreateWithOrdinalProof(to_store(
                 Snapshot::default().encode_reference_state(limit)?,
@@ -2176,13 +2185,6 @@ impl Node {
         let (snapshot, cut, last_store, recognition_verified, recognition, measuring_line) = boot;
         let durable_airplane = snapshot.airplane;
         let cleanup_needed = cut.cleanup;
-        let movers = options
-            .core
-            .rings
-            .iter()
-            .map(|ring| Ok((ring.key, UdpMover::offline(ring.pointer)?)))
-            .collect::<Result<HashMap<_, _>, MoverError>>()?;
-        let mut core = CoreNode::new(options.core)?;
         core.defer_scope_settlement();
         core.restore_archive(snapshot, sample)?;
         core.enable_exact_data_admission();
@@ -3493,12 +3495,15 @@ impl Node {
             .filter_map(|(ring, mover)| mover.local_addr().map(|pointer| (*ring, pointer)))
             .collect();
         self.collect_state().await?;
+        let distribution_centre_shelves = self.core.distribution_centre_shelf_count();
         Ok(NodeStatus {
             online,
             airplane,
             held_boxes,
             evicted_holdings: self.evicted_holdings,
             open_foreground,
+            distribution_centre: distribution_centre_shelves != 0,
+            distribution_centre_shelves,
             peers,
             bound,
         })
@@ -4465,6 +4470,7 @@ mod tests {
                 },
                 read_depth: 4,
                 minimum_depth: 4,
+                distribution_centre: false,
                 tenant_capacity: 1024 * 1024,
                 deposit_capacity: 1024 * 1024,
                 registration_capacity: 1024,
@@ -5323,6 +5329,7 @@ mod tests {
             },
             read_depth: 4,
             minimum_depth: 4,
+            distribution_centre: false,
             tenant_capacity: 1024,
             deposit_capacity: 1024,
             registration_capacity: 32,

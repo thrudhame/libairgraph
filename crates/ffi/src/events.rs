@@ -394,6 +394,7 @@ fn encode_policy(fact: PolicyObservation, view: &mut AgEvent) -> Vec<u8> {
             peer,
             shelf,
             boxes,
+            ..
         } => {
             view.kind = AG_TRACE_DATA;
             view.request = token.id.0;

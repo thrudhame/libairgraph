@@ -165,6 +165,7 @@ impl Endpoint {
                     },
                     read_depth: PROFILE_DEPTH,
                     minimum_depth: PROFILE_DEPTH,
+                    distribution_centre: false,
                     tenant_capacity: usize::MAX,
                     deposit_capacity: usize::MAX,
                     registration_capacity: 1024,
