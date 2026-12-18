@@ -483,16 +483,38 @@ An already durable sighting is not signaled again on reopen while it remains
 in PieceHistory, even if the previous signal never reached the app. This is
 an at-most-once indicator, not an acknowledged receipt or PROCESS coverage.
 Own-history and original receipt replay do not produce arrival signals.
-First-contact acceptance ends at two durable records: B's acceptance journal
-and A's authenticated candidate. B stores the exact reply privately before
-placing a separate, evictable tenant reference through an ordinary pull.
-Only the serving reference authorizes registration and GET. A uses its
-ordinary reply-shelf pulls and records the first result for each thread and
-B ephemeral public key before signaling `AcceptanceCandidate`. Reopening
-does not repeat the signal. The live UDP proof covers fresh, unfrozen
-generation-1 identities. Forwarding sweeps, succession, estate freeze, and
-duplicity evidence are not implemented at this stage. A second B device
-produces a separate candidate; no conversation is created here.
+For fresh, unfrozen generation-1 single-device identities, B installs the
+conversation in the same durable write as the acceptance journal. B stores
+the exact reply privately before placing a separate, evictable tenant
+reference through an ordinary pull. Only the serving reference authorizes
+registration and GET. The first durable reply placement releases B's
+genesis PREKEY; B can send application content once that control is placed.
+
+A records each authenticated reply by thread and B ephemeral public key
+before signaling `AcceptanceCandidate`. A single posted Network Epoch with
+no observed turn lets A install the conversation provisionally. Both sides
+start at the first family tick of the accept epoch; only aligned family
+rungs up to 64 hours are supported. Other candidates remain pending and
+cannot send. A can verify B's genesis using bounded historical pulls.
+A's first eligible send queues its text durably, places DESIGNATE and
+genesis PREKEY in one controls-only piece, then publishes the text on the
+ordinary stream. B proves A by verifying the bound root DESIGNATE. Genesis
+must descend from DESIGNATE; the first content must descend from genesis.
+Authenticated successors waiting for their predecessors retain exact
+Processing custody across restart, without app delivery or terminal coverage.
+An exact opening that misses its placement tick fails closed and keeps the
+queued text. Rust callers can query live capability and peer proof with
+`list_conversation_states`; controls do not produce `Message` or `ContentPlaced`.
+
+Private runtime schema 29 stores the opening cursor, pending links, and
+genesis prekeys. Local authoring takes an explicit `PrekeyPolicy`; the
+private key is erased at the signed window's end plus the configured settle
+period. Acceptance cache expiry does not retire a live conversation. The
+handshake records still retain master or reconstructible root material;
+their remaining erase-behind depends on the unresolved `W_ALARM` policy.
+Multi-epoch root selection, forwarding sweeps, succession, estate freeze,
+duplicity evidence, REDIRECT execution, escrow, multi-box acceptances, and
+recurring prekey heartbeats and heals are outside this implementation.
 
 An ENTRIES scan commits each newly verified member in position order without
 waiting for other slots. The matching progress receipt releases its Message.

@@ -140,8 +140,7 @@ fn node_options(options: BlockingOptions) -> Result<OpenOptions, BlockingError> 
 type Job = Box<dyn FnOnce(&Runtime, &mut Node) + Send>;
 
 fn run_worker(
-    options: OpenOptions,
-    shelf_limit: ShelfLimit,
+    open_node: impl FnOnce() -> Result<Node, DriverError>,
     ready: SyncSender<Result<(), BlockingError>>,
     jobs: Receiver<Job>,
 ) {
@@ -150,7 +149,7 @@ fn run_worker(
             .enable_all()
             .build()
             .map_err(BlockingError::WorkerIo)?;
-        let node = runtime.block_on(async { Node::open_with_shelf_limit(options, shelf_limit) })?;
+        let node = runtime.block_on(async { open_node() })?;
         Ok((runtime, node))
     };
     let (runtime, mut node) = match open() {
@@ -215,11 +214,29 @@ impl BlockingNode {
     ) -> Result<Self, BlockingError> {
         let mut options = node_options(options)?;
         options.core.distribution_centre = distribution_centre;
+        Self::open_worker(move || Node::open_with_shelf_limit(options, shelf_limit))
+    }
+
+    /// Override calendar time for verification harnesses. The worker still
+    /// drives real UDP and monotonic deadlines.
+    #[doc(hidden)]
+    pub fn open_with_wall_clock(
+        options: BlockingOptions,
+        line: u64,
+        wall: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<Self, BlockingError> {
+        let options = node_options(options)?;
+        Self::open_worker(move || Node::open_with_wall_clock(options, line, wall))
+    }
+
+    fn open_worker(
+        open_node: impl FnOnce() -> Result<Node, DriverError> + Send + 'static,
+    ) -> Result<Self, BlockingError> {
         let (send, receive) = sync_channel(0);
         let (ready, opened) = sync_channel(1);
         let worker = thread::Builder::new()
             .name("airgraph-node".into())
-            .spawn(move || run_worker(options, shelf_limit, ready, receive))
+            .spawn(move || run_worker(open_node, ready, receive))
             .map_err(BlockingError::WorkerIo)?;
         let node = Self {
             jobs: Some(send),
