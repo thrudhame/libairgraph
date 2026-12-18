@@ -228,6 +228,9 @@ impl Node {
             )?;
             self.track_own_pull(key, id, owners);
         }
+        for shelf in self.pending_reply_shelves()? {
+            self.ensure_reader_pull(ring, shelf, true, false, PullPriority::Background, entropy)?;
+        }
         if let Some(shelf) = self.prepare_card_read(ring.epoch)? {
             self.ensure_reader_pull(ring, shelf, false, false, PullPriority::Background, entropy)?;
         }
@@ -251,6 +254,13 @@ impl Node {
         if let Some(id) = self.active_reader_pull(ring.context, shelf) {
             let discovery = self.pulls.get_mut(&id).expect("active reader pull");
             discovery.priority = discovery.priority.max(priority);
+            if tenant
+                && let std::collections::btree_map::Entry::Vacant(entry) = self.tenants.entry(shelf)
+            {
+                entry
+                    .insert(Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
+                    .begin_pull();
+            }
             return Ok(id);
         }
         if tenant {

@@ -393,7 +393,9 @@ impl ArchiveWork {
                     true
                 }
                 PersistOperation::Replace { .. } => {
-                    !prepared.data_offers.is_empty() || !prepared.uploads.processing.is_empty()
+                    prepared.acceptance_placement
+                        || !prepared.data_offers.is_empty()
+                        || !prepared.uploads.processing.is_empty()
                 }
                 _ => false,
             };
@@ -1355,6 +1357,7 @@ impl Durability {
                     airplane: snapshot.airplane,
                     facts,
                     uploads,
+                    acceptance_placement: false,
                     data_offers: Vec::new(),
                 }),
                 conversations: &snapshot.conversations,
@@ -1406,6 +1409,7 @@ impl Durability {
             airplane,
             mut facts,
             uploads,
+            acceptance_placement,
             data_offers,
         } = prepared;
         if self.pending.is_some() || core <= self.last_core {
@@ -1665,7 +1669,24 @@ impl Durability {
                 receipt
             }
             PersistOperation::Replace { .. } => {
-                if let Some(protected) = protected {
+                if acceptance_placement {
+                    let protected = protected.ok_or(DriverError::PersistenceProtocol)?;
+                    let limit = self.checkpoint_limit()?;
+                    let fit = |checkpoint: &ArchiveCheckpoint<'_>, keys: &[BoxKey]| {
+                        self.store.fit_replace_checkpoint(checkpoint, keys, limit)
+                    };
+                    let selected = if let CheckpointLimit::Logical(_) = limit {
+                        let candidates =
+                            self.retention_candidates(&holdings, protected, &writes, None)?;
+                        fit_with_evictions(&mut checkpoint, &drops, candidates, fit)?
+                    } else {
+                        fit(&checkpoint, &[])?.map(|_| Vec::new())
+                    };
+                    let Some(selected) = selected else {
+                        return Ok(ArchiveExecution::PublishRefused);
+                    };
+                    evicted = selected;
+                } else if let Some(protected) = protected {
                     let has_data = !data_offers.is_empty();
                     if has_data || new_processing {
                         let selected = self.fit_replacement(
@@ -3488,6 +3509,11 @@ impl Node {
         terms: KnockTerms,
     ) -> Result<CommandId, DriverError> {
         self.command_boundary(Command::SendKnock { card, terms }, true)
+            .await
+    }
+
+    pub async fn accept_knock(&mut self, thread_id: [u8; 32]) -> Result<CommandId, DriverError> {
+        self.command_boundary(Command::AcceptKnock { thread_id }, true)
             .await
     }
 

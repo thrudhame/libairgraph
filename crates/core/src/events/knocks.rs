@@ -7,6 +7,15 @@ use crate::first_contact::{
 use crate::identity::{author_fingerprint, decode_shareable_card};
 use airgraph_crypto::CryptoError;
 
+mod acceptance;
+pub(super) use acceptance::{PendingAcceptance, PendingPlacement};
+
+#[derive(Default)]
+pub(super) struct CardPage {
+    pub(super) effects: Effects,
+    pub(super) changed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnockInfo {
     pub thread_id: [u8; 32],
@@ -229,7 +238,7 @@ impl Node {
         &mut self,
         shelf: Shelf,
         boxes: &[VerifiedBox],
-    ) -> Result<Effects, StepError> {
+    ) -> Result<CardPage, StepError> {
         let now = self.current_wall();
         let epoch = Self::network_epoch(self.last_clock);
         let Some(read) = self
@@ -237,14 +246,15 @@ impl Node {
             .as_mut()
             .filter(|read| read.epoch == epoch && read.shelf == shelf)
         else {
-            return Ok(Vec::new());
+            return Ok(CardPage::default());
         };
         let identity = self
             .state
             .self_identity
             .as_ref()
             .ok_or(StepError::InvalidInput)?;
-        let mut effects = Vec::new();
+        let mut page = CardPage::default();
+        let mut repeated = Vec::new();
         for boxed in boxes {
             if !read.seen.insert(boxed.id()) {
                 continue;
@@ -253,12 +263,20 @@ impl Node {
                 continue;
             };
             let thread_id = opened.keys.thread_id;
-            if self
+            if let Some(old) = self
                 .state
                 .inbound_knocks
-                .iter()
-                .any(|row| row.opened.keys.thread_id == thread_id)
+                .iter_mut()
+                .find(|row| row.opened.keys.thread_id == thread_id)
             {
+                if opened.keys.transcript_hash == old.opened.keys.transcript_hash
+                    && now < old.accept_until()
+                    && epoch >= old.latest_admitted_epoch
+                {
+                    page.changed |= old.latest_admitted_epoch != epoch;
+                    old.latest_admitted_epoch = epoch;
+                    repeated.push(thread_id);
+                }
                 continue;
             }
             let knock = KnockInfo::new(
@@ -271,7 +289,8 @@ impl Node {
                 latest_admitted_epoch: epoch,
                 opened,
             });
-            effects.push(Self::emit(
+            page.changed = true;
+            page.effects.push(Self::emit(
                 NodeEvent::KnockReceived {
                     thread_id,
                     persona_fingerprint: knock.persona_fingerprint,
@@ -280,6 +299,9 @@ impl Node {
                 None,
             ));
         }
-        Ok(effects)
+        for thread in repeated {
+            page.changed |= self.repeat_accepted_knock(thread, epoch)?;
+        }
+        Ok(page)
     }
 }

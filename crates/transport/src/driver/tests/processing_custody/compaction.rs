@@ -47,6 +47,7 @@ fn data_offer(durable: &Durability, boxes: Vec<VerifiedBox>, received: u64) -> A
             airplane: false,
             facts: ReferenceFactDelta::default(),
             uploads: snapshot.take_archive_uploads(Vec::new()),
+            acceptance_placement: false,
             data_offers: boxes
                 .into_iter()
                 .map(|boxed| (shelf, boxed, received))

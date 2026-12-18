@@ -372,6 +372,10 @@ pub enum CommandRejection {
     Import(crate::identity::IdentityError),
     KnockRequiresIdentity,
     KnockRejected,
+    UnknownKnockThread,
+    KnockLifetimeOver,
+    AcceptanceRejected,
+    AcceptanceFull,
     ForgetRequiresListener,
     MissingKnowledge,
     MissingAuthor,
@@ -391,6 +395,10 @@ impl fmt::Display for CommandRejection {
             Self::KnockRejected => {
                 f.write_str("invalid contact card, knock terms, or intro length")
             }
+            Self::UnknownKnockThread => f.write_str("no admitted invitation with that thread ID"),
+            Self::KnockLifetimeOver => f.write_str("the invitation lifetime has ended"),
+            Self::AcceptanceRejected => f.write_str("could not build the invitation acceptance"),
+            Self::AcceptanceFull => f.write_str("no room for the acceptance checkpoint"),
             Self::ForgetRequiresListener => {
                 write!(f, "only an imported listener conversation can be forgotten")
             }
