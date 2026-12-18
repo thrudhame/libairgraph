@@ -32,6 +32,7 @@ Chat lets the OS choose a free local UDP port and reuses the number saved in
 Pass `--port PORT` for hubs and nodes published through the bootstrap dial.
 Chat remembers the explicit port for later starts.
 Use `--shelf-limit <BYTES|disk>` to set shelf capacity and `--no-input` to serve with plain output until interrupted.
+Use `--distribution-centre` to pull, hold, and serve every floor shelf (16 with the shipped profiles).
 
 Use `/list` to see names, eight-character IDs, and last message activity in
 this session. Use `/open <nickname or unique hex prefix>`, then type text.

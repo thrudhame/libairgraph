@@ -11,6 +11,10 @@ use delivery_wait::DELIVERY_WAIT;
 
 const WAIT: Duration = Duration::from_secs(150);
 
+#[cfg(unix)]
+#[path = "support/distribution_centre_udp.rs"]
+mod distribution_centre_udp;
+
 fn free_address() -> SocketAddr {
     UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
