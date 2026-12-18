@@ -214,6 +214,7 @@ async fn r2_cleanup_expiry_serves_real_get_and_publishes_before_body_sweep_finis
                 state_limit: ByteLimit(1024 * 1024),
                 max_derive_ahead_epochs: 128,
                 max_counter_trials: 128,
+                prekey_policy: None,
             },
             store_limits: limits(),
         },

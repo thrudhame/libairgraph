@@ -56,6 +56,10 @@ fn options(path: &Path, bind: SocketAddr, seed: Option<SocketAddr>) -> BlockingO
         },
         read_depth: DEPTH,
         minimum_depth: DEPTH,
+        prekey_policy: Some(airgraph_core::opening::PrekeyPolicy {
+            window_epochs: 4,
+            settle_epochs: 2,
+        }),
     }
 }
 
@@ -476,7 +480,10 @@ fn reply_uses_tenant_custody_and_survives_both_process_restarts() {
     let saved = recovered(&store);
     assert_eq!(saved.accepted_knocks.len(), 1);
     assert!(!saved.accepted_knocks[0].drops()[&epoch].placement_pending);
-    assert!(saved.conversations.is_empty());
+    assert_eq!(
+        saved.conversations.keys().copied().collect::<Vec<_>>(),
+        [conv]
+    );
     let holdings: Vec<_> = store
         .box_files()
         .unwrap()

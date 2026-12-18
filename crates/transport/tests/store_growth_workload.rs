@@ -172,6 +172,7 @@ impl Endpoint {
                     state_limit: LIMIT,
                     max_derive_ahead_epochs: 128,
                     max_counter_trials: 1024,
+                    prekey_policy: None,
                 },
                 store_limits: StoreLimits {
                     max_state_bytes: LIMIT.0,

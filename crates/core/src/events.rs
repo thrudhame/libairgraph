@@ -61,6 +61,7 @@ mod depth_work;
 mod discovery_pace;
 mod emission_queue;
 mod knocks;
+mod opening_publication;
 mod pull_schedule;
 pub use depth_work::DepthObservation;
 use depth_work::DepthWork;
@@ -150,6 +151,8 @@ pub struct NodeConfig {
     pub state_limit: ByteLimit,
     pub max_derive_ahead_epochs: u64,
     pub max_counter_trials: u64,
+    /// None does not authorize authoring first-contact prekeys.
+    pub prekey_policy: Option<crate::opening::PrekeyPolicy>,
 }
 
 #[derive(Debug)]
@@ -909,6 +912,9 @@ fn publish_rejection_value(rejection: CommandRejection) -> Value {
         CommandRejection::WriterIdentity(error) => (3, Some(error)),
         CommandRejection::ReservePosition(error) => (4, Some(error)),
         CommandRejection::CommitPublication(error) => (5, Some(error)),
+        CommandRejection::OpeningPending => (6, None),
+        CommandRejection::OpeningFailed => (7, None),
+        CommandRejection::PrekeyPolicyRequired => (8, None),
         CommandRejection::Import(_)
         | CommandRejection::ForgetRequiresListener
         | CommandRejection::KnockRequiresIdentity
@@ -916,7 +922,8 @@ fn publish_rejection_value(rejection: CommandRejection) -> Value {
         | CommandRejection::UnknownKnockThread
         | CommandRejection::KnockLifetimeOver
         | CommandRejection::AcceptanceRejected
-        | CommandRejection::AcceptanceFull => {
+        | CommandRejection::AcceptanceFull
+        | CommandRejection::UnsupportedContactEpoch => {
             unreachable!("not a publication rejection")
         }
     };
@@ -942,6 +949,9 @@ fn parse_publish_rejection(value: &Value) -> Result<CommandRejection, StepError>
             0 => Ok(CommandRejection::MissingKnowledge),
             1 => Ok(CommandRejection::MissingAuthor),
             2 => Ok(CommandRejection::TransactionExhausted),
+            6 => Ok(CommandRejection::OpeningPending),
+            7 => Ok(CommandRejection::OpeningFailed),
+            8 => Ok(CommandRejection::PrekeyPolicyRequired),
             _ => Err(StepError::InvalidInput),
         };
     }
@@ -1598,6 +1608,13 @@ enum AfterDurable {
     EmissionEnqueue(Publication),
     EmissionIntent(EmissionRelease),
     EmissionExact(EmissionRelease),
+    OpeningIntent {
+        conv_id: ConversationId,
+        draft: Box<opening_publication::OpeningDraft>,
+    },
+    OpeningExact {
+        conv_id: ConversationId,
+    },
     CensusCommitted(Shelf),
     AcceptanceRecorded(Box<knocks::PendingAcceptance>),
     AcceptancePlaced(Box<knocks::PendingPlacement>),
@@ -2117,6 +2134,7 @@ pub struct Node {
     acceptance_ready: BTreeMap<([u8; 32], u64), GenerationContext>,
     acceptance_pulls: BTreeSet<Shelf>,
     acceptance_refused: BTreeSet<([u8; 32], u64)>,
+    opening_refused: BTreeMap<ConversationId, (u64, u64)>,
     acceptance_write_gates: BTreeMap<([u8; 32], u64), PullId>,
     calendar_events: Vec<NodeEvent>,
     message_validity: HashMap<[u8; 32], WallTime>,
@@ -2232,6 +2250,7 @@ impl Node {
             acceptance_ready: BTreeMap::new(),
             acceptance_pulls: BTreeSet::new(),
             acceptance_refused: BTreeSet::new(),
+            opening_refused: BTreeMap::new(),
             acceptance_write_gates: BTreeMap::new(),
             calendar_events: Vec::new(),
             message_validity: HashMap::new(),
@@ -2432,7 +2451,8 @@ impl Node {
         };
         let action = match &after {
             AfterDurable::Intent(Publication { conv_id, .. })
-            | AfterDurable::EmissionIntent(EmissionRelease { conv_id, .. }) => {
+            | AfterDurable::EmissionIntent(EmissionRelease { conv_id, .. })
+            | AfterDurable::OpeningIntent { conv_id, .. } => {
                 let (intent, scope) = self.pending_author_intent(*conv_id)?;
                 if intent != transaction {
                     return Err(StepError::InvalidInput);
@@ -2440,7 +2460,8 @@ impl Node {
                 PersistAction::ReserveIntent(scope)
             }
             AfterDurable::Commit(Publication { conv_id, .. })
-            | AfterDurable::EmissionExact(EmissionRelease { conv_id, .. }) => {
+            | AfterDurable::EmissionExact(EmissionRelease { conv_id, .. })
+            | AfterDurable::OpeningExact { conv_id } => {
                 let author = self
                     .state
                     .conversations
@@ -7803,10 +7824,42 @@ impl Node {
             .author
             .as_ref()
             .is_none_or(|author| author.identity.local.cert.device_pub != authenticated.signer());
+        let awaiting_requester = peer
+            && conv
+                .opening
+                .as_ref()
+                .is_some_and(|opening| !opening.origin.is_requester());
         for entry in entries {
+            let peer_genesis = if peer
+                && let airgraph_wire::schema::EntryBody::Prekey(body) = &entry.body
+                && conv
+                    .opening
+                    .as_ref()
+                    .is_some_and(|opening| opening.origin.is_requester())
+            {
+                crate::opening::StoredPrekey::from_genesis(body.clone(), entry.position).ok()
+            } else {
+                None
+            };
+            let entry_admission = if awaiting_requester {
+                EntryAdmission::EvidenceOnly
+            } else {
+                admission
+            };
             let installation = conv
                 .reader
-                .record_received(&entry, hash, admission, expires);
+                .record_received(&entry, hash, entry_admission, expires);
+            if matches!(installation, Installation::New | Installation::Older)
+                && let Some(genesis) = peer_genesis
+                && let Some(opening) = conv.opening.as_mut()
+                && opening.peer.genesis.is_none()
+            {
+                opening.peer.genesis = Some(crate::opening::OpeningEntry {
+                    position: entry.position,
+                    entry_id: entry.entry_id,
+                });
+                conv.prekeys.peer = Some(genesis);
+            }
             if peer {
                 conv.reader.record_attestation(&entry);
                 if installation != Installation::Duplicate
@@ -7922,7 +7975,9 @@ impl Node {
                 self.state.batch.completed.insert(entry.entry_id);
             }
         }
-        let complete = scanner.completed_positions().filter(|_| !piece_conflict);
+        let complete = scanner
+            .completed_positions()
+            .filter(|_| !piece_conflict && !awaiting_requester);
         let coverage = complete.and_then(|(positions, all_verified)| {
             (all_verified
                 && positions.iter().all(|&position| {
@@ -9170,10 +9225,22 @@ impl Node {
     }
 
     fn conversation_output(&self, id: CommandId) -> Result<Effects, StepError> {
+        let installing = self
+            .pending
+            .as_ref()
+            .and_then(|(_, pending)| match pending {
+                AfterDurable::AcceptanceRecorded(work) => work.installing_thread(),
+                _ => None,
+            });
         let rows = self
             .state
             .conversations
             .iter()
+            .filter(|(_, conv)| {
+                !matches!(conv.opening.as_ref().map(|opening| opening.origin),
+                    Some(crate::opening::ContactOrigin::Accepter { thread_id })
+                        if Some(thread_id) == installing)
+            })
             .map(|(&conv_id, conv)| {
                 let local_author = conv
                     .author
@@ -9684,6 +9751,9 @@ impl Node {
         if let Err(rejection) = self.validate_publication(conv_id) {
             return publication.rejected(rejection);
         }
+        if let Err(rejection) = self.validate_content_lane(conv_id) {
+            return publication.rejected(rejection);
+        }
         if delayed {
             if publication.key.is_some()
                 && self.waiting_publications.iter().any(|(waiting, _)| {
@@ -10060,6 +10130,12 @@ impl Node {
             AfterDurable::EmissionExact(release) => {
                 self.finish_emission(release, transaction, entropy)?
             }
+            AfterDurable::OpeningIntent { conv_id, draft } => {
+                self.commit_opening(conv_id, *draft, transaction, entropy)?
+            }
+            AfterDurable::OpeningExact { conv_id } => {
+                self.finish_opening_exact(conv_id, transaction, entropy)?
+            }
             AfterDurable::CensusCommitted(read_shelf) => {
                 if self.new_archive_boxes.is_some() {
                     self.state.census.archive_committed_bodies();
@@ -10176,6 +10252,11 @@ impl Node {
     /// An exact prepare refusal is neither a durability receipt nor an IO
     /// failure. Cancel the pending reservation durably before reporting Full.
     pub fn refuse_exact_publication(&mut self, id: TransactionId) -> Result<Effects, StepError> {
+        if self.pending.as_ref().is_some_and(|(token, after)| {
+            *token == id && matches!(after, AfterDurable::OpeningExact { .. })
+        }) {
+            return self.refuse_opening_exact();
+        }
         if self.pending.as_ref().is_some_and(|(token, after)| {
             *token == id
                 && matches!(
@@ -11309,6 +11390,10 @@ impl Node {
                 }
             } else {
                 effects.extend(self.schedule_own_history()?);
+            }
+            if let Some(opening) = self.advance_openings(entropy)? {
+                effects.extend(opening);
+                break;
             }
             if let Some(index) = self
                 .waiting_publications
@@ -14239,6 +14324,7 @@ mod observation_tests {
             state_limit: ByteLimit(64 * 1024),
             max_derive_ahead_epochs: 2,
             max_counter_trials: 2,
+            prekey_policy: None,
         })
         .unwrap();
         let mut entropy = Sequence(0);

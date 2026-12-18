@@ -2281,6 +2281,21 @@ impl Snapshot {
     }
 
     pub(crate) fn retire_placed(&mut self, placed: &BTreeSet<TransactionId>) {
+        for exact in self
+            .outbox
+            .iter()
+            .filter(|entry| placed.contains(&entry.transaction))
+        {
+            if let Some(opening) = self
+                .conversations
+                .get_mut(&exact.conv_id)
+                .and_then(|conv| conv.opening.as_mut())
+                && let crate::opening::LocalOpening::Committed(tx, entry) = opening.local
+                && tx == exact.transaction
+            {
+                opening.local = crate::opening::LocalOpening::Placed(entry);
+            }
+        }
         self.outbox
             .retain(|entry| !placed.contains(&entry.transaction));
     }

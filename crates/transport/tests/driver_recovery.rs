@@ -56,6 +56,7 @@ fn config(pointer: std::net::SocketAddr) -> NodeConfig {
         max_derive_ahead_epochs: 128,
         distribution_centre: false,
         max_counter_trials: 1024,
+        prekey_policy: None,
     }
 }
 fn options(path: &Path, pointer: std::net::SocketAddr, create: bool) -> OpenOptions {
@@ -80,6 +81,7 @@ fn blocking_writer(path: &Path) -> BlockingNode {
         },
         read_depth: 4,
         minimum_depth: 4,
+        prekey_policy: None,
     })
     .unwrap()
 }
@@ -492,6 +494,7 @@ fn blocking_accept_reports_an_unknown_invitation_without_claiming_success() {
         },
         read_depth: 4,
         minimum_depth: 4,
+        prekey_policy: None,
     })
     .unwrap();
     assert!(matches!(

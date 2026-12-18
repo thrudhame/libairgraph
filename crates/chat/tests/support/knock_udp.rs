@@ -137,6 +137,7 @@ fn independent_identities_deliver_a_knock_through_a_udp_seed() {
         },
         read_depth: 4,
         minimum_depth: 4,
+        prekey_policy: None,
     })
     .unwrap();
     seed.start().unwrap();

@@ -694,6 +694,7 @@ mod tests {
             },
             read_depth: 4,
             minimum_depth: 4,
+            prekey_policy: None,
         })
         .unwrap();
         let (ring, mut snapshot) = node.session_slots().unwrap().pop().unwrap();

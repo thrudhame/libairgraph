@@ -329,6 +329,24 @@ impl Author {
         context: CommitContext,
         entropy: &mut dyn Entropy,
     ) -> Result<(), AuthorError> {
+        self.commit_entries(
+            durable_intent,
+            commit_transaction,
+            knowledge,
+            context,
+            entropy,
+        )
+        .map(drop)
+    }
+
+    pub(crate) fn commit_entries(
+        &mut self,
+        durable_intent: TransactionId,
+        commit_transaction: TransactionId,
+        knowledge: &Knowledge,
+        context: CommitContext,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Vec<EntryBody>, AuthorError> {
         self.identity.validate(knowledge)?;
         let intent = self.pending.as_mut().ok_or(AuthorError::WrongReceipt)?;
         if intent.transaction != durable_intent || intent.commit.is_some() {
@@ -337,7 +355,12 @@ impl Author {
         let tip = self
             .tip
             .advance(intent.position.epoch, context.maximum_derive)?;
-        let (mut ids, boxed, blob_ref) = author_entries_batch(
+        let AuthoredBatch {
+            mut ids,
+            boxed,
+            blob_ref,
+            controls,
+        } = author_entries_batch(
             &self.identity,
             knowledge,
             &tip,
@@ -369,7 +392,7 @@ impl Author {
             expires: WallTime(context.now.0.saturating_add(context.ttl)),
         };
         intent.commit = Some((commit_transaction, entry));
-        Ok(())
+        Ok(controls)
     }
     pub fn place_committed(&mut self, durable_commit: TransactionId) -> Option<CommittedEntry> {
         if self.pending.as_ref()?.commit.as_ref()?.0 != durable_commit {
@@ -582,7 +605,12 @@ fn padding(lengths: &[usize], slack: usize) -> Option<(usize, usize, usize)> {
     None
 }
 
-type BatchMembers = Vec<[u8; 32]>;
+struct AuthoredBatch {
+    ids: Vec<[u8; 32]>,
+    boxed: VerifiedBox,
+    blob_ref: [u8; 32],
+    controls: Vec<EntryBody>,
+}
 
 fn author_entries_batch(
     identity: &WriterIdentity,
@@ -592,7 +620,7 @@ fn author_entries_batch(
     parents: &[[u8; 32]],
     context: &CommitContext,
     entropy: &mut dyn Entropy,
-) -> Result<(BatchMembers, VerifiedBox, [u8; 32]), AuthorError> {
+) -> Result<AuthoredBatch, AuthorError> {
     let first = intent.position;
     let bodies = &intent.bodies;
     let read_depth = context.read_depth;
@@ -628,7 +656,8 @@ fn author_entries_batch(
     let (other, other_pad, last_pad) = padding(&lengths, slack).ok_or(AuthorError::Size)?;
     let frag = entries_fragment(random_bytes(entropy)?);
     let mut encrypted = Vec::new();
-    let mut members = BatchMembers::new();
+    let mut members = Vec::new();
+    let mut controls = Vec::new();
     for (i, (mut inner, body)) in inners.into_iter().zip(bodies).enumerate() {
         if let Some(id) = members.last() {
             inner.parents[0] = *id;
@@ -642,7 +671,11 @@ fn author_entries_batch(
         let preimage = encode_inner_secret(&inner, false).map_err(|_| AuthorError::Crypto)?;
         inner.sender_sig = sign(&identity.local.device_seed, &preimage);
         let mut plaintext = encode_inner_secret(&inner, true).map_err(|_| AuthorError::Crypto)?;
-        drop(inner.body);
+        if inner.body.as_content().is_none() {
+            controls.push(inner.body);
+        } else {
+            drop(inner.body);
+        }
         let pad =
             usize::from(i == other) * other_pad + usize::from(i + 1 == bodies.len()) * last_pad;
         let used = plaintext.len();
@@ -691,7 +724,12 @@ fn author_entries_batch(
     frame.proof = mine_outer_postage(&frame)?;
     let bytes = frame.encode();
     let boxed = VerifiedBox::verify(bytes, placement)?;
-    Ok((members, boxed, frag.blob_ref))
+    Ok(AuthoredBatch {
+        ids: members,
+        boxed,
+        blob_ref: frag.blob_ref,
+        controls,
+    })
 }
 
 fn sizing_body(body: &EntryBody) -> EntryBody {

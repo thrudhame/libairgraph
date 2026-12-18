@@ -140,10 +140,166 @@ fn admitted_invitation(
     .unwrap();
     let boxed = seal_knock_drop(&thread, epoch, M1_CARD_DEPTH, entropy).unwrap();
     node.state.self_identity = Some(bob);
+    node.config.prekey_policy = Some(crate::opening::PrekeyPolicy {
+        window_epochs: 3,
+        settle_epochs: 2,
+    });
     let shelf = node.prepare_card_read(epoch).unwrap().unwrap();
     let admitted = node.read_card_boxes(shelf, &[boxed]).unwrap();
     assert_eq!(admitted.effects.len(), 1);
     thread
+}
+
+#[test]
+fn accept_checkpoint_also_installs_the_accepters_opening() {
+    use crate::opening::{LocalOpening, first_contact_epoch};
+
+    let (mut node, mut entropy, _) = wake_node(1);
+    node.online = false;
+    let span = v0::NETWORK_EPOCH_HOURS * 3600;
+    node.last_clock.wall = WallTime(Duration::from_secs(span + 10 * 3600));
+    let thread = admitted_invitation(&mut node, &mut entropy, 1);
+    let input = Command::AcceptKnock {
+        thread_id: thread.keys.thread_id,
+    }
+    .encode(CommandId(1))
+    .unwrap();
+    let effects = node.step(input, node.last_clock, &mut entropy).unwrap();
+    let image = phase2_checkpoint(&effects);
+    let row = &image.accepted_knocks[0];
+    let conv = &image.conversations[&row.accepted.keys.conv_id];
+    let opening = conv.opening.as_ref().unwrap();
+    let epoch0 = first_contact_epoch(row.accept_epoch, 8).unwrap();
+    assert_eq!(opening.epoch0, epoch0);
+    assert_eq!(opening.local, LocalOpening::Due);
+    assert!(!opening.reply_placed);
+    let author = conv.author.as_ref().unwrap();
+    assert_eq!(author.tip.epoch, epoch0);
+    assert!(author.parents().is_empty());
+    assert!(author.high_water().is_none());
+    assert!(image.outbox.is_empty());
+    assert!(conv.prekeys.own.is_none());
+    let list = |node: &mut Node, entropy: &mut Sequence| {
+        let effects = node
+            .step(
+                Command::ListConversations.encode(CommandId(2)).unwrap(),
+                node.last_clock,
+                entropy,
+            )
+            .unwrap();
+        let [Effect::Emit(event)] = effects.as_slice() else {
+            panic!("one conversation list")
+        };
+        let NodeEvent::Conversations(rows) = decode_event(event).unwrap() else {
+            panic!("conversation list")
+        };
+        rows
+    };
+    assert!(list(&mut node, &mut entropy).is_empty());
+    node.step(persistence_receipt(effects), node.last_clock, &mut entropy)
+        .unwrap();
+    assert_eq!(
+        list(&mut node, &mut entropy)[0].conv_id,
+        row.accepted.keys.conv_id
+    );
+}
+
+#[test]
+fn genesis_no_fit_discards_its_key_and_burns_only_the_reserved_position() {
+    use crate::opening::LocalOpening;
+
+    let (mut node, mut entropy, ring) = wake_node(1);
+    let thread = admitted_invitation(&mut node, &mut entropy, 0);
+    let effects = node
+        .accept_knock(thread.keys.thread_id, &mut entropy)
+        .unwrap();
+    let image = phase2_checkpoint(&effects);
+    let accepted = &image.accepted_knocks[0];
+    let conv_id = accepted.accepted.keys.conv_id;
+    let read = covering_read_shelf(accepted.drops()[&0].boxed.placement()).unwrap();
+    node.tenants
+        .insert(read, Tenant::new(read, Node::ttl(), usize::MAX));
+    open_write_gate(&mut node, ring, read);
+    let clock = node.last_clock;
+    let placement = node
+        .step(persistence_receipt(effects), clock, &mut entropy)
+        .unwrap();
+    let intent = node
+        .step(receipt_among_effects(placement), clock, &mut entropy)
+        .unwrap();
+    let first = node
+        .step(receipt_among_effects(intent), clock, &mut entropy)
+        .unwrap();
+    let PersistOperation::CommitExact { state, scope, .. } = checkpoint(&first) else {
+        panic!("genesis exact write")
+    };
+    let old = Snapshot::decode(state).unwrap();
+    let old_key = old.conversations[&conv_id]
+        .prekeys
+        .own
+        .as_ref()
+        .unwrap()
+        .saved
+        .body
+        .public_key;
+    let Input::Durable(tx) = receipt_among_effects(first) else {
+        unreachable!()
+    };
+
+    node.emission_store_usage = 1;
+    let erase = node.refuse_exact_publication(tx).unwrap();
+    let (refused, receipt) = c16_checkpoint(&erase);
+    let conv = &refused.conversations[&conv_id];
+    assert_eq!(conv.opening.as_ref().unwrap().local, LocalOpening::Due);
+    assert!(conv.opening.as_ref().unwrap().reply_placed);
+    assert!(conv.prekeys.own.is_none());
+    assert!(refused.outbox.is_empty());
+    assert_eq!(
+        conv.author.as_ref().unwrap().high_water(),
+        Some(scope.position)
+    );
+    let left_full = node.step(receipt, clock, &mut entropy).unwrap();
+    assert!(
+        left_full
+            .iter()
+            .all(|effect| !matches!(effect, Effect::Persist(_)))
+    );
+
+    node.emission_store_usage = 0;
+    let retry = node.advance_openings(&mut entropy).unwrap().unwrap();
+    let next = node
+        .step(persistence_receipt(retry), clock, &mut entropy)
+        .unwrap();
+    let PersistOperation::CommitExact {
+        state,
+        scope: retry_scope,
+        ..
+    } = checkpoint(&next)
+    else {
+        panic!("retry exact write")
+    };
+    let retry = Snapshot::decode(state).unwrap();
+    assert!(retry_scope.position > scope.position);
+    assert_ne!(
+        retry.conversations[&conv_id]
+            .prekeys
+            .own
+            .as_ref()
+            .unwrap()
+            .saved
+            .body
+            .public_key,
+        old_key
+    );
+}
+
+fn receipt_among_effects(effects: Effects) -> Input {
+    persistence_receipt(
+        effects
+            .into_iter()
+            .filter(|effect| matches!(effect, Effect::Persist(_)))
+            .collect(),
+    )
 }
 
 #[test]
@@ -200,10 +356,82 @@ fn accepting_an_older_invitation_requires_two_receipts_before_registration() {
     assert!(!placed.accepted_knocks[0].drops()[&1].placement_pending);
     assert_eq!(placed.held[0].1.bytes(), drop.boxed.bytes());
     assert!(node.registration_lookups.is_empty());
-    node.step(persistence_receipt(persistence), clock, &mut entropy)
+    let genesis = node
+        .step(persistence_receipt(persistence), clock, &mut entropy)
         .unwrap();
     assert!(node.tenants[&read].holds_exact(&drop.boxed));
     assert!(node.registration_lookups.contains_key(&(key, (paid, 17))));
+    let conv_id = saved.accepted_knocks[0].accepted.keys.conv_id;
+    let PersistOperation::ReserveIntent { scope, state, .. } = checkpoint(&genesis) else {
+        panic!("reply placement releases the genesis intent")
+    };
+    assert_eq!(scope.conv_id, conv_id);
+    assert_eq!(scope.count, 1);
+    let reservation = Snapshot::decode(state).unwrap();
+    assert!(reservation.conversations[&conv_id].prekeys.own.is_none());
+    assert_eq!(
+        node.validate_content_lane(conv_id),
+        Err(CommandRejection::OpeningPending)
+    );
+
+    let signed = node
+        .step(persistence_receipt(genesis), clock, &mut entropy)
+        .unwrap();
+    let PersistOperation::CommitExact { state, .. } = checkpoint(&signed) else {
+        panic!("matching intent receipt must write an exact genesis")
+    };
+    let mut at_exact = Snapshot::decode(state).unwrap();
+    let entry = &at_exact.outbox[0];
+    let box_id = entry.boxed.id();
+    let genesis_shelf = covering_read_shelf(entry.boxed.placement()).unwrap();
+    let opened = crate::receiver::verify_open_entry(
+        &at_exact.conversations[&conv_id].knowledge,
+        &entry.boxed,
+        &[entry.position.epoch],
+        entry.first_counter()..entry.first_counter() + 1,
+        8,
+    )
+    .unwrap();
+    assert!(matches!(
+        opened.entries[0].body,
+        airgraph_wire::schema::EntryBody::Prekey(_)
+    ));
+    assert!(opened.entries[0].parents.is_empty());
+    let expired = at_exact.conversations[&conv_id]
+        .knowledge
+        .clock
+        .boundary(entry.position.epoch + 1)
+        .unwrap();
+    assert!(at_exact.erase_expired(expired, Node::ttl()));
+    assert!(matches!(
+        at_exact.conversations[&conv_id]
+            .opening
+            .as_ref()
+            .unwrap()
+            .local,
+        crate::opening::LocalOpening::Failed(_)
+    ));
+    assert!(at_exact.outbox.is_empty());
+
+    node.tenants
+        .entry(genesis_shelf)
+        .or_insert_with(|| Tenant::new(genesis_shelf, Node::ttl(), usize::MAX));
+    open_write_gate(&mut node, key, genesis_shelf);
+    let placing = node
+        .step(persistence_receipt(signed), clock, &mut entropy)
+        .unwrap();
+    assert!(!placing.iter().any(|effect| matches!(effect,
+        Effect::Emit(event) if matches!(decode_event(event), Ok(NodeEvent::ContentPlaced { .. })) )));
+    let (placed, _) = c16_checkpoint(&placing);
+    let conv = &placed.conversations[&conv_id];
+    assert!(matches!(
+        conv.opening.as_ref().unwrap().local,
+        crate::opening::LocalOpening::Placed(_)
+    ));
+    assert!(placed.held.iter().any(|(_, boxed, _)| boxed.id() == box_id));
+    node.step(persistence_receipt(placing), clock, &mut entropy)
+        .unwrap();
+    assert_eq!(node.validate_content_lane(conv_id), Ok(()));
 
     let duplicate = Command::AcceptKnock { thread_id }
         .encode(CommandId(2))
@@ -249,7 +477,12 @@ fn accepting_an_older_invitation_requires_two_receipts_before_registration() {
             .filter(|effect| matches!(effect, Effect::Persist(_)))
             .collect(),
     );
-    assert_eq!(restored.held[0].1.bytes(), drop.boxed.bytes());
+    assert!(
+        restored
+            .held
+            .iter()
+            .any(|(_, boxed, _)| boxed.bytes() == drop.boxed.bytes())
+    );
     assert!(!restored.dropped_boxes.is_empty());
 }
 
@@ -268,6 +501,12 @@ fn restored_acceptance_reseals_only_after_admitting_the_current_redrop() {
     let saved = phase2_checkpoint(&write);
     let original = saved.accepted_knocks[0].drops()[&0].boxed.clone();
     let old_e_b = saved.accepted_knocks[0].accepted.binding.ephemeral_public;
+    let conv_id = saved.accepted_knocks[0].accepted.keys.conv_id;
+    let original_epoch = saved.conversations[&conv_id]
+        .opening
+        .as_ref()
+        .unwrap()
+        .epoch0;
 
     // Crash after the WAL, before delivering its receipt to the old node.
     let span = v0::NETWORK_EPOCH_HOURS * 3600;
@@ -288,6 +527,46 @@ fn restored_acceptance_reseals_only_after_admitting_the_current_redrop() {
             .unwrap()
             .is_empty()
     );
+    let mut calendar = restored
+        .step(Input::ClockAdvanced, restored.last_clock, &mut entropy)
+        .unwrap();
+    let mut last = original_epoch;
+    loop {
+        let PersistOperation::Erase { state, .. } = checkpoint(&calendar) else {
+            panic!("restoring B across an epoch must erase old chain tips before resealing")
+        };
+        let advanced = Snapshot::decode(state).unwrap();
+        assert_eq!(
+            advanced.accepted_knocks[0]
+                .drops()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [0]
+        );
+        let conv = &advanced.conversations[&conv_id];
+        let opening = conv.opening.as_ref().unwrap();
+        assert_eq!(opening.epoch0, original_epoch);
+        assert_eq!(opening.local, crate::opening::LocalOpening::Due);
+        assert!(!opening.reply_placed);
+        assert!(advanced.outbox.is_empty());
+        let tick = conv.author.as_ref().unwrap().tip.epoch;
+        assert!(tick > last);
+        last = tick;
+        calendar = restored
+            .step(
+                receipt_among_effects(calendar),
+                restored.last_clock,
+                &mut entropy,
+            )
+            .unwrap();
+        if calendar
+            .iter()
+            .all(|effect| !matches!(effect, Effect::Persist(_)))
+        {
+            break;
+        }
+    }
 
     let fresh = seal_knock_drop(&thread, 1, M1_CARD_DEPTH, &mut entropy).unwrap();
     let shelf = restored.prepare_card_read(1).unwrap().unwrap();
@@ -345,6 +624,7 @@ fn refused_acceptance_leaves_no_act_and_expiry_keeps_the_dedup_record() {
         StepError::CommandRejected(CommandRejection::AcceptanceFull)
     );
     assert!(node.state.accepted_knocks.is_empty());
+    assert!(node.state.conversations.is_empty());
     assert!(
         node.step(Input::Durable(transaction), clock, &mut entropy)
             .unwrap()

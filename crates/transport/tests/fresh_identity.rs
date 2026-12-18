@@ -26,6 +26,7 @@ fn open(state: &Path, create: bool) -> BlockingNode {
         },
         read_depth: 4,
         minimum_depth: 4,
+        prekey_policy: None,
     })
     .unwrap()
 }

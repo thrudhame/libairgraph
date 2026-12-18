@@ -198,6 +198,7 @@ fn fixed_shelf_overflow_preserves_both_directions_of_chat_history_on_restart() {
         },
         read_depth: 4,
         minimum_depth: 4,
+        prekey_policy: None,
     })
     .unwrap();
     seed.start().unwrap();

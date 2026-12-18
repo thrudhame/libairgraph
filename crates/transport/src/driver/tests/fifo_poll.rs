@@ -117,6 +117,7 @@ fn options(path: PathBuf, create: bool) -> OpenOptions {
             // Each counter-zero entry completes on its own scanner turn,
             // on both singleton and grouped terminal processing sources.
             max_counter_trials: 1,
+            prekey_policy: None,
         },
         store_limits: limits(),
     }

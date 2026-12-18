@@ -127,10 +127,26 @@ fn acceptance_records_round_trip_exact_body_and_rederive_the_candidate() {
         reply.clone(),
     )
     .unwrap();
+    let epoch0 = crate::opening::first_contact_epoch(
+        journal.accept_epoch,
+        inbound.opened.offer.terms.epoch_hours,
+    )
+    .unwrap();
+    let conversation = crate::recovery::Conversation::from_first_contact(
+        &inbound.opened.offer,
+        &journal.accepted,
+        &f.bob,
+        crate::opening::ContactOrigin::Accepter {
+            thread_id: journal.thread_id,
+        },
+        epoch0,
+    )
+    .unwrap();
     let mut b = Snapshot {
         self_identity: Some(SelfIdentity::restore(f.bob.card(), f.bob.local().clone()).unwrap()),
         inbound_knocks: vec![inbound],
         accepted_knocks: vec![journal],
+        conversations: [(conversation.knowledge.conv_id, conversation)].into(),
         ..Snapshot::default()
     };
     let state_limit = ByteLimit(64 * 1024);

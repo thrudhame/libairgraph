@@ -2,6 +2,8 @@ use super::*;
 use crate::first_contact::accept::{AcceptError, BuiltAcceptance, build_acceptance};
 use crate::first_contact::{AcceptedKnock, ReplyDrop};
 use crate::identity::WriterRow;
+use crate::opening::{ContactOrigin, first_contact_epoch};
+use crate::recovery::Conversation;
 
 type Edition = ([u8; 32], u64);
 
@@ -16,11 +18,18 @@ impl std::fmt::Debug for PendingAcceptance {
     }
 }
 
+impl PendingAcceptance {
+    pub(in crate::events) fn installing_thread(&self) -> Option<[u8; 32]> {
+        self.built.as_ref().map(|_| self.edition.0)
+    }
+}
+
 #[derive(Debug)]
 pub(in crate::events) struct PendingPlacement {
     edition: Edition,
     holding: HeldBox,
     new: bool,
+    first_placement: bool,
 }
 
 impl PendingPlacement {
@@ -98,6 +107,25 @@ impl Node {
                 CommandRejection::AcceptanceRejected,
             ));
         }
+        let hours = thread.opened.offer.terms.epoch_hours;
+        let epoch0 = first_contact_epoch(epoch, hours).ok_or(StepError::CommandRejected(
+            CommandRejection::UnsupportedContactEpoch,
+        ))?;
+        let clock =
+            crate::clock::FamilyClock::new(hours, v0::MIN_EPOCH_HOURS, v0::NETWORK_EPOCH_HOURS)
+                .ok_or(StepError::CommandRejected(
+                    CommandRejection::UnsupportedContactEpoch,
+                ))?;
+        if self
+            .config
+            .prekey_policy
+            .and_then(|policy| policy.bounds(clock, clock.epoch(now)))
+            .is_none()
+        {
+            return Err(StepError::CommandRejected(
+                CommandRejection::PrekeyPolicyRequired,
+            ));
+        }
         let local = self
             .state
             .self_identity
@@ -130,7 +158,22 @@ impl Node {
             .map_err(accept_error)?;
         let row = AcceptedKnock::new(thread, local, built.recordable(), now, boxed)
             .map_err(accept_error)?;
+        let conv = Conversation::from_first_contact(
+            &thread.opened.offer,
+            &row.accepted,
+            local,
+            ContactOrigin::Accepter { thread_id },
+            epoch0,
+        )
+        .map_err(|_| StepError::CommandRejected(CommandRejection::AcceptanceRejected))?;
+        let conv_id = conv.knowledge.conv_id;
+        if self.state.conversations.contains_key(&conv_id) {
+            return Err(StepError::CommandRejected(
+                CommandRejection::AcceptanceRejected,
+            ));
+        }
         self.note_snapshot_expiry(row.reanswer_until);
+        self.state.conversations.insert(conv_id, conv);
         self.state.accepted_knocks.push(row);
         let work = PendingAcceptance {
             edition: (thread_id, epoch),
@@ -139,6 +182,7 @@ impl Node {
         let result = self.persist(AfterDurable::AcceptanceRecorded(Box::new(work)));
         if result.is_err() {
             self.state.accepted_knocks.pop();
+            self.state.conversations.remove(&conv_id);
         }
         result
     }
@@ -373,6 +417,7 @@ impl Node {
             return Ok(None);
         }
         let row = &mut self.state.accepted_knocks[index];
+        let conv_id = row.accepted.keys.conv_id;
         let drop = row.drop_mut(edition.1).expect("current drop");
         let shelf = covering_read_shelf(drop.boxed.placement())?;
         let tenant = self.tenants.get(&shelf).ok_or(StepError::InvalidInput)?;
@@ -381,6 +426,13 @@ impl Node {
             return Ok(None);
         }
         let holding = (shelf, drop.boxed.clone(), drop.sealed_at);
+        let opening = self
+            .state
+            .conversations
+            .get_mut(&conv_id)
+            .and_then(|conv| conv.opening.as_mut())
+            .ok_or(StepError::InvalidInput)?;
+        let first_placement = !std::mem::replace(&mut opening.reply_placed, true);
         drop.placement_pending = false;
         let inline = self.new_archive_boxes.is_none();
         if new {
@@ -394,12 +446,13 @@ impl Node {
             edition,
             holding,
             new,
+            first_placement,
         })));
         if new && inline {
             self.state.held.pop();
         }
         if result.is_err() {
-            self.mark_reply_pending(edition);
+            self.mark_reply_pending(edition, first_placement);
         }
         result.map(Some)
     }
@@ -437,15 +490,24 @@ impl Node {
         Ok(effects)
     }
 
-    fn mark_reply_pending(&mut self, edition: Edition) {
-        if let Some(drop) = self
+    fn mark_reply_pending(&mut self, edition: Edition, first_placement: bool) {
+        if let Some(row) = self
             .state
             .accepted_knocks
             .iter_mut()
             .find(|row| row.thread_id == edition.0)
-            .and_then(|row| row.drop_mut(edition.1))
         {
-            drop.placement_pending = true;
+            if let Some(drop) = row.drop_mut(edition.1) {
+                drop.placement_pending = true;
+            }
+            if first_placement {
+                self.state
+                    .conversations
+                    .get_mut(&row.accepted.keys.conv_id)
+                    .and_then(|conv| conv.opening.as_mut())
+                    .expect("linked opening")
+                    .reply_placed = false;
+            }
         }
     }
 
@@ -465,11 +527,18 @@ impl Node {
         after: AfterDurable,
     ) -> Result<Effects, StepError> {
         match after {
-            AfterDurable::AcceptancePlaced(work) => self.mark_reply_pending(work.edition),
+            AfterDurable::AcceptancePlaced(work) => {
+                self.mark_reply_pending(work.edition, work.first_placement)
+            }
             AfterDurable::AcceptanceRecorded(work) if work.built.is_some() => {
-                self.state
+                let removed = self
+                    .state
                     .accepted_knocks
-                    .retain(|row| row.thread_id != work.edition.0);
+                    .iter()
+                    .position(|row| row.thread_id == work.edition.0)
+                    .ok_or(StepError::InvalidInput)?;
+                let row = self.state.accepted_knocks.remove(removed);
+                self.state.conversations.remove(&row.accepted.keys.conv_id);
                 return Err(StepError::CommandRejected(CommandRejection::AcceptanceFull));
             }
             AfterDurable::AcceptanceRecorded(work) => {

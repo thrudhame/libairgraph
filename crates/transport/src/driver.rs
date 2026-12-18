@@ -4583,6 +4583,7 @@ mod tests {
                 state_limit: ByteLimit(1024 * 1024),
                 max_derive_ahead_epochs: 128,
                 max_counter_trials: 1024,
+                prekey_policy: None,
             },
             store_limits: limits(),
         })
@@ -5442,6 +5443,7 @@ mod tests {
             state_limit: ByteLimit(1024 * 1024),
             max_derive_ahead_epochs: 16,
             max_counter_trials: 16,
+            prekey_policy: None,
         };
         let mut node = Node::open(OpenOptions {
             path: directory.path().join("node"),

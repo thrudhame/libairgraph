@@ -769,6 +769,7 @@ fn config() -> NodeConfig {
         state_limit: ByteLimit(4 * 1024 * 1024),
         max_derive_ahead_epochs: 8,
         max_counter_trials: 16,
+        prekey_policy: None,
     }
 }
 
