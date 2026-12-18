@@ -4725,13 +4725,13 @@ impl Node {
     }
     fn registration_ladders(&self) -> Result<BTreeSet<Ladder>, StepError> {
         let mut ladders = BTreeSet::new();
-        let mut hold = |write: Shelf| {
+        let mut hold = |write: Shelf| -> Result<(), StepError> {
             ladders.extend(
-                write
-                    .ancestors(self.kcontrol.minimum_depth())
+                self.registration_rungs(write)?
                     .into_iter()
                     .map(|shelf| (shelf, write.depth())),
             );
+            Ok(())
         };
         for conv in self.state.conversations.values() {
             let knowledge = &conv.knowledge;
@@ -4745,15 +4745,15 @@ impl Node {
                             self.kcontrol.read_depth() + 1,
                         )
                         .map_err(|_| StepError::InvalidInput)?,
-                    );
+                    )?;
                 }
             }
         }
         for record in &self.state.census.records {
-            hold(record.boxed.placement());
+            hold(record.boxed.placement())?;
         }
         for (_, boxed, _) in &self.state.held {
-            hold(boxed.placement());
+            hold(boxed.placement())?;
         }
         Ok(ladders)
     }

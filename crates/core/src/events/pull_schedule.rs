@@ -1,5 +1,6 @@
 //! Start reader and registration discovery only for the triggering scope.
 use super::*;
+use crate::first_contact::{M1_CARD_DEPTH, card_shelf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum PullPriority {
@@ -307,7 +308,7 @@ impl Node {
             }
             let mut started = false;
             for &placement in &placements {
-                started |= self.ensure_write_ladder(key, placement);
+                started |= self.ensure_write_ladder(key, placement)?;
             }
             if started {
                 effects.extend(self.advance_registrations(key, entropy)?);
@@ -316,11 +317,34 @@ impl Node {
         Ok(effects)
     }
 
-    fn ensure_write_ladder(&mut self, key: RingKey, placement: Shelf) -> bool {
+    pub(super) fn registration_rungs(&self, placement: Shelf) -> Result<Vec<Shelf>, StepError> {
+        if placement.depth() == M1_CARD_DEPTH
+            && let Some(identity) = &self.state.self_identity
+        {
+            let current = Self::network_epoch(self.last_clock);
+            let span = Self::ttl()
+                .as_secs()
+                .div_ceil(v0::NETWORK_EPOCH_HOURS * 3600);
+            let first = current.saturating_sub(span.saturating_sub(1));
+            let card = identity.card();
+            for epoch in first..=current {
+                let shelf =
+                    card_shelf(&card, epoch, M1_CARD_DEPTH).map_err(|_| StepError::InvalidInput)?;
+                if placement == shelf {
+                    // The registration publishes the original write depth at
+                    // every ancestor. Keep the copy without advertising its ladder.
+                    return Ok(Vec::new());
+                }
+            }
+        }
+        Ok(placement.ancestors(self.kcontrol.minimum_depth()))
+    }
+
+    fn ensure_write_ladder(&mut self, key: RingKey, placement: Shelf) -> Result<bool, StepError> {
         let ring = &self.rings[&key].ring;
         let (context, epoch) = (ring.context(), ring.epoch());
         let mut started = false;
-        for ancestor in placement.ancestors(self.kcontrol.minimum_depth()) {
+        for ancestor in self.registration_rungs(placement)? {
             let ladder = (ancestor, placement.depth());
             if !self.registration_lookups.contains_key(&(key, ladder))
                 && !self.registrations.has_ladder(context, epoch, ladder)
@@ -329,6 +353,6 @@ impl Node {
                 started = true;
             }
         }
-        started
+        Ok(started)
     }
 }
