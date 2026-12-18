@@ -67,8 +67,22 @@ mod pull_schedule;
 pub use depth_work::DepthObservation;
 use depth_work::DepthWork;
 use discovery_pace::DiscoveryPace;
+use first_contact_opening::{CandidateBody, CandidatePull, CandidateReadCut, CandidateShelf};
 pub use first_contact_opening::{ConversationCapability, ConversationState};
 use pull_schedule::{PullPriority, PullScope, covering_read_shelf};
+
+fn bloom_for_ids<'a>(
+    salt: [u8; v0::BLOOM_SALT_BYTES],
+    ids: impl Iterator<Item = &'a NodeId> + Clone,
+) -> Result<Bloom, WireError> {
+    let mut bloom = Bloom::empty(salt, bloom_bits_for(ids.clone().count())?)?;
+    for id in ids {
+        let hash = hash_canonical(&bloom_preimage(&salt, id))
+            .map_err(|_| WireError::Schema("Bloom hash preimage"))?;
+        bloom.insert_digest(&hash);
+    }
+    Ok(bloom)
+}
 
 pub const COMMAND_SCHEMA: SchemaVersion = SchemaVersion(4);
 pub const EVENT_SCHEMA: SchemaVersion = SchemaVersion(4);
@@ -1749,6 +1763,7 @@ struct ReaderDataPage {
     nonempty: bool,
     all_valid: bool,
     single_copy_checked: bool,
+    process: bool,
     received: WallTime,
     offers: Vec<VerifiedBox>,
     duplicates: Vec<NodeId>,
@@ -2155,6 +2170,9 @@ pub struct Node {
     knock_deposits: Vec<knocks::KnockDeposit>,
     reply_pulls: HashMap<PullId, Vec<knocks::ReplyOwner>>,
     reply_only_pulls: HashSet<PullId>,
+    candidate_pulls: HashMap<PullId, CandidatePull>,
+    candidate_read_cut: BTreeMap<ConversationId, CandidateReadCut>,
+    candidate_bodies: BTreeMap<ConversationId, BTreeMap<[u8; 32], CandidateBody>>,
     acceptance_ready: BTreeMap<([u8; 32], u64), GenerationContext>,
     acceptance_pulls: BTreeSet<Shelf>,
     acceptance_refused: BTreeSet<([u8; 32], u64)>,
@@ -2271,6 +2289,9 @@ impl Node {
             knock_deposits: Vec::new(),
             reply_pulls: HashMap::new(),
             reply_only_pulls: HashSet::new(),
+            candidate_pulls: HashMap::new(),
+            candidate_read_cut: BTreeMap::new(),
+            candidate_bodies: BTreeMap::new(),
             acceptance_ready: BTreeMap::new(),
             acceptance_pulls: BTreeSet::new(),
             acceptance_refused: BTreeSet::new(),
@@ -2864,6 +2885,9 @@ impl Node {
             .collect();
         self.own_pull_consumers.clear();
         self.own_history_turn = None;
+        self.candidate_pulls.clear();
+        self.candidate_read_cut.clear();
+        self.candidate_bodies.clear();
         self.state = state;
         self.holding_index.rebuild(&self.state.held);
         self.snapshot_expiry = self.state.next_expiry(self.current_wall(), Self::ttl());
@@ -2884,6 +2908,12 @@ impl Node {
         };
         if boxed.is_archived() {
             let hash = boxed.body_hash();
+            for bodies in self.candidate_bodies.values_mut() {
+                if let Some(body) = bodies.get_mut(&hash) {
+                    body.source.boxed = boxed.clone();
+                    body.source.received = body.source.received.min(received);
+                }
+            }
             for writer in self.restored_writers.values_mut() {
                 if let Some(candidate) = writer.candidates.get_mut(&hash) {
                     candidate.boxed = boxed.clone();
@@ -2947,7 +2977,7 @@ impl Node {
                 self.pending
                     .iter()
                     .flat_map(|(_, after)| match after {
-                        AfterDurable::ReaderData(page) => page.offers.as_slice(),
+                        AfterDurable::ReaderData(page) if page.process => page.offers.as_slice(),
                         _ => &[],
                     })
                     .map(VerifiedBox::body_hash)
@@ -3681,8 +3711,9 @@ impl Node {
     }
 
     fn fingerprint(&mut self, ring: RingKey, shelf: Shelf) -> Result<Fingerprint, StepError> {
-        if let Some(read) = self.read_only_card(shelf) {
-            return read.fingerprint();
+        let candidate = self.candidate_pull_on(ring, shelf);
+        if let Some(fingerprint) = self.read_only_fingerprint(candidate, shelf)? {
+            return Ok(fingerprint);
         }
         let tracked = self.tracks_reader_projection(shelf);
         let now = self.current_wall();
@@ -3694,6 +3725,46 @@ impl Node {
             shelf,
             tracked,
         )
+    }
+
+    fn candidate_pull_on(&self, ring: RingKey, shelf: Shelf) -> Option<PullId> {
+        if self.candidate_pulls.is_empty() {
+            return None;
+        }
+        self.active_reader_pull(self.context_for(ring)?, shelf)
+    }
+
+    fn candidate_known_ids(&mut self, id: PullId, shelf: Shelf) -> Option<BTreeSet<NodeId>> {
+        let seen = self.candidate_pulls.get(&id)?.seen.as_ref()?;
+        let mut ids = seen.clone();
+        if let Some(card) = self.read_only_card(shelf) {
+            ids.extend(&card.seen);
+        }
+        let now = self.current_wall();
+        self.reader_membership.read(shelf, true, |projection| {
+            ids.extend(
+                projection
+                    .known_ids(shelf, &self.state.dropped_boxes, now)
+                    .keys(),
+            );
+        });
+        Some(ids)
+    }
+
+    fn read_only_fingerprint(
+        &mut self,
+        candidate: Option<PullId>,
+        shelf: Shelf,
+    ) -> Result<Option<Fingerprint>, StepError> {
+        if let Some(ids) = candidate.and_then(|id| self.candidate_known_ids(id, shelf)) {
+            return hash_canonical(&set_fingerprint_preimage(ids))
+                .map(fingerprint_from_digest)
+                .map(Some)
+                .map_err(|_| StepError::InvalidInput);
+        }
+        self.read_only_card(shelf)
+            .map(knocks::CardRead::fingerprint)
+            .transpose()
     }
 
     fn reader_fingerprint(
@@ -3934,15 +4005,12 @@ impl Node {
                     .pull
                     .discover_members(&[], false);
             }
-            let card_fingerprint = self
-                .read_only_card(target)
-                .map(knocks::CardRead::fingerprint)
-                .transpose()?;
+            let read_only_fingerprint = self.read_only_fingerprint(Some(id), target)?;
             let now = self.current_wall();
             let mut examined = HashSet::new();
             loop {
                 let asks = self.pulls[&id].pull.resume_pull_with(|| {
-                    if let Some(fingerprint) = card_fingerprint {
+                    if let Some(fingerprint) = read_only_fingerprint {
                         return Ok(fingerprint);
                     }
                     Self::reader_fingerprint(
@@ -6873,10 +6941,24 @@ impl Node {
                 let real_pull = consumers
                     .iter()
                     .any(|consumer| self.pulls.contains_key(consumer));
+                let process = consumers.iter().any(|consumer| {
+                    self.pulls.contains_key(consumer)
+                        && self
+                            .candidate_pulls
+                            .get(consumer)
+                            .is_none_or(|work| !work.exclusive)
+                });
+                let candidate_only_read = consumers.iter().any(|consumer| {
+                    self.candidate_pulls
+                        .get(consumer)
+                        .is_some_and(|work| work.seen.is_some())
+                });
+                let candidate_fits = self.observe_candidate_data(ask, &consumers, &verified, read);
                 let reply_events = self.read_reply_boxes(&consumers, ask.shelf, &verified)?;
-                let card_only = real_pull && self.read_only_card(ask.shelf).is_some();
+                let read_only =
+                    real_pull && (candidate_only_read || self.read_only_card(ask.shelf).is_some());
                 let (offers, duplicates, rejected) =
-                    if self.exact_data_admission && real_pull && !card_only {
+                    if self.exact_data_admission && real_pull && !read_only {
                         self.offer_verified_data(ask.shelf, &verified)
                     } else {
                         (Vec::new(), Vec::new(), false)
@@ -6915,7 +6997,7 @@ impl Node {
                 if let Some(seen) = &mut attempt.finite_copy_seen {
                     seen.extend(verified.iter().map(VerifiedBox::id));
                 }
-                if card_only {
+                if read_only {
                     effects.extend(knock_events);
                     let page = ReaderDataPage {
                         attempt,
@@ -6925,6 +7007,7 @@ impl Node {
                         nonempty,
                         all_valid,
                         single_copy_checked,
+                        process: false,
                         received: self.current_wall(),
                         offers: Vec::new(),
                         duplicates: Vec::new(),
@@ -6933,8 +7016,14 @@ impl Node {
                         copy_ids: Vec::new(),
                         knock_events: Vec::new(),
                     };
-                    let effects =
-                        self.finish_reader_page(page, effects, all_valid, 0, entropy, read)?;
+                    let effects = self.finish_reader_page(
+                        page,
+                        effects,
+                        all_valid && candidate_fits,
+                        0,
+                        entropy,
+                        read,
+                    )?;
                     return if knock_changed {
                         self.persist(AfterDurable::Effects(effects))
                     } else {
@@ -6979,6 +7068,7 @@ impl Node {
                         nonempty,
                         all_valid: all_valid && !rejected,
                         single_copy_checked,
+                        process,
                         received: now,
                         offers,
                         duplicates,
@@ -7030,8 +7120,10 @@ impl Node {
                     &new.iter().map(VerifiedBox::id).collect::<Vec<_>>(),
                     entropy,
                 )?;
-                for boxed in new.iter().chain(&read_only) {
-                    self.queue_received_box(boxed, &consumers, ask.remote);
+                if process {
+                    for boxed in new.iter().chain(&read_only) {
+                        self.queue_received_box(boxed, &consumers, ask.remote);
+                    }
                 }
                 let page = ReaderDataPage {
                     attempt,
@@ -7041,6 +7133,7 @@ impl Node {
                     nonempty,
                     all_valid,
                     single_copy_checked,
+                    process,
                     received: now,
                     offers: Vec::new(),
                     duplicates: Vec::new(),
@@ -7058,7 +7151,11 @@ impl Node {
                     entropy,
                     read,
                 )?;
-                if !new.is_empty() || !read_only.is_empty() || census_changed || knock_changed {
+                if !new.is_empty()
+                    || process && !read_only.is_empty()
+                    || census_changed
+                    || knock_changed
+                {
                     return self.persist(AfterDurable::Effects(effects));
                 }
             }
@@ -7130,17 +7227,7 @@ impl Node {
                 .into_iter()
                 .flat_map(|read| &read.seen)
                 .filter(|id| !known.contains_key(*id));
-            let inserted = known
-                .len()
-                .checked_add(card_only.clone().count())
-                .ok_or(WireError::ResourceLimit)?;
-            let mut bloom = Bloom::empty(salt, bloom_bits_for(inserted)?)?;
-            for id in known.keys().chain(card_only) {
-                let hash = hash_canonical(&bloom_preimage(&salt, id))
-                    .map_err(|_| WireError::Schema("Bloom hash preimage"))?;
-                bloom.insert_digest(&hash);
-            }
-            Ok(bloom)
+            bloom_for_ids(salt, known.keys().chain(card_only))
         })
     }
 
@@ -7194,7 +7281,7 @@ impl Node {
                 .duplicates
                 .iter()
                 .all(|id| self.holding_index.contains(shelf, *id));
-        if live {
+        if live && page.process {
             for boxed in &page.offers {
                 if !page.retired.contains(&boxed.body_hash()) {
                     self.queue_received_box_at(
@@ -7596,6 +7683,11 @@ impl Node {
         };
         let bloom = if copy_only {
             Bloom::empty(salt, v0::MIN_BLOOM_BITS)
+        } else if let Some(ids) = self
+            .candidate_pull_on(ask.context.ring, ask.shelf)
+            .and_then(|id| self.candidate_known_ids(id, ask.shelf))
+        {
+            bloom_for_ids(salt, ids.iter())
         } else {
             self.reader_bloom(ask.shelf, salt)
         };
@@ -7654,7 +7746,10 @@ impl Node {
     ) {
         let blob = boxed.id();
         let hash = boxed.body_hash();
-        if self.opening_body_blocked(blob) || !self.requires_process(&hash) {
+        if self.opening_body_blocked(blob)
+            || self.candidate_body_only(boxed)
+            || !self.requires_process(&hash)
+        {
             return;
         }
         let held = self.holding_index.original(&self.state.held, blob, hash);
@@ -8343,6 +8438,7 @@ impl Node {
                     }
             } else {
                 include_replay
+                    && !self.candidate_body_only(boxed)
                     && if let Some(conversation) = imported {
                         !self.context_covered(
                             &hash,
@@ -8885,6 +8981,7 @@ impl Node {
         self.acceptance_write_gates.clear();
         self.reply_pulls.clear();
         self.reply_only_pulls.clear();
+        self.candidate_pulls.clear();
         self.knock_deposits.clear();
         self.prune_reader_projections();
         self.own_pull_consumers.clear();
@@ -11590,6 +11687,11 @@ impl Node {
         while self.pending.is_none() && !self.poisoned {
             if let Some(install) = self.install_candidate()? {
                 effects.extend(install);
+                break;
+            }
+            let candidate_reads = self.refresh_candidate_reads(entropy, read)?;
+            effects.extend(self.loopback_effects(candidate_reads));
+            if self.pending.is_some() {
                 break;
             }
             let posting = self.advance_knock_deposits(entropy)?;

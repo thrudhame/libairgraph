@@ -73,8 +73,10 @@ impl Node {
                     PullPriority::Interactive,
                     entropy,
                 )?;
+                self.share_candidate_pull(id);
                 self.reply_only_pulls.remove(&id);
                 self.attach_reply_owners(id, ring.epoch, shelf)?;
+                self.attach_candidate_owners(id, shelf);
                 self.advance_pulls(entropy)
             }
             PullScope::DepthSample(shelf) => {
@@ -86,9 +88,11 @@ impl Node {
                     PullPriority::Background,
                     entropy,
                 )?;
+                self.share_candidate_pull(id);
                 // The sampling owner starts every shelf before advancing the round.
                 self.reply_only_pulls.remove(&id);
                 self.attach_reply_owners(id, ring.epoch, shelf)?;
+                self.attach_candidate_owners(id, shelf);
                 self.depth_work.track_sample(shelf, id);
                 Ok(Vec::new())
             }
@@ -235,11 +239,20 @@ impl Node {
                 PullPriority::Background,
                 entropy,
             )?;
+            self.share_candidate_pull(id);
             self.reply_only_pulls.remove(&id);
             self.track_own_pull(key, id, owners);
         }
         for shelf in self.pending_reply_shelves()? {
-            self.ensure_reader_pull(ring, shelf, true, false, PullPriority::Background, entropy)?;
+            let id = self.ensure_reader_pull(
+                ring,
+                shelf,
+                true,
+                false,
+                PullPriority::Background,
+                entropy,
+            )?;
+            self.share_candidate_pull(id);
         }
         if let Some(shelf) = self.prepare_card_read(ring.epoch)? {
             let id = self.ensure_reader_pull(
@@ -258,7 +271,104 @@ impl Node {
             }
         }
         self.begin_reply_pulls(ring, entropy)?;
+        self.begin_candidate_pulls(ring, self.candidate_shelves(), entropy)?;
         self.advance_pulls(entropy)
+    }
+
+    fn share_candidate_pull(&mut self, id: PullId) {
+        if let Some(work) = self.candidate_pulls.get_mut(&id) {
+            work.exclusive = false;
+            work.seen = None;
+        }
+    }
+
+    fn attach_candidate_owners(&mut self, id: PullId, shelf: Shelf) {
+        if let Some(plan) = self.candidate_shelves().remove(&shelf) {
+            self.candidate_pulls
+                .entry(id)
+                .or_insert_with(|| CandidatePull {
+                    owners: BTreeMap::new(),
+                    exclusive: false,
+                    seen: None,
+                })
+                .owners = plan.owners;
+        }
+    }
+
+    fn begin_candidate_pulls(
+        &mut self,
+        ring: &ReaderPullRing,
+        shelves: BTreeMap<Shelf, CandidateShelf>,
+        entropy: &mut dyn Entropy,
+    ) -> Result<(), StepError> {
+        let mut shelves: Vec<_> = shelves.into_iter().collect();
+        shelves.sort_by_key(|(shelf, plan)| (!plan.live, std::cmp::Reverse(plan.newest), *shelf));
+        for (shelf, plan) in shelves {
+            let active = self.active_reader_pull(ring.context, shelf);
+            let floor =
+                self.config.distribution_centre && shelf.depth() == self.kcontrol.minimum_depth();
+            let tenant = plan.live || floor || self.tenants.contains_key(&shelf);
+            let exclusive = active
+                .and_then(|id| self.candidate_pulls.get(&id))
+                .map_or(active.is_none() && !floor, |work| work.exclusive);
+            let id = self.ensure_reader_pull(
+                ring,
+                shelf,
+                tenant,
+                false,
+                PullPriority::Background,
+                entropy,
+            )?;
+            let work = self
+                .candidate_pulls
+                .entry(id)
+                .or_insert_with(|| CandidatePull {
+                    owners: BTreeMap::new(),
+                    exclusive,
+                    seen: (exclusive && !tenant).then(BTreeSet::new),
+                });
+            if tenant {
+                work.seen = None;
+            }
+            work.owners = plan.owners;
+            self.reply_only_pulls.remove(&id);
+        }
+        Ok(())
+    }
+
+    pub(super) fn refresh_candidate_pulls(
+        &mut self,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let shelves = self.candidate_shelves();
+        let mut retire = HashSet::new();
+        self.candidate_pulls.retain(|id, owners| {
+            if self
+                .pulls
+                .get(id)
+                .is_some_and(|work| shelves.contains_key(&work.pull.shelf))
+            {
+                true
+            } else {
+                if owners.exclusive {
+                    retire.insert(*id);
+                }
+                false
+            }
+        });
+        self.retire_reader_pulls(retire);
+        let mut scheduled = false;
+        for key in self.rings.keys().copied().collect::<Vec<_>>() {
+            if let Some(ring) = self.reader_pull_ring(key) {
+                self.begin_candidate_pulls(&ring, self.candidate_shelves(), entropy)?;
+                scheduled = true;
+            }
+        }
+        if scheduled {
+            self.advance_pulls(entropy)
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     pub(super) fn schedule_new_reply_pulls(
@@ -300,6 +410,7 @@ impl Node {
                 PullPriority::Background,
                 entropy,
             )?;
+            self.share_candidate_pull(id);
             if !shared {
                 self.reply_only_pulls.insert(id);
             }
@@ -320,6 +431,18 @@ impl Node {
         if let Some(id) = self.active_reader_pull(ring.context, shelf) {
             let discovery = self.pulls.get_mut(&id).expect("active reader pull");
             discovery.priority = discovery.priority.max(priority);
+            if reconnect
+                && self
+                    .candidate_pulls
+                    .get(&id)
+                    .is_some_and(|work| work.exclusive)
+            {
+                discovery.pull.track_reconnect();
+                self.reconnect_inventory
+                    .as_mut()
+                    .expect("open reconnect")
+                    .track(id);
+            }
             if tenant
                 && let std::collections::btree_map::Entry::Vacant(entry) = self.tenants.entry(shelf)
             {

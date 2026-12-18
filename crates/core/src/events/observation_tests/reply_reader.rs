@@ -173,6 +173,277 @@ fn same_edition_late_install_pulls_the_peers_historical_stream() {
 }
 
 #[test]
+fn crossed_candidate_discovers_live_and_historical_b_shelves_without_processing() {
+    let (mut node, mut entropy, conv_id) = stored_candidate();
+    let ring = node.config.rings[0].key;
+    node.online = true;
+    node.kcontrol = KControl::new(16, 16);
+    wake_contact(&mut node, ring, holder_peer(61));
+    node.last_clock.wall = WallTime(Duration::from_secs(24 * 3600));
+    assert!(node.state.outbound_knocks[0].observe_epoch(1));
+    let accepted = &node.state.acceptance_candidates[0].accepted;
+    let shelves: Vec<_> = (0..=3)
+        .map(|tick| {
+            stream_shelf(
+                &accepted.keys.conv_secret,
+                &accepted.stream_index,
+                tick,
+                node.kcontrol.read_depth(),
+            )
+            .unwrap()
+        })
+        .collect();
+    node.schedule_pulls(ring, PullScope::RejoinReaders, &mut entropy)
+        .unwrap();
+    let context = node.context_for(ring).unwrap();
+    for (tick, shelf) in shelves.into_iter().enumerate() {
+        let id = node
+            .active_reader_pull(context, shelf)
+            .unwrap_or_else(|| panic!("missing B stream pull at tick {tick}"));
+        assert_eq!(node.tenants.contains_key(&shelf), tick >= 2);
+        assert!(!node.own_pull_consumers.contains_key(&id));
+    }
+    assert!(node.state.batch.remaining.is_none());
+    assert!(node.next_batch.is_empty());
+    assert!(!node.state.conversations.contains_key(&conv_id));
+}
+
+fn crossed_b_entries(
+    node: &Node,
+    tick: u64,
+    count: u64,
+    entropy: &mut Sequence,
+) -> Vec<VerifiedBox> {
+    let bob = provision_fresh_identity(&Secret::new([3; 32]), Secret::new([4; 32])).unwrap();
+    let candidate = &node.state.acceptance_candidates[0];
+    let mut conv = crate::recovery::Conversation::from_first_contact(
+        &node.state.outbound_knocks[0].thread.offer,
+        &candidate.accepted,
+        &bob,
+        crate::opening::ContactOrigin::Accepter {
+            thread_id: candidate.thread_id,
+        },
+        0,
+    )
+    .unwrap();
+    let author = conv.author.as_mut().unwrap();
+    let wall = conv.knowledge.clock.boundary(tick).unwrap();
+    (0..count)
+        .map(|counter| {
+            let reserve = TransactionId(2 * counter + 1);
+            let commit = TransactionId(reserve.0 + 1);
+            author
+                .reserve_position(vec![counter as u8], tick, reserve)
+                .unwrap();
+            author
+                .commit_entry(
+                    reserve,
+                    commit,
+                    &conv.knowledge,
+                    CommitContext {
+                        read_depth: node.kcontrol.read_depth(),
+                        timestamp: wall.0.as_secs(),
+                        now: wall,
+                        ttl: Node::ttl(),
+                        maximum_derive: tick,
+                    },
+                    entropy,
+                )
+                .unwrap();
+            author.place_committed(commit).unwrap().boxed
+        })
+        .collect()
+}
+
+fn candidate_get(node: &mut Node, entropy: &mut Sequence, shelf: Shelf) -> NetworkMetadata {
+    let ring = node.config.rings[0].key;
+    let context = node.context_for(ring).unwrap();
+    let holder = holder_peer(61);
+    let id = node
+        .active_reader_pull(context, shelf)
+        .expect("scheduled candidate reader");
+    // Complete discovery at this pull ID while keeping its receive owner.
+    let candidate = node.candidate_pulls.remove(&id).unwrap();
+    node.retire_reader_pulls(node.pulls.keys().copied().collect());
+    node.candidate_pulls.insert(id, candidate);
+    let mut pull = Pull::new(id, context, shelf, 0, node.config.levers, vec![]);
+    pull.discover_members(&[holder.id], true);
+    pull.index_issued(holder.id);
+    pull.index_issued(node.peer_for(ring).unwrap().id);
+    pull.observe_listing(Listing {
+        entries: vec![],
+        holder: Some(holder.id),
+    });
+    node.pulls
+        .insert(id, Discovery::new(Lookup::new(shelf.key(), vec![]), pull));
+    get_for_candidate_shelf(&node.advance_pulls(entropy).unwrap(), shelf)
+}
+
+fn get_for_candidate_shelf(effects: &Effects, shelf: Shelf) -> NetworkMetadata {
+    wake_requests(effects)
+        .find_map(|(send, verb)| {
+            matches!(verb, Verb::Get { shelf: requested, .. } if requested == shelf.placement())
+                .then_some(send.metadata)
+        })
+        .expect("candidate GET")
+}
+
+#[test]
+fn crossed_candidate_historical_get_walks_pages_without_admission_or_process() {
+    for exact_admission in [false, true] {
+        let (mut node, mut entropy, _) = stored_candidate();
+        let ring = node.config.rings[0].key;
+        node.online = true;
+        node.kcontrol = KControl::new(16, 16);
+        node.last_clock.wall = WallTime(Duration::from_secs(24 * 3600));
+        assert!(node.state.outbound_knocks[0].observe_epoch(1));
+        if exact_admission {
+            node.enable_exact_data_admission();
+        }
+        let boxes = crossed_b_entries(&node, 0, 2, &mut entropy);
+        let shelf = covering_read_shelf(boxes[0].placement()).unwrap();
+        let holder = holder_peer(61);
+        wake_contact(&mut node, ring, holder);
+        node.schedule_pulls(ring, PullScope::RejoinReaders, &mut entropy)
+            .unwrap();
+        let first = candidate_get(&mut node, &mut entropy, shelf);
+        let snapshot = fingerprint_from_digest(
+            hash_canonical(&set_fingerprint_preimage(boxes.iter().map(VerifiedBox::id))).unwrap(),
+        );
+        let data = |boxed: &VerifiedBox| {
+            Response::Data(Verb::Data {
+                shelf: shelf.placement(),
+                snapshot,
+                boxes: vec![boxed.bytes().to_vec()],
+            })
+        };
+        let effects = receive_answer(&mut node, first, data(&boxes[0]), &mut entropy);
+        let second = get_for_candidate_shelf(&effects, shelf);
+        assert_ne!(second.request, first.request);
+        let salt = [7; v0::BLOOM_SALT_BYTES];
+        let challenge = receive_answer(
+            &mut node,
+            second,
+            Response::RecognitionChallenge { salt },
+            &mut entropy,
+        );
+        let confirmation = get_for_candidate_shelf(&challenge, shelf);
+        let bloom = wake_requests(&challenge)
+            .find_map(|(_, verb)| match verb {
+                Verb::Get {
+                    recognition: Recognition::Bloom { bloom, .. },
+                    ..
+                } => Some(bloom),
+                _ => None,
+            })
+            .expect("challenge Bloom");
+        assert!(
+            bloom.contains_digest(&hash_canonical(&bloom_preimage(&salt, &boxes[0].id())).unwrap())
+        );
+        let effects = receive_answer(&mut node, confirmation, data(&boxes[1]), &mut entropy);
+        assert!(
+            effects
+                .iter()
+                .all(|effect| !matches!(effect, Effect::Persist(_)))
+        );
+        assert!(!node.tenants.contains_key(&shelf));
+        assert!(node.state.held.is_empty());
+        assert!(node.state.batch.remaining.is_none());
+        assert!(node.next_batch.is_empty());
+        let bodies =
+            &node.candidate_bodies[&node.state.acceptance_candidates[0].accepted.keys.conv_id];
+        assert_eq!(bodies.len(), 2);
+        for boxed in boxes {
+            assert_eq!(
+                bodies[&boxed.body_hash()].source.boxed.bytes(),
+                boxed.bytes()
+            );
+        }
+    }
+}
+
+#[test]
+fn crossed_candidate_retains_exact_no_fit_and_existing_bodies_across_ring_retirement() {
+    for exact_admission in [false, true] {
+        let (mut node, mut entropy, conv_id) = stored_candidate();
+        let ring = node.config.rings[0].key;
+        node.online = true;
+        node.kcontrol = KControl::new(16, 16);
+        node.config.tenant_capacity = 0;
+        node.last_clock.wall = WallTime(Duration::from_secs(24 * 3600));
+        assert!(node.state.outbound_knocks[0].observe_epoch(1));
+        if exact_admission {
+            node.enable_exact_data_admission();
+        } else {
+            node.set_store_room(0, 1);
+        }
+        let held = crossed_b_entries(&node, 0, 1, &mut entropy).pop().unwrap();
+        let live = crossed_b_entries(&node, 3, 1, &mut entropy).pop().unwrap();
+        let original = WallTime(Duration::from_secs(600));
+        node.hold_box((
+            covering_read_shelf(held.placement()).unwrap(),
+            held.clone(),
+            original,
+        ));
+        let shelf = covering_read_shelf(live.placement()).unwrap();
+        wake_contact(&mut node, ring, holder_peer(61));
+        let received = node.current_wall();
+        node.refresh_candidate_reads(&mut entropy, &mut |_| None)
+            .unwrap();
+        assert_eq!(
+            node.candidate_bodies[&conv_id][&held.body_hash()]
+                .source
+                .received,
+            original
+        );
+
+        let context = node.context_for(ring).unwrap();
+        let id = node.active_reader_pull(context, shelf).unwrap();
+        node.schedule_pulls(ring, PullScope::Wake(shelf), &mut entropy)
+            .unwrap();
+        assert_eq!(node.active_reader_pull(context, shelf), Some(id));
+        let first = candidate_get(&mut node, &mut entropy, shelf);
+        let data = || {
+            Response::Data(Verb::Data {
+                shelf: shelf.placement(),
+                snapshot: fingerprint_from_digest(
+                    hash_canonical(&set_fingerprint_preimage([live.id()])).unwrap(),
+                ),
+                boxes: vec![live.bytes().to_vec()],
+            })
+        };
+        receive_answer(&mut node, first, data(), &mut entropy);
+        assert_eq!(node.state.held.len(), 1);
+        assert!(node.state.batch.remaining.is_none());
+        assert!(node.next_batch.is_empty());
+        assert_eq!(
+            node.candidate_bodies[&conv_id][&live.body_hash()]
+                .source
+                .received,
+            received
+        );
+
+        node.schedule_pulls(ring, PullScope::RejoinReaders, &mut entropy)
+            .unwrap();
+        let retired = candidate_get(&mut node, &mut entropy, shelf);
+        node.retire_pull_context(context);
+        assert!(node.candidate_pulls.is_empty());
+        node.last_clock.wall.0 += Duration::from_secs(1);
+        assert!(receive_answer(&mut node, retired, data(), &mut entropy).is_empty());
+        assert_eq!(
+            node.candidate_bodies[&conv_id][&live.body_hash()]
+                .source
+                .received,
+            received
+        );
+        assert_eq!(
+            node.conversation_state(conv_id).capability,
+            ConversationCapability::WaitingForRoot
+        );
+    }
+}
+
+#[test]
 fn current_reply_owner_records_each_authenticated_device_once() {
     let (mut node, mut entropy, ring, bob, bob_two) = contacts();
     wake_contact(&mut node, ring, holder_peer(61));

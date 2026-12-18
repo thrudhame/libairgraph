@@ -165,6 +165,8 @@ impl Node {
         self.reply_pulls.retain(|id, _| self.pulls.contains_key(id));
         self.reply_only_pulls
             .retain(|id| self.pulls.contains_key(id));
+        self.candidate_pulls
+            .retain(|id, _| self.pulls.contains_key(id));
     }
 
     pub(in crate::events) fn retire_inactive_reply_reads(&mut self) -> Result<(), StepError> {
@@ -173,7 +175,7 @@ impl Node {
         }
         let epoch = Self::network_epoch(self.last_clock);
         let shelves = self.reply_shelves(epoch)?;
-        let retired: Vec<_> = self
+        let retired: HashSet<_> = self
             .reply_only_pulls
             .iter()
             .copied()
@@ -188,36 +190,41 @@ impl Node {
                 })
             })
             .collect();
-        if !retired.is_empty() {
-            let retired: HashSet<_> = retired.into_iter().collect();
-            let attempts: HashSet<_> = self
-                .asks
-                .trace_owners()
-                .filter_map(|(id, _, token)| retired.contains(&id).then_some(token))
-                .collect();
-            for id in retired {
-                self.reply_only_pulls.remove(&id);
-                self.reply_pulls.remove(&id);
-                self.asks.cancel_pull(id);
-                if let Some(discovery) = self.pulls.remove(&id) {
-                    if let Some(deadline) = discovery.pull.index_pause() {
-                        self.deadlines.remove(&deadline.token);
-                    }
-                    if let Some(tenant) = self.tenants.get_mut(&discovery.pull.shelf) {
-                        tenant.finish_pull();
-                    }
+        self.retire_reader_pulls(retired);
+        Ok(())
+    }
+
+    pub(in crate::events) fn retire_reader_pulls(&mut self, retired: HashSet<PullId>) {
+        if retired.is_empty() {
+            return;
+        }
+        let attempts: HashSet<_> = self
+            .asks
+            .trace_owners()
+            .filter_map(|(id, _, token)| retired.contains(&id).then_some(token))
+            .collect();
+        for id in retired {
+            self.reply_only_pulls.remove(&id);
+            self.reply_pulls.remove(&id);
+            self.candidate_pulls.remove(&id);
+            self.asks.cancel_pull(id);
+            if let Some(discovery) = self.pulls.remove(&id) {
+                if let Some(deadline) = discovery.pull.index_pause() {
+                    self.deadlines.remove(&deadline.token);
+                }
+                if let Some(tenant) = self.tenants.get_mut(&discovery.pull.shelf) {
+                    tenant.finish_pull();
                 }
             }
-            self.attempts.retain(|token, work| {
-                !matches!(work.purpose, Pending::Reader)
-                    || self.asks.ask(*token).is_some()
-                    || !attempts.contains(token)
-            });
-            self.prune_directory_owners();
-            self.prune_ask_observations();
-            self.prune_reader_projections();
         }
-        Ok(())
+        self.attempts.retain(|token, work| {
+            !matches!(work.purpose, Pending::Reader)
+                || self.asks.ask(*token).is_some()
+                || !attempts.contains(token)
+        });
+        self.prune_directory_owners();
+        self.prune_ask_observations();
+        self.prune_reader_projections();
     }
 
     pub(in crate::events) fn read_reply_boxes(

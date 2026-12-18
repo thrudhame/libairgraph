@@ -1,13 +1,163 @@
 //! Ties the durable first-contact records to installed stream state.
 use super::*;
-use crate::first_contact::CandidateRoot;
+use crate::clock::{FamilyClock, receipt_expired};
 use crate::first_contact::accept::OpenedAcceptance;
+use crate::first_contact::{AcceptanceCandidate, CandidateRoot};
+use crate::identity::{Knowledge, WriterRow};
 use crate::opening::{
     ContactOrigin, LocalOpening, Opening, OpeningEntry, OpeningPredecessor, StoredPrekey,
     first_contact_epoch,
 };
 use crate::recovery::Conversation;
 use airgraph_wire::schema::EntryBody;
+use std::ops::RangeInclusive;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CandidateReadCut {
+    epochs: RangeInclusive<u64>,
+    posted: BTreeSet<u64>,
+    depth: u16,
+}
+
+struct CandidateRead<'a> {
+    candidate: &'a AcceptanceCandidate,
+    row: &'a WriterRow,
+    clock: FamilyClock,
+    epochs: RangeInclusive<u64>,
+}
+
+impl CandidateRead<'_> {
+    fn shelf(&self, tick: u64, depth: u16) -> Shelf {
+        stream_shelf(
+            &self.candidate.accepted.keys.conv_secret,
+            &self.row.stream_index,
+            tick,
+            depth,
+        )
+        .expect("checked shelf depth")
+    }
+
+    fn matches(&self, tick: u64, paid: Shelf) -> bool {
+        self.epochs.contains(&tick) && self.shelf(tick, paid.depth()) == paid
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CandidateShelf {
+    pub(super) live: bool,
+    pub(super) newest: u64,
+    pub(super) owners: BTreeMap<ConversationId, Vec<u64>>,
+}
+
+pub(super) struct CandidatePull {
+    pub(super) owners: BTreeMap<ConversationId, Vec<u64>>,
+    pub(super) exclusive: bool,
+    pub(super) seen: Option<BTreeSet<NodeId>>,
+}
+
+pub(super) struct CandidateBody {
+    pub(super) source: BodyWork,
+    pub(super) tick: u64,
+}
+
+fn candidate_read<'a>(
+    state: &'a Snapshot,
+    candidate: &'a AcceptanceCandidate,
+    now: WallTime,
+) -> Option<(CandidateRead<'a>, &'a BTreeSet<u64>)> {
+    if candidate.root != CandidateRoot::Pending {
+        return None;
+    }
+    let local = state.self_identity.as_ref()?;
+    let thread = state
+        .outbound_knocks
+        .iter()
+        .find(|thread| thread.thread.keys.thread_id == candidate.thread_id)?;
+    let offer = &thread.thread.offer;
+    let oldest = first_contact_epoch(*thread.posted_epochs.first()?, offer.terms.epoch_hours)?;
+    let origin = ContactOrigin::Requester {
+        thread_id: candidate.thread_id,
+        e_b: candidate.accepted.binding.ephemeral_public,
+    };
+    let (clock, row) =
+        Knowledge::first_contact_profile(offer, &candidate.accepted, local, origin).ok()?;
+    let recovery = clock.recovery_epochs(now);
+    let epochs = oldest.max(*recovery.start())..=*recovery.end();
+    Some((
+        CandidateRead {
+            candidate,
+            row,
+            clock,
+            epochs,
+        },
+        &thread.posted_epochs,
+    ))
+}
+
+fn stage_candidate_body(
+    bodies: &mut BTreeMap<[u8; 32], CandidateBody>,
+    owner: &CandidateRead<'_>,
+    ticks: impl IntoIterator<Item = u64>,
+    boxed: &VerifiedBox,
+    received: WallTime,
+    read: &mut ReadBoxBody<'_>,
+    room: &mut usize,
+) -> bool {
+    let hash = boxed.body_hash();
+    if let Some(body) = bodies.get_mut(&hash) {
+        body.source.received = body.source.received.min(received);
+        if body.source.boxed.is_archived() && !boxed.is_archived() {
+            let Some(remaining) = room.checked_sub(boxed.byte_len()) else {
+                return false;
+            };
+            *room = remaining;
+            body.source.boxed = boxed.clone();
+        }
+        return true;
+    }
+    let mut ticks = ticks
+        .into_iter()
+        .filter(|&tick| owner.matches(tick, boxed.placement()))
+        .peekable();
+    if ticks.peek().is_none() {
+        return true;
+    }
+    let Ok(frame) = boxed.open_frame(read) else {
+        return true;
+    };
+    for tick in ticks {
+        if !matches!(
+            crate::receiver::authenticate_candidate_piece(
+                &owner.candidate.accepted.keys.conv_secret,
+                owner.row,
+                tick,
+                &frame,
+            ),
+            Ok(Some(_))
+        ) {
+            continue;
+        }
+        if !boxed.is_archived() {
+            let Some(remaining) = room.checked_sub(boxed.byte_len()) else {
+                return false;
+            };
+            *room = remaining;
+        }
+        bodies.insert(
+            hash,
+            CandidateBody {
+                source: BodyWork {
+                    boxed: boxed.clone(),
+                    received,
+                    replay: false,
+                },
+                tick,
+            },
+        );
+        break;
+    }
+    true
+}
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +250,202 @@ impl ConversationState {
 }
 
 impl Node {
+    pub(super) fn candidate_shelves(&self) -> BTreeMap<Shelf, CandidateShelf> {
+        let now = self.current_wall();
+        let mut shelves = BTreeMap::<_, CandidateShelf>::new();
+        for candidate in &self.state.acceptance_candidates {
+            let Some((plan, _)) = candidate_read(&self.state, candidate, now) else {
+                continue;
+            };
+            let current = plan.clock.epoch(now);
+            for tick in plan.epochs.clone().rev() {
+                let shelf = plan.shelf(tick, self.kcontrol.read_depth());
+                let owners = shelves.entry(shelf).or_default();
+                owners.live |= tick >= current.saturating_sub(1);
+                owners.newest = owners.newest.max(tick);
+                owners
+                    .owners
+                    .entry(candidate.accepted.keys.conv_id)
+                    .or_default()
+                    .push(tick);
+            }
+        }
+        shelves
+    }
+
+    fn candidate_body_room(&self) -> usize {
+        let used = self
+            .candidate_bodies
+            .values()
+            .flatten()
+            .map(|(_, body)| &body.source.boxed)
+            .filter(|boxed| !boxed.is_archived())
+            .map(VerifiedBox::byte_len)
+            .sum::<usize>();
+        v0::REASSEMBLY_BYTES.saturating_sub(used)
+    }
+
+    fn stage_candidate_retained(&mut self, read: &mut ReadBoxBody<'_>) {
+        let now = self.current_wall();
+        let mut room = self.candidate_body_room();
+        for candidate in &self.state.acceptance_candidates {
+            let Some((owner, _)) = candidate_read(&self.state, candidate, now) else {
+                continue;
+            };
+            let bodies = self
+                .candidate_bodies
+                .entry(candidate.accepted.keys.conv_id)
+                .or_default();
+            let held = self
+                .state
+                .held
+                .iter()
+                .map(|(_, boxed, received)| (boxed, received));
+            let processing = self
+                .state
+                .batch
+                .processing
+                .values()
+                .map(|(boxed, received)| (boxed, received));
+            for (boxed, &received) in held.chain(processing) {
+                if !receipt_expired(received, Self::ttl(), now) {
+                    stage_candidate_body(
+                        bodies,
+                        &owner,
+                        owner.epochs.clone(),
+                        boxed,
+                        received,
+                        read,
+                        &mut room,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn observe_candidate_data(
+        &mut self,
+        ask: Ask,
+        consumers: &[PullId],
+        verified: &[VerifiedBox],
+        read: &mut ReadBoxBody<'_>,
+    ) -> bool {
+        let now = self.current_wall();
+        let mut room = self.candidate_body_room();
+        let mut fits = true;
+        for &id in consumers {
+            let Some(pull) = self.pulls.get(&id).map(|work| &work.pull) else {
+                continue;
+            };
+            if pull.context != ask.context || pull.shelf != ask.shelf {
+                continue;
+            }
+            let Some(owner) = self.candidate_pulls.get_mut(&id) else {
+                continue;
+            };
+            for candidate in &self.state.acceptance_candidates {
+                let id = candidate.accepted.keys.conv_id;
+                let Some(ticks) = owner.owners.get(&id) else {
+                    continue;
+                };
+                let Some((plan, _)) = candidate_read(&self.state, candidate, now) else {
+                    continue;
+                };
+                let bodies = self.candidate_bodies.entry(id).or_default();
+                for boxed in verified {
+                    let (boxed, received) = self
+                        .holding_index
+                        .original(&self.state.held, boxed.id(), boxed.body_hash())
+                        .map_or((boxed, now), |(_, boxed, received)| (boxed, *received));
+                    if !receipt_expired(received, Self::ttl(), now) {
+                        fits &= stage_candidate_body(
+                            bodies,
+                            &plan,
+                            ticks.iter().copied(),
+                            boxed,
+                            received,
+                            read,
+                            &mut room,
+                        );
+                    }
+                }
+            }
+            if fits && let Some(seen) = &mut owner.seen {
+                seen.extend(verified.iter().map(VerifiedBox::id));
+            }
+        }
+        fits
+    }
+
+    pub(super) fn candidate_body_only(&self, boxed: &VerifiedBox) -> bool {
+        let now = self.current_wall();
+        let paid = boxed.placement();
+        // Skip ordinary PROCESS only when no installed receive scope can
+        // claim this paid stamp. Pending custody never counts as that scope.
+        self.state.acceptance_candidates.iter().any(|candidate| {
+            candidate_read(&self.state, candidate, now)
+                .is_some_and(|(plan, _)| plan.epochs.clone().any(|tick| plan.matches(tick, paid)))
+        }) && !self.state.conversations.values().any(|conv| {
+            conv.knowledge
+                .writers
+                .iter()
+                .filter(|row| row.current_writer())
+                .any(|row| {
+                    conv.receive_epochs(now, self.private_receive_is_live())
+                        .any(|tick| {
+                            stream_shelf(
+                                &conv.knowledge.secret,
+                                &row.stream_index,
+                                tick,
+                                paid.depth(),
+                            )
+                            .is_ok_and(|shelf| shelf == paid)
+                        })
+                })
+        })
+    }
+
+    pub(super) fn refresh_candidate_reads(
+        &mut self,
+        entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<Effects, StepError> {
+        let now = self.current_wall();
+        let depth = self.kcontrol.read_depth();
+        let cut: BTreeMap<_, _> = self
+            .state
+            .acceptance_candidates
+            .iter()
+            .filter_map(|candidate| {
+                let (plan, posted) = candidate_read(&self.state, candidate, now)?;
+                Some((
+                    candidate.accepted.keys.conv_id,
+                    CandidateReadCut {
+                        epochs: plan.epochs,
+                        posted: posted.clone(),
+                        depth,
+                    },
+                ))
+            })
+            .collect();
+        self.candidate_bodies.retain(|id, bodies| {
+            let Some(scope) = cut.get(id) else {
+                return false;
+            };
+            bodies.retain(|_, body| {
+                scope.epochs.contains(&body.tick)
+                    && !receipt_expired(body.source.received, Self::ttl(), now)
+            });
+            !bodies.is_empty()
+        });
+        if self.candidate_read_cut == cut {
+            return Ok(Vec::new());
+        }
+        self.candidate_read_cut = cut;
+        self.stage_candidate_retained(read);
+        self.refresh_candidate_pulls(entropy)
+    }
+
     pub(super) fn observe_contact_epoch(&mut self) {
         let epoch = Self::network_epoch(self.last_clock);
         for thread in &mut self.state.outbound_knocks {
