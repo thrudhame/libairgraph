@@ -273,6 +273,12 @@ recipient closes it once. Standalone mover ingress still reports `Refused`.
 An already admitted independent final reply retains exact custody; existing
 same-session send abandonment still cancels its reply with `GaveUp`.
 
+`GaveUp` ends the token in core, including any named fallbacks still attached
+to a shared directory flight. An enqueue refusal caused by a mismatched
+request or route is treated as an unsent effect: the driver reports the same
+`GaveUp` used for capacity refusal when the send owns a request attempt, or
+drops a reply. Polling continues.
+
 The mover binds a partial reply to the exact outbound transfer matched by
 authenticated OPEN, even when a carried reply uses a different session.
 It shares that request's original give-up, including across same-ask GET

@@ -7,7 +7,7 @@ use airgraph_wire::{
     mover_frame::{FrameKind, MessageOpen, SelectiveAck, decode_frame},
     recognition::{Recognition, fingerprint_from_digest, set_fingerprint_preimage},
     schema::{Response, Verb},
-    v0::{MOVER_RETRIES, MOVER_WINDOW},
+    v0::{MAX_HELPERS, MOVER_RETRIES, MOVER_WINDOW, REQUEST_LIFETIME_SECS, SESSION_LIFETIME_SECS},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,6 +275,257 @@ fn envelope(metadata: NetworkMetadata, bytes: &[u8]) -> NetworkEnvelope {
         metadata,
         body: BoundedBytes::new(bytes.to_vec(), ByteLimit(bytes.len())).unwrap(),
     }
+}
+
+async fn poll_send_effect(
+    node: &mut Node,
+    send: NetworkEnvelope,
+) -> Result<Option<Output>, DriverError> {
+    node.poll_with(Duration::ZERO, async |node, _| {
+        node.drive_effects(ProducedEffects {
+            input: CoreInput::ClockAdvanced,
+            step: node.step_sequence,
+            effects: vec![Effect::Send(Box::new(send))],
+        })?;
+        Ok(node.events.pop_front())
+    })
+    .await
+}
+
+async fn send_then_poll(node: &mut Node, send: NetworkEnvelope) -> Vec<Output> {
+    let mut outputs: Vec<_> = poll_send_effect(node, send)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    while let Some(output) = node.poll_output(Duration::ZERO).await.unwrap() {
+        outputs.push(output);
+    }
+    assert!(matches!(node.poll_state, PollState::Running));
+    outputs
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn send_enqueue_retired_carried_request_reports_gave_up_and_keeps_polling() {
+    let (_root, mut node, mut carrier, ctx, carrier_peer) = request_path_nodes(true).await;
+    let ring = ctx.ring;
+    assert!(request_path_queue(&mut node, ctx, carrier_peer).is_none());
+    // Establish a real carrier session; the warm-up PING need not get a reply.
+    node.flush_movers().await.unwrap();
+    for _ in 0..2 {
+        let output = receive(&mut carrier, node.clock.sample().unwrap()).await;
+        send(&carrier, &output.datagrams).await;
+        node.service_turn(None).await.unwrap();
+    }
+
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let direct = NetworkMetadata {
+        request: RequestToken {
+            context: ctx,
+            id: RequestId([0x37; 32]),
+        },
+        origin: node.core.peer_for(ring).unwrap(),
+        recipient: Peer {
+            id: [0x38; 32],
+            pointer: silent.local_addr().unwrap(),
+        },
+        path: NetworkPath::Direct,
+        origin_validation: OriginValidation::Unvalidated,
+        reverse_path: None,
+    };
+    let verb = Verb::FindNode { target: [0x39; 32] };
+    assert!(
+        node.queue_send(
+            envelope(direct, &verb.encode().unwrap()),
+            Producer::MoverApi,
+        )
+        .unwrap()
+        .is_none()
+    );
+    let first_handshake = node.clock.monotonic().0;
+    for retry in 0..=u32::from(MOVER_RETRIES) + 1 {
+        advance_to(&mut node, first_handshake + Duration::from_secs(2) * retry);
+        node.flush_movers().await.unwrap();
+    }
+    let forward = Verb::Forward {
+        to: direct.recipient.pointer,
+        hops_left: MAX_HELPERS,
+        message: Box::new(verb),
+    }
+    .encode()
+    .unwrap();
+    let carried = NetworkMetadata {
+        recipient: carrier_peer,
+        ..direct
+    };
+    assert!(
+        node.queue_send(envelope(carried, &forward), Producer::MoverApi)
+            .unwrap()
+            .is_none()
+    );
+    node.flush_movers().await.unwrap();
+    let through = node.clock.monotonic().0 + Duration::from_secs(REQUEST_LIFETIME_SECS);
+    advance_to(&mut node, through);
+    node.flush_movers().await.unwrap();
+    let token = Some(direct.request.id.0);
+    let observed = request_path_facts(&node);
+    let retirement = observed
+        .iter()
+        .filter(|fact| fact.token == token)
+        .filter(|fact| {
+            matches!(
+                fact.stage,
+                "completion" | "transfer_reserved" | "mover_retired"
+            )
+        })
+        .map(|fact| (fact.stage, fact.reason))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        retirement,
+        [
+            ("mover_retired", "handshake_expired"),
+            ("completion", "direct_unreachable"),
+            ("transfer_reserved", "session_available"),
+            ("mover_retired", "request_lifetime"),
+            ("completion", "gave_up"),
+        ]
+    );
+    node.events.clear();
+
+    let next = Peer {
+        id: [0x40; 32],
+        pointer: std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap(),
+    };
+    let output = send_then_poll(
+        &mut node,
+        envelope(
+            NetworkMetadata {
+                recipient: next,
+                ..direct
+            },
+            &forward,
+        ),
+    )
+    .await;
+    let result = facts(&output)
+        .filter(|fact| fact.token == token)
+        .map(|fact| (fact.stage, fact.reason, fact.pointer))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        result,
+        [
+            ("driver_handoff", "queue_effect", next.pointer),
+            ("mover_rejected", "unknown_request", next.pointer),
+            ("completion", "gave_up", next.pointer),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn send_enqueue_retired_reverse_path_drops_reply_without_completion() {
+    use crate::udp::tests::response;
+
+    let (_root, mut node, _peer, ctx, remote) = request_path_nodes(true).await;
+    let ingress_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let inbound = NetworkMetadata {
+        request: RequestToken {
+            context: ctx,
+            id: RequestId([0x41; 32]),
+        },
+        origin: Peer {
+            pointer: ingress_socket.local_addr().unwrap(),
+            ..remote
+        },
+        recipient: node.core.peer_for(ctx.ring).unwrap(),
+        path: NetworkPath::Direct,
+        origin_validation: OriginValidation::Unvalidated,
+        reverse_path: None,
+    };
+    drop(ingress_socket);
+    let clock = node.clock.sample().unwrap();
+    let body = Verb::Get {
+        shelf: Shelf::cut(0, [0; 32]).unwrap().placement(),
+        recognition: Recognition::Fingerprint([1; 16]),
+    }
+    .encode()
+    .unwrap();
+    let (_requester, received) = tokio::time::timeout(
+        Duration::from_secs(5),
+        open_get(
+            node.movers.get_mut(&ctx.ring).unwrap(),
+            inbound,
+            &body,
+            clock,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(received.reverse_path.is_some());
+    advance_to(
+        &mut node,
+        clock.monotonic.0 + Duration::from_secs(SESSION_LIFETIME_SECS),
+    );
+    node.flush_movers().await.unwrap();
+    assert!(!node.movers[&ctx.ring].relay_ingress_present(received));
+    node.events.clear();
+
+    let output = send_then_poll(
+        &mut node,
+        response(received, Response::Refused { closer: vec![] }),
+    )
+    .await;
+    let result = facts(&output)
+        .filter(|fact| fact.token == Some(inbound.request.id.0))
+        .map(|fact| (fact.stage, fact.reason))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        result,
+        [
+            ("driver_handoff", "queue_effect"),
+            ("mover_rejected", "unknown_request"),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn send_enqueue_wire_error_still_drains_diagnostics_and_stops_polling() {
+    let (_root, mut node, _peer, ctx, remote) = request_path_nodes(true).await;
+    let metadata = NetworkMetadata {
+        request: RequestToken {
+            context: ctx,
+            id: RequestId([0x42; 32]),
+        },
+        origin: node.core.peer_for(ctx.ring).unwrap(),
+        recipient: remote,
+        path: NetworkPath::Direct,
+        origin_validation: OriginValidation::Unvalidated,
+        reverse_path: None,
+    };
+    let first = poll_send_effect(&mut node, envelope(metadata, &[]))
+        .await
+        .unwrap();
+    let second = node.poll_output(Duration::ZERO).await.unwrap();
+    let output: Vec<_> = first.into_iter().chain(second).collect();
+    assert_eq!(
+        facts(&output)
+            .map(|fact| (fact.stage, fact.reason))
+            .collect::<Vec<_>>(),
+        [
+            ("driver_handoff", "queue_effect"),
+            ("mover_rejected", "wire"),
+        ]
+    );
+    assert!(matches!(
+        node.poll_output(Duration::ZERO).await,
+        Err(DriverError::Mover(MoverError::Wire(_)))
+    ));
+    assert!(matches!(
+        node.poll_output(Duration::ZERO).await,
+        Err(DriverError::PollStopped)
+    ));
 }
 
 async fn send(mover: &UdpMover, packets: &[Datagram]) {

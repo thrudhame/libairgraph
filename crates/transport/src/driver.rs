@@ -2443,23 +2443,15 @@ impl Node {
         for (effect, work) in effects.into_iter().enumerate() {
             match work {
                 Effect::Send(envelope) => {
-                    let metadata = envelope.metadata;
-                    match self.queue_send(
+                    if let Some(completion) = self.queue_send(
                         *envelope,
                         Producer::Core {
                             input,
                             step,
                             effect,
                         },
-                    ) {
-                        Ok(Some(completion)) => completions.push_back(*completion),
-                        Ok(None) => {}
-                        Err(DriverError::Mover(
-                            MoverError::UnknownRequest | MoverError::Expired,
-                        )) if self.parked.as_ref().is_some_and(|(_, ingress, _)| {
-                            ingress.reverse_path == metadata.reverse_path
-                        }) => {}
-                        Err(error) => return Err(error),
+                    )? {
+                        completions.push_back(*completion);
                     }
                 }
                 Effect::ArmDeadline(deadline) => {
@@ -2593,6 +2585,14 @@ impl Node {
         }
         let current = self.core.context_for(context.ring);
         if self.network_permitted() && current != Some(context) && original.reverse_path.is_some() {
+            // This is the driver's generation fence, before mover enqueue.
+            if self
+                .parked
+                .as_ref()
+                .is_some_and(|(_, ingress, _)| ingress.reverse_path == original.reverse_path)
+            {
+                return Ok(None);
+            }
             return Err(MoverError::UnknownRequest.into());
         }
         if !self.network_permitted() || current != Some(context) {
@@ -2649,14 +2649,13 @@ impl Node {
         let admitted = matches!(&admission, Ok(QueueAdmission::Queued))
             || matches!(&admission, Ok(QueueAdmission::Reused(fact)) if fact.outcome == AdmissionOutcome::Duplicate);
         self.core.settle_named_scope(metadata, admitted);
-        let admission = admission?;
         Ok(match admission {
-            QueueAdmission::Queued => {
+            Ok(QueueAdmission::Queued) => {
                 self.core.settle_relay_admission(metadata, true);
                 None
             }
-            QueueAdmission::AtCapacity(completion) => completion,
-            QueueAdmission::Reused(admission) => {
+            Ok(QueueAdmission::AtCapacity(completion)) => completion,
+            Ok(QueueAdmission::Reused(admission)) => {
                 self.core.settle_relay_admission(
                     metadata,
                     admission.outcome == AdmissionOutcome::Duplicate,
@@ -2664,6 +2663,10 @@ impl Node {
                 self.events.push_back(Output::TransferAdmission(admission));
                 None
             }
+            Err(error) if enqueue_not_sent(&error) => {
+                self.core.unsent_request_completion(metadata).map(Box::new)
+            }
+            Err(error) => return Err(error.into()),
         })
     }
     fn finish_durable(
@@ -4223,6 +4226,25 @@ fn peer_rejection(error: &MoverError) -> bool {
         MoverError::Socket(_) | MoverError::Offline | MoverError::Exhausted
     )
 }
+
+fn enqueue_not_sent(error: &MoverError) -> bool {
+    match error {
+        MoverError::UnknownRequest
+        | MoverError::Expired
+        | MoverError::Unvalidated
+        | MoverError::WrongPeer
+        | MoverError::Conflict => true,
+        MoverError::Socket(_)
+        | MoverError::Wire(_)
+        | MoverError::Crypto(_)
+        | MoverError::Replay
+        | MoverError::Limit
+        | MoverError::Exhausted
+        | MoverError::Offline
+        | MoverError::InvalidState => false,
+    }
+}
+
 fn persistence_failure(error: &DriverError) -> PersistenceFailure {
     match error {
         DriverError::UnsupportedStoreSchema => PersistenceFailure::UnsupportedVersion,
@@ -4261,6 +4283,38 @@ mod tests {
     mod review_corrections;
     mod session_retirement;
     mod store_worker;
+
+    #[test]
+    fn send_enqueue_classifier_only_recovers_request_and_route_disagreements() {
+        use crate::udp::SocketOperation;
+
+        let not_sent = [
+            MoverError::UnknownRequest,
+            MoverError::Expired,
+            MoverError::Unvalidated,
+            MoverError::WrongPeer,
+            MoverError::Conflict,
+        ];
+        let fatal = [
+            MoverError::Socket(SocketError {
+                operation: SocketOperation::Send,
+                error: std::io::ErrorKind::PermissionDenied.into(),
+            }),
+            MoverError::Wire(airgraph_wire::WireError::Truncated),
+            MoverError::Crypto(airgraph_crypto::CryptoError::Entropy),
+            MoverError::Replay,
+            MoverError::Limit,
+            MoverError::Exhausted,
+            MoverError::Offline,
+            MoverError::InvalidState,
+        ];
+        for error in not_sent {
+            assert!(enqueue_not_sent(&error), "{error:?}");
+        }
+        for error in fatal {
+            assert!(!enqueue_not_sent(&error), "{error:?}");
+        }
+    }
 
     // Inspect the image of the already-open store after the Census retry test
     // stops. This is not the startup route and does not reopen the locked store.
