@@ -7,14 +7,15 @@ use crate::identity::{
 use crate::stream::{Position, encode_inner_secret, erase_value, stream_seal, stream_shelf};
 use crate::tenant::{CheckedFrame, ReadBoxBody, Shelf, VerifiedBox};
 use airgraph_crypto::aead::aead_open;
+use airgraph_crypto::agreement::EphemeralPublic;
 use airgraph_crypto::digest::hash_raw;
 use airgraph_crypto::sign::CheckedVerifyingKey;
 use airgraph_wire::codec::{Value, decode_padded_one, decode_strict};
-use airgraph_wire::schema::{DeviceCert, InnerEnvelope, Piece, b, tuple};
+use airgraph_wire::schema::{DeviceCert, EntryBody, InnerEnvelope, Piece, PrekeyEntry, b, tuple};
 use airgraph_wire::v0::TYPE_ENTRIES;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiveError {
@@ -24,6 +25,8 @@ pub enum ReceiveError {
     Certificate,
     PieceSignature,
     InnerSignature,
+    ControlSignature,
+    PrekeyBinding,
     ForeignConversation,
     NotCurrentWriter,
     Position,
@@ -41,7 +44,7 @@ pub struct VerifiedEntry {
     pub parents: Vec<[u8; 32]>,
     pub display_timestamp: u64,
     pub k_attested: u16,
-    pub payload: Zeroizing<Vec<u8>>,
+    pub body: EntryBody,
     pub encrypted: Vec<u8>,
     signed: SignedBranch,
 }
@@ -90,6 +93,10 @@ fn mark_fork_branches(branches: &mut EntryBranches) {
 }
 
 impl VerifiedEntry {
+    pub fn content(&self) -> Option<&[u8]> {
+        self.body.as_content()
+    }
+
     pub(crate) fn stream_position(&self) -> EntryPosition {
         (self.author_cert, self.stream_index, self.position)
     }
@@ -136,15 +143,17 @@ impl BranchEvidence {
                 let mut value = decode_strict(bytes).map_err(|_| ReceiveError::Shape)?;
                 let parsed = InnerEnvelope::from_value(&value);
                 erase_value(&mut value);
-                let mut inner = parsed.map_err(|_| ReceiveError::Shape)?;
+                let inner = parsed.map_err(|_| ReceiveError::Shape)?;
                 let digest = verify_inner(
                     &inner,
                     &device_key,
                     conversation.unwrap_or(inner.conv_id),
                     position,
-                );
-                inner.payload.zeroize();
-                if digest? != content {
+                )?;
+                if let EntryBody::Prekey(prekey) = &inner.body {
+                    verify_prekey_binding(prekey, certificate.persona_pub, cert, inner.conv_id)?;
+                }
+                if digest != content {
                     return Err(ReceiveError::InnerSignature);
                 }
                 Ok(Self::Readable(Box::new(SignedBranch {
@@ -1038,7 +1047,7 @@ fn sign_fixture_branch(entry: &mut VerifiedEntry) {
         position: entry.position,
         parents: entry.parents.clone(),
         ts: entry.display_timestamp,
-        payload: entry.payload.to_vec(),
+        body: entry.body.clone(),
         k_attested: entry.k_attested,
         sender_sig: [0; 64],
     };
@@ -1066,7 +1075,7 @@ fn reference_audit_entry() -> VerifiedEntry {
         parents: vec![],
         display_timestamp: 0,
         k_attested: 4,
-        payload: Zeroizing::new(vec![42]),
+        body: EntryBody::content(vec![42]),
         encrypted: vec![],
         signed: unsigned_fixture_branch(),
     }
@@ -1328,7 +1337,7 @@ fn reader_evidence_levels_off_and_never_persists_entry_bodies() {
                 parents: vec![],
                 display_timestamp: 0,
                 k_attested: 4,
-                payload: Zeroizing::new(vec![]),
+                body: EntryBody::content(Vec::new()),
                 encrypted: body.clone(),
                 signed: unsigned_fixture_branch(),
             };
@@ -1362,7 +1371,7 @@ fn fork_bodies_are_referenced_beyond_the_ordinary_evidence_window() {
         parents: Vec::new(),
         display_timestamp: 0,
         k_attested: 4,
-        payload: Zeroizing::new(Vec::new()),
+        body: EntryBody::content(Vec::new()),
         encrypted: Vec::new(),
         signed: unsigned_fixture_branch(),
     };
@@ -1409,7 +1418,7 @@ fn receipt_flag_survives_restore_without_relabeling_earlier_receipts() {
         parents: vec![],
         display_timestamp: 0,
         k_attested: 4,
-        payload: Zeroizing::new(vec![]),
+        body: EntryBody::content(Vec::new()),
         encrypted: vec![],
         signed: unsigned_fixture_branch(),
     };
@@ -1439,7 +1448,7 @@ fn evidence_only_can_prove_a_fork_but_cannot_install_or_be_reoffered() {
         parents: vec![],
         display_timestamp: 0,
         k_attested: 4,
-        payload: Zeroizing::new(vec![]),
+        body: EntryBody::content(Vec::new()),
         encrypted: vec![],
         signed: unsigned_fixture_branch(),
     };
@@ -1517,6 +1526,7 @@ pub(crate) enum BodyProbe {
 struct OpenContext {
     authenticated: AuthenticatedPiece,
     stream_index: [u8; 16],
+    writer_generation: u64,
     conv: [u8; 32],
     tip: crate::stream::Tip,
     encrypted: Vec<Option<Vec<u8>>>,
@@ -2063,6 +2073,7 @@ impl AuthenticatedPiece {
         OpenContext {
             authenticated: self,
             stream_index: row.stream_index,
+            writer_generation: row.generation,
             conv: knowledge.conv_id,
             tip: material.tip,
             encrypted: material.encrypted,
@@ -2175,7 +2186,81 @@ fn verify_inner(
     device_key
         .verify_strict(&preimage, &inner.sender_sig)
         .map_err(|_| ReceiveError::InnerSignature)?;
+    verify_control_signature(&inner.body, device_key)?;
     Ok(airgraph_crypto::digest::body_hash(&preimage))
+}
+
+fn verify_control_signature(
+    body: &EntryBody,
+    device_key: &CheckedVerifyingKey,
+) -> Result<(), ReceiveError> {
+    let (preimage, sig) = match body {
+        EntryBody::Content(_) => return Ok(()),
+        EntryBody::Prekey(prekey) => (
+            prekey.signed_preimage().map_err(|_| ReceiveError::Shape)?,
+            &prekey.sig,
+        ),
+        EntryBody::Fate(fate) => (fate.signed_preimage(), &fate.sig),
+    };
+    device_key
+        .verify_strict(&preimage, sig)
+        .map_err(|_| ReceiveError::ControlSignature)
+}
+
+fn verify_prekey_binding(
+    prekey: &PrekeyEntry,
+    persona: [u8; 32],
+    cert: [u8; 32],
+    conv_id: [u8; 32],
+) -> Result<(), ReceiveError> {
+    if prekey.persona_pub != persona || prekey.cert_digest != cert || prekey.conv_id != conv_id {
+        return Err(ReceiveError::PrekeyBinding);
+    }
+    EphemeralPublic::from_bytes(prekey.public_key)
+        .validate()
+        .map_err(|_| ReceiveError::PrekeyBinding)
+}
+
+#[test]
+fn signed_envelope_cannot_substitute_for_a_fate_signature() {
+    use airgraph_crypto::{
+        Secret,
+        sign::{public_key, sign},
+    };
+    use airgraph_wire::schema::FateEntry;
+
+    let secret = Secret::new([3; 32]);
+    let key = check_device_signing_key(&public_key(&secret)).unwrap();
+    let mut fate = FateEntry {
+        reply_entropy: [4; 16],
+        accepter_ephemeral: [5; 32],
+        winner: None,
+        transcript_hash: [6; 32],
+        sig: [0; 64],
+    };
+    fate.sig = sign(&secret, &fate.signed_preimage());
+    let mut inner = InnerEnvelope {
+        conv_id: [7; 32],
+        position: Position {
+            epoch: 2,
+            counter: 0,
+        },
+        parents: Vec::new(),
+        ts: 0,
+        body: EntryBody::Fate(fate.clone()),
+        k_attested: 4,
+        sender_sig: [0; 64],
+    };
+    inner.sender_sig = sign(&secret, &encode_inner_secret(&inner, false).unwrap());
+    verify_inner(&inner, &key, inner.conv_id, inner.position).unwrap();
+
+    fate.reply_entropy[0] ^= 1;
+    inner.body = EntryBody::Fate(fate);
+    inner.sender_sig = sign(&secret, &encode_inner_secret(&inner, false).unwrap());
+    assert_eq!(
+        verify_inner(&inner, &key, inner.conv_id, inner.position),
+        Err(ReceiveError::ControlSignature)
+    );
 }
 
 fn open_inner(
@@ -2194,7 +2279,7 @@ fn open_inner(
         decode_padded_one(inner_bytes.as_slice()).map_err(|_| ReceiveError::Shape)?;
     let parsed = InnerEnvelope::from_value(&value);
     erase_value(&mut value);
-    let mut inner = parsed.map_err(|_| ReceiveError::Shape)?;
+    let inner = parsed.map_err(|_| ReceiveError::Shape)?;
     let signed_content = verify_inner(
         &inner,
         &context.authenticated.device_key,
@@ -2203,18 +2288,28 @@ fn open_inner(
             epoch: context.tip.epoch,
             counter,
         },
-    );
-    let payload = Zeroizing::new(std::mem::take(&mut inner.payload));
+    )?;
+    if let EntryBody::Prekey(prekey) = &inner.body {
+        if prekey.generation != context.writer_generation {
+            return Err(ReceiveError::PrekeyBinding);
+        }
+        verify_prekey_binding(
+            prekey,
+            context.authenticated.certificate.persona_pub,
+            context.authenticated.cert,
+            context.conv,
+        )?;
+    }
     Ok(Some(VerifiedEntry {
         entry_id: hash_raw(encrypted),
-        signed_content: signed_content?,
+        signed_content,
         author_cert: context.authenticated.cert,
         stream_index: context.stream_index,
         position: inner.position,
         parents: inner.parents,
         display_timestamp: inner.ts,
         k_attested: inner.k_attested,
-        payload,
+        body: inner.body,
         encrypted: encrypted.to_vec(),
         signed: SignedBranch {
             certificate: context.authenticated.certificate,

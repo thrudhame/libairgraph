@@ -17,6 +17,12 @@ impl EphemeralPublic {
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
+
+    /// Reject points that cannot contribute to a clamped X25519 agreement.
+    /// The probe scalar is public; actual agreements also check the result.
+    pub fn validate(&self) -> Result<(), CryptoError> {
+        checked_agreement(&[0; 32], &self.0).map(drop)
+    }
 }
 
 #[derive(Debug)]
@@ -86,6 +92,17 @@ mod tests {
                 .is_err()
         );
         assert_eq!(EphemeralPublic::from_bytes([3; 32]).as_bytes(), &[3; 32]);
+    }
+
+    #[test]
+    fn rejects_unusable_public_keys_at_admission() {
+        let mut one = [0; 32];
+        one[0] = 1;
+        for unusable in [[0; 32], one] {
+            assert!(EphemeralPublic::from_bytes(unusable).validate().is_err());
+        }
+        let private = EphemeralSecret::from_bytes(Secret::new([1; 32]));
+        private.public_key().validate().unwrap();
     }
 
     #[test]

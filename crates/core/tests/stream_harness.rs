@@ -23,7 +23,7 @@ use airgraph_crypto::digest::{hash_canonical, mine_outer_postage};
 use airgraph_crypto::sign::{public_key, sign};
 use airgraph_store::{DurableBytes, FileStore, OpenMode, StoreLimits};
 use airgraph_wire::codec::{Value, encode_canonical};
-use airgraph_wire::schema::{BoxFrame, Card, FragHeader, InnerEnvelope, Piece, b};
+use airgraph_wire::schema::{BoxFrame, Card, EntryBody, FragHeader, InnerEnvelope, Piece, b};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -342,7 +342,7 @@ fn explicit_publishes_reserve_and_commit_only_the_named_stream() {
         let conversation = &state.conversations[&entry.conv_id];
         let opened =
             verify_open_entry(&conversation.knowledge, &entry.boxed, &[epoch], 0..1, 8).unwrap();
-        assert_eq!(opened.entries[0].payload.as_slice(), label);
+        assert_eq!(opened.entries[0].content().unwrap(), label);
         assert_eq!(
             conversation.author.as_ref().unwrap().parents(),
             &[entry.entry_id]
@@ -544,7 +544,7 @@ fn genuine_writer_to_read_only_knowledge_to_verified_content() {
     let mut opened = verify_open_entry(knowledge, &entry.boxed, &[10], 0..16, 8).unwrap();
     assert_eq!(opened.entries.len(), 1);
     let verified = opened.entries.remove(0);
-    assert_eq!(verified.payload.as_slice(), b"offline message");
+    assert_eq!(verified.content().unwrap(), b"offline message");
     assert_eq!(verified.entry_id, entry.entry_id);
     assert_eq!(
         verified.position,
@@ -1678,7 +1678,7 @@ fn c19_restored_writer_with_history(cut_before_exact_commit: bool) {
     )
     .unwrap();
     assert_eq!(opened.entries[0].parents, vec![previous.entry_id]);
-    assert_eq!(opened.entries[0].payload.as_slice(), payload);
+    assert_eq!(opened.entries[0].content().unwrap(), payload);
     if cut_before_exact_commit {
         assert!(
             kernel.publication_outcomes.is_empty(),
@@ -2901,7 +2901,7 @@ fn authenticated_batch_with_parents(
             position: case.position,
             parents: parents.to_vec(),
             ts: case.timestamp,
-            payload: case.payload.to_vec(),
+            body: EntryBody::content(case.payload.to_vec()),
             k_attested: 4,
             sender_sig: [0; 64],
         };
@@ -3447,7 +3447,7 @@ fn d_c10_entry_fork_custody(archive_first: bool) {
             position: case.position,
             parents: Vec::new(),
             ts: case.timestamp,
-            payload: payload.to_vec(),
+            body: EntryBody::content(payload.to_vec()),
             k_attested: 4,
             sender_sig: [0; 64],
         };
@@ -3608,7 +3608,7 @@ fn d_c10_entry_fork_custody(archive_first: bool) {
                     counter: 18
                 }
             );
-            assert_eq!(decoded.payload, payload);
+            assert_eq!(decoded.body.as_content().unwrap(), payload);
         } else {
             assert_eq!(
                 evidence,
@@ -3988,7 +3988,7 @@ fn clock_progress_prunes_old_bundle_roots_and_keeps_listener_and_writer_live() {
     );
     let opened = verify_open_entry(knowledge, &boxed, &[93, 92], 0..4, 64).unwrap();
     assert_eq!(
-        opened.entries[0].payload.as_slice(),
+        opened.entries[0].content().unwrap(),
         b"past first derive window"
     );
 }
@@ -4716,7 +4716,7 @@ fn c06_assert_one_message(kernel: &kernel::Kernel, opened: &OpenedPiece) {
         messages,
         [(
             opened.entries[0].entry_id,
-            opened.entries[0].payload.as_slice()
+            opened.entries[0].content().unwrap()
         )]
     );
 }
@@ -5586,7 +5586,7 @@ fn c16_private_wipe_at_marker(reopen: bool) {
     ));
     let opened = verify_open_entry(knowledge(&wiped), &previous, &[PREVIOUS], 0..1, 8).unwrap();
     assert_eq!(
-        opened.entries[0].payload.as_slice(),
+        opened.entries[0].content().unwrap(),
         b"previous private box"
     );
     assert_eq!(author(&wiped).tip.epoch, PREVIOUS + 2);

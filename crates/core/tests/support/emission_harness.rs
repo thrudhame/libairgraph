@@ -85,7 +85,7 @@ fn ea4_three_members_share_one_box_and_deliver_in_order() {
         piece
             .entries
             .iter()
-            .map(|e| e.payload.as_slice())
+            .map(|e| e.content().unwrap())
             .collect::<Vec<_>>(),
         [b"a", b"b", b"c"]
     );
@@ -181,8 +181,8 @@ fn ea4_batch_time_and_quiet_reset_survive_reopen() {
         };
         assert_eq!(entry.count(), 2);
         let opened = open_local(&state, entry);
-        assert_eq!(opened.entries[0].payload.as_slice(), b"one");
-        assert_eq!(opened.entries[1].payload.as_slice(), b"two");
+        assert_eq!(opened.entries[0].content().unwrap(), b"one");
+        assert_eq!(opened.entries[1].content().unwrap(), b"two");
     }
 }
 
@@ -216,7 +216,7 @@ fn ea4_exact_fit_boundary_and_flush_continue_the_chain() {
     let opened = open_local(&state, &state.outbox[1]);
     assert_eq!(opened.entries[0].parents, [first_entry.entry_id]);
     assert_eq!(opened.entries[0].position.counter, 1);
-    assert_eq!(opened.entries[0].payload.as_slice(), next);
+    assert_eq!(opened.entries[0].content().unwrap(), next);
 }
 
 #[test]
@@ -245,9 +245,9 @@ fn ea4_unsigned_entries_cross_epochs_and_old_unplaced_bytes_retire() {
     assert_eq!((entry.position.epoch, entry.position.counter), (11, 1));
     assert_ne!(old.boxed.body_hash(), entry.boxed.body_hash());
     let opened = open_local(&state, entry);
-    assert_eq!(opened.entries[0].payload.as_slice(), b"queued before");
+    assert_eq!(opened.entries[0].content().unwrap(), b"queued before");
     assert_eq!(opened.entries[0].parents, [old.entry_id]);
-    assert_eq!(opened.entries[1].payload.as_slice(), b"queued after");
+    assert_eq!(opened.entries[1].content().unwrap(), b"queued after");
 }
 
 #[test]

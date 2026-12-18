@@ -194,7 +194,7 @@ async fn ea4_exact_refusal_keeps_keys_and_fifo_until_capacity_frees() {
         opened
             .entries
             .iter()
-            .map(|entry| entry.payload[0])
+            .map(|entry| entry.content().unwrap()[0])
             .collect::<Vec<_>>(),
         [1, 2, 3]
     );

@@ -1225,7 +1225,7 @@ pub(crate) mod p3_bundle_sharer {
                 assert_eq!(opened.signer, public);
                 assert_eq!(opened.entries.len(), 1);
                 assert_eq!(opened.entries[0].position.counter, counter as u64);
-                assert_eq!(opened.entries[0].payload.as_slice(), &[42]);
+                assert_eq!(opened.entries[0].content().unwrap(), &[42]);
             }
             assert_eq!(device_key_checks::count(), 1, "after six signature checks");
         };
@@ -1282,8 +1282,8 @@ pub(crate) mod p3_bundle_sharer {
             .unwrap();
         assert_eq!(
             scanner.advance(1).unwrap().unwrap().entries[0]
-                .payload
-                .as_slice(),
+                .content()
+                .unwrap(),
             &[42]
         );
         assert_eq!(
