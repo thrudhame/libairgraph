@@ -303,10 +303,58 @@ impl InboundKnock {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateRoot {
+    Pending,
+    Settled {
+        epoch0: u64,
+        witness: Option<crate::opening::OpeningEntry>,
+    },
+}
+
+impl CandidateRoot {
+    fn value(self) -> Value {
+        match self {
+            Self::Pending => Value::Null,
+            Self::Settled { epoch0, witness } => Value::Array(vec![
+                Value::Uint(epoch0),
+                witness.map_or(Value::Null, crate::opening::OpeningEntry::value),
+            ]),
+        }
+    }
+
+    fn restore(value: &Value, thread: &OutboundKnock) -> Result<Self, WireError> {
+        if *value == Value::Null {
+            return Ok(Self::Pending);
+        }
+        let fields = tuple(value, 2)?;
+        let epoch0 = fields[0].uint()?;
+        let hours = thread.thread.offer.terms.epoch_hours;
+        if !thread
+            .posted_epochs
+            .iter()
+            .any(|&posted| crate::opening::first_contact_epoch(posted, hours) == Some(epoch0))
+        {
+            return Err(BAD);
+        }
+        let witness = if fields[1] == Value::Null {
+            None
+        } else {
+            let witness = crate::opening::OpeningEntry::restore(&fields[1])?;
+            if witness.position.epoch < epoch0 {
+                return Err(BAD);
+            }
+            Some(witness)
+        };
+        Ok(Self::Settled { epoch0, witness })
+    }
+}
+
 pub struct AcceptanceCandidate {
     pub thread_id: [u8; 32],
     pub found_epoch: u64,
     pub accepted: OpenedAcceptance,
+    pub root: CandidateRoot,
 }
 
 impl std::fmt::Debug for AcceptanceCandidate {
@@ -322,6 +370,7 @@ impl AcceptanceCandidate {
             b(&self.thread_id),
             Value::Uint(self.found_epoch),
             output_value(&self.accepted),
+            self.root.value(),
         ])
     }
 
@@ -330,7 +379,7 @@ impl AcceptanceCandidate {
         local: &SelfIdentity,
         thread: &OutboundKnock,
     ) -> Result<Self, WireError> {
-        let a = tuple(value, 3)?;
+        let a = tuple(value, 4)?;
         let accepted = parse_output(&a[2], &thread.thread.recipient)?;
         let first = thread.first_drop.ok_or(BAD)?;
         let found_epoch = a[1].uint()?;
@@ -366,6 +415,7 @@ impl AcceptanceCandidate {
             thread_id: a[0].fixed()?,
             found_epoch,
             accepted,
+            root: CandidateRoot::restore(&a[3], thread)?,
         })
     }
 }

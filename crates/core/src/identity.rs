@@ -289,6 +289,71 @@ impl Knowledge {
         })
     }
 
+    /// Use checked first-contact authority to label both independent roots.
+    pub(crate) fn from_first_contact(
+        offer: &crate::first_contact::KnockOffer,
+        accepted: &crate::first_contact::accept::OpenedAcceptance,
+        local: &SelfIdentity,
+        origin: crate::opening::ContactOrigin,
+        epoch0: u64,
+    ) -> Result<Self, IdentityError> {
+        let clock = FamilyClock::new(
+            offer.terms.epoch_hours,
+            airgraph_wire::v0::MIN_EPOCH_HOURS,
+            airgraph_wire::v0::NETWORK_EPOCH_HOURS,
+        )
+        .ok_or(IdentityError::Authority)?;
+        let [accepter] = accepted.roster.as_slice() else {
+            return Err(IdentityError::Authority);
+        };
+        if offer.generation != 1
+            || accepter.generation != 1
+            || accepter.status != 0
+            || accepter.cert != accepted.cert
+            || accepter.stream_index != accepted.stream_index
+            || clock.boundary(epoch0).is_none()
+        {
+            return Err(IdentityError::Authority);
+        }
+        let (local_card, local_cert) = if origin.is_requester() {
+            (offer.sender, offer.cert)
+        } else {
+            (accepter.card, accepter.cert)
+        };
+        if local.card() != local_card || local.local().cert != local_cert {
+            return Err(IdentityError::Authority);
+        }
+        Self::established(
+            accepted.keys.conv_id,
+            Secret::new(*accepted.keys.conv_secret.as_bytes()),
+            clock,
+            [
+                WriterRow {
+                    card: offer.sender,
+                    generation: offer.generation,
+                    cert: offer.cert,
+                    stream_index: offer.stream_index,
+                    status: 0,
+                    tip: Some(Tip {
+                        epoch: epoch0,
+                        chain: Secret::new(*accepted.keys.root_a.as_bytes()),
+                    }),
+                },
+                WriterRow {
+                    card: accepter.card,
+                    generation: accepter.generation,
+                    cert: accepter.cert,
+                    stream_index: accepter.stream_index,
+                    status: 0,
+                    tip: Some(Tip {
+                        epoch: epoch0,
+                        chain: Secret::new(*accepted.keys.root_b.as_bytes()),
+                    }),
+                },
+            ],
+        )
+    }
+
     pub fn is_established(&self) -> bool {
         matches!(self.origin, Origin::Established)
     }

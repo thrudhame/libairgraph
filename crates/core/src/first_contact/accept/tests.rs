@@ -185,6 +185,7 @@ fn acceptance_records_round_trip_exact_body_and_rederive_the_candidate() {
             started: clock(EPOCH),
             first_drop: Some(clock(EPOCH)),
             posted_epochs: [EPOCH].into(),
+            observed_epoch: Some(EPOCH),
             window_closed: false,
             thread,
         }],
@@ -192,6 +193,7 @@ fn acceptance_records_round_trip_exact_body_and_rederive_the_candidate() {
             thread_id,
             found_epoch: EPOCH,
             accepted: opened,
+            root: crate::first_contact::CandidateRoot::Pending,
         }],
         ..Snapshot::default()
     };
@@ -199,6 +201,67 @@ fn acceptance_records_round_trip_exact_body_and_rederive_the_candidate() {
     assert_keys(
         &restored.acceptance_candidates[0].accepted.keys,
         &built.recordable().keys,
+    );
+    use crate::author::{Author, WriterIdentity};
+    use crate::first_contact::CandidateRoot;
+    use crate::identity::Knowledge;
+    use crate::opening::{ContactOrigin, LocalOpening, Opening, first_contact_epoch};
+    use crate::recovery::Conversation;
+
+    assert_eq!(
+        restored.acceptance_candidates[0].root,
+        CandidateRoot::Pending
+    );
+    let row = &a.acceptance_candidates[0];
+    let offer = &a.outbound_knocks[0].thread.offer;
+    let origin = ContactOrigin::Requester {
+        thread_id,
+        e_b: row.accepted.binding.ephemeral_public,
+    };
+    let epoch0 = first_contact_epoch(EPOCH, offer.terms.epoch_hours).unwrap();
+    let knowledge =
+        Knowledge::from_first_contact(offer, &row.accepted, &f.alice, origin, epoch0).unwrap();
+    let author = Author::new(
+        WriterIdentity {
+            local: f.alice.local().clone(),
+            stream_index: offer.stream_index,
+        },
+        knowledge.writers[0]
+            .tip
+            .as_ref()
+            .unwrap()
+            .advance(epoch0, 0)
+            .unwrap(),
+        None,
+        Vec::new(),
+    );
+    let mut conv = Conversation::new(knowledge, Some(author));
+    conv.opening = Some(Opening {
+        origin,
+        epoch0,
+        reply_placed: false,
+        local: LocalOpening::Due,
+        peer: Default::default(),
+        blocked: Default::default(),
+    });
+    let conv_id = conv.knowledge.conv_id;
+    a.acceptance_candidates[0].root = CandidateRoot::Settled {
+        epoch0,
+        witness: None,
+    };
+    assert!(
+        Snapshot::decode(a.encode(state_limit).unwrap()).is_err(),
+        "settled candidates need their conversation"
+    );
+    a.conversations.insert(conv_id, conv);
+    let restored = Snapshot::decode(a.encode_reference_state(state_limit).unwrap()).unwrap();
+    assert_eq!(
+        restored.conversations[&conv_id]
+            .opening
+            .as_ref()
+            .unwrap()
+            .epoch0,
+        epoch0
     );
     a.acceptance_candidates[0].accepted.transcript_hash[0] ^= 1;
     assert!(Snapshot::decode(a.encode(state_limit).unwrap()).is_err());
@@ -209,6 +272,162 @@ fn reference_kdf(label: &str, fields: Vec<Value>) -> Secret<32> {
     let bytes = Zeroizing::new(encode_canonical(&value));
     erase_value(&mut value);
     hkdf_sha256(label.as_bytes(), &bytes, &[]).unwrap()
+}
+
+#[test]
+fn schema_29_opening_uses_independent_roots_and_erases_only_the_local_private_prekey() {
+    use crate::author::{Author, WriterIdentity};
+    use crate::contract::{ByteLimit, WallTime};
+    use crate::first_contact::{AcceptedKnock, InboundKnock};
+    use crate::identity::{Knowledge, cert_digest};
+    use crate::opening::{
+        ContactOrigin, LocalOpening, Opening, OpeningEntry, OwnPrekey, PrekeyPolicy, StoredPrekey,
+        first_contact_epoch,
+    };
+    use crate::recovery::{Conversation, Snapshot};
+    use crate::stream::Position;
+    use airgraph_crypto::constant_time_eq as secret_eq;
+    use airgraph_wire::schema::PrekeyEntry;
+    use std::time::Duration;
+
+    let f = fixture();
+    let built = built();
+    let reply = seal(built.recordable(), EPOCH, 65);
+    let first = WallTime(Duration::from_secs(EPOCH * 64 * 3600 + 9));
+    let inbound = InboundKnock {
+        received: first,
+        latest_admitted_epoch: EPOCH,
+        opened: open_knock_drop(&f.bob, EPOCH, DEPTH, &f.first).unwrap(),
+    };
+    let accepted = AcceptedKnock::new(&inbound, &f.bob, built.recordable(), first, reply).unwrap();
+    let origin = ContactOrigin::Accepter {
+        thread_id: accepted.thread_id,
+    };
+    let epoch0 = first_contact_epoch(
+        accepted.accept_epoch,
+        inbound.opened.offer.terms.epoch_hours,
+    )
+    .unwrap();
+    assert!(first_contact_epoch(accepted.accept_epoch, 128).is_none());
+    assert!(first_contact_epoch(u64::MAX, 64).is_none());
+    let knowledge = Knowledge::from_first_contact(
+        &inbound.opened.offer,
+        &accepted.accepted,
+        &f.bob,
+        origin,
+        epoch0,
+    )
+    .unwrap();
+    let gen_pos = Position {
+        epoch: epoch0 + 2,
+        counter: 7,
+    };
+    assert_eq!(knowledge.writers[0].tip.as_ref().unwrap().epoch, epoch0);
+    assert_eq!(knowledge.writers[1].tip.as_ref().unwrap().epoch, epoch0);
+    assert!(secret_eq(
+        knowledge.writers[0].tip.as_ref().unwrap().chain.as_bytes(),
+        accepted.accepted.keys.root_a.as_bytes()
+    ));
+    assert!(secret_eq(
+        knowledge.writers[1].tip.as_ref().unwrap().chain.as_bytes(),
+        accepted.accepted.keys.root_b.as_bytes()
+    ));
+    let clock = knowledge.clock;
+    let author = Author::new(
+        WriterIdentity {
+            local: f.bob.local().clone(),
+            stream_index: accepted.accepted.stream_index,
+        },
+        knowledge.writers[1]
+            .tip
+            .as_ref()
+            .unwrap()
+            .advance(gen_pos.epoch, 2)
+            .unwrap(),
+        Some(gen_pos),
+        vec![[13; 32]],
+    );
+    let conv_id = knowledge.conv_id;
+    let mut conv = Conversation::new(knowledge, Some(author));
+    conv.opening = Some(Opening {
+        origin,
+        epoch0,
+        reply_placed: true,
+        local: LocalOpening::Placed(OpeningEntry {
+            position: gen_pos,
+            entry_id: [13; 32],
+        }),
+        peer: Default::default(),
+        blocked: Default::default(),
+    });
+    let policy = PrekeyPolicy {
+        window_epochs: 3,
+        settle_epochs: 2,
+    };
+    let (end_epoch, erase_at) = policy.bounds(clock, gen_pos.epoch).unwrap();
+    let private = EphemeralSecret::from_bytes(Secret::new([61; 32]));
+    let mut body = PrekeyEntry {
+        public_key: *private.public_key().as_bytes(),
+        persona_pub: f.bob.card().persona_pub,
+        generation: 1,
+        cert_digest: cert_digest(&f.bob.local().cert).unwrap(),
+        conv_id,
+        start_epoch: gen_pos.epoch,
+        end_epoch,
+        supersedes: None,
+        burn: false,
+        sig: [0; 64],
+    };
+    body.sig = sign(&f.bob.local().device_seed, &body.signed_preimage().unwrap());
+    let digest = hash_canonical(&body.value().unwrap()).unwrap();
+    conv.prekeys.own = Some(OwnPrekey {
+        saved: StoredPrekey { body, digest },
+        private: Some(private),
+        erase_at,
+        settle_epochs: policy.settle_epochs,
+    });
+    let mut snapshot = Snapshot {
+        self_identity: Some(SelfIdentity::restore(f.bob.card(), f.bob.local().clone()).unwrap()),
+        inbound_knocks: vec![inbound],
+        accepted_knocks: vec![accepted],
+        conversations: [(conv_id, conv)].into(),
+        ..Snapshot::default()
+    };
+    // A prekey-only due cut must dirty the image independently of reply/cache work.
+    snapshot.accepted_knocks[0].expire(erase_at);
+    let limit = ByteLimit(128 * 1024);
+    for image in [
+        snapshot.encode(limit).unwrap(),
+        snapshot.encode_reference_state(limit).unwrap(),
+    ] {
+        let mut restored = Snapshot::decode(image).unwrap();
+        let before = WallTime(erase_at.0 - Duration::from_secs(1));
+        assert_eq!(
+            restored.next_expiry(before, crate::clock::TENANT_TTL),
+            Some(erase_at)
+        );
+        assert!(!restored.erase_expired(before, crate::clock::TENANT_TTL));
+        assert!(restored.erase_expired(erase_at, crate::clock::TENANT_TTL));
+        assert!(!restored.erase_expired(before, crate::clock::TENANT_TTL));
+        let reopened = Snapshot::decode(restored.encode(limit).unwrap()).unwrap();
+        let saved = reopened.conversations[&conv_id]
+            .prekeys
+            .own
+            .as_ref()
+            .unwrap();
+        assert_eq!(saved.saved.digest, digest);
+        assert!(saved.private.is_none());
+    }
+    snapshot
+        .conversations
+        .get_mut(&conv_id)
+        .unwrap()
+        .prekeys
+        .own
+        .as_mut()
+        .unwrap()
+        .private = Some(EphemeralSecret::from_bytes(Secret::new([62; 32])));
+    assert!(Snapshot::decode(snapshot.encode(limit).unwrap()).is_err());
 }
 
 fn reference_transcript_1(thread: &KnockThread) -> Value {
