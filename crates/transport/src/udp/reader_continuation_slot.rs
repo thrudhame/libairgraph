@@ -280,7 +280,7 @@ fn admitted_reply_at_capacity() -> AtCapacity {
             shelf,
             recognition: Recognition::Bloom {
                 fingerprint,
-                bloom: Box::new(Bloom::empty(SALT)),
+                bloom: Box::new(Bloom::empty(SALT, MIN_BLOOM_BITS).unwrap()),
             },
         },
         receipt,

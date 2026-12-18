@@ -1570,14 +1570,13 @@ fn walk_layout(decoder: &mut minicbor::Decoder<'_>, layout: Layout<'_>) -> Resul
             let kind = decoder.u64().map_err(bad)?;
             match (kind, count) {
                 (0, 2) => walk_fields(decoder, &[Fixed(FINGERPRINT_BYTES)])?,
-                (1, 4) => walk_fields(
-                    decoder,
-                    &[
-                        Fixed(FINGERPRINT_BYTES),
-                        Fixed(BLOOM_SALT_BYTES),
-                        Fixed(BLOOM_BYTES),
-                    ],
-                )?,
+                (1, 4) => {
+                    walk_fields(
+                        decoder,
+                        &[Fixed(FINGERPRINT_BYTES), Fixed(BLOOM_SALT_BYTES)],
+                    )?;
+                    crate::recognition::validate_bloom_width(decoder.bytes().map_err(bad)?.len())?;
+                }
                 _ => return Err(WireError::Schema("recognition shape")),
             }
         }

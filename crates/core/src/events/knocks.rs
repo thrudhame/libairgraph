@@ -72,6 +72,11 @@ pub(super) struct CardRead {
 }
 
 impl CardRead {
+    pub(super) fn read_only(read: &Option<Self>, shelf: Shelf, has_tenant: bool) -> Option<&Self> {
+        read.as_ref()
+            .filter(|read| read.shelf == shelf && !has_tenant)
+    }
+
     pub(super) fn fingerprint(&self) -> Result<Fingerprint, StepError> {
         hash_canonical(&set_fingerprint_preimage(self.seen.iter().copied()))
             .map(fingerprint_from_digest)
@@ -217,9 +222,7 @@ impl Node {
     }
 
     pub(super) fn read_only_card(&self, shelf: Shelf) -> Option<&CardRead> {
-        self.card_read
-            .as_ref()
-            .filter(|read| read.shelf == shelf && !self.tenants.contains_key(&shelf))
+        CardRead::read_only(&self.card_read, shelf, self.tenants.contains_key(&shelf))
     }
 
     pub(super) fn read_card_boxes(

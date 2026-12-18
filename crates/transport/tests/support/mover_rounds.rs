@@ -11,7 +11,9 @@ use airgraph_transport::udp::{Datagram, MoverEvent, MoverOutput, UdpMover};
 use airgraph_wire::mover_frame::{FrameKind, MessageOpen, decode_frame};
 use airgraph_wire::recognition::{Bloom, Recognition};
 use airgraph_wire::schema::{Placement, Response, Verb};
-use airgraph_wire::v0::{MOVER_RETRIES, REQUEST_LIFETIME_SECS, SESSION_LIFETIME_SECS};
+use airgraph_wire::v0::{
+    MIN_BLOOM_BITS, MOVER_RETRIES, REQUEST_LIFETIME_SECS, SESSION_LIFETIME_SECS,
+};
 use std::time::Duration;
 
 fn context(generation: u64) -> GenerationContext {
@@ -344,7 +346,7 @@ async fn same_get_token_bloom_round_does_not_hit_old_part_dedup() {
         shelf,
         recognition: Recognition::Bloom {
             fingerprint: [1; 16],
-            bloom: Box::new(Bloom::empty([8; 16])),
+            bloom: Box::new(Bloom::empty([8; 16], 32768).unwrap()),
         },
     };
     // Match the real driver's order: core emits its fallback, then the mover
@@ -649,7 +651,7 @@ async fn reply_expiry_setup(
             shelf,
             recognition: Recognition::Bloom {
                 fingerprint,
-                bloom: Box::new(Bloom::empty(salt)),
+                bloom: Box::new(Bloom::empty(salt, MIN_BLOOM_BITS).unwrap()),
             },
         };
         nodes[0]
@@ -1292,7 +1294,7 @@ async fn r1_request_assembly_delayed_admission_delivers_one_continued_get() {
         shelf,
         recognition: Recognition::Bloom {
             fingerprint,
-            bloom: Box::new(Bloom::empty(salt)),
+            bloom: Box::new(Bloom::empty(salt, MIN_BLOOM_BITS).unwrap()),
         },
     };
     let bytes = get.encode().unwrap();
@@ -1552,7 +1554,7 @@ async fn recognition_deadline_case(carried: bool, queued_at_deadline: bool) {
         shelf,
         recognition: Recognition::Bloom {
             fingerprint: fp,
-            bloom: Box::new(Bloom::empty(salt)),
+            bloom: Box::new(Bloom::empty(salt, MIN_BLOOM_BITS).unwrap()),
         },
     };
     let (route, verb) = match carrier {

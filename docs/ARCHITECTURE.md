@@ -567,9 +567,11 @@ continuations then use the committed state. No-fit DATA remains read-only;
 a no-fit publish leaves no exact commit and never reuses its reserved position.
 Round-0 fingerprints, Bloom filters and DATA admission use the same known IDs.
 An eviction keeps the ID known until its original expiry. Older removal records
-identify their recorded shelf and its covering prefixes. Low-risk Bloom
-selection suppresses retransfers; a saturated Bloom still triggers the
-ordinary exact safety sweep.
+identify their recorded shelf and its covering prefixes. A challenged reader
+sizes the filter for the set it inserts, including seen IDs for a read-only
+card. A copy-only check sends the minimum empty filter. Low-risk Bloom
+selection suppresses retransfers; a filter whose occupancy is too high for
+its own length still triggers the ordinary exact safety sweep.
 An ordinary DATA reply can continue with the same holder only if the reader
 knows a different cut than it last sent to that holder. A valid page without
 that progress finishes the holder like an empty reply. A same-request exact

@@ -757,7 +757,7 @@ async fn relay_succession(keep_old_slot: bool) {
         shelf: shelf.placement(),
         recognition: Recognition::Bloom {
             fingerprint,
-            bloom: Box::new(Bloom::empty(salt)),
+            bloom: Box::new(Bloom::empty(salt, v0::MIN_BLOOM_BITS).unwrap()),
         },
     };
     enqueue(

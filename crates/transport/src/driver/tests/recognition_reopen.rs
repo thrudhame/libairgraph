@@ -115,7 +115,7 @@ async fn r3_store_worker_serves_committed_get_before_later_image_sync() {
             shelf: shelf.placement(),
             recognition: Recognition::Bloom {
                 fingerprint: unknown,
-                bloom: Box::new(Bloom::empty(salt)),
+                bloom: Box::new(Bloom::empty(salt, v0::MIN_BLOOM_BITS).unwrap()),
             },
         },
         71,
@@ -1062,7 +1062,7 @@ async fn p3_get_serving_reopened_archive_supplies_finite_pages_newest_first() {
     };
     let recognition = Recognition::Bloom {
         fingerprint: fp,
-        bloom: Box::new(Bloom::from_bits(salt, [255; v0::BLOOM_BYTES])),
+        bloom: Box::new(Bloom::from_bits(salt, &[255; v0::MIN_BLOOM_BITS / 8]).unwrap()),
     };
     let cut = fingerprint(&members.iter().collect::<Vec<_>>());
     let ordered: Vec<_> = members.iter().rev().map(VerifiedBox::bytes).collect();

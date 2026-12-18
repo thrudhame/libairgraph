@@ -498,7 +498,7 @@ fn a_duplicate_only_holder_does_not_prevent_delivery_from_another_holder() {
 }
 
 #[test]
-fn zero_change_finite_sweep_ends_on_the_holders_empty_page() {
+fn unchanged_large_known_set_finishes_on_one_empty_bloom_reply() {
     let root = tempfile::tempdir().unwrap();
     let now = wall(72000);
     let shelf = Shelf::cut(0, [0; 32]).unwrap();
@@ -551,7 +551,8 @@ fn zero_change_finite_sweep_ends_on_the_holders_empty_page() {
         {
             requests.push(token);
             if let Recognition::Bloom { bloom, .. } = recognition {
-                assert!(bloom.has_high_false_positive_risk());
+                assert_eq!(bloom.bits().len(), 8192);
+                assert!(!bloom.has_high_false_positive_risk());
             }
         }
         if requests.len() == 32 || pull_finished(&kernel.trace[baseline..], shelf) {
@@ -559,14 +560,14 @@ fn zero_change_finite_sweep_ends_on_the_holders_empty_page() {
         }
         assert!(
             kernel.step_or_fire_deadline(),
-            "sweep stalled before finishing"
+            "pull stalled before finishing"
         );
     }
     let trace = &kernel.trace[baseline..];
-    assert!(pull_finished(trace, shelf), "finite sweep did not finish");
+    assert!(pull_finished(trace, shelf), "Bloom pull did not finish");
     assert_eq!(
-        requests, [requests[0]; 5],
-        "challenge and every page use the same request"
+        requests, [requests[0]; 2],
+        "the fingerprint and Bloom rounds use the same request"
     );
     let pages: Vec<_> = trace
         .iter()
@@ -579,7 +580,7 @@ fn zero_change_finite_sweep_ends_on_the_holders_empty_page() {
             _ => None,
         })
         .collect();
-    assert_eq!(pages, [v0::BATCH, v0::BATCH, 1, 0]);
+    assert_eq!(pages, [0]);
     assert_eq!(
         holdings(&kernel, READER),
         held.iter().map(VerifiedBox::id).collect()

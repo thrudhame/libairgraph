@@ -39,13 +39,32 @@ pub fn bloom_preimage(salt: &[u8; BLOOM_SALT_BYTES], blob_id: &Digest) -> Value 
     Value::Array(vec![b(salt), b(blob_id)])
 }
 
-pub fn bloom_indices(digest: &Digest) -> [usize; BLOOM_INDICES] {
+pub fn bloom_bits_for(inserted: usize) -> Result<usize, WireError> {
+    inserted
+        .checked_mul(BLOOM_BITS_PER_ID)
+        .and_then(usize::checked_next_power_of_two)
+        .map(|bits| bits.max(MIN_BLOOM_BITS))
+        .ok_or(WireError::ResourceLimit)
+}
+
+pub(crate) fn validate_bloom_width(bytes: usize) -> Result<(), WireError> {
+    if bytes < MIN_BLOOM_BITS / 8 || !bytes.is_power_of_two() {
+        return Err(WireError::Schema("Bloom bitmap width"));
+    }
+    // The bitmap is part of a request, so it cannot consume the entire
+    // existing message budget on its own.
+    if bytes >= REASSEMBLY_BYTES {
+        return Err(WireError::ResourceLimit);
+    }
+    Ok(())
+}
+
+pub fn bloom_indices(digest: &Digest, bits: usize) -> [usize; BLOOM_INDICES] {
+    debug_assert!(bits.is_power_of_two());
     let mut indices = [0; BLOOM_INDICES];
-    for (index, bytes) in indices
-        .iter_mut()
-        .zip(digest[..2 * BLOOM_INDICES].chunks_exact(2))
-    {
-        *index = usize::from(u16::from_be_bytes([bytes[0], bytes[1]])) % BLOOM_BITS;
+    for (index, bytes) in indices.iter_mut().zip(digest.chunks_exact(4)) {
+        let word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        *index = word as usize & (bits - 1);
     }
     indices
 }
@@ -53,42 +72,57 @@ pub fn bloom_indices(digest: &Digest) -> [usize; BLOOM_INDICES] {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bloom {
     pub salt: [u8; BLOOM_SALT_BYTES],
-    bits: [u8; BLOOM_BYTES],
+    bits: Box<[u8]>,
 }
 
 impl Bloom {
-    pub fn empty(salt: [u8; BLOOM_SALT_BYTES]) -> Self {
-        Self {
-            salt,
-            bits: [0; BLOOM_BYTES],
+    pub fn empty(salt: [u8; BLOOM_SALT_BYTES], bits: usize) -> Result<Self, WireError> {
+        if !bits.is_multiple_of(8) {
+            return Err(WireError::Schema("Bloom bitmap width"));
         }
+        let bytes = bits / 8;
+        validate_bloom_width(bytes)?;
+        Ok(Self {
+            salt,
+            bits: vec![0; bytes].into_boxed_slice(),
+        })
     }
-    pub fn from_bits(salt: [u8; BLOOM_SALT_BYTES], bits: [u8; BLOOM_BYTES]) -> Self {
-        Self { salt, bits }
+    pub fn from_bits(salt: [u8; BLOOM_SALT_BYTES], bits: &[u8]) -> Result<Self, WireError> {
+        validate_bloom_width(bits.len())?;
+        Ok(Self {
+            salt,
+            bits: bits.into(),
+        })
     }
-    pub fn bits(&self) -> &[u8; BLOOM_BYTES] {
+    pub fn bits(&self) -> &[u8] {
         &self.bits
     }
+
+    fn bit_len(&self) -> usize {
+        self.bits.len() * 8
+    }
+
     /// Working estimate (not a wire commitment): at least one expected false
     /// positive per `BATCH` independent missing-ID checks, assuming uniform
-    /// indices. Compare `BATCH * (occupied / BLOOM_BITS)^BLOOM_INDICES >= 1`
-    /// by cross-multiplication to avoid rounding.
+    /// indices. Compare `BATCH * (occupied / bit_len)^BLOOM_INDICES >= 1`
+    /// by cross-multiplication to avoid rounding. Both sides fit in u128
+    /// for a bitmap within the message budget.
     pub fn has_high_false_positive_risk(&self) -> bool {
-        let occupied: u64 = self
+        let occupied: u128 = self
             .bits
             .iter()
-            .map(|byte| u64::from(byte.count_ones()))
+            .map(|byte| u128::from(byte.count_ones()))
             .sum();
-        BATCH as u64 * occupied.pow(BLOOM_INDICES as u32)
-            >= (BLOOM_BITS as u64).pow(BLOOM_INDICES as u32)
+        BATCH as u128 * occupied.pow(BLOOM_INDICES as u32)
+            >= (self.bit_len() as u128).pow(BLOOM_INDICES as u32)
     }
     pub fn insert_digest(&mut self, digest: &Digest) {
-        for bit in bloom_indices(digest) {
+        for bit in bloom_indices(digest, self.bit_len()) {
             self.bits[bit / 8] |= 1 << (bit % 8);
         }
     }
     pub fn contains_digest(&self, digest: &Digest) -> bool {
-        bloom_indices(digest)
+        bloom_indices(digest, self.bit_len())
             .iter()
             .all(|bit| self.bits[bit / 8] & (1 << (bit % 8)) != 0)
     }
@@ -126,7 +160,7 @@ impl Recognition {
                 let a = tuple(value, 4)?;
                 Ok(Self::Bloom {
                     fingerprint: a[1].fixed()?,
-                    bloom: Box::new(Bloom::from_bits(a[2].fixed()?, a[3].fixed()?)),
+                    bloom: Box::new(Bloom::from_bits(a[2].fixed()?, a[3].bytes()?)?),
                 })
             }
             _ => Err(WireError::Schema("recognition variant")),
@@ -438,19 +472,47 @@ mod tests {
     }
 
     #[test]
+    fn bloom_sizing_rounds_up_without_overflow_or_clamping() {
+        for (inserted, bits) in [
+            (0, 4096),
+            (1, 4096),
+            (256, 4096),
+            (257, 8192),
+            (559, 16384),
+            (1100, 32768),
+            (2000, 32768),
+            (50000, 1048576),
+        ] {
+            assert_eq!(bloom_bits_for(inserted), Ok(bits));
+            assert_eq!(Bloom::empty([0; 16], bits).unwrap().bits().len(), bits / 8);
+        }
+        for inserted in [usize::MAX, usize::MAX / BLOOM_BITS_PER_ID] {
+            assert_eq!(bloom_bits_for(inserted), Err(WireError::ResourceLimit));
+        }
+        assert!(matches!(
+            Bloom::empty([0; 16], MIN_BLOOM_BITS + 1),
+            Err(WireError::Schema(_))
+        ));
+        assert_eq!(
+            Bloom::empty([0; 16], REASSEMBLY_BYTES * 8),
+            Err(WireError::ResourceLimit)
+        );
+    }
+
+    #[test]
     fn r1_local_selection_bloom_occupancy_boundary() {
         fn with_occupancy(occupied: usize) -> Bloom {
-            let mut bits = [0; BLOOM_BYTES];
+            let mut bits = [0; MIN_BLOOM_BITS / 8];
             for bit in 0..occupied {
                 bits[bit / 8] |= 1 << (bit % 8);
             }
-            Bloom::from_bits([0; BLOOM_SALT_BYTES], bits)
+            Bloom::from_bits([0; BLOOM_SALT_BYTES], &bits).unwrap()
         }
 
         assert!(!with_occupancy(0).has_high_false_positive_risk());
         assert!(!with_occupancy(1722).has_high_false_positive_risk());
         assert!(with_occupancy(1723).has_high_false_positive_risk());
-        assert!(with_occupancy(BLOOM_BITS).has_high_false_positive_risk());
+        assert!(with_occupancy(MIN_BLOOM_BITS).has_high_false_positive_risk());
     }
 
     #[test]
@@ -495,7 +557,7 @@ mod tests {
         let token = [7; 32];
         let salt = [8; 16];
         let mut challenge = RecognitionChallenge::new(token);
-        let bloom = Bloom::from_bits(salt, [255; BLOOM_BYTES]);
+        let bloom = Bloom::from_bits(salt, &[255; MIN_BLOOM_BITS / 8]).unwrap();
         let cap = MAX_RECOGNITION_PROGRESS_IDS;
         assert!(challenge.validate_bloom(token, cap, &bloom).is_err());
         let shelf = RecognitionShelf {
@@ -522,7 +584,7 @@ mod tests {
         assert!(challenge.validate_bloom([9; 32], cap, &bloom).is_err());
         assert!(
             challenge
-                .validate_bloom(token, cap, &Bloom::empty([9; 16]))
+                .validate_bloom(token, cap, &Bloom::empty([9; 16], MIN_BLOOM_BITS).unwrap())
                 .is_err()
         );
         assert!(challenge.validate_bloom(token, cap, &bloom).is_ok());
@@ -558,7 +620,7 @@ mod tests {
             .unwrap(),
             RecognitionSelection::Challenge { token, salt },
         );
-        let mut bloom = Bloom::empty(salt);
+        let mut bloom = Bloom::empty(salt, MIN_BLOOM_BITS).unwrap();
         bloom.insert_digest(&digest(&salt, &held));
         let fallback = Recognition::Bloom {
             fingerprint,
