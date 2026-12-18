@@ -382,3 +382,43 @@ fn b26_each_carried_fallback_keeps_its_namer_and_exact_observation() {
     assert!(node.directory_flights.is_empty());
     assert!(answer(&mut node, &mut entropy, fresh, Response::Nodes(vec![])).is_empty());
 }
+
+#[test]
+fn b26_rejected_carried_send_reports_failure_for_the_exact_directory_attempt() {
+    let (mut node, mut entropy, key) = wake_node(40);
+    let shelf = Shelf::cut(3, [0xc0; 32]).unwrap();
+    let [peer, carrier] = [10, 11].map(holder_peer);
+    wake_contact(&mut node, key, peer);
+    let ladder = (shelf, 4);
+    node.registration_discovery(key, ladder)
+        .walk
+        .learn(&[peer], carrier);
+    let start = node.advance_registrations(key, &mut entropy).unwrap();
+    let direct = only_send(&start).metadata;
+    let forwarded = b03_complete(
+        &mut node,
+        &mut entropy,
+        direct,
+        NetworkOutcome::DirectUnreachable,
+    );
+    let send = only_send(&forwarded).metadata;
+    assert_eq!(send.recipient, carrier);
+    let completion = node.unsent_request_completion(send).unwrap();
+    assert_eq!(completion.outcome, NetworkOutcome::GaveUp);
+    assert_eq!(
+        completion.metadata,
+        NetworkMetadata {
+            path: NetworkPath::Carried { carrier },
+            ..direct
+        }
+    );
+    b03_complete(
+        &mut node,
+        &mut entropy,
+        completion.metadata,
+        completion.outcome,
+    );
+    assert!(!node.attempts.contains_key(&direct.request));
+    assert!(!node.registration_lookups.contains_key(&(key, ladder)));
+    assert!(node.directory_flights.is_empty());
+}

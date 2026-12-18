@@ -1327,37 +1327,32 @@ impl Attempt {
     }
 
     fn send_current_round(&self) -> Result<Effect, StepError> {
-        let (verb, metadata) = if let Some((via, hops_left)) = self.via {
-            (
-                Verb::Forward {
-                    to: self.metadata.recipient.pointer,
-                    hops_left,
-                    message: Box::new(self.verb.clone()),
-                },
-                NetworkMetadata {
-                    recipient: via,
-                    ..self.metadata
-                },
-            )
+        let verb = if let Some((_, hops_left)) = self.via {
+            Verb::Forward {
+                to: self.metadata.recipient.pointer,
+                hops_left,
+                message: Box::new(self.verb.clone()),
+            }
         } else {
-            (self.verb.clone(), self.metadata)
+            self.verb.clone()
         };
         let bytes = verb.encode().map_err(|_| StepError::InvalidInput)?;
         let limit = bytes.len();
         Ok(Effect::Send(Box::new(NetworkEnvelope {
-            metadata,
+            metadata: self.send_metadata(),
             body: BoundedBytes::new(bytes, ByteLimit(limit))
                 .map_err(|_| StepError::InvalidInput)?,
         })))
     }
 
-    fn owns_completion(&self, metadata: NetworkMetadata) -> bool {
-        if matches!(self.purpose, Pending::Forward { round: Some(_), .. })
-            && matches!(self.verb, Verb::Get { .. })
-            && self.metadata.reverse_path != metadata.reverse_path
-        {
-            return false;
+    fn send_metadata(&self) -> NetworkMetadata {
+        NetworkMetadata {
+            recipient: self.via.map_or(self.metadata.recipient, |(hop, _)| hop),
+            ..self.metadata
         }
+    }
+
+    fn completion_metadata(&self) -> NetworkMetadata {
         let (recipient, path) = match (self.via, self.metadata.path) {
             // The mover retains the final recipient for a locally originated
             // FORWARD, and identifies the attempted hop in the carried path.
@@ -1369,7 +1364,22 @@ impl Attempt {
             (Some((hop, _)), path) => (hop, path),
             (None, path) => (self.metadata.recipient, path),
         };
-        metadata.recipient == recipient && metadata.path == path
+        NetworkMetadata {
+            recipient,
+            path,
+            ..self.metadata
+        }
+    }
+
+    fn owns_completion(&self, metadata: NetworkMetadata) -> bool {
+        if matches!(self.purpose, Pending::Forward { round: Some(_), .. })
+            && matches!(self.verb, Verb::Get { .. })
+            && self.metadata.reverse_path != metadata.reverse_path
+        {
+            return false;
+        }
+        let expected = self.completion_metadata();
+        metadata.recipient == expected.recipient && metadata.path == expected.path
     }
 
     fn is_relay_predecessor(
@@ -10169,6 +10179,27 @@ impl Node {
         effects.extend(self.advance_pulls(entropy)?);
         effects.extend(self.advance_copies(token.context.ring, entropy)?);
         Ok(effects)
+    }
+
+    /// An enqueue can fail before the mover translates a FORWARD's immediate
+    /// hop into the final recipient and carried path used for completions.
+    #[doc(hidden)]
+    pub fn unsent_request_completion(&self, send: NetworkMetadata) -> Option<NetworkCompletion> {
+        let metadata = if let Some(attempt) = self.attempts.get(&send.request)
+            && attempt.send_metadata() == send
+        {
+            attempt.completion_metadata()
+        } else if send.reverse_path.is_none()
+            && self.peer_for(send.request.context.ring) == Some(send.origin)
+        {
+            send
+        } else {
+            return None;
+        };
+        Some(NetworkCompletion {
+            metadata,
+            outcome: NetworkOutcome::GaveUp,
+        })
     }
 
     fn completion(
