@@ -834,6 +834,83 @@ async fn f1_retention_admits_then_reopens_without_the_oldest_droppable_holding()
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn f1_pressure_evictions_do_not_retransfer_on_a_recognized_get() {
+    use airgraph_core::events::PolicyObservation;
+    use airgraph_core::pull::AskKind;
+
+    let root = tempfile::tempdir().unwrap();
+    let page = RetentionPage::new(root.path().join("node"));
+    page.seed().await;
+    let (mut node, ask) = page.at_line().await;
+    let batch = page.data(&mut node, ask, 3..4);
+    node.drive_fixture(batch).unwrap();
+    let live = retention_holdings(&node);
+    let all = page.ids();
+    assert!(!live.contains(&all[0]));
+    assert!(live.contains(&all[3]));
+    drop(node);
+
+    let mut node = page.open();
+    node.enable_observations();
+    node.start().await.unwrap();
+    let ask = initial_get(&mut node, page.peer, page.shelf);
+    let (pull, short) = node
+        .events
+        .iter()
+        .find_map(|output| match output {
+            Output::Observation(Trace::Policy(PolicyObservation::AskIssued {
+                pull,
+                ask: issued,
+                token,
+            })) if *token == ask.request => match issued.kind {
+                AskKind::Get { fingerprint } => Some((*pull, fingerprint)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("issued round-0 GET");
+
+    // This peer still serves all four and remembers both its current cut and
+    // its earlier suffix-only cut. Either fingerprint is recognized exactly.
+    let full = retention_fingerprint(all);
+    let known = if short == full {
+        all.as_slice()
+    } else {
+        assert_eq!(short, retention_fingerprint(live.iter().copied()));
+        live.as_slice()
+    };
+    let boxes = page
+        .boxes
+        .iter()
+        .filter(|entry| !known.contains(&entry.boxed.id()))
+        .map(|entry| entry.boxed.bytes().to_vec())
+        .collect::<Vec<_>>();
+    let transferred = boxes.len();
+    let batch = pull_reply(
+        &mut node,
+        ask,
+        page.peer,
+        Response::Data(Verb::Data {
+            shelf: page.shelf.placement(),
+            snapshot: full,
+            boxes,
+        }),
+    );
+    node.drive_fixture(batch).unwrap();
+    assert_eq!(
+        transferred, 0,
+        "the recognized GET retransferred evicted boxes"
+    );
+    assert_eq!(retention_holdings(&node), live);
+    assert!(node.events.iter().any(|output| matches!(
+        output,
+        Output::Observation(Trace::Policy(PolicyObservation::PullFinished {
+            pull: finished, shelf, ..
+        })) if *finished == pull && *shelf == page.shelf
+    )));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn f1_dropped_ids_stop_readmission_after_reopen() {
     let root = tempfile::tempdir().unwrap();
     let page = RetentionPage::new(root.path().join("node"));
