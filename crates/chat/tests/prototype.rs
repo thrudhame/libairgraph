@@ -160,6 +160,7 @@ fn partial_kit_is_left_untouched() {
         assert!(error.contains(existing), "{error}");
         assert!(!temp.path().join(missing).exists());
         assert!(!temp.path().join("seeds.txt").exists());
+        assert!(!temp.path().join("port.txt").exists());
         assert_eq!(fs::read(marker).unwrap(), b"keep");
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
     }

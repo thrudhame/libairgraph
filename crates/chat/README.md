@@ -1,9 +1,15 @@
 # Terminal chat
 
-Run `airgraph-chat --data KIT --port PORT` for an established chat kit. If
+Run `airgraph-chat --data KIT` for an established chat kit. If
 `--data` is omitted, the kit is read from the binary's directory. It contains
 `state/`, `seeds.txt`, and optionally `contacts.toml`. `--ip` overrides the
 interface selected by the seed route.
+
+If there is no `KIT/port.txt`, the OS chooses a free local UDP port and chat
+saves it there for later starts. If the saved port is in use, chat reports it
+and saves a new port. `--port PORT` binds and remembers an explicit port. Hubs
+and nodes whose address is published through the bootstrap dial should pass
+`--port`.
 
 Chat shows a prompt when both stdin and stdout are terminals. Use `--plain`
 for a line-oriented pipe or `--interactive` to force the prompt. A kit with one
@@ -50,4 +56,4 @@ python3 tools/chat-agent/stdio_bot.py --data KIT \
 The bot passes only the incoming message text to the configured endpoint and
 replies through `/send`. Without an endpoint, or if the request fails, it sends
 `echo: <text>`. Use `--chat /path/to/airgraph-chat` when the binary is outside
-`PATH` and `--port PORT` when another node uses the default UDP port.
+`PATH`.
