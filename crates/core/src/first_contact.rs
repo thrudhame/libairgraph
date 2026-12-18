@@ -25,7 +25,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod wal;
 pub(crate) use wal::wall_epoch;
-pub use wal::{AcceptanceCandidate, AcceptedKnock, InboundKnock, OutboundKnock, ReplyDrop};
+pub use wal::{
+    AcceptanceCandidate, AcceptedKnock, CandidateRoot, InboundKnock, OutboundKnock, ReplyDrop,
+};
 
 pub mod accept;
 

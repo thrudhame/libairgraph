@@ -51,8 +51,9 @@ impl Node {
                 .iter_mut()
                 .find(|row| row.thread.keys.thread_id == deposit.thread)
                 .expect("current deposit has a thread");
+            let prior_observed = row.observed_epoch;
             if row.record_release(deposit.epoch, now) {
-                inserted.push((deposit.thread, deposit.epoch));
+                inserted.push((deposit.thread, deposit.epoch, prior_observed));
             }
         }
         if inserted.is_empty() {
@@ -70,7 +71,7 @@ impl Node {
         }
         let result = self.persist(AfterDurable::KnockDeposits(deposits));
         if result.is_err() {
-            for (thread, epoch) in inserted {
+            for (thread, epoch, prior_observed) in inserted {
                 let row = self
                     .state
                     .outbound_knocks
@@ -78,6 +79,7 @@ impl Node {
                     .find(|row| row.thread.keys.thread_id == thread)
                     .expect("staged release");
                 row.posted_epochs.remove(&epoch);
+                row.observed_epoch = prior_observed;
                 if row.posted_epochs.is_empty() {
                     row.first_drop = None;
                 }
@@ -273,6 +275,7 @@ impl Node {
                     thread_id: owner.thread,
                     found_epoch: epoch,
                     accepted,
+                    root: crate::first_contact::CandidateRoot::Pending,
                 };
                 if self
                     .state

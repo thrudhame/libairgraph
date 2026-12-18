@@ -469,6 +469,14 @@ fn reply_journey_schema_27_store_is_refused_without_rewriting_the_checkpoint() {
 }
 
 #[test]
+fn opening_schema_28_store_is_refused_without_rewriting_the_checkpoint() {
+    assert_rejects_legacy_runtime_snapshot(
+        28,
+        include_str!("fixtures/schema-28-empty-runtime.hex"),
+    );
+}
+
+#[test]
 fn blocking_accept_reports_an_unknown_invitation_without_claiming_success() {
     use airgraph_core::contract::CommandRejection;
     use airgraph_transport::blocking::{BlockingError, BlockingOptions};
@@ -607,7 +615,9 @@ fn assert_old_store_schema_requires_reprovision(version: u32) {
         let [Value::Array(writer)] = conversations.as_mut_slice() else {
             panic!("one writer conversation");
         };
-        assert_eq!(writer.len(), 5);
+        assert_eq!(writer.len(), 7);
+        writer.pop(); // Schema 29 adds the per-conversation prekeys.
+        writer.pop(); // Schema 29 adds the first-contact opening record.
         writer.pop(); // Schema 22 adds the unsigned emission queue.
         writer.pop(); // Schema 11 conversation has no keyed publish results.
     }

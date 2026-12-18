@@ -4,7 +4,7 @@ use crate::compact::{SortedMap, sorted_unique};
 use crate::contract::*;
 use crate::emission::EmissionQueue;
 use crate::first_contact::{AcceptanceCandidate, AcceptedKnock, InboundKnock, OutboundKnock};
-use crate::identity::{Knowledge, SelfIdentity};
+use crate::identity::{Knowledge, SelfIdentity, cert_digest};
 use crate::piece_history::PieceHistory;
 use crate::receiver::Reader;
 use crate::stream::{Position, Tip, erase_value};
@@ -192,7 +192,7 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(28);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(29);
 const SNAPSHOT_FIELDS: usize = 25;
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(5);
 
@@ -679,6 +679,8 @@ pub struct Conversation {
     pub reader: Reader,
     publications: BTreeMap<u64, PublicationResult>,
     pub(crate) emission: EmissionQueue,
+    pub(crate) opening: Option<crate::opening::Opening>,
+    pub(crate) prekeys: crate::opening::Prekeys,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -695,6 +697,8 @@ impl Conversation {
             reader: Reader::default(),
             publications: BTreeMap::new(),
             emission: EmissionQueue::default(),
+            opening: None,
+            prekeys: Default::default(),
         }
     }
 
@@ -738,11 +742,15 @@ impl Conversation {
                     .collect(),
             ),
             self.emission.value(),
+            self.opening
+                .as_ref()
+                .map_or(Value::Null, crate::opening::Opening::value),
+            self.prekeys.value(),
         ])
     }
 
     fn restore(value: &Value, local: Option<&Arc<LocalIdentity>>) -> Result<Self, WireError> {
-        let fields = tuple(value, 5)?;
+        let fields = tuple(value, 7)?;
         let knowledge =
             Knowledge::restore_runtime(&fields[0]).map_err(|_| WireError::Schema("knowledge"))?;
         let author = if fields[1] == Value::Null {
@@ -777,12 +785,25 @@ impl Conversation {
         {
             return Err(WireError::Schema("listener emission"));
         }
+        let opening = crate::opening::Opening::restore(&fields[5])?;
+        let prekeys = crate::opening::Prekeys::restore(
+            &fields[6],
+            opening.as_ref(),
+            &knowledge,
+            author.as_ref().and_then(|author| {
+                cert_digest(&author.identity.local.cert)
+                    .ok()
+                    .and_then(|digest| knowledge.row(&digest))
+            }),
+        )?;
         Ok(Self {
             knowledge,
             author,
             reader,
             publications,
             emission,
+            opening,
+            prekeys,
         })
     }
 }
@@ -2128,11 +2149,12 @@ impl Snapshot {
                     .filter(|row| row.cached())
                     .map(|row| row.reanswer_until),
             )
-            .chain(
-                self.conversations
-                    .values()
-                    .filter_map(|conv| conv.reader.next_expiry()),
-            )
+            .chain(self.conversations.values().flat_map(|conv| {
+                conv.reader
+                    .next_expiry()
+                    .into_iter()
+                    .chain(conv.prekeys.next_expiry())
+            }))
             .chain(self.process_coverage.next_expiry(ttl))
             .chain(
                 self.outbound_knocks
@@ -2163,19 +2185,30 @@ impl Snapshot {
     ) -> bool {
         // Outbox entries require exact current-family epoch, not just a
         // lower recovery floor. A backwards turn can invalidate one before its cut.
+        let mut opening_changed = false;
         if wall_due || backwards {
             self.outbox.retain(|entry| {
                 #[cfg(test)]
                 crate::expiry_work::visit(|w| &mut w.outbox);
-                entry.expires > now
-                    && self
-                        .conversations
-                        .get(&entry.conv_id)
-                        .is_some_and(|conv| conv.knowledge.clock.epoch(now) == entry.position.epoch)
+                let Some(conv) = self.conversations.get_mut(&entry.conv_id) else {
+                    return false;
+                };
+                let live =
+                    entry.expires > now && conv.knowledge.clock.epoch(now) == entry.position.epoch;
+                if !live
+                    && let Some(opening) = &mut conv.opening
+                    && let crate::opening::LocalOpening::Committed(transaction, anchor) =
+                        opening.local
+                    && transaction == entry.transaction
+                {
+                    opening.local = crate::opening::LocalOpening::Failed(anchor);
+                    opening_changed = true;
+                }
+                live
             });
         }
         if !wall_due && !epoch_due {
-            return false;
+            return opening_changed;
         }
         if wall_due && expire_held {
             self.held.retain(|(_, _, received)| {
@@ -2202,6 +2235,9 @@ impl Snapshot {
         let mut publications_changed = false;
         let mut expired_receipts = Vec::new();
         for conv in self.conversations.values_mut() {
+            if wall_due {
+                opening_changed |= conv.prekeys.erase_due(now);
+            }
             let first = *conv.knowledge.clock.recovery_epochs(now).start();
             let expired = conv
                 .reader
@@ -2241,6 +2277,7 @@ impl Snapshot {
             | fact_expiry
             | publications_changed
             | acceptance_changed
+            | opening_changed
     }
 
     pub(crate) fn retire_placed(&mut self, placed: &BTreeSet<TransactionId>) {
@@ -2404,6 +2441,13 @@ fn committed_value(entry: &CommittedEntry, journal_reference: bool) -> Value {
         b(&entry.conv_id),
         b(&entry.stream_index),
         Value::Array(entry.preceding_ids.iter().map(|id| b(id)).collect()),
+        Value::Array(
+            entry
+                .control_offsets
+                .iter()
+                .map(|&offset| Value::Uint(offset as u64))
+                .collect(),
+        ),
     ])
 }
 
@@ -2544,7 +2588,7 @@ fn parse_snapshot(
     let mut outbox = Vec::new();
     let mut committed_transactions = BTreeSet::new();
     for item in fields[6].array()? {
-        let item = tuple(item, 9)?;
+        let item = tuple(item, 10)?;
         let boxed = if let Value::Bytes(bytes) = &item[2] {
             let frame = airgraph_wire::schema::BoxFrame::decode(bytes)?;
             let placement = Shelf::from_placement(frame.placement);
@@ -2572,7 +2616,13 @@ fn parse_snapshot(
             stream_index: item[7].fixed()?,
             transaction: TransactionId(item[5].uint()?),
             position: Position::from_value(&item[0])?,
-            control_offsets: Vec::new(),
+            control_offsets: item[9]
+                .array()?
+                .iter()
+                .map(|offset| {
+                    usize::try_from(offset.uint()?).map_err(|_| WireError::Schema("control offset"))
+                })
+                .collect::<Result<_, _>>()?,
             preceding_ids: item[8]
                 .array()?
                 .iter()
@@ -2587,6 +2637,14 @@ fn parse_snapshot(
             .get(&entry.conv_id)
             .and_then(|conv| conv.author.as_ref());
         if entry.preceding_ids.len() as u64 > entry.position.counter
+            || entry
+                .control_offsets
+                .iter()
+                .any(|&offset| offset as u64 >= entry.count())
+            || entry
+                .control_offsets
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
             || owner.is_none_or(|author| {
                 author.identity.stream_index != entry.stream_index
                     || author
@@ -2622,7 +2680,7 @@ fn parse_snapshot(
             item[2].clone(),
         ));
     }
-    Ok(Snapshot {
+    let snapshot = Snapshot {
         transaction: TransactionId(fields[1].uint()?),
         airplane,
         self_identity,
@@ -2670,7 +2728,9 @@ fn parse_snapshot(
         },
         own_commit_proofs: BTreeMap::new(),
         compact_reference_facts: false,
-    })
+    };
+    snapshot.validate_openings()?;
+    Ok(snapshot)
 }
 
 fn restore_accepted_knocks(
@@ -2704,7 +2764,7 @@ fn restore_acceptance_candidates(
 ) -> Result<Vec<AcceptanceCandidate>, WireError> {
     let mut candidates: Vec<AcceptanceCandidate> = Vec::new();
     for row in value.array()? {
-        let id = tuple(row, 3)?[0].fixed()?;
+        let id = tuple(row, 4)?[0].fixed()?;
         let bad = WireError::Schema("candidate knock owner");
         let thread = threads
             .iter()
@@ -2734,7 +2794,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reply_journey_uses_schema_28_and_refuses_schema_27() {
+    fn opening_uses_schema_29_and_refuses_schema_28() {
         let limit = ByteLimit(4096);
         let empty = Snapshot::default();
         for image in [
@@ -2744,19 +2804,19 @@ mod tests {
             // Include the old encoder's actual bytes in the red-run output.
             assert_eq!(
                 image.version,
-                SchemaVersion(28),
+                SchemaVersion(29),
                 "{:02x?}",
                 image.bytes.as_slice()
             );
             let value = decode_strict(image.bytes.as_slice()).unwrap();
             let rows = tuple(&value, 25).unwrap();
-            assert_eq!(rows[0], Value::Uint(28));
+            assert_eq!(rows[0], Value::Uint(29));
             for row in &rows[22..] {
                 assert_eq!(row, &Value::Array(Vec::new()));
             }
         }
         let mut old = empty.encode(limit).unwrap();
-        old.version = SchemaVersion(27);
+        old.version = SchemaVersion(28);
         assert!(matches!(
             Snapshot::decode(old),
             Err(StepError::UnsupportedStoreSchema)

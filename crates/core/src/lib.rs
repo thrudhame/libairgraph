@@ -15,6 +15,7 @@ pub mod helper;
 pub mod identity;
 pub mod inventory_selection;
 pub mod kcontrol;
+pub mod opening;
 pub mod piece_history;
 pub mod pull;
 mod receive_batch;
