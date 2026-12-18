@@ -108,10 +108,14 @@ impl BuiltAcceptance {
         &self.kept
     }
 
-    pub fn into_kept(self) -> KeptAcceptance {
+    fn into_kept(self) -> KeptAcceptance {
         let Self { kept, ephemeral } = self;
         drop(ephemeral);
         kept
+    }
+
+    pub(crate) fn recorded(self, _receipt: crate::events::AcceptanceReceipt) -> KeptAcceptance {
+        self.into_kept()
     }
 }
 

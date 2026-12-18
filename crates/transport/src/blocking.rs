@@ -353,6 +353,10 @@ impl BlockingNode {
         self.call(|rt, node| rt.block_on(node.list_knocks()))
     }
 
+    pub fn accept_knock(&mut self, thread_id: [u8; 32]) -> Result<u64, BlockingError> {
+        self.call(move |rt, node| rt.block_on(node.accept_knock(thread_id)).map(|id| id.0))
+    }
+
     pub fn list_conversations(&mut self) -> Result<Vec<crate::ConversationInfo>, BlockingError> {
         self.call(|rt, node| rt.block_on(node.list_conversations()))
     }

@@ -95,6 +95,14 @@ impl AcceptedKnock {
         self.cache.as_mut()?.drops.get_mut(&epoch)
     }
 
+    pub(crate) fn forget_uncommitted_drop(&mut self, epoch: u64) {
+        if epoch != self.accept_epoch
+            && let Some(cache) = &mut self.cache
+        {
+            cache.drops.remove(&epoch);
+        }
+    }
+
     pub fn add_drop(&mut self, drop: ReplyDrop) -> Result<(), AcceptError> {
         let epoch = wall_epoch(drop.sealed_at);
         check_placement(&drop.boxed, &self.accepted, epoch)?;

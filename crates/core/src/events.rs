@@ -168,6 +168,9 @@ pub enum Command {
         terms: crate::first_contact::KnockTerms,
     },
     ListKnocks,
+    AcceptKnock {
+        thread_id: [u8; 32],
+    },
     PublishTo {
         conv_id: [u8; 32],
         payload: Vec<u8>,
@@ -217,6 +220,7 @@ impl Command {
                 terms.intro.map_or(Value::Null, Value::Bytes),
             ]),
             Self::ListKnocks => Value::Array(vec![Value::Uint(13)]),
+            Self::AcceptKnock { thread_id } => Value::Array(vec![Value::Uint(14), b(&thread_id)]),
             Self::PublishTo { conv_id, payload } => {
                 Value::Array(vec![Value::Uint(5), b(&conv_id), Value::Bytes(payload)])
             }
@@ -323,6 +327,9 @@ fn decode_command_value(value: &Value) -> Result<Command, StepError> {
             })
         }
         (13, 1) => Ok(Command::ListKnocks),
+        (14, 2) => Ok(Command::AcceptKnock {
+            thread_id: fields[1].fixed().map_err(bad)?,
+        }),
         _ => Err(StepError::InvalidInput),
     }
 }
@@ -881,7 +888,11 @@ fn publish_rejection_value(rejection: CommandRejection) -> Value {
         CommandRejection::Import(_)
         | CommandRejection::ForgetRequiresListener
         | CommandRejection::KnockRequiresIdentity
-        | CommandRejection::KnockRejected => {
+        | CommandRejection::KnockRejected
+        | CommandRejection::UnknownKnockThread
+        | CommandRejection::KnockLifetimeOver
+        | CommandRejection::AcceptanceRejected
+        | CommandRejection::AcceptanceFull => {
             unreachable!("not a publication rejection")
         }
     };
@@ -1564,6 +1575,8 @@ enum AfterDurable {
     EmissionIntent(EmissionRelease),
     EmissionExact(EmissionRelease),
     CensusCommitted(Shelf),
+    AcceptanceRecorded(Box<knocks::PendingAcceptance>),
+    AcceptancePlaced(Box<knocks::PendingPlacement>),
     AppAck([u8; 32]),
     KnockQueued,
     ReaderData(Box<ReaderDataPage>),
@@ -1573,6 +1586,9 @@ enum AfterDurable {
     BatchMarker,
     Scrub(Effects),
 }
+
+/// Constructed only after accepting the exact store receipt.
+pub(crate) struct AcceptanceReceipt(());
 
 #[derive(Debug)]
 struct PendingDiskDeposit {
@@ -2070,6 +2086,10 @@ pub struct Node {
     copy_consumers: HashMap<PullId, CopyKey>,
     knock_posts: HashSet<(GenerationContext, NodeId)>,
     card_read: Option<knocks::CardRead>,
+    acceptance_ready: BTreeMap<([u8; 32], u64), GenerationContext>,
+    acceptance_pulls: BTreeSet<Shelf>,
+    acceptance_refused: BTreeSet<([u8; 32], u64)>,
+    acceptance_write_gates: BTreeMap<([u8; 32], u64), PullId>,
     calendar_events: Vec<NodeEvent>,
     message_validity: HashMap<[u8; 32], WallTime>,
     receipt_retries: BTreeSet<[u8; 32]>,
@@ -2178,6 +2198,10 @@ impl Node {
             copy_consumers: HashMap::new(),
             knock_posts: HashSet::new(),
             card_read: None,
+            acceptance_ready: BTreeMap::new(),
+            acceptance_pulls: BTreeSet::new(),
+            acceptance_refused: BTreeSet::new(),
+            acceptance_write_gates: BTreeMap::new(),
             calendar_events: Vec::new(),
             message_validity: HashMap::new(),
             receipt_retries: BTreeSet::new(),
@@ -2460,6 +2484,7 @@ impl Node {
                         airplane: self.state.airplane,
                         facts,
                         uploads: self.state.take_archive_uploads(held.expect("archive mode")),
+                        acceptance_placement: matches!(&after, AfterDurable::AcceptancePlaced(work) if work.new_holding().is_some()),
                         data_offers: match &after {
                             AfterDurable::ReaderData(page) => page
                                 .offers
@@ -5002,10 +5027,15 @@ impl Node {
     }
 
     fn write_gate_open(&self, shelf: Shelf) -> bool {
-        self.pulls.values().any(|discovery| {
-            !discovery.pull.is_listing_only()
+        self.write_gate(shelf).is_some()
+    }
+
+    fn write_gate(&self, shelf: Shelf) -> Option<PullId> {
+        self.pulls.iter().find_map(|(&id, discovery)| {
+            (!discovery.pull.is_listing_only()
                 && discovery.pull.writes_released()
-                && discovery.pull.shelf == shelf
+                && discovery.pull.shelf == shelf)
+                .then_some(id)
         })
     }
 
@@ -5022,6 +5052,7 @@ impl Node {
         {
             return Ok((Vec::new(), BTreeSet::new()));
         }
+        self.collect_ready_acceptances();
         let mut effects = Vec::new();
         let mut custody = BTreeSet::new();
         let mut entries = Vec::new();
@@ -6789,12 +6820,13 @@ impl Node {
                     shelf: ask.shelf,
                     boxes: verified.iter().map(VerifiedBox::id).collect(),
                 });
-                let knock_events = self.read_card_boxes(ask.shelf, &verified)?;
+                let card_page = self.read_card_boxes(ask.shelf, &verified)?;
+                let knock_changed = card_page.changed;
+                let knock_events = card_page.effects;
                 if let Some(seen) = &mut attempt.finite_copy_seen {
                     seen.extend(verified.iter().map(VerifiedBox::id));
                 }
                 if card_only {
-                    let changed = !knock_events.is_empty();
                     effects.extend(knock_events);
                     let page = ReaderDataPage {
                         attempt,
@@ -6814,7 +6846,7 @@ impl Node {
                     };
                     let effects =
                         self.finish_reader_page(page, effects, all_valid, 0, entropy, read)?;
-                    return if changed {
+                    return if knock_changed {
                         self.persist(AfterDurable::Effects(effects))
                     } else {
                         Ok(effects)
@@ -6928,7 +6960,6 @@ impl Node {
                     copy_ids: Vec::new(),
                     knock_events: Vec::new(),
                 };
-                let knock_changed = !knock_events.is_empty();
                 effects.extend(knock_events);
                 effects = self.finish_reader_page(
                     page,
@@ -8623,6 +8654,8 @@ impl Node {
         self.directory_flights.clear();
         self.discovery_pace = DiscoveryPace::default();
         self.pulls.clear();
+        self.acceptance_ready.clear();
+        self.acceptance_write_gates.clear();
         self.prune_reader_projections();
         self.own_pull_consumers.clear();
         for writer in self.restored_writers.values_mut() {
@@ -8665,6 +8698,7 @@ impl Node {
     }
 
     fn retire_pull_context(&mut self, context: GenerationContext) {
+        self.acceptance_ready.retain(|_, owner| *owner != context);
         self.depth_work.retire(context, &self.pulls);
         self.asks.retire(context);
         self.attempts.retain(|token, _| token.context != context);
@@ -8854,6 +8888,16 @@ impl Node {
         {
             self.card_read = None;
         }
+        self.acceptance_write_gates.retain(|&(id, edition), _| {
+            edition == epoch
+                && self
+                    .state
+                    .accepted_knocks
+                    .iter()
+                    .any(|row| row.thread_id == id && row.cached())
+        });
+        self.acceptance_refused
+            .retain(|&(_, edition)| edition == epoch);
         if self.state.census.finalize(epoch).is_some()
             && let Some(pressure) = self.state.census.pressure()
         {
@@ -8983,6 +9027,7 @@ impl Node {
             }
             Command::ListConversations => self.conversation_output(envelope.id),
             Command::SendKnock { card, terms } => self.queue_knock(&card, terms, entropy),
+            Command::AcceptKnock { thread_id } => self.accept_knock(thread_id, entropy),
             Command::ListKnocks => self.knock_output(envelope.id),
             Command::PublishTo { conv_id, payload } => self.submit_publication(
                 Publication {
@@ -9976,6 +10021,13 @@ impl Node {
                 }
                 effects
             }
+            AfterDurable::AcceptanceRecorded(work) => {
+                self.finish_acceptance_record(*work, AcceptanceReceipt(()))?;
+                Vec::new()
+            }
+            AfterDurable::AcceptancePlaced(work) => {
+                self.finish_acceptance_placement(*work, entropy)?
+            }
             AfterDurable::AppAck(_) => Vec::new(),
             AfterDurable::KnockQueued => self.schedule_all_knock_posts(entropy)?,
             AfterDurable::Forgotten {
@@ -10067,6 +10119,16 @@ impl Node {
     /// An exact prepare refusal is neither a durability receipt nor an IO
     /// failure. Cancel the pending reservation durably before reporting Full.
     pub fn refuse_exact_publication(&mut self, id: TransactionId) -> Result<Effects, StepError> {
+        if self.pending.as_ref().is_some_and(|(token, after)| {
+            *token == id
+                && matches!(
+                    after,
+                    AfterDurable::AcceptanceRecorded(_) | AfterDurable::AcceptancePlaced(_)
+                )
+        }) {
+            let (_, after) = self.pending.take().expect("matched acceptance reservation");
+            return self.refuse_acceptance(after);
+        }
         if self.pending.as_ref().is_some_and(|(_, after)| {
             matches!(
                 after,
@@ -11167,6 +11229,11 @@ impl Node {
         }
         effects = self.loopback_effects(effects);
         while self.pending.is_none() && !self.poisoned {
+            let acceptance = self.advance_acceptances(entropy)?;
+            effects.extend(self.loopback_effects(acceptance));
+            if self.pending.is_some() {
+                break;
+            }
             // Empty or already examined history needs no calendar turn. It
             // still reconciles installed receipts through the same fence.
             let immediate = self.ready_own_writer().is_some_and(|id| {
@@ -14276,7 +14343,8 @@ mod observation_tests {
         let first_shelf = bob.prepare_card_read(0).unwrap().unwrap();
         let notices = bob
             .read_card_boxes(first_shelf, std::slice::from_ref(&first))
-            .unwrap();
+            .unwrap()
+            .effects;
         assert_eq!(notices.len(), 1);
         let write = bob.persist(AfterDurable::Effects(notices)).unwrap();
         let saved_bob = phase2_checkpoint(&write);
@@ -14323,6 +14391,7 @@ mod observation_tests {
             recipient
                 .read_card_boxes(shelf, &[first, second])
                 .unwrap()
+                .effects
                 .is_empty()
         );
         assert_eq!(recipient.state.inbound_knocks.len(), 1);

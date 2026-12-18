@@ -468,6 +468,32 @@ fn reply_journey_schema_27_store_is_refused_without_rewriting_the_checkpoint() {
     assert_rejects_legacy_runtime_snapshot(27, fixture);
 }
 
+#[test]
+fn blocking_accept_reports_an_unknown_invitation_without_claiming_success() {
+    use airgraph_core::contract::CommandRejection;
+    use airgraph_transport::blocking::{BlockingError, BlockingOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = BlockingNode::open(BlockingOptions {
+        path: dir.path().join("node"),
+        create: true,
+        ring: None,
+        levers: ReaderLevers {
+            ask_while_discovering: false,
+            withhold: false,
+        },
+        read_depth: 4,
+        minimum_depth: 4,
+    })
+    .unwrap();
+    assert!(matches!(
+        node.accept_knock([8; 32]),
+        Err(BlockingError::CommandRejected(
+            CommandRejection::UnknownKnockThread
+        ))
+    ));
+}
+
 fn assert_rejects_legacy_runtime_snapshot(schema: u32, fixture: &str) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("state");

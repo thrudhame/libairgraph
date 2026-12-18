@@ -70,6 +70,8 @@ pub struct PreparedArchive {
     pub airplane: bool,
     pub facts: ReferenceFactDelta,
     pub uploads: ArchiveUploads,
+    /// Required serving reference of an already durable acceptance.
+    pub acceptance_placement: bool,
     /// Optional tenant references in verified DATA order. Only the prefix
     /// chosen by the file owner becomes authoritative at this image.
     pub data_offers: Vec<HeldBox>,

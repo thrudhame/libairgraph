@@ -114,6 +114,278 @@ fn open_write_gate(node: &mut Node, key: RingKey, shelf: Shelf) -> PullId {
     id
 }
 
+fn admitted_invitation(
+    node: &mut Node,
+    entropy: &mut Sequence,
+    epoch: u64,
+) -> crate::first_contact::KnockThread {
+    use crate::first_contact::{KnockTerms, M1_CARD_DEPTH, build_knock_thread, seal_knock_drop};
+    use crate::identity::{decode_shareable_card, provision_fresh_identity};
+    use airgraph_crypto::Secret;
+
+    let alice = provision_fresh_identity(&Secret::new([3; 32]), Secret::new([4; 32])).unwrap();
+    let bob = provision_fresh_identity(&Secret::new([5; 32]), Secret::new([6; 32])).unwrap();
+    let (card, pq) = decode_shareable_card(&bob.export_card().unwrap()).unwrap();
+    let thread = build_knock_thread(
+        &alice,
+        card,
+        &pq,
+        KnockTerms {
+            epoch_hours: 8,
+            window_hours: 96,
+            intro: None,
+        },
+        entropy,
+    )
+    .unwrap();
+    let boxed = seal_knock_drop(&thread, epoch, M1_CARD_DEPTH, entropy).unwrap();
+    node.state.self_identity = Some(bob);
+    let shelf = node.prepare_card_read(epoch).unwrap().unwrap();
+    let admitted = node.read_card_boxes(shelf, &[boxed]).unwrap();
+    assert_eq!(admitted.effects.len(), 1);
+    thread
+}
+
+#[test]
+fn accepting_an_older_invitation_requires_two_receipts_before_registration() {
+    let (mut node, mut entropy, key) = wake_node(1);
+    node.kcontrol = KControl::new(16, 16);
+    let span = v0::NETWORK_EPOCH_HOURS * 3600;
+    node.last_clock.wall = WallTime(Duration::from_secs(span - 1));
+    let thread = admitted_invitation(&mut node, &mut entropy, 0);
+    let thread_id = thread.keys.thread_id;
+    let before = node.state.encode(node.config.state_limit).unwrap();
+    assert!(Snapshot::decode(before).unwrap().accepted_knocks.is_empty());
+
+    // Ready ring in the next edition, but no newly admitted invitation.
+    node.last_clock.wall = WallTime(Duration::from_secs(span));
+    node.rings.clear();
+    node.initialize_rings(node.last_clock, &mut entropy)
+        .unwrap();
+    phase2_join_with_peer(&mut node, holder_peer(61));
+    let ring = &mut node.rings.get_mut(&key).unwrap().ring;
+    assert!(ring.registrations_scheduled(ring.context()));
+    let clock = node.last_clock;
+    let input = Command::AcceptKnock { thread_id }
+        .encode(CommandId(1))
+        .unwrap();
+    let effects = node.step(input, clock, &mut entropy).unwrap();
+    assert!(matches!(effects.as_slice(), [Effect::Persist(_)]));
+    let saved = phase2_checkpoint(&effects);
+    let drop = &saved.accepted_knocks[0].drops()[&1];
+    assert_eq!(saved.accepted_knocks[0].accept_epoch, 1);
+    assert!(drop.placement_pending);
+    let paid = drop.boxed.placement();
+    let read = covering_read_shelf(paid).unwrap();
+    assert!(saved.held.is_empty());
+    assert!(node.registration_lookups.is_empty());
+    assert!(
+        node.step(Input::Durable(TransactionId(0)), clock, &mut entropy)
+            .unwrap()
+            .is_empty()
+    );
+
+    // An already-open gate releases only placement WAL, never a registration.
+    node.tenants
+        .insert(read, Tenant::new(read, Node::ttl(), usize::MAX));
+    open_write_gate(&mut node, key, read);
+    let placement = node
+        .step(persistence_receipt(effects), clock, &mut entropy)
+        .unwrap();
+    let persistence: Effects = placement
+        .into_iter()
+        .filter(|effect| matches!(effect, Effect::Persist(_)))
+        .collect();
+    let placed = phase2_checkpoint(&persistence);
+    assert!(!placed.accepted_knocks[0].drops()[&1].placement_pending);
+    assert_eq!(placed.held[0].1.bytes(), drop.boxed.bytes());
+    assert!(node.registration_lookups.is_empty());
+    node.step(persistence_receipt(persistence), clock, &mut entropy)
+        .unwrap();
+    assert!(node.tenants[&read].holds_exact(&drop.boxed));
+    assert!(node.registration_lookups.contains_key(&(key, (paid, 17))));
+
+    let duplicate = Command::AcceptKnock { thread_id }
+        .encode(CommandId(2))
+        .unwrap();
+    assert!(
+        !node
+            .step(duplicate, clock, &mut entropy)
+            .unwrap()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Persist(_)))
+    );
+    assert_eq!(node.state.accepted_knocks.len(), 1);
+
+    let eviction_expiry = WallTime(drop.sealed_at.0 + Node::ttl());
+    node.retire_archived_holding(
+        read,
+        paid,
+        drop.boxed.id(),
+        drop.boxed.body_hash(),
+        eviction_expiry,
+    );
+    assert!(!node.tenants[&read].holds_exact(&drop.boxed));
+    assert!(!node.state.accepted_knocks[0].drops()[&1].placement_pending);
+    let redrop = crate::first_contact::seal_knock_drop(
+        &thread,
+        1,
+        crate::first_contact::M1_CARD_DEPTH,
+        &mut entropy,
+    )
+    .unwrap();
+    let card = node.prepare_card_read(1).unwrap().unwrap();
+    let page = node.read_card_boxes(card, &[redrop]).unwrap();
+    assert!(page.changed);
+    assert!(page.effects.is_empty());
+    let latest_admission = node.persist(AfterDurable::Effects(page.effects)).unwrap();
+    open_write_gate(&mut node, key, read);
+    let restored = node
+        .step(persistence_receipt(latest_admission), clock, &mut entropy)
+        .unwrap();
+    let restored = phase2_checkpoint(
+        &restored
+            .into_iter()
+            .filter(|effect| matches!(effect, Effect::Persist(_)))
+            .collect(),
+    );
+    assert_eq!(restored.held[0].1.bytes(), drop.boxed.bytes());
+    assert!(!restored.dropped_boxes.is_empty());
+}
+
+#[test]
+fn restored_acceptance_reseals_only_after_admitting_the_current_redrop() {
+    use crate::first_contact::{M1_CARD_DEPTH, seal_knock_drop};
+
+    let (mut node, mut entropy, _) = wake_node(1);
+    node.last_clock.wall = WallTime(Duration::from_secs(10));
+    let thread = admitted_invitation(&mut node, &mut entropy, 0);
+    let thread_id = thread.keys.thread_id;
+    let input = Command::AcceptKnock { thread_id }
+        .encode(CommandId(1))
+        .unwrap();
+    let write = node.step(input, node.last_clock, &mut entropy).unwrap();
+    let saved = phase2_checkpoint(&write);
+    let original = saved.accepted_knocks[0].drops()[&0].boxed.clone();
+    let old_e_b = saved.accepted_knocks[0].accepted.binding.ephemeral_public;
+
+    // Crash after the WAL, before delivering its receipt to the old node.
+    let span = v0::NETWORK_EPOCH_HOURS * 3600;
+    let (mut restored, mut entropy, _) = wake_node(1);
+    restored.last_clock.wall = WallTime(Duration::from_secs(span));
+    restored.install_restored(saved);
+    restored.rings.clear();
+    restored
+        .initialize_rings(restored.last_clock, &mut entropy)
+        .unwrap();
+    let key = phase2_join_with_peer(&mut restored, holder_peer(61));
+    let ring = &mut restored.rings.get_mut(&key).unwrap().ring;
+    assert!(ring.registrations_scheduled(ring.context()));
+    assert!(restored.pending_reply_shelves().unwrap().is_empty());
+    assert!(
+        restored
+            .advance_acceptances(&mut entropy)
+            .unwrap()
+            .is_empty()
+    );
+
+    let fresh = seal_knock_drop(&thread, 1, M1_CARD_DEPTH, &mut entropy).unwrap();
+    let shelf = restored.prepare_card_read(1).unwrap().unwrap();
+    let admitted = restored.read_card_boxes(shelf, &[fresh]).unwrap();
+    assert!(admitted.changed);
+    assert!(admitted.effects.is_empty());
+    let checkpoint = restored
+        .persist(AfterDurable::Effects(admitted.effects))
+        .unwrap();
+    let reseal = restored
+        .step(
+            persistence_receipt(checkpoint),
+            restored.last_clock,
+            &mut entropy,
+        )
+        .unwrap();
+    let saved = phase2_checkpoint(
+        &reseal
+            .into_iter()
+            .filter(|effect| matches!(effect, Effect::Persist(_)))
+            .collect(),
+    );
+    let journal = &saved.accepted_knocks[0];
+    assert_eq!(journal.accept_epoch, 0);
+    assert_eq!(journal.accepted.binding.ephemeral_public, old_e_b);
+    assert_eq!(journal.drops()[&0].boxed.bytes(), original.bytes());
+    assert_ne!(journal.drops()[&1].boxed.bytes(), original.bytes());
+    assert!(journal.drops()[&1].placement_pending);
+
+    let (mut rolled_back, _, _) = wake_node(1);
+    rolled_back.last_clock.wall = WallTime(Duration::from_secs(11));
+    rolled_back.install_restored(saved);
+    assert!(rolled_back.pending_reply_shelves().unwrap().is_empty());
+}
+
+#[test]
+fn refused_acceptance_leaves_no_act_and_expiry_keeps_the_dedup_record() {
+    let (mut node, mut entropy, _) = wake_node(1);
+    node.online = false;
+    let thread_id = admitted_invitation(&mut node, &mut entropy, 0)
+        .keys
+        .thread_id;
+    let command = |id| {
+        Command::AcceptKnock { thread_id }
+            .encode(CommandId(id))
+            .unwrap()
+    };
+    let clock = node.last_clock;
+    let write = node.step(command(1), clock, &mut entropy).unwrap();
+    let Input::Durable(transaction) = persistence_receipt(write) else {
+        unreachable!();
+    };
+    assert_eq!(
+        node.refuse_exact_publication(transaction).unwrap_err(),
+        StepError::CommandRejected(CommandRejection::AcceptanceFull)
+    );
+    assert!(node.state.accepted_knocks.is_empty());
+    assert!(
+        node.step(Input::Durable(transaction), clock, &mut entropy)
+            .unwrap()
+            .is_empty()
+    );
+
+    let write = node.step(command(2), clock, &mut entropy).unwrap();
+    let saved = phase2_checkpoint(&write);
+    let binding = saved.accepted_knocks[0].accepted.binding.ephemeral_public;
+    let expires = saved.accepted_knocks[0].reanswer_until;
+    node.step(persistence_receipt(write), clock, &mut entropy)
+        .unwrap();
+    let expired_clock = ClockSample {
+        wall: expires,
+        ..clock
+    };
+    let erase = node
+        .step(Input::ClockAdvanced, expired_clock, &mut entropy)
+        .unwrap();
+    assert!(
+        erase
+            .iter()
+            .any(|effect| matches!(effect, Effect::Persist(_)))
+    );
+    let row = &node.state.accepted_knocks[0];
+    assert!(!row.cached());
+    assert_eq!(row.accepted.binding.ephemeral_public, binding);
+    assert!(node.pending_reply_shelves().unwrap().is_empty());
+    assert!(node.registration_lookups.is_empty());
+}
+
+#[test]
+fn own_card_collision_suppresses_the_whole_registration_ladder() {
+    let (mut node, mut entropy, _) = wake_node(1);
+    admitted_invitation(&mut node, &mut entropy, 0);
+    let own = node.prepare_card_read(0).unwrap().unwrap();
+    assert!(node.registration_rungs(own).unwrap().is_empty());
+    let covering = own.ancestors(own.depth() - 1)[1];
+    assert!(!node.registration_rungs(covering).unwrap().is_empty());
+}
+
 #[test]
 fn shallower_open_gate_cannot_release_a_deeper_durable_write() {
     let (mut node, mut entropy, key, conv_id) = sixteen_shelves();
