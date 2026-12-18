@@ -5116,7 +5116,7 @@ impl Node {
             if result.new_boxes > 0 {
                 self.place_held_box((shelf, entry.boxed.clone(), entry.received));
                 self.withhold_merge(shelf, &[entry.boxed.id()], entropy)?;
-                effects.extend(entry.members().map(|(position, entry_id)| {
+                effects.extend(entry.content_members().map(|(position, entry_id)| {
                     Self::emit(
                         NodeEvent::ContentPlaced {
                             conv_id: entry.conv_id,
@@ -7820,8 +7820,8 @@ impl Node {
                     });
                 }
             }
-            match installation {
-                Installation::Fork => {
+            match (installation, entry.content()) {
+                (Installation::Fork, _) => {
                     self.state
                         .process_coverage
                         .dispute_position(conv_id, entry.stream_position());
@@ -7884,11 +7884,13 @@ impl Node {
                         author_cert: entry.author_cert,
                     });
                 }
-                Installation::New | Installation::Older | Installation::Duplicate
-                    if !piece_conflict
-                        && !self.state.acknowledged.contains(&entry.entry_id)
-                        && (installation != Installation::Duplicate
-                            || replay && conv.reader.is_original_unforked_receipt(&entry)) =>
+                (
+                    Installation::New | Installation::Older | Installation::Duplicate,
+                    Some(content),
+                ) if !piece_conflict
+                    && !self.state.acknowledged.contains(&entry.entry_id)
+                    && (installation != Installation::Duplicate
+                        || replay && conv.reader.is_original_unforked_receipt(&entry)) =>
                 {
                     if installation != Installation::Duplicate {
                         conv.reader.open_original_receipt(&entry, expires);
@@ -7911,7 +7913,7 @@ impl Node {
                         author_cert: entry.author_cert,
                         entry_id: entry.entry_id,
                         position: entry.position,
-                        payload: entry.payload.to_vec(),
+                        payload: content.to_vec(),
                     })
                 }
                 _ => {}
@@ -8091,6 +8093,9 @@ impl Node {
                 continue;
             };
             for (entry, flagged) in entries {
+                let Some(content) = entry.content() else {
+                    continue;
+                };
                 if flagged {
                     effects.push(Self::emit(
                         NodeEvent::ContentFlagged {
@@ -8108,7 +8113,7 @@ impl Node {
                         author_cert: entry.author_cert,
                         entry_id: entry.entry_id,
                         position: entry.position,
-                        payload: entry.payload.to_vec(),
+                        payload: content.to_vec(),
                     },
                     None,
                 ));
@@ -8619,7 +8624,7 @@ impl Node {
         let mut changed = !entries.is_empty();
         if changed || finished {
             let expires = WallTime(received.0.saturating_add(Self::ttl()));
-            for entry in &entries {
+            for entry in entries.iter().filter(|entry| entry.content().is_some()) {
                 self.message_validity
                     .entry(entry.entry_id)
                     .and_modify(|until| *until = (*until).max(expires))
@@ -13376,6 +13381,7 @@ mod observation_tests {
                 counter: 0,
             },
             preceding_ids: Vec::new(),
+            control_offsets: Vec::new(),
             entry_id: [0; 32],
             boxed: boxed.archive_descriptor(),
             received,

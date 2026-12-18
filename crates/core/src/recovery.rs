@@ -2572,6 +2572,7 @@ fn parse_snapshot(
             stream_index: item[7].fixed()?,
             transaction: TransactionId(item[5].uint()?),
             position: Position::from_value(&item[0])?,
+            control_offsets: Vec::new(),
             preceding_ids: item[8]
                 .array()?
                 .iter()
@@ -2857,6 +2858,7 @@ mod tests {
                 transaction: tx,
                 position: scope.position,
                 preceding_ids: Vec::new(),
+                control_offsets: Vec::new(),
                 entry_id: [4; 32],
                 boxed: boxed.clone().into_archive(),
                 received: WallTime(Duration::ZERO),

@@ -48,19 +48,7 @@ impl Tip {
 }
 
 pub fn erase_value(value: &mut Value) {
-    match value {
-        Value::Bytes(bytes) => bytes.zeroize(),
-        Value::Text(text) => text.zeroize(),
-        Value::Array(values) => {
-            for value in values.iter_mut() {
-                erase_value(value);
-            }
-            values.clear();
-        }
-        Value::Uint(number) => *number = 0,
-        Value::Bool(boolean) => *boolean = false,
-        Value::Null => {}
-    }
+    value.zeroize();
 }
 
 pub fn derive_secret(label: &str, fields: Vec<Value>) -> Result<Secret<32>, CryptoError> {
@@ -76,7 +64,7 @@ pub fn encode_inner_secret(
 ) -> Result<zeroize::Zeroizing<Vec<u8>>, WireError> {
     let mut value = inner.value()?;
     if !include_signature && let Value::Array(fields) = &mut value {
-        fields.pop();
+        fields.pop().expect("inner sender signature").zeroize();
     }
     let bytes = zeroize::Zeroizing::new(airgraph_wire::codec::encode_canonical(&value));
     erase_value(&mut value);

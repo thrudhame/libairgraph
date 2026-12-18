@@ -5,6 +5,7 @@
 use std::fmt;
 
 use minicbor::{Decoder, Encoder};
+use zeroize::Zeroize;
 
 use crate::v0::LOCAL_DECODE_DEPTH;
 
@@ -16,6 +17,24 @@ pub enum Value {
     Array(Vec<Value>),
     Bool(bool),
     Null,
+}
+
+impl Zeroize for Value {
+    fn zeroize(&mut self) {
+        match self {
+            Self::Bytes(bytes) => bytes.zeroize(),
+            Self::Text(text) => text.zeroize(),
+            Self::Array(values) => {
+                for value in values.iter_mut() {
+                    value.zeroize();
+                }
+                values.clear();
+            }
+            Self::Uint(number) => number.zeroize(),
+            Self::Bool(boolean) => boolean.zeroize(),
+            Self::Null => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

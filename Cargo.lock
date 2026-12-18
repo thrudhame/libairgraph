@@ -178,6 +178,7 @@ dependencies = [
  "minicbor",
  "serde_json",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]

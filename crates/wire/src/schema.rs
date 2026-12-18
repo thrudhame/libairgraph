@@ -2,6 +2,7 @@
 //! object storage keeps an arbitrary Value from masquerading as a checked object.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use zeroize::Zeroizing;
 
 use crate::codec::{Value, WireError, decode_strict, encode_canonical};
 use crate::recognition::{Fingerprint, Recognition};
@@ -9,6 +10,10 @@ use crate::v0::*;
 
 pub type Digest = [u8; 32];
 pub type Signature = [u8; 64];
+
+#[path = "entry_body.rs"]
+mod entry_body;
+pub use entry_body::{EntryBody, FateEntry, PrekeyEntry};
 
 /// Authenticated chain order, never a fragment index or display timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,7 +35,7 @@ impl Position {
     }
 }
 
-/// M1 content-only inner plaintext. Being decoded does not verify sender_sig.
+/// Inner plaintext. Decoding does not verify either body or sender signatures.
 /// The stream owner encrypts the entire canonical array under the message key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InnerEnvelope {
@@ -38,7 +43,7 @@ pub struct InnerEnvelope {
     pub position: Position,
     pub parents: Vec<Digest>,
     pub ts: u64,
-    pub payload: Vec<u8>,
+    pub body: EntryBody,
     pub k_attested: u16,
     pub sender_sig: Signature,
 }
@@ -46,18 +51,21 @@ pub struct InnerEnvelope {
 impl InnerEnvelope {
     fn unsigned_fields(&self) -> Result<Vec<Value>, WireError> {
         depth(&Value::Uint(u64::from(self.k_attested)))?;
+        let body = self.body.value()?;
         Ok(vec![
             u(WIRE_VERSION),
             b(&self.conv_id),
             self.position.value(),
             Value::Array(self.parents.iter().map(|id| b(id)).collect()),
             Value::Uint(self.ts),
-            Value::Array(vec![u(TYPE_CONTENT), b(&self.payload)]),
+            body,
             Value::Uint(u64::from(self.k_attested)),
         ])
     }
     pub fn signed_preimage(&self) -> Result<Vec<u8>, WireError> {
-        Ok(encode_canonical(&Value::Array(self.unsigned_fields()?)))
+        Ok(encode_canonical(&Zeroizing::new(Value::Array(
+            self.unsigned_fields()?,
+        ))))
     }
     pub fn value(&self) -> Result<Value, WireError> {
         let mut fields = self.unsigned_fields()?;
@@ -65,7 +73,7 @@ impl InnerEnvelope {
         Ok(Value::Array(fields))
     }
     pub fn encode(&self) -> Result<Vec<u8>, WireError> {
-        Ok(encode_canonical(&self.value()?))
+        Ok(encode_canonical(&Zeroizing::new(self.value()?)))
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         preflight_layout(
@@ -76,28 +84,26 @@ impl InnerEnvelope {
                 Layout::Tuple(&[Layout::Uint, Layout::Uint]),
                 Layout::List(&Layout::Fixed(32), usize::MAX),
                 Layout::Uint,
-                Layout::Object(TYPE_CONTENT, TYPE_CONTENT),
+                Layout::Object(EntryBody::TAGS),
                 Layout::Uint,
                 Layout::Fixed(64),
             ]),
         )?;
-        Self::from_value(&decode_strict(bytes)?)
+        Self::from_value(&Zeroizing::new(decode_strict(bytes)?))
     }
     pub fn from_value(value: &Value) -> Result<Self, WireError> {
         let a = tuple(value, 8)?;
         if byte(&a[0])? != WIRE_VERSION {
             return Err(WireError::Schema("inner version"));
         }
-        require_tag(&a[5], TYPE_CONTENT)?;
-        let body = tuple(&a[5], 2)?;
         Ok(Self {
             conv_id: a[1].fixed()?,
             position: Position::from_value(&a[2])?,
             parents: digest_list(&a[3])?,
             ts: a[4].uint()?,
-            payload: body[1].bytes()?.to_vec(),
             k_attested: depth(&a[6])?,
             sender_sig: a[7].fixed()?,
+            body: EntryBody::from_value(&a[5])?,
         })
     }
 }
@@ -114,7 +120,7 @@ impl TypedObject {
         Ok(Self { value, tag })
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
-        preflight_layout(bytes, Layout::Object(0, 0))?;
+        preflight_layout(bytes, Layout::Object(&[]))?;
         Self::new(decode_strict(bytes)?)
     }
     pub fn tag(&self) -> u8 {
@@ -153,9 +159,9 @@ impl TypedObject {
             return Err(WireError::Schema("object has no terminal signature/MAC"));
         }
         let fields = self.value.array()?;
-        Ok(encode_canonical(&Value::Array(
+        Ok(encode_canonical(&Zeroizing::new(Value::Array(
             fields[..fields.len() - 1].to_vec(),
-        )))
+        ))))
     }
 }
 
@@ -1184,26 +1190,7 @@ pub fn validate_object(value: &Value) -> Result<u8, WireError> {
             width(&a[6], 64)?;
         }
         TYPE_PREKEY_ENTRY => {
-            width(&a[1], 32)?;
-            width(&a[2], 32)?;
-            a[3].uint()?;
-            width(&a[4], 32)?;
-            width(&a[5], 32)?;
-            let w = tuple(&a[6], 2)?;
-            if w[0].uint()? >= w[1].uint()? {
-                return Err(WireError::Schema("prekey window"));
-            }
-            if a[7].uint()? != 1 {
-                return Err(WireError::Schema("suite"));
-            }
-            optional(&a[8], digests)?;
-            let Value::Bool(burn) = a[9] else {
-                return Err(WireError::Schema("burn bool"));
-            };
-            if burn && (a[8] == Value::Null || a[8].array()?.is_empty()) {
-                return Err(WireError::Schema("burn supersedes"));
-            }
-            width(&a[10], 64)?;
+            PrekeyEntry::from_value(value)?;
         }
         TYPE_MANIFEST => {
             width(&a[1], 32)?;
@@ -1370,15 +1357,7 @@ pub fn validate_object(value: &Value) -> Result<u8, WireError> {
             width(&a[8], 64)?;
         }
         TYPE_FATE => {
-            width(&a[2], 16)?;
-            width(&a[3], 32)?;
-            match a[1].uint()? {
-                0 if a[4] == Value::Null => {}
-                1 => width(&a[4], 32)?,
-                _ => return Err(WireError::Schema("fate verb/winner")),
-            }
-            width(&a[5], 32)?;
-            width(&a[6], 64)?;
+            FateEntry::from_value(value)?;
         }
         TYPE_CLAIM => {
             width(&a[1], 16)?;
@@ -1475,7 +1454,7 @@ enum Layout<'a> {
     Tuple(&'a [Layout<'a>]),
     List(&'a Layout<'a>, usize),
     Optional(&'a Layout<'a>),
-    Object(u8, u8),
+    Object(&'a [u8]),
     Pointer,
     Recognition,
     Verb,
@@ -1580,10 +1559,10 @@ fn walk_layout(decoder: &mut minicbor::Decoder<'_>, layout: Layout<'_>) -> Resul
                 _ => return Err(WireError::Schema("recognition shape")),
             }
         }
-        Object(first, second) => {
+        Object(tags) => {
             let count = read_array(decoder, None)?;
             let tag = decoder.u8().map_err(bad)?;
-            if first != 0 && tag != first && tag != second {
+            if !tags.is_empty() && !tags.contains(&tag) {
                 return Err(WireError::Schema("object type"));
             }
             if tag == TYPE_NOTICE {
@@ -1595,19 +1574,13 @@ fn walk_layout(decoder: &mut minicbor::Decoder<'_>, layout: Layout<'_>) -> Resul
                 walk_fields(decoder, &[Fixed(16), Uint])?;
                 match kind {
                     1 => walk_layout(decoder, Tuple(&[POSITION_LAYOUT]))?,
-                    2 => walk_layout(
-                        decoder,
-                        Tuple(&[POSITION_LAYOUT, Object(TYPE_BUNDLE, TYPE_BUNDLE)]),
-                    )?,
+                    2 => walk_layout(decoder, Tuple(&[POSITION_LAYOUT, Object(&[TYPE_BUNDLE])]))?,
                     3 => walk_layout(
                         decoder,
                         Tuple(&[
-                            List(
-                                &Object(TYPE_SUCCESSION_EVENT, TYPE_SUCCESSION_EVENT),
-                                usize::MAX,
-                            ),
-                            Tuple(&[Object(TYPE_DEVICE_CERT, TYPE_DEVICE_CERT), Fixed(16)]),
-                            Optional(&Object(TYPE_BUNDLE, TYPE_BUNDLE)),
+                            List(&Object(&[TYPE_SUCCESSION_EVENT]), usize::MAX),
+                            Tuple(&[Object(&[TYPE_DEVICE_CERT]), Fixed(16)]),
+                            Optional(&Object(&[TYPE_BUNDLE])),
                         ]),
                     )?,
                     _ => return Err(WireError::Schema("notice kind")),
@@ -1683,7 +1656,7 @@ const ROW_LAYOUT: Layout<'static> = Layout::Tuple(&[
     Layout::Fixed(32),
     Layout::Fixed(32),
     Layout::Uint,
-    Layout::Object(TYPE_DEVICE_CERT, TYPE_DEVICE_CERT),
+    Layout::Object(&[TYPE_DEVICE_CERT]),
     Layout::Fixed(16),
     Layout::Uint,
     Layout::Optional(&Layout::Tuple(&[Layout::Uint, Layout::Fixed(32)])),
@@ -1725,7 +1698,7 @@ fn object_layout(tag: u8) -> Result<&'static [Layout<'static>], WireError> {
             Uint,
             Uint,
             Tuple(&[
-                Optional(&Object(TYPE_FOLD_CONTRIB, TYPE_FOLD_CONTRIB)),
+                Optional(&Object(&[TYPE_FOLD_CONTRIB])),
                 Optional(&Tuple(&[Uint, Fixed(32)])),
                 List(&Fixed(32), usize::MAX),
             ]),
@@ -1750,8 +1723,8 @@ fn object_layout(tag: u8) -> Result<&'static [Layout<'static>], WireError> {
             Fixed(64),
         ],
         TYPE_BUNDLE_HOP => &[
-            Object(TYPE_BUNDLE, TYPE_BUNDLE_HOP),
-            Object(TYPE_DEVICE_CERT, TYPE_DEVICE_CERT),
+            Object(&[TYPE_BUNDLE, TYPE_BUNDLE_HOP]),
+            Object(&[TYPE_DEVICE_CERT]),
             Fixed(64),
         ],
         TYPE_NOTICE => return Err(WireError::Schema("notice requires discriminated preflight")),
@@ -1762,7 +1735,7 @@ fn object_layout(tag: u8) -> Result<&'static [Layout<'static>], WireError> {
             Fixed(32),
             Fixed(16),
             Uint,
-            Object(TYPE_PREKEY_ENTRY, TYPE_PREKEY_ENTRY),
+            Object(&[TYPE_PREKEY_ENTRY]),
             Fixed(16),
             Uint,
             Fixed(64),
@@ -1782,19 +1755,19 @@ fn object_layout(tag: u8) -> Result<&'static [Layout<'static>], WireError> {
             Tuple(&[
                 CARD_LAYOUT,
                 Uint,
-                Object(TYPE_DEVICE_CERT, TYPE_DEVICE_CERT),
+                Object(&[TYPE_DEVICE_CERT]),
                 Fixed(16),
                 Uint,
                 Uint,
             ]),
-            Object(TYPE_MANIFEST, TYPE_MANIFEST),
+            Object(&[TYPE_MANIFEST]),
             Fixed(64),
         ],
         TYPE_SELF_REVOKE => &[Fixed(32), Fixed(32), Fixed(64)],
         TYPE_KNOCK => &[
             CARD_LAYOUT,
             Uint,
-            Object(TYPE_DEVICE_CERT, TYPE_DEVICE_CERT),
+            Object(&[TYPE_DEVICE_CERT]),
             Fixed(32),
             Fixed(1184),
             Fixed(16),
@@ -1814,18 +1787,12 @@ fn object_layout(tag: u8) -> Result<&'static [Layout<'static>], WireError> {
         TYPE_ACCEPT_INNER => &[
             Fixed(16),
             Fixed(32),
-            Object(TYPE_DEVICE_CERT, TYPE_DEVICE_CERT),
+            Object(&[TYPE_DEVICE_CERT]),
             List(&ROW_LAYOUT, usize::MAX),
             Fixed(32),
         ],
-        TYPE_REANCHOR_DROP => &[Object(TYPE_REANCHOR_REQ, TYPE_REANCHOR_REQ), Uint, Bytes],
-        TYPE_FORWARD => &[
-            Uint,
-            List(
-                &Object(TYPE_SUCCESSION_EVENT, TYPE_SUCCESSION_EVENT),
-                usize::MAX,
-            ),
-        ],
+        TYPE_REANCHOR_DROP => &[Object(&[TYPE_REANCHOR_REQ]), Uint, Bytes],
+        TYPE_FORWARD => &[Uint, List(&Object(&[TYPE_SUCCESSION_EVENT]), usize::MAX)],
         TYPE_PQ_KEY => &[Uint, Fixed(1184), Uint],
         TYPE_CENSUS => &[Uint, Fixed(16), Uint],
         _ => return Err(WireError::Schema("type tag")),

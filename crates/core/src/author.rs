@@ -10,7 +10,9 @@ use airgraph_crypto::digest::{LocalHashPurpose, hash_local, hash_raw, mine_outer
 use airgraph_crypto::sign::{public_key, sign};
 use airgraph_crypto::{CryptoError, Secret};
 use airgraph_wire::codec::{Value, encode_canonical};
-use airgraph_wire::schema::{BoxFrame, DeviceCert, FragHeader, InnerEnvelope, Piece, b, u};
+use airgraph_wire::schema::{
+    BoxFrame, DeviceCert, EntryBody, FragHeader, InnerEnvelope, Piece, b, u,
+};
 use airgraph_wire::v0::{AEAD_TAG_BYTES, NONCE_BYTES, TYPE_ENTRIES};
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,6 +86,7 @@ pub struct CommittedEntry {
     pub transaction: TransactionId,
     pub position: Position,
     pub(crate) preceding_ids: Vec<[u8; 32]>,
+    pub(crate) control_offsets: Vec<usize>,
     pub entry_id: [u8; 32],
     pub boxed: VerifiedBox,
     pub received: WallTime,
@@ -123,6 +126,15 @@ impl CommittedEntry {
                 )
             })
     }
+
+    pub(crate) fn content_members(&self) -> impl Iterator<Item = (Position, [u8; 32])> + '_ {
+        self.members().enumerate().filter_map(|(offset, member)| {
+            self.control_offsets
+                .binary_search(&offset)
+                .is_err()
+                .then_some(member)
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -130,7 +142,7 @@ struct Intent {
     transaction: TransactionId,
     position: Position,
     digest: [u8; 32],
-    payloads: Vec<Zeroizing<Vec<u8>>>,
+    bodies: Vec<EntryBody>,
     commit: Option<(TransactionId, CommittedEntry)>,
 }
 
@@ -206,7 +218,11 @@ impl Author {
     }
     pub(crate) fn pending_count(&self) -> Option<u64> {
         let intent = self.pending.as_ref()?;
-        Some(intent.payloads.len() as u64)
+        let count = intent
+            .commit
+            .as_ref()
+            .map_or(intent.bodies.len() as u64, |(_, entry)| entry.count());
+        Some(count)
     }
     pub fn pending_committed(&self) -> Option<&CommittedEntry> {
         self.pending
@@ -230,28 +246,41 @@ impl Author {
         epoch: u64,
         transaction: TransactionId,
     ) -> Result<Position, AuthorError> {
+        self.reserve_entries(
+            payloads.into_iter().map(EntryBody::Content).collect(),
+            epoch,
+            transaction,
+        )
+    }
+
+    pub(crate) fn reserve_entries(
+        &mut self,
+        mut bodies: Vec<EntryBody>,
+        epoch: u64,
+        transaction: TransactionId,
+    ) -> Result<Position, AuthorError> {
         if self.pending.is_some() {
             return Err(AuthorError::Busy);
         }
         let position = reserve_position(self.high_water, epoch).ok_or(AuthorError::Position)?;
         let last = batch_position(
             position,
-            payloads.len().checked_sub(1).ok_or(AuthorError::Position)?,
+            bodies.len().checked_sub(1).ok_or(AuthorError::Position)?,
         )?;
-        let digest = if let [payload] = payloads.as_slice() {
-            hash_local(LocalHashPurpose::PublishIntent, payload)
-        } else {
-            let mut value = Value::Array(payloads.iter().map(|payload| b(payload)).collect());
-            let bytes = Zeroizing::new(encode_canonical(&value));
-            crate::stream::erase_value(&mut value);
-            hash_local(LocalHashPurpose::PublishBatchIntent, &bytes)
-        };
+        for draft in &mut bodies {
+            match draft {
+                EntryBody::Content(_) => {}
+                EntryBody::Prekey(prekey) => prekey.sig = [0; 64],
+                EntryBody::Fate(fate) => fate.sig = [0; 64],
+            }
+        }
+        let digest = intent_digest(&bodies)?;
         self.high_water = Some(last);
         self.pending = Some(Intent {
             transaction,
             position,
             digest,
-            payloads,
+            bodies,
             commit: None,
         });
         Ok(position)
@@ -318,9 +347,12 @@ impl Author {
             entropy,
         )?;
         self.tip = tip;
-        for payload in &mut intent.payloads {
-            payload.zeroize();
-        }
+        let control_offsets = intent
+            .bodies
+            .drain(..)
+            .enumerate()
+            .filter_map(|(index, body)| body.as_content().is_none().then_some(index))
+            .collect();
         let entry_id = ids.pop().ok_or(AuthorError::Position)?;
         let position = batch_position(intent.position, ids.len())?;
         let entry = CommittedEntry {
@@ -329,6 +361,7 @@ impl Author {
             transaction: commit_transaction,
             position,
             preceding_ids: ids,
+            control_offsets,
             entry_id,
             boxed,
             blob_ref: Some(blob_ref),
@@ -361,6 +394,28 @@ impl Author {
         )?;
         Ok(true)
     }
+}
+
+fn intent_digest(bodies: &[EntryBody]) -> Result<[u8; 32], AuthorError> {
+    if let [EntryBody::Content(payload)] = bodies {
+        return Ok(hash_local(LocalHashPurpose::PublishIntent, payload));
+    }
+    // Preserve the existing byte-oriented intent for ordinary content batches.
+    // Typed intents bind every member's tag and its unsigned canonical draft.
+    let content_only = bodies.iter().all(|body| body.as_content().is_some());
+    let mut value = Zeroizing::new(Value::Array(Vec::with_capacity(bodies.len())));
+    let Value::Array(fields) = &mut *value else {
+        unreachable!()
+    };
+    for body in bodies {
+        fields.push(if content_only {
+            b(body.as_content().expect("content-only batch"))
+        } else {
+            body.value().map_err(|_| AuthorError::Crypto)?
+        });
+    }
+    let bytes = Zeroizing::new(encode_canonical(&value));
+    Ok(hash_local(LocalHashPurpose::PublishBatchIntent, &bytes))
 }
 
 fn random_bytes<const N: usize>(entropy: &mut dyn Entropy) -> Result<[u8; N], AuthorError> {
@@ -443,14 +498,14 @@ fn inner_envelope(
     parents: &[[u8; 32]],
     ts: u64,
     depth: u16,
-    payload: Vec<u8>,
+    body: EntryBody,
 ) -> InnerEnvelope {
     InnerEnvelope {
         conv_id,
         position,
         parents: parents.to_vec(),
         ts,
-        payload,
+        body,
         k_attested: depth,
         sender_sig: [0; 64],
     }
@@ -482,7 +537,7 @@ fn entries_batch_fits<'a>(
             parents,
             ts,
             depth,
-            vec![0; payload.len()],
+            EntryBody::content(vec![0; payload.len()]),
         );
         let length = encode_inner_secret(&inner, true)
             .map_err(|_| AuthorError::Size)?
@@ -539,16 +594,18 @@ fn author_entries_batch(
     entropy: &mut dyn Entropy,
 ) -> Result<(BatchMembers, VerifiedBox, [u8; 32]), AuthorError> {
     let first = intent.position;
-    let payloads = &intent.payloads;
+    let bodies = &intent.bodies;
     let read_depth = context.read_depth;
     let dummy_parent = [[0; 32]];
     let mut inners = Vec::new();
     let mut lengths = Vec::new();
     let capacity = entries_capacity()?;
-    let mut used =
-        cbor_header(2) + cbor_header(TYPE_ENTRIES as usize) + cbor_header(payloads.len());
-    for (i, payload) in payloads.iter().enumerate() {
-        if payload.len() > capacity {
+    let mut used = cbor_header(2) + cbor_header(TYPE_ENTRIES as usize) + cbor_header(bodies.len());
+    for (i, body) in bodies.iter().enumerate() {
+        if body
+            .as_content()
+            .is_some_and(|payload| payload.len() > capacity)
+        {
             return Err(AuthorError::Size);
         }
         let position = batch_position(first, i)?;
@@ -558,7 +615,7 @@ fn author_entries_batch(
             if i == 0 { parents } else { &dummy_parent },
             context.timestamp,
             read_depth,
-            vec![0; payload.len()],
+            sizing_body(body),
         );
         let length = encode_inner_secret(&inner, true)
             .map_err(|_| AuthorError::Size)?
@@ -572,17 +629,22 @@ fn author_entries_batch(
     let frag = entries_fragment(random_bytes(entropy)?);
     let mut encrypted = Vec::new();
     let mut members = BatchMembers::new();
-    for (i, (mut inner, payload)) in inners.into_iter().zip(payloads).enumerate() {
+    for (i, (mut inner, body)) in inners.into_iter().zip(bodies).enumerate() {
         if let Some(id) = members.last() {
             inner.parents[0] = *id;
         }
-        inner.payload.copy_from_slice(payload);
+        if let (EntryBody::Content(placeholder), EntryBody::Content(content)) =
+            (&mut inner.body, body)
+        {
+            placeholder.copy_from_slice(content);
+        }
+        sign_body(&mut inner.body, &identity.local.device_seed)?;
         let preimage = encode_inner_secret(&inner, false).map_err(|_| AuthorError::Crypto)?;
         inner.sender_sig = sign(&identity.local.device_seed, &preimage);
         let mut plaintext = encode_inner_secret(&inner, true).map_err(|_| AuthorError::Crypto)?;
-        inner.payload.zeroize();
+        drop(inner.body);
         let pad =
-            usize::from(i == other) * other_pad + usize::from(i + 1 == payloads.len()) * last_pad;
+            usize::from(i == other) * other_pad + usize::from(i + 1 == bodies.len()) * last_pad;
         let used = plaintext.len();
         plaintext.resize(used + pad, 0);
         if entropy.fill(&mut plaintext[used..]).is_err() {
@@ -630,4 +692,183 @@ fn author_entries_batch(
     let bytes = frame.encode();
     let boxed = VerifiedBox::verify(bytes, placement)?;
     Ok((members, boxed, frag.blob_ref))
+}
+
+fn sizing_body(body: &EntryBody) -> EntryBody {
+    match body {
+        EntryBody::Content(payload) => EntryBody::content(vec![0; payload.len()]),
+        control => control.clone(),
+    }
+}
+
+fn sign_body(body: &mut EntryBody, device: &Secret<32>) -> Result<(), AuthorError> {
+    match body {
+        EntryBody::Content(_) => {}
+        EntryBody::Prekey(prekey) => {
+            let preimage = prekey.signed_preimage().map_err(|_| AuthorError::Crypto)?;
+            prekey.sig = sign(device, &preimage);
+        }
+        EntryBody::Fate(fate) => fate.sig = sign(device, &fate.signed_preimage()),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::FamilyClock;
+    use crate::contract::EntropyError;
+    use crate::identity::{WriterRow, mint_device_cert};
+    use crate::receiver::verify_open_entry;
+    use airgraph_crypto::agreement::EphemeralSecret;
+    use airgraph_wire::schema::{Card, FateEntry, PrekeyEntry};
+
+    struct Draws(u8);
+    impl Entropy for Draws {
+        fn fill(&mut self, destination: &mut [u8]) -> Result<(), EntropyError> {
+            self.0 += 1;
+            destination.fill(self.0);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mixed_drafts_produce_independently_signed_consecutive_entries() {
+        let persona = Secret::new([1; 32]);
+        let device = Secret::new([2; 32]);
+        let cert = mint_device_cert(&persona, public_key(&device)).unwrap();
+        let peer_cert =
+            mint_device_cert(&Secret::new([3; 32]), public_key(&Secret::new([4; 32]))).unwrap();
+        let tip = || Tip {
+            epoch: 3,
+            chain: Secret::new([5; 32]),
+        };
+        let row = |cert: DeviceCert, index| WriterRow {
+            cert,
+            card: Card {
+                persona_pub: cert.persona_pub,
+                h_next: [0; 32],
+                pq_fp: [0; 32],
+            },
+            generation: 1,
+            stream_index: [index; 16],
+            status: 0,
+            tip: Some(tip()),
+        };
+        let knowledge = Knowledge::established(
+            [6; 32],
+            Secret::new([7; 32]),
+            FamilyClock::new(2, 2, 8192).unwrap(),
+            [row(cert, 1), row(peer_cert, 2)],
+        )
+        .unwrap();
+        let mut author = Author::new(
+            WriterIdentity {
+                local: Arc::new(LocalIdentity {
+                    persona_seed: persona,
+                    device_seed: device,
+                    cert,
+                }),
+                stream_index: [1; 16],
+            },
+            tip(),
+            None,
+            Vec::new(),
+        );
+        let fate = FateEntry {
+            reply_entropy: [8; 16],
+            accepter_ephemeral: [9; 32],
+            winner: None,
+            transcript_hash: [10; 32],
+            sig: [0; 64],
+        };
+        let prekey = PrekeyEntry {
+            public_key: *EphemeralSecret::from_bytes(Secret::new([11; 32]))
+                .public_key()
+                .as_bytes(),
+            persona_pub: cert.persona_pub,
+            generation: 1,
+            cert_digest: cert_digest(&cert).unwrap(),
+            conv_id: knowledge.conv_id,
+            start_epoch: 3,
+            end_epoch: 7,
+            supersedes: None,
+            burn: false,
+            sig: [0; 64],
+        };
+        let drafts = vec![
+            EntryBody::Fate(fate.clone()),
+            EntryBody::Prekey(prekey.clone()),
+            EntryBody::content(b"text".to_vec()),
+        ];
+        assert_ne!(
+            intent_digest(&drafts).unwrap(),
+            intent_digest(&drafts[1..]).unwrap()
+        );
+        let reserved = author.reserve_entries(drafts, 3, TransactionId(1)).unwrap();
+        let context = || CommitContext {
+            read_depth: 4,
+            timestamp: 21600,
+            now: WallTime(Duration::from_secs(21600)),
+            ttl: Duration::from_secs(3600),
+            maximum_derive: 2,
+        };
+        let mut draws = Draws(0);
+        assert_eq!(
+            author.commit_entry(
+                TransactionId(0),
+                TransactionId(2),
+                &knowledge,
+                context(),
+                &mut draws
+            ),
+            Err(AuthorError::WrongReceipt)
+        );
+        assert_eq!(draws.0, 0);
+        author
+            .commit_entry(
+                TransactionId(1),
+                TransactionId(2),
+                &knowledge,
+                context(),
+                &mut draws,
+            )
+            .unwrap();
+        assert_eq!(
+            author.pending_count(),
+            Some(3),
+            "exact WAL keeps the reserved span"
+        );
+        let exact = author.place_committed(TransactionId(2)).unwrap();
+        let opened = verify_open_entry(&knowledge, &exact.boxed, &[3], 0..3, 2).unwrap();
+        assert_eq!(opened.piece.frag.kind, 0);
+        assert_eq!(opened.piece.frag.count, 1);
+        let [root, genesis, content] = opened.entries.as_slice() else {
+            panic!("three verified members")
+        };
+        for (offset, entry) in opened.entries.iter().enumerate() {
+            assert_eq!(entry.position, batch_position(reserved, offset).unwrap());
+        }
+        assert!(root.parents.is_empty());
+        assert_eq!(genesis.parents, [root.entry_id]);
+        assert_eq!(content.parents, [genesis.entry_id]);
+        let EntryBody::Fate(signed_fate) = &root.body else {
+            panic!("expected fate")
+        };
+        let EntryBody::Prekey(signed_prekey) = &genesis.body else {
+            panic!("expected prekey")
+        };
+        assert_eq!(signed_fate.signed_preimage(), fate.signed_preimage());
+        assert_eq!(
+            signed_prekey.signed_preimage().unwrap(),
+            prekey.signed_preimage().unwrap()
+        );
+        assert_ne!(signed_fate.sig, [0; 64]);
+        assert_ne!(signed_prekey.sig, [0; 64]);
+        assert_eq!(content.content(), Some(b"text".as_slice()));
+        assert_eq!(
+            exact.content_members().collect::<Vec<_>>(),
+            [(content.position, content.entry_id)]
+        );
+    }
 }
