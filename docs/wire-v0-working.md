@@ -134,10 +134,19 @@ M1 intro budget is the largest intro whose payload fits the measured one-box
 the same intro. Only the inner plaintext is padded. The outer HPKE and
 POW_OUTER envelopes fill the ordinary fixed box without padding.
 
+One-box `C_accept` is 9,777 bytes of canonical `AcceptInner` before padding.
+`derive_box_geometry()` gives 11,025 bytes for the sealed wire piece inside
+the full 11,175-byte box. The canonical one-box `AcceptOuter` uses 1,168
+bytes before the inner ciphertext bytes: its array head and tag (2),
+`PreFrag` (37), `[pub(E_B), ct_2]` (1,126), and the ciphertext byte-string
+head (3). The outer and inner seals each use another 40 bytes for their
+nonce and tag. Only the inner plaintext is padded.
+
 The prototype uses a fixed 12-bit card shelf rung and the current Network Epoch
 for both placement and reads. `airgraph-chat` authors a 2-hour conversation
-clock and a 72-hour knock retry window. Private runtime schema 27 records both
-knock queues; earlier stores require re-provisioning.
+clock and uses `CONTACT_WINDOW_HOURS` for the knock retry window. Private
+runtime schema 27 records both knock queues; earlier stores require
+re-provisioning.
 
 The bootstrap dial uses the SPEC 2.1 BIP-39 English alphabet and hash recipes.
 M1 lowercases ASCII DNS labels (including existing A-labels), strips one final
