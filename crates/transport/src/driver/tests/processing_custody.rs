@@ -134,6 +134,15 @@ fn initial_get(
     peer: Peer,
     shelf: airgraph_core::tenant::Shelf,
 ) -> NetworkMetadata {
+    initial_requests(node, peer, shelf, None)
+}
+
+fn initial_requests(
+    node: &mut Node,
+    peer: Peer,
+    shelf: airgraph_core::tenant::Shelf,
+    mut pending_registrations: Option<&mut Vec<NetworkMetadata>>,
+) -> NetworkMetadata {
     let ring = context(0).ring;
     make_join_due(node, ring);
     let mut incoming = node
@@ -160,13 +169,24 @@ fn initial_get(
                     assert!(ask.replace(metadata).is_none());
                     continue;
                 }
-                Verb::Register { .. } => Response::Accepted,
+                Verb::Register { .. } => {
+                    if let Some(pending) = &mut pending_registrations {
+                        pending.push(metadata);
+                        continue;
+                    }
+                    Response::Accepted
+                }
                 _ => continue,
             };
             pull_reply(node, metadata, peer, response)
         } else {
             return ask.expect("stock discovery did not ask the peer for the authored shelf");
         };
+        let ready = pending_registrations.is_some()
+            && batch.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Emit(event) if matches!(decode_event(event), Ok(NodeEvent::LocalReady { .. }))
+            ));
         batch.effects.retain(|effect| {
             if let Effect::Send(envelope) = effect {
                 if envelope.metadata.recipient.pointer == peer.pointer {
@@ -181,6 +201,14 @@ fn initial_get(
             }
         });
         node.drive_fixture(batch).unwrap();
+        if ready {
+            // Reach the initial registration deadlines without waiting for
+            // jitter or disturbing the mover's monotonic request clock.
+            node.clock.wall_override.as_ref().unwrap().fetch_add(
+                airgraph_wire::v0::REGISTRATION_JITTER_SECS,
+                Ordering::Relaxed,
+            );
+        }
         incoming.extend(
             node.deadlines
                 .due(node.clock.sample().unwrap())
@@ -188,6 +216,70 @@ fn initial_get(
                 .map(Input::Deadline),
         );
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn identity_stability_driver_keeps_held_shelf_and_inflight_work() {
+    use super::recognition_reopen::put;
+    use airgraph_core::events::PolicyObservation;
+
+    let temp = tempfile::tempdir().unwrap();
+    let page = RetentionPage::new(temp.path().join("node"));
+    let held = &page.boxes[0].boxed;
+    let mut store = FileStore::open(&page.path, OpenMode::Existing).unwrap();
+    put(&mut store, BoxRole::Tenant, page.shelf, held, EXPIRY, None);
+    drop(store);
+
+    let mut node = page.open();
+    node.enable_observations();
+    node.start().await.unwrap();
+    let mut registrations = Vec::new();
+    let ask = initial_requests(&mut node, page.peer, page.shelf, Some(&mut registrations));
+    let old = ask.request.context;
+    let own = ask.origin;
+    let pointer = "192.0.2.70:49001".parse().unwrap();
+    let bound = node.movers[&old.ring].local_addr();
+    assert_eq!(bound, Some(own.pointer));
+    assert_eq!(retention_holdings(&node), [held.id()]);
+    assert!(
+        !registrations.is_empty(),
+        "held shelf must register during initial work"
+    );
+    node.handle_output(
+        old.ring,
+        Some(old),
+        MoverOutput {
+            events: vec![MoverEvent::ObservedPointer {
+                context: old,
+                pointer,
+            }],
+            datagrams: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    node.wait_fixture().unwrap();
+    assert_eq!(node.movers[&old.ring].active_context(), Some(old));
+    assert_eq!(node.movers[&old.ring].local_addr(), bound);
+    assert_eq!(node.core.peer_for(old.ring), Some(Peer { pointer, ..own }));
+    assert_eq!(recovered(&node).rings[0].peer, Peer { pointer, ..own });
+    assert_eq!(retention_holdings(&node), [held.id()]);
+
+    for registration in registrations {
+        let batch = pull_reply(&mut node, registration, page.peer, Response::Accepted);
+        node.drive_fixture(batch).unwrap();
+        assert!(node.events.iter().any(|row| matches!(
+            row, Output::Observation(Trace::Policy(PolicyObservation::RegisterAccepted { token, .. }))
+                if *token == registration.request
+        )));
+    }
+    let batch = page.data(&mut node, ask, 1..2);
+    node.drive_fixture(batch).unwrap();
+    assert!(node.events.iter().any(|row| matches!(
+        row, Output::Observation(Trace::Policy(PolicyObservation::DataVerified { token, .. }))
+            if *token == ask.request
+    )));
+    assert_eq!(retention_holdings(&node), page.ids()[..2]);
 }
 
 fn data_checkpoint(node: &mut Node, batch: &ProducedEffects) -> DurableCompletion {

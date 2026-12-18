@@ -774,7 +774,7 @@ async fn r1_census_retries_normal_admission_and_exact_duplicate_does_not_write()
     }
 }
 
-fn put(
+pub(super) fn put(
     store: &mut FileStore,
     role: BoxRole,
     shelf: Shelf,

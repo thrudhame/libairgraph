@@ -2,7 +2,7 @@ mod support;
 use airgraph_core::book::Contact;
 use airgraph_core::contract::*;
 use airgraph_core::helper::*;
-use airgraph_core::ring::{Ring, RingPhase};
+use airgraph_core::ring::{PathObservation, Ring, RingPhase};
 use std::time::Duration;
 use support::*;
 
@@ -25,9 +25,13 @@ fn port_change_and_epoch_retire_authority_but_keep_pointer_seeds() {
     );
     assert!(ring.joined(old));
     assert!(ring.registrations_scheduled(old));
+    ring.apply_validated_path(pointer, 0, &mut entropy).unwrap();
     let mut changed = pointer;
     changed.set_port(1701);
-    assert!(ring.apply_validated_path(changed, 0, &mut entropy).unwrap());
+    assert_eq!(
+        ring.apply_validated_path(changed, 0, &mut entropy).unwrap(),
+        PathObservation::Retired
+    );
     assert!(!ring.accepts(old));
     assert!(ring.book().contacts().is_empty());
     assert!(ring.seeds().contains(&peer(2).pointer));
