@@ -38,8 +38,7 @@ mod render;
 const POLL: Duration = Duration::from_millis(25);
 const DEFAULT_HISTORY_COUNT: usize = 20;
 const HELP: &str = "/list | /card | /connect <airgraph1:...> [intro...] | /knocks | /open <target> | /send <target> <text> | /history [n] | /name <ID prefix> <nickname> | /probe [n] | /help | /quit";
-const HUB_HELP: &str =
-    "Startup options: --shelf-limit <BYTES|disk> | --no-input (plain output until interrupted)";
+const HUB_HELP: &str = "Startup options: --distribution-centre (tenant every floor shelf) | --shelf-limit <BYTES|disk> | --no-input (plain output until interrupted)";
 const CONTACT_WINDOW_HOURS: u64 = airgraph_wire::v0::NETWORK_EPOCH_HOURS;
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -87,6 +86,9 @@ struct Args {
     /// Maximum shelf size in bytes, or disk to use available filesystem space.
     #[arg(long, value_name = "BYTES|disk", value_parser = parse_shelf_limit)]
     shelf_limit: Option<ShelfLimit>,
+    /// Pull, hold and serve every shelf at the configured floor.
+    #[arg(long)]
+    distribution_centre: bool,
     /// Serve without reading standard input; interrupt to stop.
     #[arg(long, conflicts_with = "interactive")]
     no_input: bool,
@@ -397,10 +399,13 @@ fn start_chat_node(
     };
     let mut bind = node_address(ip, args.port.or(remembered))?;
     let start = |bind| {
-        let mut node = BlockingNode::open_with_shelf_limit(
-            chat_node_options(data, bind, seeds.clone(), recipe),
-            args.shelf_limit.unwrap_or_default(),
-        )?;
+        let options = chat_node_options(data, bind, seeds.clone(), recipe);
+        let shelf_limit = args.shelf_limit.unwrap_or_default();
+        let mut node = if args.distribution_centre {
+            BlockingNode::open_distribution_centre(options, shelf_limit)?
+        } else {
+            BlockingNode::open_with_shelf_limit(options, shelf_limit)?
+        };
         if args.trace {
             node.enable_observations()?;
         }
@@ -1180,6 +1185,13 @@ fn run(args: Args) -> Result<()> {
     install_stop_handlers(args.no_input)?;
     let mut node = start_chat_node(&args, &data, ip, seeds, &recipe)
         .map_err(|error| format!("{}: {error}", data.join("state").display()))?;
+    if args.distribution_centre {
+        let status = node.status()?;
+        eprintln!(
+            "Distribution centre: {} floor shelves",
+            status.distribution_centre_shelves
+        );
+    }
     save_supplied_seeds(&data, &supplied)?;
     let mut chat = Chat::new(node.list_conversations()?, data.join(FILE_NAME))?;
     let result = (|| {
@@ -1222,14 +1234,23 @@ mod tests {
         };
         let default = parse(&[]).unwrap();
         assert!(!default.no_input);
+        assert!(!default.distribution_centre);
         assert_eq!(default.shelf_limit, None);
-        let hub = parse(&["--no-input", "--plain", "--shelf-limit", "disk"]).unwrap();
+        let hub = parse(&[
+            "--no-input",
+            "--plain",
+            "--distribution-centre",
+            "--shelf-limit",
+            "disk",
+        ])
+        .unwrap();
         assert!(hub.no_input);
+        assert!(hub.distribution_centre);
         assert_eq!(hub.shelf_limit, Some(ShelfLimit::Disk));
-        assert_eq!(
-            parse(&["--shelf-limit", "1024"]).unwrap().shelf_limit,
-            Some(ShelfLimit::Fixed(1024))
-        );
+        let interactive = parse(&["--distribution-centre", "--shelf-limit", "1024"]).unwrap();
+        assert!(!interactive.no_input);
+        assert!(interactive.distribution_centre);
+        assert_eq!(interactive.shelf_limit, Some(ShelfLimit::Fixed(1024)));
         for invalid in ["0", "garbage", "18446744073709551616"] {
             let error = parse(&["--shelf-limit", invalid]).err().unwrap();
             assert!(error.to_string().contains("positive byte count or disk"));
