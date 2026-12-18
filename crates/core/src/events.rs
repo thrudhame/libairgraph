@@ -1382,6 +1382,76 @@ impl Attempt {
         metadata.recipient == expected.recipient && metadata.path == expected.path
     }
 
+    fn accepts_reply_ingress(&self, metadata: NetworkMetadata) -> bool {
+        let peer = self.metadata.recipient;
+        if self.resolving
+            || metadata.origin.pointer != peer.pointer
+            || (metadata.origin.id != peer.id
+                && !matches!(self.purpose, Pending::Join { bootstrap: true }))
+        {
+            return false;
+        }
+        match self.purpose {
+            Pending::Directory(_) => {
+                metadata.recipient == self.metadata.origin
+                    && self.owns_completion(NetworkMetadata {
+                        recipient: metadata.origin,
+                        ..metadata
+                    })
+            }
+            Pending::Probe(_) | Pending::BookMaintenance(_) | Pending::HelperProbe(..) => {
+                metadata.path == NetworkPath::Direct && metadata.recipient == self.metadata.origin
+            }
+            _ => true,
+        }
+    }
+
+    // Called after the ingress check has matched the respondent. An unusable
+    // answer can only settle the exact route this attempt still owns.
+    fn is_current_reply_route(&self, metadata: NetworkMetadata) -> bool {
+        metadata.recipient == self.metadata.origin
+            && metadata.path == self.completion_metadata().path
+    }
+
+    fn can_use_reply(&self, response: &Response) -> bool {
+        match (&self.purpose, &self.verb, response) {
+            // A helper returns the exact semantic bytes; the requester owns
+            // interpretation of the result.
+            (Pending::Forward { .. }, _, _) => true,
+            (Pending::Directory(flight), _, Response::Nodes(_)) => !flight.active.is_empty(),
+            (
+                Pending::Join { .. } | Pending::ResolveContact(_) | Pending::CopyFind(..),
+                _,
+                Response::Nodes(_),
+            ) => true,
+            (
+                Pending::Register | Pending::Carry,
+                _,
+                Response::Accepted | Response::Refused { .. },
+            ) => true,
+            (
+                Pending::Probe(_) | Pending::BookMaintenance(_) | Pending::HelperProbe(..),
+                _,
+                Response::Pong,
+            ) => true,
+            (Pending::Reader, Verb::Index { .. }, Response::Listing { .. }) => true,
+            (
+                Pending::Reader,
+                Verb::Get {
+                    recognition: Recognition::Fingerprint(_),
+                    ..
+                },
+                Response::RecognitionChallenge { .. },
+            ) => true,
+            (
+                Pending::Reader,
+                Verb::Get { shelf, .. },
+                Response::Data(Verb::Data { shelf: got, .. }),
+            ) => shelf == got,
+            _ => false,
+        }
+    }
+
     fn is_relay_predecessor(
         &self,
         incoming: NetworkMetadata,
@@ -1911,6 +1981,15 @@ pub struct ExpiredTenantHolding {
     pub id: NodeId,
     pub body: [u8; 32],
     pub expiry: u64,
+}
+
+#[cfg(any(test, feature = "test-network-ownership"))]
+#[doc(hidden)]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct NetworkOwnership {
+    pub attempts: BTreeMap<&'static str, usize>,
+    pub foreground_asks: usize,
+    pub directory_flights: usize,
 }
 
 pub struct Node {
@@ -5615,6 +5694,84 @@ impl GetSelection {
 }
 
 impl Node {
+    #[cfg(any(test, feature = "test-network-ownership"))]
+    #[doc(hidden)]
+    pub fn network_ownership_for_test(&self) -> NetworkOwnership {
+        let durable_attempt = self.pending.as_ref().and_then(|(_, work)| match work {
+            AfterDurable::ReaderData(page) => Some(&page.attempt),
+            _ => None,
+        });
+        let mut attempts = BTreeMap::new();
+        for attempt in self.attempts.values().chain(durable_attempt) {
+            let kind = match attempt.verb {
+                Verb::Get { .. } => "GET",
+                Verb::Data { .. } => "DATA",
+                Verb::Deposit { .. } => "DEPOSIT",
+                Verb::Register { .. } => "REGISTER",
+                Verb::Index { .. } => "INDEX",
+                Verb::Wake { .. } => "WAKE",
+                Verb::FindNode { .. } => "FIND_NODE",
+                Verb::Ping => "PING",
+                Verb::Forward { .. } => "FORWARD",
+            };
+            *attempts.entry(kind).or_default() += 1;
+        }
+        NetworkOwnership {
+            attempts,
+            foreground_asks: self.asks.foreground(),
+            directory_flights: self.directory_flights.len(),
+        }
+    }
+
+    #[cfg(feature = "test-network-ownership")]
+    #[doc(hidden)]
+    pub fn issue_index_reach_for_test(
+        &mut self,
+        ring: RingKey,
+        target: Peer,
+        carrier: Peer,
+        seed: Peer,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let work = &self.rings[&ring];
+        assert_eq!(work.ring.phase(), RingPhase::Ready);
+        let context = work.ring.context();
+        let epoch = work.ring.epoch();
+        let own = work.ring.peer();
+        let shelf = Shelf::cut(4, [0; 32]).unwrap();
+        let id = PullId(self.next_pull);
+        self.next_pull += 1;
+        self.tenants.insert(
+            shelf,
+            Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity),
+        );
+        let mut pull = Pull::new(id, context, shelf, epoch, self.config.levers, vec![]);
+        pull.discover_members(&[target.id], true);
+        pull.index_issued(own.id);
+        self.pulls
+            .insert(id, Discovery::new(Lookup::new(shelf.key(), vec![]), pull));
+        self.observe_book_contact(
+            context,
+            Contact {
+                peer: target,
+                namer: Some(carrier),
+                first_hand: false,
+            },
+            false,
+        );
+        let effects = self.advance_pulls(entropy)?;
+        self.observe_book_contact(
+            context,
+            Contact {
+                peer: seed,
+                namer: None,
+                first_hand: true,
+            },
+            true,
+        );
+        Ok(effects)
+    }
+
     fn network_input(
         &mut self,
         envelope: NetworkEnvelope,
@@ -5643,33 +5800,26 @@ impl Node {
             {
                 return self.dispatch_request(metadata, verb, Some(round), true, entropy, read);
             }
-            let peer = attempt.metadata.recipient;
-            if attempt.resolving
-                || metadata.origin.pointer != peer.pointer
-                || (!matches!(attempt.purpose, Pending::Join { bootstrap: true })
-                    && metadata.origin.id != peer.id)
-                || (matches!(attempt.purpose, Pending::Directory(_))
-                    && (metadata.recipient != attempt.metadata.origin
-                        || !attempt.owns_completion(NetworkMetadata {
-                            recipient: metadata.origin,
-                            ..metadata
-                        })))
-                || (matches!(
-                    attempt.purpose,
-                    Pending::Probe(_) | Pending::BookMaintenance(_) | Pending::HelperProbe(..)
-                ) && (metadata.path != NetworkPath::Direct
-                    || metadata.recipient != attempt.metadata.origin))
-            {
+            if !attempt.accepts_reply_ingress(metadata) {
                 return Ok(Vec::new());
             }
             if let Ok(response) = Response::decode(envelope.body.as_slice()) {
-                if matches!(attempt.purpose, Pending::Wake { .. }) {
-                    return Ok(Vec::new()); // WAKE has only mover outcomes.
+                if attempt.can_use_reply(&response) {
+                    if matches!(attempt.purpose, Pending::Forward { .. }) {
+                        return self.relay_response(metadata, response, envelope.body, entropy);
+                    }
+                    return self.network_response(metadata, response, entropy, read);
                 }
-                if matches!(attempt.purpose, Pending::Forward { .. }) {
-                    return self.relay_response(metadata, response, envelope.body, entropy);
+                if !attempt.is_current_reply_route(metadata) {
+                    return Ok(Vec::new());
                 }
-                return self.network_response(metadata, response, entropy, read);
+                return self.completion(
+                    NetworkCompletion {
+                        metadata: attempt.completion_metadata(),
+                        outcome: NetworkOutcome::GaveUp,
+                    },
+                    entropy,
+                );
             }
             // Self-owned INDEX/GET still use the same request/reply machinery,
             // but are a local loop, not a second remote authority.
@@ -11039,6 +11189,7 @@ mod observation_tests {
     mod p3_directory_discovery_reuse;
     mod p3_seal_candidates;
     mod pull_scoping;
+    mod request_end_ownership;
 
     mod p2_registration_join {
         use super::*;
@@ -15413,7 +15564,7 @@ mod observation_tests {
     }
 
     #[test]
-    fn b03_cached_hearsay_carries_and_retires_only_on_terminal_delivery() {
+    fn b03_unexpected_carried_wake_reply_closes_before_delivery() {
         let (mut node, mut entropy, key) = wake_node(10);
         let (mut recipient, mut recipient_entropy, _) = wake_node(40);
         let target = recipient.peer_for(key).unwrap();
@@ -15451,13 +15602,8 @@ mod observation_tests {
             assert!(b03_complete(&mut node, &mut entropy, metadata, outcome).is_empty());
             assert!(node.attempts.contains_key(&carried.request));
         }
-        assert!(
-            receive_answer(&mut node, send.metadata, Response::Accepted, &mut entropy).is_empty()
-        );
-        assert!(
-            node.attempts.contains_key(&carried.request),
-            "WAKE has no semantic response"
-        );
+        assert!(receive_answer(&mut node, carried, Response::Accepted, &mut entropy).is_empty());
+        request_end_ownership::assert_closed(&mut node, &mut entropy);
         assert!(
             b03_complete(
                 &mut node,
@@ -21600,6 +21746,10 @@ mod observation_tests {
     fn holder_resolution_retires_with_its_ring_identity() {
         let target = holder_peer(9);
         let (mut node, mut entropy, pull, _, query) = listed_holder(target);
+        assert_eq!(
+            node.network_ownership_for_test().attempts,
+            [("FIND_NODE", 1)].into()
+        );
         let context = query.request.context;
         confirm_current_pointer(&mut node, context, &mut entropy);
         let changed = observed_pointer_input(context, holder_peer(55).pointer).unwrap();
@@ -21609,6 +21759,7 @@ mod observation_tests {
         assert!(!node.pulls.contains_key(&pull));
         assert!(!node.attempts.contains_key(&query.request));
         assert!(node.contact_resolutions.is_empty());
+        request_end_ownership::assert_closed(&mut node, &mut entropy);
     }
 
     #[test]

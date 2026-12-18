@@ -6032,6 +6032,20 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn queue_undecodable_reply_for_test(
+        peer: &mut UdpMover,
+        ask: NetworkMetadata,
+        now: Duration,
+    ) {
+        peer.queue(response(ask, Response::Pong), now).unwrap();
+        let queued = peer.queued.back_mut().unwrap();
+        assert!(queued.wire.reply && queued.metadata.request == ask.request);
+        // The sending mover still emits the ordinary authenticated OPEN and
+        // parts. Change only the semantic bytes after its local codec check.
+        let len = queued.body.len();
+        queued.body = BoundedBytes::new(vec![0xff; len], ByteLimit(len)).unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn pending_transfer_admits_only_one_owner() {
         let (mut mover, ask, _) = transfer_pair();

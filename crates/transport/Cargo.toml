@@ -16,6 +16,7 @@ socket2.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+airgraph-core = { workspace = true, features = ["test-network-ownership"] }
 airgraph-store = { workspace = true, features = ["test-box-reads", "test-store-faults"] }
 tempfile.workspace = true
 

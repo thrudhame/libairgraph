@@ -279,6 +279,12 @@ request or route is treated as an unsent effect: the driver reports the same
 `GaveUp` used for capacity refusal when the send owns a request attempt, or
 drops a reply. Polling continues.
 
+Core handles usable replies under the existing ingress checks. If a decoded
+reply is unusable, it closes the attempt through the ordinary give-up path
+only when it matches the route the attempt is waiting on. Otherwise it leaves
+the attempt alone. Replies while resolving a route or for a retired token
+have no effect. Ring retirement and suspension cancel attempts at the fence.
+
 The mover binds a partial reply to the exact outbound transfer matched by
 authenticated OPEN, even when a carried reply uses a different session.
 It shares that request's original give-up, including across same-ask GET
