@@ -5,6 +5,7 @@ use crate::contract::{
 use crate::directory::{Listing, ListingEntry};
 use crate::seats::NodeId;
 use crate::tenant::Shelf;
+use airgraph_wire::recognition::Fingerprint;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::time::Duration;
@@ -338,7 +339,7 @@ pub struct Pull {
     holders: VecDeque<NodeId>,
     known_holders: HashSet<NodeId>,
     listed_holders: HashSet<NodeId>,
-    asked_holders: HashSet<NodeId>,
+    last_recognition: HashMap<NodeId, Fingerprint>,
     in_flight: HashSet<NodeId>,
     finished: HashSet<NodeId>,
     listing: Vec<ListingEntry>,
@@ -390,7 +391,7 @@ impl Pull {
             holders,
             known_holders,
             listed_holders: HashSet::new(),
-            asked_holders: HashSet::new(),
+            last_recognition: HashMap::new(),
             in_flight: HashSet::new(),
             finished: HashSet::new(),
             listing: Vec::new(),
@@ -567,7 +568,7 @@ impl Pull {
         let mut order: Vec<_> = self.holders.iter().copied().chain(new).collect();
         shuffle_unassigned(
             &mut order,
-            |id| !self.asked_holders.contains(id) && !blocked(*id),
+            |id| !self.last_recognition.contains_key(id) && !blocked(*id),
             entropy,
         )?;
         self.observe_listing(listing);
@@ -687,12 +688,14 @@ impl Pull {
         }
         Ok(asks)
     }
-    pub fn holder_issued(&mut self, id: NodeId) {
-        self.asked_holders.insert(id);
+    pub fn holder_issued(&mut self, id: NodeId, fingerprint: Fingerprint) {
+        self.holder_recognition_sent(id, fingerprint);
         self.in_flight.insert(id);
     }
+    pub(crate) fn holder_recognition_sent(&mut self, id: NodeId, fingerprint: Fingerprint) {
+        self.last_recognition.insert(id, fingerprint);
+    }
     pub fn holder_moved_background(&mut self, id: NodeId) {
-        self.asked_holders.insert(id);
         self.in_flight.remove(&id);
         self.holders.retain(|holder| *holder != id);
     }
@@ -714,6 +717,7 @@ impl Pull {
         nonempty: bool,
         fingerprints_equal: bool,
         all_admitted: bool,
+        current: Fingerprint,
     ) -> bool {
         self.in_flight.remove(&id);
         if self.phase == PullPhase::Complete || self.finished.contains(&id) {
@@ -724,7 +728,11 @@ impl Pull {
             self.reconnect_holder_finished(id);
             return false;
         }
-        if !nonempty || fingerprints_equal {
+        let changed = self
+            .last_recognition
+            .get(&id)
+            .is_some_and(|sent| *sent != current);
+        if !nonempty || fingerprints_equal || !changed {
             self.reconnect_holder_finished(id);
             self.finished.insert(id);
             self.holders.retain(|holder| *holder != id);
@@ -892,6 +900,58 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_recognition_finishes_only_that_holder_and_releases_writes() {
+        let get = ask(1);
+        let other = [8; 32];
+        let mut pull = Pull::new(
+            PullId(1),
+            get.context,
+            get.shelf,
+            0,
+            ReaderLevers {
+                ask_while_discovering: false,
+                withhold: false,
+            },
+            vec![get.remote, other],
+        );
+        pull.discover_members(&[], true);
+        pull.holder_issued(get.remote, [1; 16]);
+        assert!(pull.observe_data(get.remote, true, false, true, [1; 16]));
+        assert!(pull.writes_released());
+        assert_eq!(pull.holder_membership(get.remote), (false, false, true));
+        assert_eq!(
+            pull.resume_pull([1; 16])
+                .iter()
+                .map(|ask| ask.remote)
+                .collect::<Vec<_>>(),
+            [other]
+        );
+        assert_eq!(pull.width, 1);
+    }
+
+    #[test]
+    fn changed_recognition_keeps_the_holder_eligible_and_widens() {
+        let get = ask(1);
+        let mut pull = Pull::new(
+            PullId(1),
+            get.context,
+            get.shelf,
+            0,
+            ReaderLevers {
+                ask_while_discovering: false,
+                withhold: false,
+            },
+            vec![get.remote],
+        );
+        pull.discover_members(&[], true);
+        pull.holder_issued(get.remote, [1; 16]);
+        assert!(!pull.observe_data(get.remote, true, false, true, [2; 16]));
+        assert!(!pull.writes_released());
+        assert!(pull.needs_ask(ask(2)));
+        assert_eq!(pull.width, 2);
+    }
+
+    #[test]
     fn stale_reader_waiter_late_data_only_requeues_an_unfinished_holder() {
         let get = ask(1);
         let mut pull = Pull::new(
@@ -907,18 +967,18 @@ mod tests {
         );
         pull.discover_members(&[], true);
         assert!(pull.needs_ask(get));
-        pull.holder_issued(get.remote);
+        pull.holder_issued(get.remote, [1; 16]);
         assert!(!pull.needs_ask(get));
         pull.holder_moved_background(get.remote);
         assert!(!pull.needs_ask(get));
-        assert!(!pull.observe_data(get.remote, true, false, true));
+        assert!(!pull.observe_data(get.remote, true, false, true, [2; 16]));
         assert!(
             pull.needs_ask(get),
             "a needed follow-up survives a background completion"
         );
-        pull.holder_issued(get.remote);
-        assert!(pull.observe_data(get.remote, true, true, true));
-        assert!(!pull.observe_data(get.remote, true, false, true));
+        pull.holder_issued(get.remote, [2; 16]);
+        assert!(pull.observe_data(get.remote, true, true, true, [3; 16]));
+        assert!(!pull.observe_data(get.remote, true, false, true, [3; 16]));
         assert_eq!(pull.holder_membership(get.remote), (false, false, true));
         assert!(pull.finish_if_terminal(&AskPool::new(2)));
     }
@@ -955,7 +1015,7 @@ mod tests {
             pool.reserve_remote_ask(pull.id, get, request),
             Reservation::Started(request)
         );
-        pull.holder_issued(get.remote);
+        pull.holder_issued(get.remote, [1; 16]);
         // Refusal and give-up both go through Node::close_failed_reader:
         // close the owning ask, then give each consumer the failure.
         assert_eq!(pool.close(request), vec![pull.id]);

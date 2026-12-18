@@ -813,6 +813,41 @@ impl Kernel {
         matches!(verb, Verb::Get { .. }).then_some((*from, *to, original.request, verb))
     }
 
+    #[allow(dead_code)] // only stream_harness supplies an alternate GET reply
+    pub fn answer_front_get(&mut self, response: Response) {
+        assert!(self.front_get().is_some());
+        let Some(Work::Request {
+            to,
+            from,
+            envelope,
+            original,
+        }) = self.queue.pop_front()
+        else {
+            unreachable!("front GET");
+        };
+        self.queue.push_back(Work::Input(
+            from,
+            Input::NetworkCompletion(NetworkCompletion {
+                metadata: original,
+                outcome: NetworkOutcome::FinalDelivered,
+            }),
+        ));
+        let body = response.encode().unwrap();
+        let limit = ByteLimit(body.len());
+        let metadata = envelope.metadata;
+        self.send(
+            to,
+            NetworkEnvelope {
+                metadata: NetworkMetadata {
+                    origin: metadata.recipient,
+                    recipient: metadata.origin,
+                    ..metadata
+                },
+                body: BoundedBytes::new(body, limit).unwrap(),
+            },
+        );
+    }
+
     pub fn step_queued(&mut self) -> bool {
         let Some(work) = self.queue.pop_front() else {
             return false;

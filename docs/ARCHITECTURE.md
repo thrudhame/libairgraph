@@ -564,6 +564,10 @@ An eviction keeps the ID known until its original expiry. Older removal records
 identify their recorded shelf and its covering prefixes. Low-risk Bloom
 selection suppresses retransfers; a saturated Bloom still triggers the
 ordinary exact safety sweep.
+An ordinary DATA reply can continue with the same holder only if the reader
+knows a different cut than it last sent to that holder. A valid page without
+that progress finishes the holder like an empty reply. A same-request exact
+sweep instead progresses through the holder's frozen inventory until empty.
 Eviction counts appear in opt-in trace and node status.
 The disk setting checks staging space, including room for another replacement
 image, and does not evict. See [shelf capacity](implementation-choices.md#shelf-capacity).

@@ -213,7 +213,7 @@ mod tests {
             pool.reserve_remote_ask(pull.id, ask, token),
             Reservation::Started(token)
         );
-        pull.holder_issued(holder);
+        pull.holder_issued(holder, [id; 16]);
         token
     }
 
@@ -247,7 +247,7 @@ mod tests {
         assert!(!progress(&mut inventory, &mut pull));
         assert_eq!(pool.close(first), vec![pull.id]);
         assert!(answer(&mut inventory, &pull, HOLDER, 2).is_none());
-        assert!(!pull.observe_data(HOLDER, true, false, true));
+        assert!(!pull.observe_data(HOLDER, true, false, true, [2; 16]));
         assert!(!pull.writes_released());
         assert!(!progress(&mut inventory, &mut pull));
 
@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(pool.close(continuation), vec![pull.id]);
         // Import the final nonempty DATA before equal fingerprints close the holder.
         assert!(answer(&mut inventory, &pull, HOLDER, 3).is_none());
-        assert!(pull.observe_data(HOLDER, true, true, true));
+        assert!(pull.observe_data(HOLDER, true, true, true, [3; 16]));
         assert!(!progress(&mut inventory, &mut pull));
         assert!(!inventory.ready(|_| true));
         assert_eq!(
@@ -274,7 +274,7 @@ mod tests {
         let empty = ask_holder(&mut pool, &mut pull, ORPHAN, 3);
         assert_eq!(pool.close(empty), vec![pull.id]);
         assert!(
-            !pull.observe_data(ORPHAN, false, false, true),
+            !pull.observe_data(ORPHAN, false, false, true, [3; 16]),
             "own writes already released"
         );
         assert!(!pull.reconnect_may_include(ORPHAN));
@@ -298,7 +298,7 @@ mod tests {
         // An old contact can answer during discovery, but is not an initial holder
         // unless the current edition lists it. Do not put its early DATA in the cut.
         assert!(answer(&mut inventory, &initial_pull, LATE, 1).is_none());
-        assert!(!initial_pull.observe_data(LATE, true, false, true));
+        assert!(!initial_pull.observe_data(LATE, true, false, true, [2; 16]));
         initial_pull.observe_listing(listing(HOLDER, None));
         initial_pull.finish_index(MEMBER);
         assert!(!progress(&mut inventory, &mut initial_pull));
@@ -318,7 +318,7 @@ mod tests {
             [2; 32]
         );
         assert!(answer(&mut inventory, &initial_pull, HOLDER, 3).is_none());
-        assert!(initial_pull.observe_data(HOLDER, true, true, true));
+        assert!(initial_pull.observe_data(HOLDER, true, true, true, [3; 16]));
         assert!(progress(&mut inventory, &mut initial_pull));
         let (initial, later) = inventory.finish();
         assert_eq!(ids(initial), [3]);
@@ -344,7 +344,7 @@ mod tests {
             let first = ask_holder(&mut pool, &mut pull, HOLDER, 1);
             assert_eq!(pool.close(first), vec![pull.id]);
             assert!(answer(&mut inventory, &pull, HOLDER, 1).is_none());
-            assert!(!pull.observe_data(HOLDER, true, false, true));
+            assert!(!pull.observe_data(HOLDER, true, false, true, [2; 16]));
             let pending = ask_holder(&mut pool, &mut pull, HOLDER, 2);
             let ctx = pull.context;
             let mut live = HashMap::from([(pull.id, pull)]);
