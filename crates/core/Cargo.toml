@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+test-network-ownership = []
+
 [dependencies]
 airgraph-wire.workspace = true
 airgraph-crypto.workspace = true
