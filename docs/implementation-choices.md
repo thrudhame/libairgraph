@@ -104,10 +104,10 @@ working value and freeze obligation for every choice.
 
 B must be derived by encoding the full 208-slot/21-key heal page and all
 real overheads, not copied from old ladder size estimates. Recognition's
-working 16-byte fingerprint, 16 snapshots, salted 4096-bit Bloom and four
-indices remain M1 choices. So do the `AGW0` framing/session shape and outer
-work's 8-bit difficulty/8-byte nonce. No S0 payload limit silently freezes
-one of those values.
+working 16-byte fingerprint, 16 snapshots, and salted Bloom with four indices
+and a 4,096-bit minimum remain M1 choices. So do the `AGW0` framing/session
+shape and outer work's 8-bit difficulty/8-byte nonce. No S0 payload limit
+silently freezes one of those values.
 
 Preserve sourced BATCH=32, six helpers, 16 seats, 32 bucket/reply entries,
 64 h Network Epoch, 2..8192 h doubling family ladder, and seat-only IPv4

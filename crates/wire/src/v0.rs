@@ -81,8 +81,8 @@ pub const MAX_EPOCH_HOURS: u64 = 8192;
 pub const FINGERPRINT_BYTES: usize = 16;
 pub const SNAPSHOT_HISTORY: usize = 16;
 pub const BLOOM_SALT_BYTES: usize = 16;
-pub const BLOOM_BITS: usize = 4096;
-pub const BLOOM_BYTES: usize = BLOOM_BITS / 8;
+pub const MIN_BLOOM_BITS: usize = 4096;
+pub const BLOOM_BITS_PER_ID: usize = 16;
 pub const BLOOM_INDICES: usize = 4;
 
 pub const FRAME_MAGIC: [u8; 4] = *b"AGW0";

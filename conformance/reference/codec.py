@@ -79,7 +79,10 @@ def vectors():
                     fingerprint_hex=canonical_hash([a, b])[:16].hex(),
                     salt_hex=seed.hex(), bloom_preimage_hex=encode([seed, a]).hex(),
                     bloom_digest_hex=bloom.hex(),
-                    bloom_indices=[n % 4096 for n in struct.unpack(">4H", bloom[:8])]))
+                    bloom_positions=[
+                        dict(bits=bits, indices=[n % bits for n in struct.unpack(">4I", bloom[:16])])
+                        for bits in (4096, 1048576)
+                    ]))
 
 
 if __name__ == "__main__":

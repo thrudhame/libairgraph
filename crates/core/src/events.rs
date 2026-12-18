@@ -42,10 +42,10 @@ use crate::tenant::{
 };
 use crate::wake::Cascade;
 use airgraph_crypto::digest::hash_canonical;
-use airgraph_wire::codec::{Value, decode_strict, encode_canonical};
+use airgraph_wire::codec::{Value, WireError, decode_strict, encode_canonical};
 use airgraph_wire::recognition::{
     Bloom, Fingerprint, KnownIds, Recognition, RecognitionChallenge, SelectionBasis,
-    bloom_preimage, fingerprint_from_digest, set_fingerprint_preimage,
+    bloom_bits_for, bloom_preimage, fingerprint_from_digest, set_fingerprint_preimage,
 };
 use airgraph_wire::schema::{NodeInfo, Response, Verb, b, tuple};
 use airgraph_wire::v0;
@@ -6979,28 +6979,32 @@ impl Node {
         (offers, duplicates, rejected)
     }
 
-    fn insert_known_ids(&mut self, shelf: Shelf, bloom: &mut Bloom) -> Result<(), StepError> {
-        let insert = |bloom: &mut Bloom, id: &NodeId| -> Result<(), StepError> {
-            let hash = hash_canonical(&bloom_preimage(&bloom.salt, id))
-                .map_err(|_| StepError::InvalidInput)?;
-            bloom.insert_digest(&hash);
-            Ok(())
-        };
-        if let Some(read) = self.read_only_card(shelf) {
-            for id in &read.seen {
-                insert(bloom, id)?;
-            }
-        }
+    fn reader_bloom(
+        &mut self,
+        shelf: Shelf,
+        salt: [u8; v0::BLOOM_SALT_BYTES],
+    ) -> Result<Bloom, WireError> {
         let now = self.current_wall();
         let tracked = self.tracks_reader_projection(shelf);
+        let card =
+            knocks::CardRead::read_only(&self.card_read, shelf, self.tenants.contains_key(&shelf));
         self.reader_membership.read(shelf, tracked, |projection| {
-            for id in projection
-                .known_ids(shelf, &self.state.dropped_boxes, now)
-                .keys()
-            {
-                insert(bloom, id)?;
+            let known = projection.known_ids(shelf, &self.state.dropped_boxes, now);
+            let card_only = card
+                .into_iter()
+                .flat_map(|read| &read.seen)
+                .filter(|id| !known.contains_key(*id));
+            let inserted = known
+                .len()
+                .checked_add(card_only.clone().count())
+                .ok_or(WireError::ResourceLimit)?;
+            let mut bloom = Bloom::empty(salt, bloom_bits_for(inserted)?)?;
+            for id in known.keys().chain(card_only) {
+                let hash = hash_canonical(&bloom_preimage(&salt, id))
+                    .map_err(|_| WireError::Schema("Bloom hash preimage"))?;
+                bloom.insert_digest(&hash);
             }
-            Ok(())
+            Ok(bloom)
         })
     }
 
@@ -7454,10 +7458,27 @@ impl Node {
         } else {
             self.fingerprint(ask.context.ring, ask.shelf)?
         };
-        let mut bloom = Bloom::empty(salt);
-        if !copy_only {
-            self.insert_known_ids(ask.shelf, &mut bloom)?;
-        }
+        let bloom = if copy_only {
+            Bloom::empty(salt, v0::MIN_BLOOM_BITS)
+        } else {
+            self.reader_bloom(ask.shelf, salt)
+        };
+        let bloom = match bloom {
+            Ok(bloom) => bloom,
+            Err(WireError::ResourceLimit) => {
+                // Close this attempt the same way as a request that exceeds
+                // the mover's message budget.
+                let attempt = self.attempts.get(&token).expect("validated reader attempt");
+                return self.completion(
+                    NetworkCompletion {
+                        metadata: attempt.completion_metadata(),
+                        outcome: NetworkOutcome::GaveUp,
+                    },
+                    entropy,
+                );
+            }
+            Err(_) => return Err(StepError::InvalidInput),
+        };
         let copy_may_share =
             matches!(ask.kind, AskKind::Get { fingerprint } if fingerprint == empty_fingerprint()?);
         let Some(attempt) = self.attempts.get_mut(&token) else {
@@ -12014,10 +12035,10 @@ mod observation_tests {
             let shelf = Shelf::cut(0, [0; 32]).unwrap();
             let recognition = Recognition::Bloom {
                 fingerprint: [0; 16],
-                bloom: Box::new(Bloom::from_bits(
-                    [12; v0::BLOOM_SALT_BYTES],
-                    [255; v0::BLOOM_BYTES],
-                )),
+                bloom: Box::new(
+                    Bloom::from_bits([12; v0::BLOOM_SALT_BYTES], &[255; v0::MIN_BLOOM_BITS / 8])
+                        .unwrap(),
+                ),
             };
             assert!(high_risk_salt(&recognition).is_some());
             let Effect::Send(sent) = node
@@ -13324,7 +13345,7 @@ mod observation_tests {
                 boxes, snapshot, ..
             }) = ask(Recognition::Bloom {
                 fingerprint,
-                bloom: Box::new(Bloom::empty(salt)),
+                bloom: Box::new(Bloom::empty(salt, v0::MIN_BLOOM_BITS).unwrap()),
             })
             else {
                 panic!("a valid same-ask Bloom must return DATA");
@@ -13461,7 +13482,7 @@ mod observation_tests {
                     shelf,
                     Recognition::Bloom {
                         fingerprint,
-                        bloom: Box::new(Bloom::empty(salt)),
+                        bloom: Box::new(Bloom::empty(salt, v0::MIN_BLOOM_BITS).unwrap()),
                     },
                     &mut entropy,
                     &mut |_| None,
@@ -13541,7 +13562,7 @@ mod observation_tests {
                 shelf,
                 Recognition::Bloom {
                     fingerprint,
-                    bloom: Box::new(Bloom::empty(salt)),
+                    bloom: Box::new(Bloom::empty(salt, v0::MIN_BLOOM_BITS).unwrap()),
                 },
                 &mut entropy,
                 &mut |_| None,
@@ -15088,7 +15109,7 @@ mod observation_tests {
                 )
                 .unwrap();
             let expected = [held.id(), withheld.id(), removed.id()];
-            let mut expected_bloom = Bloom::empty(salt);
+            let mut expected_bloom = Bloom::empty(salt, v0::MIN_BLOOM_BITS).unwrap();
             for id in expected {
                 expected_bloom.insert_digest(&hash_canonical(&bloom_preimage(&salt, &id)).unwrap());
             }
@@ -19547,7 +19568,7 @@ mod observation_tests {
                 else {
                     panic!("unknown inventory must receive a challenge");
                 };
-                let mut bloom = Bloom::empty(salt);
+                let mut bloom = Bloom::empty(salt, v0::MIN_BLOOM_BITS).unwrap();
                 for id in ids {
                     bloom.insert_digest(&hash_canonical(&bloom_preimage(&salt, id)).unwrap());
                 }
@@ -19741,7 +19762,7 @@ mod observation_tests {
                 holder.get(3, now, Recognition::Fingerprint(unknown)),
                 Some(Response::RecognitionChallenge { salt })
             );
-            let mut bloom = Bloom::empty(salt);
+            let mut bloom = Bloom::empty(salt, v0::MIN_BLOOM_BITS).unwrap();
             for id in &known_ids {
                 bloom.insert_digest(&hash_canonical(&bloom_preimage(&salt, id)).unwrap());
             }
@@ -20130,7 +20151,7 @@ mod observation_tests {
                     now,
                     Recognition::Bloom {
                         fingerprint: absent,
-                        bloom: Box::new(Bloom::empty(salt)),
+                        bloom: Box::new(Bloom::empty(salt, v0::MIN_BLOOM_BITS).unwrap()),
                     },
                     cut,
                 )
@@ -20682,21 +20703,177 @@ mod observation_tests {
     }
 
     #[test]
+    fn bloom_card_read_sizes_seen_ids_and_copy_only_stays_empty() {
+        let salt = [17; v0::BLOOM_SALT_BYTES];
+        for copy_only in [true, false] {
+            let (mut node, mut entropy, pull, _) = pull_input();
+            let context = node.pulls[&pull].pull.context;
+            let holder = holder_peer(2);
+            let ring = &mut node.rings.get_mut(&context.ring).unwrap().ring;
+            assert!(ring.joined(context));
+            assert!(ring.registrations_scheduled(context));
+            ring.observe_contact(
+                context,
+                Contact {
+                    peer: holder,
+                    namer: None,
+                    first_hand: true,
+                },
+            );
+            node.online = true;
+            node.state.self_identity = Some(
+                crate::identity::provision_fresh_identity(
+                    &airgraph_crypto::Secret::new([1; 32]),
+                    airgraph_crypto::Secret::new([2; 32]),
+                )
+                .unwrap(),
+            );
+            let shelf = node.prepare_card_read(0).unwrap().unwrap();
+            let ids: Vec<_> = (0u64..512)
+                .map(|n| airgraph_crypto::digest::hash_raw(&n.to_be_bytes()))
+                .collect();
+            // One ID is both already seen on the card and remembered after
+            // eviction. It occupies one slot in the size class.
+            node.card_read.as_mut().unwrap().seen.extend(&ids[..257]);
+            let expiry = WallTime(node.current_wall().0 + Duration::from_secs(10));
+            for &id in &ids[256..] {
+                node.state.dropped_boxes.record_dropped(shelf, id, expiry);
+            }
+            assert!(node.read_only_card(shelf).is_some());
+            let fingerprint = if copy_only {
+                node.pulls.clear();
+                node.copy_consumers.insert(
+                    pull,
+                    CopyKey {
+                        ring: context.ring,
+                        blob: [9; 32],
+                    },
+                );
+                empty_fingerprint().unwrap()
+            } else {
+                node.pulls.get_mut(&pull).unwrap().pull.shelf = shelf;
+                node.fingerprint(context.ring, shelf).unwrap()
+            };
+            let ask = Ask {
+                context,
+                remote: holder.id,
+                shelf,
+                kind: AskKind::Get { fingerprint },
+            };
+            let mut first = Vec::new();
+            node.schedule_ask(pull, ask, &mut entropy, &mut first)
+                .unwrap();
+            let sent = only_send(&first);
+            let reply = receive_answer(
+                &mut node,
+                sent.metadata,
+                Response::RecognitionChallenge { salt },
+                &mut entropy,
+            );
+            let fallback = only_send(&reply);
+            assert_eq!(fallback.metadata.request, sent.metadata.request);
+            let Verb::Get {
+                recognition:
+                    Recognition::Bloom {
+                        fingerprint: sent_fp,
+                        bloom,
+                    },
+                ..
+            } = airgraph_wire::decode_verb(fallback.body.as_slice()).unwrap()
+            else {
+                panic!("expected Bloom GET");
+            };
+            assert_eq!(sent_fp, fingerprint);
+            if copy_only {
+                assert_eq!(bloom.bits().len(), 512);
+                assert!(bloom.bits().iter().all(|&byte| byte == 0));
+            } else {
+                assert_eq!(bloom.bits().len(), 1024);
+                assert!(ids.iter().all(|id| {
+                    bloom.contains_digest(&hash_canonical(&bloom_preimage(&salt, id)).unwrap())
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn bloom_salted_membership_has_low_false_positive_risk() {
+        let salt = [17; v0::BLOOM_SALT_BYTES];
+        let digest = |n: u64| {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&n.to_be_bytes());
+            hash_canonical(&bloom_preimage(&salt, &id)).unwrap()
+        };
+        // The high end of each class is where risk is greatest.
+        for (count, expected_bits) in [
+            (256, 4096),
+            (512, 8192),
+            (1024, 16384),
+            (2000, 32768),
+            (2048, 32768),
+            (4096, 65536),
+            (8192, 131072),
+            (16384, 262144),
+            (32768, 524288),
+            (50000, 1048576),
+            (65536, 1048576),
+        ] {
+            let bits = bloom_bits_for(count).unwrap();
+            assert_eq!(bits, expected_bits);
+            let mut bloom = Bloom::empty(salt, bits).unwrap();
+            for n in 0..count {
+                bloom.insert_digest(&digest(n as u64));
+            }
+            assert!(!bloom.has_high_false_positive_risk(), "count={count}");
+            if [256, 2000, 50000].contains(&count) {
+                assert!((0..count).all(|n| bloom.contains_digest(&digest(n as u64))));
+                let positives = (count..count + 20000)
+                    .filter(|&n| bloom.contains_digest(&digest(n as u64)))
+                    .count();
+                assert!(positives <= 200, "count={count}, positives={positives}");
+            }
+        }
+    }
+
+    #[test]
+    fn bloom_large_shelf_transfers_only_the_new_box() {
+        check_eviction_recognition(2000, 0, RecognitionCase::LargeShelf);
+    }
+
+    #[test]
+    fn bloom_large_shelf_counts_remembered_evictions() {
+        check_eviction_recognition(2000, 1500, RecognitionCase::LargeShelf);
+    }
+
+    #[test]
     fn r1_finite_union_recovers_an_actual_bloom_false_positive() {
-        check_eviction_recognition(2400, 0, true);
+        check_eviction_recognition(2400, 0, RecognitionCase::Undersized);
     }
 
     #[test]
     fn f1_dropped_ids_keep_saturated_sweep_safe_without_readmission() {
-        check_eviction_recognition(2400, 2380, true);
+        check_eviction_recognition(2400, 2380, RecognitionCase::Undersized);
+    }
+
+    #[test]
+    fn zero_change_finite_sweep_ends_on_the_holders_empty_page() {
+        check_eviction_recognition(2400, 0, RecognitionCase::UndersizedDuplicateOnly);
     }
 
     #[test]
     fn f1_dropped_ids_suppress_retransfer_in_low_risk_bloom() {
-        check_eviction_recognition(60, 40, false);
+        check_eviction_recognition(60, 40, RecognitionCase::ReaderSuperset);
     }
 
-    fn check_eviction_recognition(total: usize, dropped: usize, saturated: bool) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RecognitionCase {
+        Undersized,
+        UndersizedDuplicateOnly,
+        ReaderSuperset,
+        LargeShelf,
+    }
+
+    fn check_eviction_recognition(total: usize, dropped: usize, case: RecognitionCase) {
         struct InventoryEntropy(u64);
         impl Entropy for InventoryEntropy {
             fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
@@ -20717,7 +20894,7 @@ mod observation_tests {
         holder
             .initialize_rings(holder.last_clock, &mut holder_entropy)
             .unwrap();
-        holder_entropy.0 = 2;
+        let mut holder_entropy = InventoryEntropy(100_000);
         holder.pulls.clear();
         for node in [&mut reader, &mut holder] {
             let context = node.context_for(key).unwrap();
@@ -20756,10 +20933,12 @@ mod observation_tests {
         let inventory: Vec<_> = (0..total)
             .map(|_| make_heartbeat(0, 1, &mut fixture_entropy).unwrap())
             .collect();
-        let common = if saturated {
-            2 * v0::BATCH + 2
-        } else {
-            total - 1
+        let common = match case {
+            RecognitionCase::Undersized | RecognitionCase::UndersizedDuplicateOnly => {
+                2 * v0::BATCH + 2
+            }
+            RecognitionCase::ReaderSuperset => total - 1,
+            RecognitionCase::LargeShelf => total,
         };
         for boxed in &inventory {
             reader.hold_box((shelf, boxed.archive_descriptor(), reader.current_wall()));
@@ -20780,7 +20959,17 @@ mod observation_tests {
             inventory.len() - dropped
         );
         holder.config.tenant_capacity = usize::MAX;
-        holder.merge_tenant(shelf, inventory[..common].to_vec(), holder.current_wall());
+        let new_box = (case == RecognitionCase::LargeShelf)
+            .then(|| make_heartbeat(0, 1, &mut fixture_entropy).unwrap());
+        holder.merge_tenant(
+            shelf,
+            inventory[..common]
+                .iter()
+                .chain(&new_box)
+                .cloned()
+                .collect(),
+            holder.current_wall(),
+        );
         let request = reader.advance_pulls(&mut entropy).unwrap();
         let first = only_send(&request);
         let expected_round_zero = airgraph_wire::recognition::fingerprint_from_digest(
@@ -20793,33 +20982,65 @@ mod observation_tests {
             airgraph_wire::decode_verb(first.body.as_slice()).unwrap(),
             Verb::Get { recognition: Recognition::Fingerprint(fp), .. } if fp == expected_round_zero
         ));
-        let serve =
-            |holder: &mut Node, entropy: &mut Sequence, sent: &NetworkEnvelope, serial: u8| {
-                let len = sent.body.len();
-                holder
-                    .step(
-                        Input::Network(NetworkEnvelope {
-                            metadata: NetworkMetadata {
-                                request: RequestToken {
-                                    context: holder.context_for(key).unwrap(),
-                                    ..sent.metadata.request
-                                },
-                                reverse_path: Some(ReversePathToken([serial; 32])),
-                                origin_validation: OriginValidation::ReturnRoutable,
-                                ..sent.metadata
+        let serve = |holder: &mut Node,
+                     entropy: &mut InventoryEntropy,
+                     sent: &NetworkEnvelope,
+                     serial: u8| {
+            let len = sent.body.len();
+            holder
+                .step(
+                    Input::Network(NetworkEnvelope {
+                        metadata: NetworkMetadata {
+                            request: RequestToken {
+                                context: holder.context_for(key).unwrap(),
+                                ..sent.metadata.request
                             },
-                            body: BoundedBytes::new(sent.body.as_slice().to_vec(), ByteLimit(len))
-                                .unwrap(),
-                        }),
-                        holder.last_clock,
-                        entropy,
-                    )
-                    .unwrap()
-            };
+                            reverse_path: Some(ReversePathToken([serial; 32])),
+                            origin_validation: OriginValidation::ReturnRoutable,
+                            ..sent.metadata
+                        },
+                        body: BoundedBytes::new(sent.body.as_slice().to_vec(), ByteLimit(len))
+                            .unwrap(),
+                    }),
+                    holder.last_clock,
+                    entropy,
+                )
+                .unwrap()
+        };
         let challenge = serve(&mut holder, &mut holder_entropy, first, 1);
-        let challenge = Response::decode(only_send(&challenge).body.as_slice()).unwrap();
-        assert!(matches!(challenge, Response::RecognitionChallenge { .. }));
-        let mut next = receive_answer(&mut reader, first.metadata, challenge, &mut entropy);
+        let Response::RecognitionChallenge { salt } =
+            Response::decode(only_send(&challenge).body.as_slice()).unwrap()
+        else {
+            panic!("expected a challenge for an unrecognized cut");
+        };
+        let mut next = receive_answer(
+            &mut reader,
+            first.metadata,
+            Response::RecognitionChallenge { salt },
+            &mut entropy,
+        );
+        let undersized = matches!(
+            case,
+            RecognitionCase::Undersized | RecognitionCase::UndersizedDuplicateOnly
+        );
+        if undersized {
+            // Model a peer deliberately sending a short bitmap. The same
+            // attempt on both ends must still drive the finite sweep.
+            let mut bloom = Bloom::empty(salt, v0::MIN_BLOOM_BITS).unwrap();
+            for boxed in &inventory {
+                let digest = hash_canonical(&bloom_preimage(&salt, &boxed.id())).unwrap();
+                bloom.insert_digest(&digest);
+            }
+            let attempt = reader.attempts.get_mut(&first.metadata.request).unwrap();
+            attempt.verb = Verb::Get {
+                shelf: shelf.placement(),
+                recognition: Recognition::Bloom {
+                    fingerprint: expected_round_zero,
+                    bloom: Box::new(bloom),
+                },
+            };
+            next = vec![attempt.send_current_round().unwrap()];
+        }
         let Verb::Get {
             recognition: Recognition::Bloom { bloom, .. },
             ..
@@ -20832,34 +21053,45 @@ mod observation_tests {
             .iter()
             .map(|byte| byte.count_ones())
             .sum::<u32>();
-        assert_eq!(
-            bloom.has_high_false_positive_risk(),
-            saturated,
-            "fixture Bloom occupancy: {occupied}"
-        );
-        let missing = (0..16)
-            .map(|_| make_heartbeat(0, 1, &mut fixture_entropy).unwrap())
-            .find(|boxed| {
-                bloom.contains_digest(
-                    &hash_canonical(&bloom_preimage(&bloom.salt, &boxed.id())).unwrap(),
-                ) == saturated
-            })
-            .expect("a valid absent box with the required Bloom match");
-        assert!(!inventory.iter().any(|held| held.id() == missing.id()));
-        let now = holder.current_wall();
-        holder.merge_tenant(shelf, vec![missing.clone()], now);
-
-        let expected: BTreeSet<_> = inventory[..if saturated { common } else { 0 }]
-            .iter()
-            .chain([&missing])
-            .map(VerifiedBox::id)
-            .collect();
-        let mut seen = BTreeSet::new();
-        let batch_lengths: &[usize] = if saturated {
-            &[v0::BATCH, v0::BATCH, 3, 0]
+        let saturated = bloom.has_high_false_positive_risk();
+        let bitmap_bytes = bloom.bits().len();
+        let missing = if case == RecognitionCase::UndersizedDuplicateOnly {
+            assert!(saturated, "fixture Bloom occupancy: {occupied}");
+            None
+        } else if new_box.is_some() {
+            new_box
         } else {
-            &[1]
+            assert_eq!(saturated, undersized, "fixture Bloom occupancy: {occupied}");
+            let boxed = (0..16)
+                .map(|_| make_heartbeat(0, 1, &mut fixture_entropy).unwrap())
+                .find(|boxed| {
+                    bloom.contains_digest(
+                        &hash_canonical(&bloom_preimage(&bloom.salt, &boxed.id())).unwrap(),
+                    ) == saturated
+                })
+                .expect("a valid absent box with the required Bloom match");
+            holder.merge_tenant(shelf, vec![boxed.clone()], holder.current_wall());
+            Some(boxed)
         };
+        assert!(
+            missing
+                .as_ref()
+                .is_none_or(|boxed| !inventory.iter().any(|held| held.id() == boxed.id()))
+        );
+
+        let mut seen = BTreeSet::new();
+        let holder_count = common + usize::from(missing.is_some());
+        let batch_lengths = if saturated {
+            (0..holder_count)
+                .step_by(v0::BATCH)
+                .map(|offset| (holder_count - offset).min(v0::BATCH))
+                .chain([0])
+                .collect::<Vec<_>>()
+        } else {
+            vec![1]
+        };
+        let mut get_bytes = first.body.len();
+        let mut data_bytes = 0;
         for (index, &batch_len) in batch_lengths.iter().enumerate() {
             let mut sends = next.iter().filter_map(|effect| match effect {
                 Effect::Send(send) => Some(send.as_ref()),
@@ -20869,7 +21101,13 @@ mod observation_tests {
             assert!(sends.next().is_none());
             assert_eq!(sent.metadata.request, first.metadata.request);
             assert_eq!(sent.metadata.recipient, target);
+            get_bytes += sent.body.len();
             let answer = serve(&mut holder, &mut holder_entropy, sent, (index + 2) as u8);
+            data_bytes += only_send(&answer).body.len();
+            assert_eq!(
+                holder.recognition.values().any(|live| live.sweep.is_some()),
+                saturated && batch_len > 0,
+            );
             let answer = Response::decode(only_send(&answer).body.as_slice()).unwrap();
             let Response::Data(Verb::Data { boxes, .. }) = &answer else {
                 panic!("expected DATA")
@@ -20887,7 +21125,8 @@ mod observation_tests {
                 );
                 assert!(reader.asks.ask(first.metadata.request).is_none());
                 panic!(
-                    "valid Bloom produced early empty completion: {occupied}/4096 bits, missing box not received"
+                    "valid Bloom produced early empty completion: {occupied}/{} bits, missing box not received",
+                    bitmap_bytes * 8,
                 );
             }
             assert_eq!(ids.len(), batch_len);
@@ -20896,7 +21135,10 @@ mod observation_tests {
                 "a frozen ID was sent twice"
             );
             next = receive_answer(&mut reader, sent.metadata, answer, &mut entropy);
-            if ids.contains(&missing.id()) {
+            if missing
+                .as_ref()
+                .is_some_and(|boxed| ids.contains(&boxed.id()))
+            {
                 assert_eq!(reader.asks.ask(first.metadata.request).is_some(), saturated);
                 let [Effect::Persist(persist)] = next.as_slice() else {
                     panic!("merge must persist before the next round")
@@ -20915,14 +21157,36 @@ mod observation_tests {
                     .unwrap();
             }
         }
+        if case == RecognitionCase::LargeShelf {
+            eprintln!(
+                "known={total} evicted={dropped} challenges=1 bitmap_bytes={bitmap_bytes} \
+                 get_count={} get_bytes={get_bytes} data_count={} data_bytes={data_bytes} boxes={} sweep={saturated}",
+                batch_lengths.len() + 1,
+                batch_lengths.len(),
+                seen.len(),
+            );
+            if saturated {
+                assert_eq!(seen.len(), 2001, "the baseline swept the entire shelf");
+            }
+            assert_eq!(seen.len(), 1, "the pull must transmit only the new box");
+            assert_eq!(bitmap_bytes, 4096);
+        }
+        let repeated = if undersized { common } else { 0 };
+        let expected: BTreeSet<_> = inventory[..repeated]
+            .iter()
+            .chain(&missing)
+            .map(VerifiedBox::id)
+            .collect();
         assert_eq!(seen, expected);
-        assert!(reader.tenants[&shelf].holds_exact(&missing));
+        if let Some(missing) = &missing {
+            assert!(reader.tenants[&shelf].holds_exact(missing));
+        }
         assert_eq!(
             reader.tenants[&shelf].ids().len(),
-            inventory.len() - dropped + 1
+            inventory.len() - dropped + usize::from(missing.is_some())
         );
         assert!(reader.asks.ask(first.metadata.request).is_none());
-        if !saturated {
+        if case == RecognitionCase::ReaderSuperset {
             // An extra known box leaves the holder and reader fingerprints
             // unequal. The next ordinary ask must finish on empty Bloom DATA.
             let get = next
@@ -21348,7 +21612,7 @@ mod observation_tests {
         // identifies the next authenticated round, not a new request ID.
         let continuation = get(Recognition::Bloom {
             fingerprint,
-            bloom: Box::new(Bloom::empty(salt)),
+            bloom: Box::new(Bloom::empty(salt, v0::MIN_BLOOM_BITS).unwrap()),
         });
         let stale = ingress(
             &mut relay,

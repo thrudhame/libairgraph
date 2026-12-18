@@ -175,7 +175,7 @@ async fn assert_reopened_serving(node: &mut Node, hashes: &[[u8; 32]]) {
     };
     let recognition = Recognition::Bloom {
         fingerprint,
-        bloom: Box::new(Bloom::from_bits(salt, [255; v0::BLOOM_BYTES])),
+        bloom: Box::new(Bloom::from_bits(salt, &[255; v0::MIN_BLOOM_BITS / 8]).unwrap()),
     };
     let mut replies = BTreeSet::new();
     for round in 0..=hashes.len().div_ceil(v0::BATCH) {

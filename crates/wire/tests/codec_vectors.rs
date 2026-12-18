@@ -88,10 +88,13 @@ fn check_independent_geometry_and_recognition(vectors: &serde_json::Value) {
         encode_canonical(&bloom_preimage(&salt, &ids[1])),
         unhex(recognition["bloom_preimage_hex"].as_str().unwrap())
     );
-    assert_eq!(
-        serde_json::json!(bloom_indices(&digest)),
-        recognition["bloom_indices"]
-    );
+    for vector in recognition["bloom_positions"].as_array().unwrap() {
+        let bits = vector["bits"].as_u64().unwrap() as usize;
+        assert_eq!(
+            serde_json::json!(bloom_indices(&digest, bits)),
+            vector["indices"]
+        );
+    }
 }
 
 #[test]
@@ -387,12 +390,80 @@ fn frame_exact_lengths_controls_ack_and_authentication_is_not_decoding() {
 }
 
 #[test]
+fn bloom_get_round_trips_each_size_class() {
+    for bits in [
+        4096,
+        8192,
+        16384,
+        32768,
+        1048576,
+        8 * (REASSEMBLY_BYTES / 2),
+    ] {
+        let mut bitmap = vec![0; bits / 8];
+        *bitmap.last_mut().unwrap() = 128;
+        let raw = bloom_get_bytes(&bitmap);
+        let get = decode_verb(&raw).unwrap();
+        let Verb::Get {
+            recognition: Recognition::Bloom { bloom, .. },
+            ..
+        } = &get
+        else {
+            panic!("expected Bloom GET");
+        };
+        assert_eq!(bloom.bits(), bitmap);
+        assert_eq!(get.encode().unwrap(), raw);
+    }
+}
+
+#[test]
+fn bloom_get_rejects_invalid_bitmap_widths() {
+    for bits in [4000, 6144, 0, 2048] {
+        assert!(matches!(
+            decode_verb(&bloom_get_bytes(&vec![0; bits / 8])),
+            Err(WireError::Schema(_))
+        ));
+    }
+}
+
+fn bloom_get_bytes(bitmap: &[u8]) -> Vec<u8> {
+    encode_canonical(&Value::Array(vec![
+        Value::Uint(OP_GET.into()),
+        Value::Uint(4),
+        b(&[0; KEY_BYTES]),
+        Value::Array(vec![
+            Value::Uint(1),
+            b(&[6; FINGERPRINT_BYTES]),
+            b(&[8; BLOOM_SALT_BYTES]),
+            b(bitmap),
+        ]),
+    ]))
+}
+
+#[test]
+fn bloom_large_occupancy_boundary_uses_the_decoded_width() {
+    for (ones, high_risk) in [(1723, false), (3444, false), (3445, true)] {
+        let mut bitmap = vec![0; 1024];
+        for bit in 0..ones {
+            bitmap[bit / 8] |= 1 << (bit % 8);
+        }
+        let Verb::Get {
+            recognition: Recognition::Bloom { bloom, .. },
+            ..
+        } = decode_verb(&bloom_get_bytes(&bitmap)).unwrap()
+        else {
+            panic!("expected Bloom GET");
+        };
+        assert_eq!(bloom.has_high_false_positive_risk(), high_risk);
+    }
+}
+
+#[test]
 fn recognition_collision_same_token_and_bounded_batches() {
     let ids = (0..40).map(|n| [n; 32]).collect::<Vec<_>>();
     let canonical = set_fingerprint_preimage([ids[2], ids[1], ids[2]]);
     assert_eq!(canonical, Value::Array(vec![b(&ids[1]), b(&ids[2])]));
     assert_eq!(fingerprint_from_digest([9; 32]), [9; 16]);
-    assert_eq!(bloom_indices(&[0xff; 32]), [4095; 4]);
+    assert_eq!(bloom_indices(&[0xff; 32], MIN_BLOOM_BITS), [4095; 4]);
     let mut history = SnapshotHistory::default();
     history.remember([1; 16], [ids[0]]);
     history.remember([1; 16], [ids[1]]);
@@ -417,7 +488,7 @@ fn recognition_collision_same_token_and_bounded_batches() {
             salt: [8; 16]
         }
     );
-    let mut bloom = Bloom::empty([8; 16]);
+    let mut bloom = Bloom::empty([8; 16], MIN_BLOOM_BITS).unwrap();
     bloom.insert_digest(&[0; 32]);
     assert!(bloom.contains_digest(&[0; 32]));
     let fallback = Recognition::Bloom {
@@ -478,7 +549,7 @@ fn bloom_omits_held_and_false_positive_boxes_until_a_fresh_salt() {
             )
             .unwrap();
         assert_eq!(choice, RecognitionSelection::Challenge { token, salt });
-        let mut bloom = Bloom::empty(salt);
+        let mut bloom = Bloom::empty(salt, MIN_BLOOM_BITS).unwrap();
         for id in reader {
             bloom.insert_digest(&digest(&salt, id));
         }

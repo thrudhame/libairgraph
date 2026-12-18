@@ -426,7 +426,7 @@ fn routed_chain(cut: ChainCut) {
             shelf,
             recognition: Recognition::Bloom {
                 fingerprint,
-                bloom: Box::new(Bloom::empty(salt)),
+                bloom: Box::new(Bloom::empty(salt, MIN_BLOOM_BITS).unwrap()),
             },
         };
         let wrap = |hops_left| Verb::Forward {

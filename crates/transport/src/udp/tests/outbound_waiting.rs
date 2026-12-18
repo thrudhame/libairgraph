@@ -206,7 +206,7 @@ async fn outbound_waiting_preserves_carrier_refusal_and_predecessor_credit() {
                 shelf,
                 recognition: Recognition::Bloom {
                     fingerprint,
-                    bloom: Box::new(Bloom::empty([9; 16])),
+                    bloom: Box::new(Bloom::empty([9; 16], MIN_BLOOM_BITS).unwrap()),
                 },
             },
         )
