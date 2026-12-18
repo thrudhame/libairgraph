@@ -289,14 +289,12 @@ impl Knowledge {
         })
     }
 
-    /// Use checked first-contact authority to label both independent roots.
-    pub(crate) fn from_first_contact(
+    pub(crate) fn first_contact_profile<'a>(
         offer: &crate::first_contact::KnockOffer,
-        accepted: &crate::first_contact::accept::OpenedAcceptance,
+        accepted: &'a crate::first_contact::accept::OpenedAcceptance,
         local: &SelfIdentity,
         origin: crate::opening::ContactOrigin,
-        epoch0: u64,
-    ) -> Result<Self, IdentityError> {
+    ) -> Result<(FamilyClock, &'a WriterRow), IdentityError> {
         let clock = FamilyClock::new(
             offer.terms.epoch_hours,
             airgraph_wire::v0::MIN_EPOCH_HOURS,
@@ -311,9 +309,14 @@ impl Knowledge {
             || accepter.status != 0
             || accepter.cert != accepted.cert
             || accepter.stream_index != accepted.stream_index
-            || clock.boundary(epoch0).is_none()
         {
             return Err(IdentityError::Authority);
+        }
+        if offer.sender.persona_pub == accepter.card.persona_pub
+            || offer.cert.device_pub == accepter.cert.device_pub
+            || offer.stream_index == accepter.stream_index
+        {
+            return Err(IdentityError::ConflictingRow);
         }
         let (local_card, local_cert) = if origin.is_requester() {
             (offer.sender, offer.cert)
@@ -321,6 +324,21 @@ impl Knowledge {
             (accepter.card, accepter.cert)
         };
         if local.card() != local_card || local.local().cert != local_cert {
+            return Err(IdentityError::Authority);
+        }
+        Ok((clock, accepter))
+    }
+
+    /// Use checked first-contact authority to label both independent roots.
+    pub(crate) fn from_first_contact(
+        offer: &crate::first_contact::KnockOffer,
+        accepted: &crate::first_contact::accept::OpenedAcceptance,
+        local: &SelfIdentity,
+        origin: crate::opening::ContactOrigin,
+        epoch0: u64,
+    ) -> Result<Self, IdentityError> {
+        let (clock, accepter) = Self::first_contact_profile(offer, accepted, local, origin)?;
+        if clock.boundary(epoch0).is_none() {
             return Err(IdentityError::Authority);
         }
         Self::established(

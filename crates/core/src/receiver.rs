@@ -1958,9 +1958,14 @@ fn authenticate_piece<'a, 'b>(
             .map_err(|_| ReceiveError::Certificate)?;
         let cert = cert_digest(&row.cert).map_err(|_| ReceiveError::Certificate)?;
         for &epoch in epochs_for(index) {
-            if let Some(piece) =
-                authenticate_stream_piece(knowledge, row, Some(device_key), cert, epoch, frame)?
-            {
+            if let Some(piece) = authenticate_stream_piece(
+                &knowledge.secret,
+                row,
+                Some(device_key),
+                cert,
+                epoch,
+                frame,
+            )? {
                 return Ok(Some((piece, row)));
             }
         }
@@ -1977,13 +1982,13 @@ fn open_stream_piece(
     maximum_derive: u64,
     frame: &CheckedFrame,
 ) -> Result<Option<OpenContext>, ReceiveError> {
-    authenticate_stream_piece(knowledge, row, device_key, cert, epoch, frame)?
+    authenticate_stream_piece(&knowledge.secret, row, device_key, cert, epoch, frame)?
         .map(|piece| piece.open_context(knowledge, row, maximum_derive))
         .transpose()
 }
 
 fn authenticate_stream_piece(
-    knowledge: &Knowledge,
+    secret: &airgraph_crypto::Secret<32>,
     row: &WriterRow,
     device_key: Option<CheckedVerifyingKey>,
     cert: [u8; 32],
@@ -1992,8 +1997,7 @@ fn authenticate_stream_piece(
 ) -> Result<Option<AuthenticatedPiece>, ReceiveError> {
     #[cfg(test)]
     crate::tenant::verify_box_work::record(|work| work.seals += 1);
-    let key =
-        stream_seal(&knowledge.secret, &row.stream_index, epoch).map_err(|_| ReceiveError::Seal)?;
+    let key = stream_seal(secret, &row.stream_index, epoch).map_err(|_| ReceiveError::Seal)?;
     let Ok(plaintext) = aead_open(&key, &[], frame.wire_piece()) else {
         return Ok(None);
     };
@@ -2017,6 +2021,17 @@ fn authenticate_stream_piece(
         piece,
         epoch,
     }))
+}
+
+/// Validate the B-signed piece, independently of any hypothesis for its inner keys.
+pub(crate) fn authenticate_candidate_piece(
+    secret: &airgraph_crypto::Secret<32>,
+    row: &WriterRow,
+    epoch: u64,
+    frame: &CheckedFrame,
+) -> Result<Option<AuthenticatedPiece>, ReceiveError> {
+    let cert = cert_digest(&row.cert).map_err(|_| ReceiveError::Certificate)?;
+    authenticate_stream_piece(secret, row, None, cert, epoch, frame)
 }
 
 struct EntryMaterial {
