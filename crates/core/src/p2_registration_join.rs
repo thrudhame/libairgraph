@@ -69,6 +69,99 @@ fn remote(id: u8, subnet: u8) -> Peer {
 }
 
 #[test]
+fn own_card_copies_stay_servable_without_registering_their_ladder() {
+    use crate::first_contact::{KnockTerms, M1_CARD_DEPTH, build_knock_thread, seal_knock_drop};
+    use crate::identity::provision_fresh_identity;
+    use airgraph_crypto::Secret;
+
+    let identity = |seed| {
+        provision_fresh_identity(&Secret::new([seed; 32]), Secret::new([seed + 1; 32])).unwrap()
+    };
+    let epoch_length = Duration::from_secs(v0::NETWORK_EPOCH_HOURS * 3600);
+    let span = Node::ttl().as_secs().div_ceil(epoch_length.as_secs());
+    let current = span + 1;
+    let cases = [
+        ("no holding", None, false),
+        ("own current card", Some((true, current)), false),
+        ("own previous card", Some((true, current - 1)), false),
+        ("own older card", Some((true, current - span)), true),
+        ("another card", Some((false, current)), true),
+    ];
+    for (label, placement, registers) in cases {
+        let (mut node, mut entropy, ring_key) = wake_node(1);
+        node.kcontrol = KControl::new(4, 4);
+        node.last_clock.wall = WallTime(epoch_length * current as u32);
+        let local = identity(11);
+        let another = identity(13);
+        let sender = identity(15);
+        let held = placement.map(|(own, epoch)| {
+            let recipient = if own { &local } else { &another };
+            let thread = build_knock_thread(
+                &sender,
+                recipient.card(),
+                recipient.pq_companion().public_key(),
+                KnockTerms {
+                    epoch_hours: 8,
+                    window_hours: 96,
+                    intro: None,
+                },
+                &mut entropy,
+            )
+            .unwrap();
+            let boxed = seal_knock_drop(&thread, epoch, M1_CARD_DEPTH, &mut entropy).unwrap();
+            let floor = Shelf::cut(4, boxed.placement().key()).unwrap();
+            let boxed = VerifiedBox::verify(boxed.bytes().to_vec(), floor).unwrap();
+            (floor, boxed, node.current_wall())
+        });
+        let expected: BTreeSet<_> = held
+            .iter()
+            .filter(|_| registers)
+            .flat_map(|(_, boxed, _)| boxed.placement().ancestors(4))
+            .map(|shelf| (shelf, M1_CARD_DEPTH))
+            .collect();
+        node.state.self_identity = Some(local);
+        node.initialize_rings(node.last_clock, &mut entropy)
+            .unwrap();
+        let ring = &mut node.rings.get_mut(&ring_key).unwrap().ring;
+        let context = ring.context();
+        assert!(ring.joined(context));
+        assert!(ring.registrations_scheduled(context));
+        if let Some((floor, boxed, received)) = &held {
+            assert_eq!(node.merge_tenant(*floor, vec![boxed.clone()], *received).new_boxes, 1);
+            node.hold_box((*floor, boxed.clone(), *received));
+        }
+        let assert_custody_and_ladder = |node: &Node, phase| {
+            let actual: BTreeSet<_> = node
+                .registrations
+                .jobs()
+                .into_iter()
+                .map(|job| (job.shelf, job.write_depth))
+                .collect();
+            assert_eq!(actual, expected, "{label} after {phase}");
+            if let Some((floor, boxed, _)) = &held {
+                assert!(node.visible_boxes(ring_key, *floor).contains_key(&boxed.id()));
+                assert_eq!(node.state.held.len(), 1);
+            }
+        };
+        let Effect::ArmDeadline(cadence) = node.arm_pull_cadence(Duration::ZERO).unwrap() else {
+            unreachable!("cadence deadline");
+        };
+        node.step(Input::Deadline(cadence.token), node.last_clock, &mut entropy)
+            .unwrap();
+        assert_custody_and_ladder(&node, "cadence");
+
+        let snapshot = node.state.encode(node.config.state_limit).unwrap();
+        let mut reopened = Node::new(node.config).unwrap();
+        reopened.last_clock = node.last_clock;
+        reopened.install_restored(Snapshot::decode(snapshot).unwrap());
+        reopened.online = true;
+        reopened.initialize_rings(reopened.last_clock, &mut entropy).unwrap();
+        reopened.finish_join(ring_key, &mut entropy).unwrap();
+        assert_custody_and_ladder(&reopened, "reopen");
+    }
+}
+
+#[test]
 fn b14_pointer_seeds_share_alpha_and_keep_unknown_identity() {
     let (mut node, mut entropy, _, _) = pull_input();
     let key = node.config.rings[0].key;
