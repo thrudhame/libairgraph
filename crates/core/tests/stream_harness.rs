@@ -31,6 +31,8 @@ use support::*;
 
 #[path = "support/emission_harness.rs"]
 mod emission_harness;
+#[path = "support/pull_progress.rs"]
+mod pull_progress;
 
 fn installed_entry_ids(state: &Snapshot) -> BTreeSet<[u8; 32]> {
     state

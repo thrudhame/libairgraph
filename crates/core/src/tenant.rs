@@ -79,32 +79,38 @@ fn shelf_codec_rejects_a_nonzero_padding_bit() {
 }
 
 /// Compact expiry-only memory of boxes evicted after custody on a shelf.
+type DroppedShelves = BTreeMap<Shelf, BTreeMap<NodeId, WallTime>>;
+
 #[derive(Clone, Debug, Default)]
-pub struct DroppedBoxes(Arc<BTreeMap<Shelf, BTreeMap<NodeId, WallTime>>>);
+pub struct DroppedBoxes(Arc<DroppedShelves>);
 
 impl DroppedBoxes {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    pub(crate) fn record_dropped(&mut self, shelf: Shelf, id: NodeId, expires: WallTime) {
+    pub(crate) fn record_dropped(&mut self, paid: Shelf, id: NodeId, expires: WallTime) {
+        // Keep the existing record shape. Full depth identifies the complete
+        // padded paid key; legacy entries only identify a custody prefix.
+        let key = Shelf::cut(256, paid.key()).expect("full paid key");
         let entry = Arc::make_mut(&mut self.0)
-            .entry(shelf)
+            .entry(key)
             .or_default()
             .entry(id)
             .or_insert(expires);
         *entry = (*entry).max(expires);
     }
 
-    pub(crate) fn is_dropped(&self, shelf: Shelf, id: &NodeId) -> bool {
-        self.0.get(&shelf).is_some_and(|ids| ids.contains_key(id))
-    }
-
-    pub(crate) fn dropped_ids(&self, shelf: Shelf) -> impl Iterator<Item = NodeId> + '_ {
+    pub(crate) fn live_under(
+        &self,
+        shelf: Shelf,
+        now: WallTime,
+    ) -> impl Iterator<Item = (NodeId, WallTime)> + '_ {
         self.0
-            .get(&shelf)
-            .into_iter()
-            .flat_map(|ids| ids.keys().copied())
+            .iter()
+            .filter(move |(key, _)| shelf.depth() <= key.depth() && shelf.covers(**key))
+            .flat_map(|(_, ids)| ids)
+            .filter_map(move |(&id, &expires)| (expires > now).then_some((id, expires)))
     }
 
     pub(crate) fn next_expiry(&self) -> Option<WallTime> {

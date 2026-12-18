@@ -105,8 +105,8 @@ impl ReferenceDrops {
         evictions: impl IntoIterator<Item = (Shelf, [u8; 32], WallTime)>,
     ) -> Option<VersionedBytes> {
         let mut dropped = self.dropped.clone();
-        for (shelf, id, expires) in evictions {
-            dropped.record_dropped(shelf, id, expires);
+        for (paid, id, expires) in evictions {
+            dropped.record_dropped(paid, id, expires);
         }
         let tail = encode_canonical(&dropped.value());
         let len = self.offset.checked_add(tail.len())?;
@@ -2622,12 +2622,18 @@ mod tests {
         let mut dropped = Snapshot::decode(updated).unwrap();
         assert_eq!(dropped.next_expiry(cutoff, Duration::ZERO), Some(cutoff));
         assert_eq!(
-            dropped.dropped_boxes.dropped_ids(one).collect::<Vec<_>>(),
-            [id]
+            dropped
+                .dropped_boxes
+                .live_under(one, WallTime(Duration::ZERO))
+                .collect::<Vec<_>>(),
+            [(id, cutoff)]
         );
         assert!(dropped.erase_expired(cutoff, Duration::ZERO));
-        assert!(!dropped.dropped_boxes.is_dropped(one, &id));
-        assert!(dropped.dropped_boxes.is_dropped(two, &id));
+        assert_eq!(dropped.dropped_boxes.live_under(one, cutoff).next(), None);
+        assert_eq!(
+            dropped.dropped_boxes.live_under(two, cutoff).next(),
+            Some((id, later))
+        );
         assert!(dropped.erase_expired(later, Duration::ZERO));
         assert!(dropped.dropped_boxes.next_expiry().is_none());
         assert_eq!(

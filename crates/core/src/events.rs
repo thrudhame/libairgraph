@@ -37,8 +37,8 @@ use crate::ring::{Lookup, NamedLookup, OwnIdWalk, PathObservation, Ring, RingPha
 use crate::seats::{NodeId, class_of, seat_members, stripe_member};
 use crate::stream::{Position, erase_value, stream_shelf};
 use crate::tenant::{
-    MergeResult, ReadBoxBody, ReaderMembership, ReaderProjection, Shelf, Tenant, TenantOwner,
-    VerifiedBox,
+    DroppedBoxes, MergeResult, ReadBoxBody, ReaderMembership, ReaderProjection, Shelf, Tenant,
+    TenantOwner, VerifiedBox,
 };
 use crate::wake::Cascade;
 use airgraph_crypto::digest::hash_canonical;
@@ -1018,7 +1018,7 @@ impl RingHistory {
             .as_ref()
             .is_some_and(|last| last.ptr_eq(&cut))
         {
-            self.sets.remember(fingerprint, projection.ids());
+            self.sets.remember(fingerprint, projection.held_ids());
             self.last_reader_cut = Some(cut);
         }
     }
@@ -2782,11 +2782,12 @@ impl Node {
     pub fn retire_archived_holding(
         &mut self,
         shelf: Shelf,
+        paid: Shelf,
         id: NodeId,
         hash: [u8; 32],
         expiry: WallTime,
     ) {
-        self.state.dropped_boxes.record_dropped(shelf, id, expiry);
+        self.state.dropped_boxes.record_dropped(paid, id, expiry);
         self.note_snapshot_expiry(expiry);
         let Some(index) = self.state.held.iter().position(|(held, boxed, received)| {
             *held == shelf
@@ -3481,20 +3482,25 @@ impl Node {
     fn current_wall(&self) -> WallTime {
         self.last_clock.wall
     }
+    fn tracks_reader_projection(&self, shelf: Shelf) -> bool {
+        self.tenants.contains_key(&shelf)
+            || self.pulls.values().any(|discovery| {
+                discovery.pull.shelf == shelf
+                    && discovery.pull.phase() != crate::pull::PullPhase::Complete
+            })
+    }
+
     fn fingerprint(&mut self, ring: RingKey, shelf: Shelf) -> Result<Fingerprint, StepError> {
         if let Some(read) = self.read_only_card(shelf) {
             return read.fingerprint();
         }
-        let tracked = self.tenants.contains_key(&shelf)
-            || self.pulls.values().any(|discovery| {
-                discovery.pull.shelf == shelf
-                    && discovery.pull.phase() != crate::pull::PullPhase::Complete
-            });
+        let tracked = self.tracks_reader_projection(shelf);
+        let now = self.current_wall();
         Self::reader_fingerprint(
             &mut self.reader_membership,
-            &mut self.rings,
+            self.rings.get_mut(&ring).expect("reader ring"),
+            (&self.state.dropped_boxes, now),
             self.new_archive_boxes.is_none(),
-            ring,
             shelf,
             tracked,
         )
@@ -3502,27 +3508,40 @@ impl Node {
 
     fn reader_fingerprint(
         membership: &mut ReaderMembership,
-        rings: &mut HashMap<RingKey, RingWork>,
+        ring: &mut RingWork,
+        (dropped, now): (&DroppedBoxes, WallTime),
         observe: bool,
-        ring: RingKey,
         shelf: Shelf,
         tracked: bool,
     ) -> Result<Fingerprint, StepError> {
-        // The archive path keeps durable serving cuts and observations of the
-        // actual serving view. A reader calculation omits the ring mailbox
-        // and can include a withheld box; it is not a serving observation.
+        // Inline nodes can remember their previously held cuts. Reader-only
+        // drop memory must never become part of that serving history.
         membership.read(shelf, tracked, |projection| {
-            let digest = projection.digest()?;
             if observe {
-                rings
+                let held = projection.held_digest()?;
+                ring.histories
+                    .entry(shelf)
+                    .or_default()
+                    .remember_reader(held, projection);
+            }
+            projection.known_digest(shelf, dropped, now)
+        })
+    }
+
+    fn wake_fingerprint(&mut self, ring: RingKey, shelf: Shelf) -> Result<Fingerprint, StepError> {
+        let tracked = self.tracks_reader_projection(shelf);
+        self.reader_membership.read(shelf, tracked, |projection| {
+            let held = projection.held_digest()?;
+            if self.new_archive_boxes.is_none() {
+                self.rings
                     .get_mut(&ring)
-                    .expect("reader ring")
+                    .expect("wake ring")
                     .histories
                     .entry(shelf)
                     .or_default()
-                    .remember_reader(digest, projection);
+                    .remember_reader(held, projection);
             }
-            Ok(digest)
+            Ok(held)
         })
     }
 
@@ -3729,6 +3748,7 @@ impl Node {
                 .read_only_card(target)
                 .map(knocks::CardRead::fingerprint)
                 .transpose()?;
+            let now = self.current_wall();
             let mut examined = HashSet::new();
             loop {
                 let asks = self.pulls[&id].pull.resume_pull_with(|| {
@@ -3737,9 +3757,9 @@ impl Node {
                     }
                     Self::reader_fingerprint(
                         &mut self.reader_membership,
-                        &mut self.rings,
+                        self.rings.get_mut(&key).expect("reader ring"),
+                        (&self.state.dropped_boxes, now),
                         self.new_archive_boxes.is_none(),
-                        key,
                         target,
                         true,
                     )
@@ -5051,13 +5071,13 @@ impl Node {
             let mut listing = self.listings.get(&held).cloned().unwrap_or_default();
             shuffle(&mut listing, entropy)?;
             if self.cascades.contains_key(&held) {
-                let fingerprint = self.fingerprint(key, shelf)?;
+                let fingerprint = self.wake_fingerprint(key, shelf)?;
                 let wake = self.cascades.get_mut(&held).expect("live cascade");
                 wake.fingerprint = fingerprint;
                 wake.cascade.coalesce(&listing, writer);
             } else if let Some(cascade) = Cascade::on_merge(new_boxes, own, shelf, &listing, writer)
             {
-                let fingerprint = self.fingerprint(key, shelf)?;
+                let fingerprint = self.wake_fingerprint(key, shelf)?;
                 effects.extend(self.send_wake_batch(key, shelf, cascade, fingerprint, entropy)?);
             }
         }
@@ -6672,10 +6692,13 @@ impl Node {
                 let mut read_only = Vec::new();
                 let mut slots = self.archive_tenant_slots();
                 let mut admission = Vec::new();
-                for boxed in verified
-                    .into_iter()
-                    .filter(|boxed| !self.state.dropped_boxes.is_dropped(ask.shelf, &boxed.id()))
-                {
+                if !verified.is_empty() {
+                    self.reader_membership.read(ask.shelf, true, |projection| {
+                        let known = projection.known_ids(ask.shelf, &self.state.dropped_boxes, now);
+                        verified.retain(|boxed| !known.contains_key(&boxed.id()));
+                    });
+                }
+                for boxed in verified {
                     if !self.holding_index.contains(ask.shelf, boxed.id()) {
                         if slots == 0 {
                             read_only.push(boxed);
@@ -6756,7 +6779,7 @@ impl Node {
     }
 
     fn offer_verified_data(
-        &self,
+        &mut self,
         shelf: Shelf,
         verified: &[VerifiedBox],
     ) -> (Vec<VerifiedBox>, Vec<NodeId>, bool) {
@@ -6768,20 +6791,54 @@ impl Node {
         let mut offers = Vec::new();
         let mut duplicates = Vec::new();
         let mut rejected = false;
-        for boxed in verified {
-            if self.state.dropped_boxes.is_dropped(shelf, &boxed.id()) || !seen.insert(boxed.id()) {
-                continue;
-            }
-            if self.holding_index.contains(shelf, boxed.id()) {
-                duplicates.push(boxed.id());
-            } else if boxed.byte_len() <= available {
-                available -= boxed.byte_len();
-                offers.push(boxed.clone());
-            } else {
-                rejected = true;
-            }
+        if !verified.is_empty() {
+            let now = self.current_wall();
+            self.reader_membership.read(shelf, true, |projection| {
+                let known = projection.known_ids(shelf, &self.state.dropped_boxes, now);
+                for boxed in verified {
+                    let id = boxed.id();
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                    if known.contains_key(&id) {
+                        if self.holding_index.contains(shelf, id) {
+                            duplicates.push(id);
+                        }
+                    } else if boxed.byte_len() <= available {
+                        available -= boxed.byte_len();
+                        offers.push(boxed.clone());
+                    } else {
+                        rejected = true;
+                    }
+                }
+            });
         }
         (offers, duplicates, rejected)
+    }
+
+    fn insert_known_ids(&mut self, shelf: Shelf, bloom: &mut Bloom) -> Result<(), StepError> {
+        let insert = |bloom: &mut Bloom, id: &NodeId| -> Result<(), StepError> {
+            let hash = hash_canonical(&bloom_preimage(&bloom.salt, id))
+                .map_err(|_| StepError::InvalidInput)?;
+            bloom.insert_digest(&hash);
+            Ok(())
+        };
+        if let Some(read) = self.read_only_card(shelf) {
+            for id in &read.seen {
+                insert(bloom, id)?;
+            }
+        }
+        let now = self.current_wall();
+        let tracked = self.tracks_reader_projection(shelf);
+        self.reader_membership.read(shelf, tracked, |projection| {
+            for id in projection
+                .known_ids(shelf, &self.state.dropped_boxes, now)
+                .keys()
+            {
+                insert(bloom, id)?;
+            }
+            Ok(())
+        })
     }
 
     fn finish_admitted_data(
@@ -7232,27 +7289,7 @@ impl Node {
         };
         let mut bloom = Bloom::empty(salt);
         if !copy_only {
-            if let Some(read) = self.read_only_card(ask.shelf) {
-                for id in &read.seen {
-                    bloom.insert_digest(
-                        &hash_canonical(&bloom_preimage(&salt, id))
-                            .map_err(|_| StepError::InvalidInput)?,
-                    );
-                }
-            }
-            for id in self
-                .tenants
-                .get(&ask.shelf)
-                .map(Tenant::ids)
-                .unwrap_or_default()
-                .into_iter()
-                .chain(self.state.dropped_boxes.dropped_ids(ask.shelf))
-            {
-                bloom.insert_digest(
-                    &hash_canonical(&bloom_preimage(&salt, &id))
-                        .map_err(|_| StepError::InvalidInput)?,
-                );
-            }
+            self.insert_known_ids(ask.shelf, &mut bloom)?;
         }
         let copy_may_share =
             matches!(ask.kind, AskKind::Get { fingerprint } if fingerprint == empty_fingerprint()?);
@@ -14763,13 +14800,166 @@ mod observation_tests {
         use super::*;
         use crate::tenant::shelf_fingerprint_work as work;
 
+        fn recognition(ids: impl IntoIterator<Item = NodeId>) -> Fingerprint {
+            fingerprint_from_digest(hash_canonical(&set_fingerprint_preimage(ids)).unwrap())
+        }
+
         fn legacy(node: &Node, shelf: Shelf) -> Fingerprint {
-            fingerprint_from_digest(
-                hash_canonical(&set_fingerprint_preimage(
-                    node.shelf_boxes(shelf).iter().map(VerifiedBox::id),
-                ))
-                .unwrap(),
-            )
+            recognition(node.shelf_boxes(shelf).iter().map(VerifiedBox::id))
+        }
+
+        #[test]
+        fn eviction_preserves_reader_recognition_on_every_covering_prefix() {
+            let (mut node, _, _, shelf) = pull_input();
+            let ring = node.config.rings[0].key;
+            let paid = Shelf::cut(8, [0x0b; 32]).unwrap();
+            let child = Shelf::cut(7, paid.key()).unwrap();
+            let boxed = VerifiedBox::inline([7; 32], paid, vec![7]).into_archive();
+            let now = node.current_wall();
+            node.hold_box((shelf, boxed.clone(), now));
+            node.restore_tenants();
+            let digest = recognition([boxed.id()]);
+            for target in [shelf, child] {
+                assert_eq!(node.fingerprint(ring, target).unwrap(), digest);
+            }
+
+            node.retire_archived_holding(
+                shelf,
+                boxed.placement(),
+                boxed.id(),
+                boxed.body_hash(),
+                WallTime(now.0 + Node::ttl()),
+            );
+
+            assert!(node.archive_holdings().is_empty());
+            assert!(node.visible_boxes(ring, shelf).is_empty());
+            for target in [shelf, child] {
+                assert_eq!(node.fingerprint(ring, target).unwrap(), digest);
+            }
+            assert!(
+                node.rings
+                    .get_mut(&ring)
+                    .unwrap()
+                    .histories
+                    .entry(shelf)
+                    .or_default()
+                    .sets
+                    .matching(None, digest)
+                    .is_some(),
+                "the prior held cut is still retained"
+            );
+        }
+
+        #[test]
+        fn reader_recognition_loses_a_remembered_id_at_its_original_expiry() {
+            let (mut node, mut entropy, _, shelf) = pull_input();
+            let ring = node.config.rings[0].key;
+            let expiry = WallTime(Duration::from_secs(2));
+            let dropped = [7; 32];
+            node.state
+                .dropped_boxes
+                .record_dropped(shelf, dropped, expiry);
+            node.note_snapshot_expiry(expiry);
+            let before = node.fingerprint(ring, shelf).unwrap();
+            let mut clock = node.last_clock;
+            let previous = clock.wall;
+            clock.wall = expiry;
+            node.last_clock = clock;
+            node.calendar(previous, clock, &mut entropy).unwrap();
+            assert_ne!(node.fingerprint(ring, shelf).unwrap(), before);
+            assert_eq!(before, recognition([dropped]));
+            assert_eq!(node.fingerprint(ring, shelf).unwrap(), recognition([]));
+        }
+
+        #[test]
+        fn reader_fingerprint_bloom_and_admission_use_the_same_prefix_membership() {
+            let (mut node, mut entropy, id, shelf) = pull_input();
+            let ring = node.config.rings[0].key;
+            let paid = Shelf::cut(8, [0x0b; 32]).unwrap();
+            let held = VerifiedBox::inline([1; 32], paid, vec![1]);
+            let withheld = VerifiedBox::inline([2; 32], paid, vec![2]);
+            let removed = VerifiedBox::inline([3; 32], paid, vec![3]);
+            let expired = VerifiedBox::inline([4; 32], paid, vec![4]);
+            let unrelated = Shelf::cut(8, [0x90; 32]).unwrap();
+            let wall = node.current_wall();
+            let until = WallTime(wall.0 + Duration::from_secs(10));
+            node.merge_tenant(paid, vec![held.clone(), withheld.clone()], wall);
+            node.tenants
+                .get_mut(&paid)
+                .unwrap()
+                .withhold_boxes(&[withheld.id()]);
+            for (record, id, expiry) in [
+                (paid, removed.id(), until),
+                (shelf, removed.id(), until),
+                (paid, expired.id(), wall),
+                (unrelated, [5; 32], until),
+            ] {
+                node.state.dropped_boxes.record_dropped(record, id, expiry);
+            }
+            let short = node.fingerprint(ring, shelf).unwrap();
+            let pull = &mut node.pulls.get_mut(&id).unwrap().pull;
+            pull.discover_members(&[], true);
+            let ask = pull.resume_pull(short)[0];
+            let mut first = Vec::new();
+            node.schedule_ask(id, ask, &mut entropy, &mut first)
+                .unwrap();
+            let salt = [17; v0::BLOOM_SALT_BYTES];
+            let effects = node
+                .recognition_challenge(
+                    only_send(&first).metadata,
+                    Response::RecognitionChallenge { salt },
+                    &mut entropy,
+                )
+                .unwrap();
+            let expected = [held.id(), withheld.id(), removed.id()];
+            let mut expected_bloom = Bloom::empty(salt);
+            for id in expected {
+                expected_bloom.insert_digest(&hash_canonical(&bloom_preimage(&salt, &id)).unwrap());
+            }
+            assert_eq!(
+                airgraph_wire::decode_verb(only_send(&effects).body.as_slice()).unwrap(),
+                Verb::Get {
+                    shelf: shelf.placement(),
+                    recognition: Recognition::Bloom {
+                        fingerprint: recognition(expected),
+                        bloom: Box::new(expected_bloom),
+                    },
+                }
+            );
+            assert_eq!(
+                node.fingerprint(ring, shelf).unwrap(),
+                recognition(expected)
+            );
+            assert_eq!(
+                node.wake_fingerprint(ring, shelf).unwrap(),
+                recognition([held.id(), withheld.id()])
+            );
+            assert!(
+                node.rings
+                    .get_mut(&ring)
+                    .unwrap()
+                    .histories
+                    .entry(shelf)
+                    .or_default()
+                    .sets
+                    .matching(None, recognition(expected))
+                    .is_none(),
+                "drop memory must not become a serving cut"
+            );
+            node.reader_membership.read(shelf, true, |projection| {
+                assert_eq!(
+                    projection
+                        .known_ids(shelf, &node.state.dropped_boxes, wall)
+                        .keys()
+                        .copied()
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            });
+            let (offers, _, rejected) =
+                node.offer_verified_data(shelf, &[held, withheld, removed, expired.clone()]);
+            assert_eq!(offers, [expired]);
+            assert!(!rejected);
         }
 
         #[test]
@@ -20395,14 +20585,24 @@ mod observation_tests {
         let inventory: Vec<_> = (0..total)
             .map(|_| make_heartbeat(0, 1, &mut fixture_entropy).unwrap())
             .collect();
-        let common = if saturated { 2 * v0::BATCH + 2 } else { total };
+        let common = if saturated {
+            2 * v0::BATCH + 2
+        } else {
+            total - 1
+        };
         for boxed in &inventory {
             reader.hold_box((shelf, boxed.archive_descriptor(), reader.current_wall()));
         }
         reader.restore_tenants();
         let expires = WallTime(reader.current_wall().0 + Node::ttl());
         for boxed in &inventory[..dropped] {
-            reader.retire_archived_holding(shelf, boxed.id(), boxed.body_hash(), expires);
+            reader.retire_archived_holding(
+                shelf,
+                boxed.placement(),
+                boxed.id(),
+                boxed.body_hash(),
+                expires,
+            );
         }
         assert_eq!(
             reader.tenants[&shelf].ids().len(),
@@ -20414,7 +20614,7 @@ mod observation_tests {
         let first = only_send(&request);
         let expected_round_zero = airgraph_wire::recognition::fingerprint_from_digest(
             hash_canonical(&airgraph_wire::recognition::set_fingerprint_preimage(
-                inventory[dropped..].iter().map(VerifiedBox::id),
+                inventory.iter().map(VerifiedBox::id),
             ))
             .unwrap(),
         );
@@ -20552,7 +20752,7 @@ mod observation_tests {
         );
         assert!(reader.asks.ask(first.metadata.request).is_none());
         if !saturated {
-            // One newly admitted box leaves the actual holding fingerprints
+            // An extra known box leaves the holder and reader fingerprints
             // unequal. The next ordinary ask must finish on empty Bloom DATA.
             let get = next
                 .iter()

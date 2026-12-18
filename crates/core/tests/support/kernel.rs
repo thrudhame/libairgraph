@@ -771,19 +771,7 @@ impl Kernel {
             if condition(self) {
                 return;
             }
-            if self.queue.is_empty() {
-                let ((node, _), deadline) = self
-                    .deadlines
-                    .iter()
-                    .min_by_key(|(_, deadline)| match deadline.at {
-                        DeadlineAt::Calendar(wall) => wall.0,
-                        DeadlineAt::Monotonic(monotonic) => monotonic.0,
-                    })
-                    .map(|(key, deadline)| (*key, *deadline))
-                    .expect("trace stalled without work");
-                self.fire(node, deadline);
-            }
-            assert!(self.step_queued());
+            assert!(self.step_or_fire_deadline(), "trace stalled without work");
         }
         panic!(
             "stuck kernel trace: {} queued inputs, {} events, {} deadlines",
@@ -791,6 +779,38 @@ impl Kernel {
             self.events.len(),
             self.deadlines.len()
         );
+    }
+
+    pub fn step_or_fire_deadline(&mut self) -> bool {
+        if self.queue.is_empty() {
+            let next = self
+                .deadlines
+                .iter()
+                .min_by_key(|(_, deadline)| match deadline.at {
+                    DeadlineAt::Calendar(wall) => wall.0,
+                    DeadlineAt::Monotonic(monotonic) => monotonic.0,
+                });
+            let Some((&(node, _), &deadline)) = next else {
+                return false;
+            };
+            self.fire(node, deadline);
+        }
+        self.step_queued()
+    }
+
+    #[allow(dead_code)] // only stream_harness observes individual GET rounds
+    pub fn front_get(&self) -> Option<(usize, usize, RequestToken, Verb)> {
+        let Work::Request {
+            from,
+            to,
+            envelope,
+            original,
+        } = self.queue.front()?
+        else {
+            return None;
+        };
+        let verb = decode_verb(envelope.body.as_slice()).ok()?;
+        matches!(verb, Verb::Get { .. }).then_some((*from, *to, original.request, verb))
     }
 
     pub fn step_queued(&mut self) -> bool {

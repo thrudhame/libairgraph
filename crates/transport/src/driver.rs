@@ -1816,7 +1816,7 @@ impl Durability {
 }
 
 fn eviction_identity(file: &BoxFile) -> Result<(Shelf, [u8; 32], WallTime), DriverError> {
-    let placement = airgraph_wire::schema::decode_placement(&file.header.shelf)
+    let placement = airgraph_wire::schema::decode_placement(&file.header.placement)
         .map_err(|_| DriverError::PersistenceProtocol)?;
     Ok((
         Shelf::from_placement(placement),
@@ -2557,9 +2557,16 @@ impl Node {
 
     fn apply_retention_evictions(&mut self, evicted: Vec<BoxFile>) -> Result<(), DriverError> {
         for file in &evicted {
-            let (shelf, id, expires) = eviction_identity(file)?;
-            self.core
-                .retire_archived_holding(shelf, id, file.body, expires);
+            let (paid, id, expires) = eviction_identity(file)?;
+            let shelf = airgraph_wire::schema::decode_placement(&file.header.shelf)
+                .map_err(|_| DriverError::PersistenceProtocol)?;
+            self.core.retire_archived_holding(
+                Shelf::from_placement(shelf),
+                paid,
+                id,
+                file.body,
+                expires,
+            );
         }
         if !evicted.is_empty() {
             let count = evicted.len() as u64;

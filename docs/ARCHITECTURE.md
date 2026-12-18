@@ -537,10 +537,11 @@ current custody before it reads their bytes. The serving path has no application
 body cache. The ring's shelf observer can reuse an unchanged ordered ID cut
 and digest. Archive lifetimes can supply recognition and ordering, not current
 custody; two unequal cuts with the same short fingerprint stay ambiguous.
-The reader maintains paid-key
-membership from actual tenant-owner admissions and expiry. Local pulls hash
-only demanded changes to their canonical ID set. That set includes withheld
-tenant holdings but never an indexer's mailbox or a serving-history cut.
+The reader projects known IDs by paid-key prefix. Local pulls hash only
+demanded cuts. The canonical set includes withheld tenant holdings and
+unexpired removal memory, and excludes the indexer's mailbox and serving
+history. DATA snapshots, WAKE digests and the cuts available for serving
+recognition still describe holdings.
 Calendar steps check the next wall expiry before walking snapshot rows. Tenant
 custody retires in due-time order, and family recovery floors independently
 retire reader evidence. Neither waits for a PROCESS batch marker.
@@ -556,12 +557,13 @@ table of evicted IDs and their original expiry. Reference retirement and
 sweeping follow. Before that image, reopen keeps the old references.
 DATA retains its verified page and original receipt until the adapter reports
 the owning image's admitted prefix; live membership, fingerprints and
-continuations then use the committed holdings. No-fit DATA remains read-only;
+continuations then use the committed state. No-fit DATA remains read-only;
 a no-fit publish leaves no exact commit and never reuses its reserved position.
-DATA skips admission of dropped IDs until their original expiry. The reader's
-round-0 fingerprint remains a fingerprint of its holdings alone. Its Bloom
-includes dropped IDs for the queried shelf. Low-risk Bloom selection suppresses
-retransfers; a saturated Bloom still triggers the ordinary exact safety sweep.
+Round-0 fingerprints, Bloom filters and DATA admission use the same known IDs.
+An eviction keeps the ID known until its original expiry. Older removal records
+identify their recorded shelf and its covering prefixes. Low-risk Bloom
+selection suppresses retransfers; a saturated Bloom still triggers the
+ordinary exact safety sweep.
 Eviction counts appear in opt-in trace and node status.
 The disk setting checks staging space, including room for another replacement
 image, and does not evict. See [shelf capacity](implementation-choices.md#shelf-capacity).

@@ -1,11 +1,17 @@
-//! Reader-only membership. The ordered paid-key index includes all actual
-//! tenant owners, even when withheld. It contains neither body nor mailbox.
+//! Reader-only membership, projected by paid-key prefix. There are no bodies
+//! or mailbox records here; withheld tenant owners still count as held.
 
-use super::{Shelf, TenantOwner};
-use crate::{contract::StepError, seats::NodeId};
+use super::{DroppedBoxes, DroppedShelves, Shelf, TenantOwner};
+use crate::{
+    contract::{StepError, WallTime},
+    seats::NodeId,
+};
 use airgraph_crypto::digest::hash_canonical;
 use airgraph_wire::recognition::{Fingerprint, fingerprint_from_digest, set_fingerprint_preimage};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Weak},
+};
 
 #[derive(Default)]
 pub(crate) struct ReaderMembership {
@@ -17,30 +23,124 @@ pub(crate) struct ReaderMembership {
 
 #[derive(Default)]
 pub(crate) struct ReaderProjection {
-    owners: BTreeMap<NodeId, usize>,
-    digest: Option<Fingerprint>,
+    owners: BTreeMap<NodeId, KnownOwner>,
+    held_digest: Option<Fingerprint>,
+    known_digest: Option<Fingerprint>,
+    dropped: Option<Weak<DroppedShelves>>,
+    next_drop_expiry: Option<WallTime>,
     // The generic ring observer can recognize the exact already-recorded cut
     // without comparing all IDs or trusting a possibly colliding digest.
     observation: Option<Arc<()>>,
 }
 
+#[derive(Default)]
+pub(crate) struct KnownOwner {
+    held: usize,
+    dropped: bool,
+}
+
 impl ReaderProjection {
-    pub(crate) fn digest(&mut self) -> Result<Fingerprint, StepError> {
-        if let Some(digest) = self.digest {
+    pub(crate) fn held_digest(&mut self) -> Result<Fingerprint, StepError> {
+        if let Some(digest) = self.held_digest {
             return Ok(digest);
         }
-        #[cfg(test)]
-        work::record(1);
-        let digest = fingerprint_from_digest(
-            hash_canonical(&set_fingerprint_preimage(self.owners.keys().copied()))
-                .map_err(|_| StepError::InvalidInput)?,
-        );
-        self.digest = Some(digest);
+        let digest = digest(self.held_ids())?;
+        self.held_digest = Some(digest);
         Ok(digest)
     }
 
-    pub(crate) fn ids(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.owners.keys().copied()
+    pub(crate) fn held_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.owners
+            .iter()
+            .filter_map(|(&id, owner)| (owner.held != 0).then_some(id))
+    }
+
+    pub(crate) fn known_ids(
+        &mut self,
+        shelf: Shelf,
+        dropped: &DroppedBoxes,
+        now: WallTime,
+    ) -> &BTreeMap<NodeId, KnownOwner> {
+        let cut = Arc::downgrade(&dropped.0);
+        if !self.dropped.as_ref().is_some_and(|old| old.ptr_eq(&cut))
+            || self.next_drop_expiry.is_some_and(|expires| expires <= now)
+        {
+            self.refresh_dropped(shelf, dropped, now);
+            self.dropped = Some(cut);
+        }
+        &self.owners
+    }
+
+    fn refresh_dropped(&mut self, shelf: Shelf, dropped: &DroppedBoxes, now: WallTime) {
+        let mut live = BTreeSet::new();
+        self.next_drop_expiry = None;
+        for (id, expires) in dropped.live_under(shelf, now) {
+            live.insert(id);
+            self.next_drop_expiry = Some(
+                self.next_drop_expiry
+                    .map_or(expires, |old| old.min(expires)),
+            );
+        }
+        self.owners.retain(|id, owner| {
+            owner.dropped = live.remove(id);
+            let known = owner.held != 0 || owner.dropped;
+            if !known {
+                self.known_digest = None;
+            }
+            known
+        });
+        if !live.is_empty() {
+            self.known_digest = None;
+            self.owners.extend(live.into_iter().map(|id| {
+                (
+                    id,
+                    KnownOwner {
+                        held: 0,
+                        dropped: true,
+                    },
+                )
+            }));
+        }
+    }
+
+    pub(crate) fn known_digest(
+        &mut self,
+        shelf: Shelf,
+        dropped: &DroppedBoxes,
+        now: WallTime,
+    ) -> Result<Fingerprint, StepError> {
+        self.known_ids(shelf, dropped, now);
+        if let Some(digest) = self.known_digest {
+            return Ok(digest);
+        }
+        let digest = if self.owners.values().any(|owner| owner.held == 0) {
+            digest(self.owners.keys().copied())?
+        } else {
+            self.held_digest()?
+        };
+        self.known_digest = Some(digest);
+        Ok(digest)
+    }
+
+    fn update_held(&mut self, id: NodeId, admit: bool) {
+        let owner = self.owners.entry(id).or_default();
+        let was_held = owner.held != 0;
+        if admit {
+            owner.held += 1;
+        } else {
+            owner.held -= 1;
+        }
+        let is_held = owner.held != 0;
+        if was_held != is_held {
+            self.held_digest = None;
+            self.observation = None;
+            if !owner.dropped {
+                self.known_digest = None;
+                if !is_held {
+                    self.owners.remove(&id);
+                }
+            }
+        }
     }
 
     pub(crate) fn observation(&mut self) -> Arc<()> {
@@ -48,35 +148,32 @@ impl ReaderProjection {
     }
 }
 
+fn digest(ids: impl Iterator<Item = NodeId>) -> Result<Fingerprint, StepError> {
+    #[cfg(test)]
+    work::record(1);
+    hash_canonical(&set_fingerprint_preimage(ids))
+        .map(fingerprint_from_digest)
+        .map_err(|_| StepError::InvalidInput)
+}
+
 impl ReaderMembership {
     pub(crate) fn admit(&mut self, owner: TenantOwner) {
         *self.paid.entry((owner.paid.key(), owner.id)).or_default() += 1;
-        self.update(owner, |owners, id| {
-            let count = owners.entry(id).or_default();
-            *count += 1;
-            *count == 1
-        });
+        self.update(owner, true);
     }
 
     pub(crate) fn expire(&mut self, owner: TenantOwner) {
         remove_owner(&mut self.paid, (owner.paid.key(), owner.id));
-        self.update(owner, remove_owner);
+        self.update(owner, false);
     }
 
-    fn update(
-        &mut self,
-        owner: TenantOwner,
-        change: impl Fn(&mut BTreeMap<NodeId, usize>, NodeId) -> bool,
-    ) {
+    fn update(&mut self, owner: TenantOwner, admit: bool) {
         for (&depth, by_key) in &mut self.projections {
             let target = Shelf::cut(depth, owner.paid.key()).expect("tracked depth");
             if let Some(shelf) = by_key.get_mut(&target.key()) {
                 #[cfg(test)]
                 work::record(2);
-                if change(&mut shelf.owners, owner.id) {
-                    shelf.digest = None;
-                    shelf.observation = None;
-                }
+                shelf.update_held(owner.id, admit);
             }
         }
     }
@@ -116,7 +213,7 @@ fn project(paid: &BTreeMap<(NodeId, NodeId), usize>, shelf: Shelf) -> ReaderProj
         if !shelf.covers(Shelf::new(256, key).expect("full key")) {
             break;
         }
-        *projection.owners.entry(id).or_default() += count;
+        projection.owners.entry(id).or_default().held += count;
     }
     projection
 }
