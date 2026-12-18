@@ -683,7 +683,8 @@ pub unsafe extern "C" fn ag_poll_event(
                 if !matches!(
                     &event,
                     Some(Output::Event(row))
-                        if matches!(&row.event, airgraph_transport::NodeEvent::KnockReceived { .. })
+                        if matches!(&row.event, airgraph_transport::NodeEvent::KnockReceived { .. }
+                            | airgraph_transport::NodeEvent::AcceptanceCandidate { .. })
                 ) {
                     break event;
                 }

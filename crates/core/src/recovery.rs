@@ -2134,6 +2134,12 @@ impl Snapshot {
                     .filter_map(|conv| conv.reader.next_expiry()),
             )
             .chain(self.process_coverage.next_expiry(ttl))
+            .chain(
+                self.outbound_knocks
+                    .iter()
+                    .filter(|row| !row.window_closed)
+                    .filter_map(OutboundKnock::post_until),
+            )
             .chain(self.dropped_boxes.next_expiry())
             .min()
     }
@@ -2187,6 +2193,9 @@ impl Snapshot {
             });
             for row in &mut self.accepted_knocks {
                 acceptance_changed |= row.expire(now);
+            }
+            for thread in &mut self.outbound_knocks {
+                acceptance_changed |= thread.close_window(now);
             }
         }
         let mut evidence_changed = false;

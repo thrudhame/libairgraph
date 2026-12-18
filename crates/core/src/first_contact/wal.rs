@@ -32,12 +32,40 @@ impl OutboundKnock {
     }
 
     pub(crate) fn in_window(&self, now: WallTime) -> bool {
-        now >= self.started && now < self.post_until()
+        !self.window_closed
+            && match self.first_drop {
+                Some(first) => now >= first && self.post_until().is_some_and(|until| now < until),
+                None => now >= self.started,
+            }
     }
 
-    pub(crate) fn post_until(&self) -> WallTime {
+    pub(crate) fn post_until(&self) -> Option<WallTime> {
+        let first = self.first_drop?;
         let seconds = self.thread.offer.terms.window_hours.saturating_mul(3600);
-        WallTime(self.started.0.saturating_add(Duration::from_secs(seconds)))
+        Some(WallTime(Duration::from_secs(
+            first.0.as_secs().saturating_add(seconds),
+        )))
+    }
+
+    pub(crate) fn can_post(&self, epoch: u64, now: WallTime) -> bool {
+        self.in_window(now) && self.posted_epochs.last().is_none_or(|&last| epoch >= last)
+    }
+
+    pub(crate) fn record_release(&mut self, epoch: u64, now: WallTime) -> bool {
+        if !self.can_post(epoch, now) || epoch != wall_epoch(now) {
+            return false;
+        }
+        self.first_drop
+            .get_or_insert(WallTime(Duration::from_secs(now.0.as_secs())));
+        self.posted_epochs.insert(epoch)
+    }
+
+    pub(crate) fn close_window(&mut self, now: WallTime) -> bool {
+        if !self.window_closed && self.post_until().is_some_and(|until| now >= until) {
+            self.window_closed = true;
+            return true;
+        }
+        false
     }
 
     pub(crate) fn value(&self) -> Value {

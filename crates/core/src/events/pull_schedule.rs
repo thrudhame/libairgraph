@@ -65,7 +65,7 @@ impl Node {
         match scope {
             PullScope::Wake(shelf) if !self.tenants.contains_key(&shelf) => Ok(Vec::new()),
             PullScope::Wake(shelf) | PullScope::BeforeWrite(shelf) => {
-                self.ensure_reader_pull(
+                let id = self.ensure_reader_pull(
                     &ring,
                     shelf,
                     true,
@@ -73,6 +73,8 @@ impl Node {
                     PullPriority::Interactive,
                     entropy,
                 )?;
+                self.reply_only_pulls.remove(&id);
+                self.attach_reply_owners(id, ring.epoch, shelf)?;
                 self.advance_pulls(entropy)
             }
             PullScope::DepthSample(shelf) => {
@@ -85,6 +87,8 @@ impl Node {
                     entropy,
                 )?;
                 // The sampling owner starts every shelf before advancing the round.
+                self.reply_only_pulls.remove(&id);
+                self.attach_reply_owners(id, ring.epoch, shelf)?;
                 self.depth_work.track_sample(shelf, id);
                 Ok(Vec::new())
             }
@@ -226,20 +230,77 @@ impl Node {
                 PullPriority::Background,
                 entropy,
             )?;
+            self.reply_only_pulls.remove(&id);
             self.track_own_pull(key, id, owners);
         }
         for shelf in self.pending_reply_shelves()? {
             self.ensure_reader_pull(ring, shelf, true, false, PullPriority::Background, entropy)?;
         }
         if let Some(shelf) = self.prepare_card_read(ring.epoch)? {
-            self.ensure_reader_pull(ring, shelf, false, false, PullPriority::Background, entropy)?;
+            let id = self.ensure_reader_pull(
+                ring,
+                shelf,
+                false,
+                false,
+                PullPriority::Background,
+                entropy,
+            )?;
+            self.reply_only_pulls.remove(&id);
         }
         for writer in self.restored_writers.values_mut() {
             if let Some(pass) = writer.rings.get_mut(&key) {
                 pass.context.get_or_insert(ring.context);
             }
         }
+        self.begin_reply_pulls(ring, entropy)?;
         self.advance_pulls(entropy)
+    }
+
+    pub(super) fn schedule_new_reply_pulls(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let Some(ring) = self.reader_pull_ring(key) else {
+            return Ok(Vec::new());
+        };
+        self.begin_reply_pulls(&ring, entropy)?;
+        self.advance_pulls(entropy)
+    }
+
+    fn attach_reply_owners(
+        &mut self,
+        id: PullId,
+        epoch: u64,
+        shelf: Shelf,
+    ) -> Result<(), StepError> {
+        if let Some(owners) = self.reply_shelves(epoch)?.remove(&shelf) {
+            self.reply_pulls.insert(id, owners);
+        }
+        Ok(())
+    }
+
+    fn begin_reply_pulls(
+        &mut self,
+        ring: &ReaderPullRing,
+        entropy: &mut dyn Entropy,
+    ) -> Result<(), StepError> {
+        for (shelf, owners) in self.reply_shelves(ring.epoch)? {
+            let shared = self.active_reader_pull(ring.context, shelf).is_some();
+            let id = self.ensure_reader_pull(
+                ring,
+                shelf,
+                true,
+                false,
+                PullPriority::Background,
+                entropy,
+            )?;
+            if !shared {
+                self.reply_only_pulls.insert(id);
+            }
+            self.reply_pulls.insert(id, owners);
+        }
+        Ok(())
     }
 
     fn ensure_reader_pull(
