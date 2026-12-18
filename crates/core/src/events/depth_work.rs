@@ -256,6 +256,7 @@ impl Node {
         entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
         let to = self.kcontrol.read_depth();
+        self.retire_inactive_reply_reads()?;
         self.depth_work = DepthWork::default();
         self.observe_depth(DepthObservation::Changed {
             from,

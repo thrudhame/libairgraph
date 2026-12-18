@@ -8,7 +8,9 @@ use crate::identity::{author_fingerprint, decode_shareable_card};
 use airgraph_crypto::CryptoError;
 
 mod acceptance;
+mod replies;
 pub(super) use acceptance::{PendingAcceptance, PendingPlacement};
+pub(super) use replies::{KnockDeposit, ReplyOwner};
 
 #[derive(Default)]
 pub(super) struct CardPage {
@@ -196,10 +198,18 @@ impl Node {
         for index in 0..self.state.outbound_knocks.len() {
             let row = &self.state.outbound_knocks[index];
             let owner = (ready.context, row.thread.keys.thread_id);
-            if row.in_window(now) && !self.knock_posts.contains(&owner) {
+            if self.knock_edition_is_live(row, ready.epoch, now)
+                && !self.knock_posts.contains(&owner)
+            {
                 let boxed = seal_knock_drop(&row.thread, ready.epoch, M1_CARD_DEPTH, entropy)
                     .map_err(knock_error)?;
-                self.begin_deposit_work(ring, own.id, ready.epoch, boxed, Some(row.post_until()))?;
+                self.begin_deposit_work(
+                    ring,
+                    own.id,
+                    ready.epoch,
+                    boxed,
+                    Some(row.thread.keys.thread_id),
+                )?;
                 self.knock_posts.insert(owner);
                 started = true;
             }
