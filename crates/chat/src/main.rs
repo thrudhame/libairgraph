@@ -4,9 +4,10 @@ use airgraph_core::identity::{author_fingerprint, decode_shareable_card};
 use airgraph_transport::blocking::{
     BlockingError, BlockingNode, BlockingOptions, BlockingRing, ReaderLevers, ShelfLimit,
 };
-use airgraph_transport::driver::{Output, OwnedEvent, SystemClock};
+use airgraph_transport::driver::{DriverError, Output, OwnedEvent, SystemClock};
 use airgraph_transport::provision::provision_fresh_kit;
-use airgraph_transport::{ConversationInfo, KnockTerms, NodeEvent};
+use airgraph_transport::udp::{SocketError, SocketOperation};
+use airgraph_transport::{ConversationInfo, KnockTerms, MoverError, NodeEvent};
 use clap::Parser;
 use history::{Direction, Log, PendingSend, PendingSends, Record};
 use mode::Mode;
@@ -16,6 +17,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,9 +68,10 @@ struct Args {
     /// Override the local address selected from the route to the seed.
     #[arg(long)]
     ip: Option<IpAddr>,
-    /// Local UDP port.
-    #[arg(long, default_value_t = 1701)]
-    port: u16,
+    /// Local UDP port. Otherwise reuse port.txt, or let the OS pick a free port and save it there.
+    /// If the saved port is taken, pick and save a new one. Pass --port for hubs and bootstrap dial publication.
+    #[arg(long)]
+    port: Option<NonZeroU16>,
     /// Reader profile; established conversations use their authenticated clocks.
     #[arg(long, default_value = "relaxed", value_parser = profiles::PROFILE_NAMES)]
     profile: String,
@@ -296,6 +299,29 @@ fn save_supplied_seeds(data: &Path, supplied: &[String]) -> io::Result<()> {
     }
 }
 
+fn load_remembered_port(data: &Path) -> Result<Option<NonZeroU16>> {
+    let path = data.join("port.txt");
+    match fs::read_to_string(&path) {
+        Ok(text) => text
+            .trim()
+            .parse::<NonZeroU16>()
+            .map(Some)
+            .map_err(|error| format!("{}: invalid UDP port: {error}", path.display()).into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display()).into()),
+    }
+}
+
+fn save_port(data: &Path, port: u16) -> io::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(data)?;
+    writeln!(file, "{port}")?;
+    file.as_file().sync_all()?;
+    file.persist(data.join("port.txt"))?;
+    #[cfg(unix)]
+    fs::File::open(data)?.sync_all()?;
+    Ok(())
+}
+
 fn ensure_state(data: &Path) -> Result<()> {
     match fs::symlink_metadata(data.join("state")) {
         Ok(_) => return Ok(()),
@@ -314,13 +340,10 @@ fn ensure_state(data: &Path) -> Result<()> {
     Ok(())
 }
 
-fn node_address(ip: Option<IpAddr>, port: u16, seeds: &[SocketAddr]) -> Result<SocketAddr> {
-    if port == 0 {
-        return Err("local UDP port must be nonzero".into());
-    }
+fn node_ip(ip: Option<IpAddr>, seeds: &[SocketAddr]) -> io::Result<IpAddr> {
     let seed = seeds[0]; // seed_addrs requires one or more addresses.
-    let ip = match ip {
-        Some(ip) => ip,
+    match ip {
+        Some(ip) => Ok(ip),
         None => {
             // UDP connect selects the route without transmitting a packet.
             let socket = UdpSocket::bind(if seed.is_ipv4() {
@@ -329,10 +352,16 @@ fn node_address(ip: Option<IpAddr>, port: u16, seeds: &[SocketAddr]) -> Result<S
                 "[::]:0"
             })?;
             socket.connect(seed)?;
-            socket.local_addr()?.ip()
+            Ok(socket.local_addr()?.ip())
         }
-    };
-    Ok(SocketAddr::new(ip, port))
+    }
+}
+
+fn node_address(ip: IpAddr, port: Option<NonZeroU16>) -> io::Result<SocketAddr> {
+    match port {
+        Some(port) => Ok(SocketAddr::new(ip, port.get())),
+        None => UdpSocket::bind(SocketAddr::new(ip, 0))?.local_addr(),
+    }
 }
 
 fn chat_node_options(
@@ -352,6 +381,56 @@ fn chat_node_options(
         read_depth: recipe.initial_read_depth,
         minimum_depth: recipe.k_min,
     }
+}
+
+fn start_chat_node(
+    args: &Args,
+    data: &Path,
+    ip: IpAddr,
+    seeds: Vec<SocketAddr>,
+    recipe: &profiles::Recipe,
+) -> Result<BlockingNode> {
+    let remembered = if args.port.is_none() {
+        load_remembered_port(data)?
+    } else {
+        None
+    };
+    let mut bind = node_address(ip, args.port.or(remembered))?;
+    let start = |bind| {
+        let mut node = BlockingNode::open_with_shelf_limit(
+            chat_node_options(data, bind, seeds.clone(), recipe),
+            args.shelf_limit.unwrap_or_default(),
+        )?;
+        if args.trace {
+            node.enable_observations()?;
+        }
+        node.start()?;
+        Ok(node)
+    };
+    let node = match start(bind) {
+        Err(BlockingError::Node(DriverError::Mover(MoverError::Socket(SocketError {
+            operation: SocketOperation::Bind,
+            error,
+        }))))
+            if args.port.is_none() && error.kind() == io::ErrorKind::AddrInUse =>
+        {
+            // The mover binds after the probe socket has been released.
+            // Handle a collision even when the first port was OS-selected.
+            bind = node_address(ip, None)?;
+            if let Some(port) = remembered {
+                eprintln!(
+                    "airgraph-chat: remembered UDP port {port} is in use; using {}",
+                    bind.port()
+                );
+            }
+            start(bind)?
+        }
+        result => result?,
+    };
+    if remembered.is_none_or(|port| port.get() != bind.port()) {
+        save_port(data, bind.port())?;
+    }
+    Ok(node)
 }
 
 fn printable(payload: &[u8]) -> Option<&str> {
@@ -1095,21 +1174,14 @@ fn run(args: Args) -> Result<()> {
             .to_path_buf(),
     };
     let (seeds, supplied) = load_seeds(&data, &args)?;
-    let bind = node_address(args.ip, args.port, &seeds)?;
+    let ip = node_ip(args.ip, &seeds)?;
     let recipe = profiles::load_recipe(&args.profile)?;
     ensure_state(&data).map_err(|error| format!("{}: {error}", data.display()))?;
-    let mut node = BlockingNode::open_with_shelf_limit(
-        chat_node_options(&data, bind, seeds, &recipe),
-        args.shelf_limit.unwrap_or_default(),
-    )
-    .map_err(|error| format!("{}: {error}", data.join("state").display()))?;
-    save_supplied_seeds(&data, &supplied)?;
-    if args.trace {
-        node.enable_observations()?;
-    }
-    let mut chat = Chat::new(node.list_conversations()?, data.join(FILE_NAME))?;
     install_stop_handlers(args.no_input)?;
-    node.start()?;
+    let mut node = start_chat_node(&args, &data, ip, seeds, &recipe)
+        .map_err(|error| format!("{}: {error}", data.join("state").display()))?;
+    save_supplied_seeds(&data, &supplied)?;
+    let mut chat = Chat::new(node.list_conversations()?, data.join(FILE_NAME))?;
     let result = (|| {
         run_chat(
             &mut node,
@@ -1602,10 +1674,9 @@ mod tests {
     fn single_port_and_route() {
         let seeds = seed_addrs(["127.0.0.1:1700"], None).unwrap();
         assert_eq!(
-            node_address(None, 65535, &seeds).unwrap(),
+            node_address(node_ip(None, &seeds).unwrap(), NonZeroU16::new(65535)).unwrap(),
             "127.0.0.1:65535".parse().unwrap()
         );
-        assert!(node_address(None, 0, &seeds).is_err());
         assert!(seed_addrs(["127.0.0.1:0"], None).is_err());
         assert!(seed_addrs(["garbage"], None).is_err());
         assert_eq!(
@@ -1613,6 +1684,16 @@ mod tests {
             "hey\\n [2J"
         );
         assert_eq!(printable(&[0xff]), None);
+    }
+
+    #[test]
+    fn node_address_chooses_a_nonzero_available_udp_port() {
+        let occupied = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let occupied_address = occupied.local_addr().unwrap();
+        let bind = node_address(occupied_address.ip(), None).unwrap();
+        assert_eq!(bind.ip(), occupied_address.ip());
+        assert_ne!(bind.port(), 0);
+        assert_ne!(bind, occupied_address);
     }
 
     #[test]
