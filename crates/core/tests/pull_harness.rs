@@ -96,14 +96,14 @@ fn paranoid_waits_for_settle_and_all_index_issued_not_all_answers() {
         }],
         holder: None,
     });
-    pull.holder_issued(peer(9).id);
-    assert!(!pull.observe_data(peer(9).id, true, false, true));
+    pull.holder_issued(peer(9).id, [0; 16]);
+    assert!(!pull.observe_data(peer(9).id, true, false, true, [1; 16]));
     assert!(
         pull.resume_pull([1; 16])
             .iter()
             .any(|ask| ask.remote == peer(8).id)
     );
-    assert!(pull.observe_data(peer(9).id, true, true, true));
+    assert!(pull.observe_data(peer(9).id, true, true, true, [2; 16]));
     assert!(pull.writes_released());
     assert_ne!(pull.phase(), PullPhase::Complete);
 }
@@ -126,12 +126,12 @@ fn relaxed_asks_known_holder_before_discovery_and_33_boxes_need_another_ask() {
             .iter()
             .any(|ask| matches!(ask.kind, AskKind::Get { .. }))
     );
-    pull.holder_issued(peer(9).id);
+    pull.holder_issued(peer(9).id, [0; 16]);
     // Serving's first 32 of 33 boxes is nonempty and unequal, not a new fullness field.
-    assert!(!pull.observe_data(peer(9).id, true, false, true));
+    assert!(!pull.observe_data(peer(9).id, true, false, true, [1; 16]));
     assert!(!pull.writes_released());
-    pull.holder_issued(peer(9).id);
-    assert!(pull.observe_data(peer(9).id, true, true, true));
+    pull.holder_issued(peer(9).id, [1; 16]);
+    assert!(pull.observe_data(peer(9).id, true, true, true, [2; 16]));
     pull.discover_members(&[], true);
     assert!(pull.finish_if_terminal(&AskPool::new(8)));
 }

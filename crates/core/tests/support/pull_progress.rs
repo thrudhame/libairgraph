@@ -407,3 +407,181 @@ fn unknown_holder_challenges_and_low_risk_bloom_only_fetches_the_missing_box() {
         BTreeSet::from([held.id(), new.id()])
     );
 }
+
+fn duplicate_page_pull(two_holders: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let now = wall(72000);
+    let shelf = Shelf::cut(0, [0; 32]).unwrap();
+    let mut entropy = RestartEntropy::default();
+    let [duplicate, new] =
+        std::array::from_fn(|_| airgraph_core::census::make_heartbeat(0, 1, &mut entropy).unwrap());
+    let mut configs = vec![
+        member(1, if two_holders { &[2, 3] } else { &[2] }),
+        member(2, &[]),
+    ];
+    let duplicate_state = || state(shelf, std::slice::from_ref(&duplicate), now);
+    let mut states = vec![duplicate_state(), duplicate_state()];
+    if two_holders {
+        configs.push(member(3, &[]));
+        states.push(state(shelf, &[duplicate.clone(), new.clone()], now));
+    }
+    let mut kernel = Kernel::new(root.path(), configs, states, now);
+    kernel.set_entropy(RestartEntropy(10_000));
+    start(&mut kernel, HOLDER);
+    if two_holders {
+        start(&mut kernel, THIRD);
+    }
+    kernel.nodes[READER].core.enable_observations();
+    let baseline = kernel.trace.len();
+    let mut duplicate_asks = Vec::new();
+    let mut useful_asks = Vec::new();
+    kernel.command(READER, Command::Start);
+    for _ in 0..STEP_BOUND {
+        if let Some((READER, to, token, Verb::Get { shelf: asked, .. })) = kernel.front_get()
+            && asked == shelf.placement()
+        {
+            if to == HOLDER {
+                duplicate_asks.push(token);
+                kernel.answer_front_get(Response::Data(Verb::Data {
+                    shelf: asked,
+                    snapshot: fingerprint([[255; 32]]),
+                    boxes: vec![duplicate.bytes().to_vec()],
+                }));
+            } else if to == THIRD {
+                useful_asks.push(token);
+            }
+        }
+        if duplicate_asks.len() == 32 || pull_finished(&kernel.trace[baseline..], shelf) {
+            break;
+        }
+        assert!(
+            kernel.step_or_fire_deadline(),
+            "pull stalled before finishing"
+        );
+    }
+    let trace = &kernel.trace[baseline..];
+    assert!(
+        pull_finished(trace, shelf),
+        "duplicate-only DATA kept the pull open after {} asks to that holder",
+        duplicate_asks.len(),
+    );
+    let [duplicate_ask] = duplicate_asks.as_slice() else {
+        panic!("expected exactly one GET for the duplicate-only holder");
+    };
+    assert_eq!(
+        received(trace, *duplicate_ask),
+        Some([duplicate.id()].as_slice())
+    );
+    if two_holders {
+        assert!(
+            useful_asks
+                .into_iter()
+                .any(|token| { received(trace, token).is_some_and(|ids| ids.contains(&new.id())) })
+        );
+        assert_eq!(
+            holdings(&kernel, READER),
+            BTreeSet::from([duplicate.id(), new.id()])
+        );
+    } else {
+        assert_eq!(holdings(&kernel, READER), BTreeSet::from([duplicate.id()]));
+    }
+}
+
+#[test]
+fn duplicate_only_unequal_data_finishes_the_holder() {
+    duplicate_page_pull(false);
+}
+
+#[test]
+fn a_duplicate_only_holder_does_not_prevent_delivery_from_another_holder() {
+    duplicate_page_pull(true);
+}
+
+#[test]
+fn zero_change_finite_sweep_ends_on_the_holders_empty_page() {
+    let root = tempfile::tempdir().unwrap();
+    let now = wall(72000);
+    let shelf = Shelf::cut(0, [0; 32]).unwrap();
+    let mut entropy = RestartEntropy::default();
+    let held: Vec<_> = (0..2 * v0::BATCH + 1)
+        .map(|_| airgraph_core::census::make_heartbeat(0, 1, &mut entropy).unwrap())
+        .collect();
+    let limit = ByteLimit(16 << 20);
+    let (image, drops) = Snapshot::default()
+        .reference_image(limit)
+        .unwrap()
+        .into_eviction_parts();
+    let image = drops
+        .with_evictions(
+            image.bytes.as_slice(),
+            (0u32..2400).map(|n| {
+                (
+                    shelf,
+                    airgraph_crypto::digest::hash_raw(&n.to_be_bytes()),
+                    WallTime(now.0 + TENANT_TTL),
+                )
+            }),
+        )
+        .unwrap();
+    let mut reader = Snapshot::decode(image).unwrap();
+    reader.held = state(shelf, &held, now).held;
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![member(1, &[2]), member(2, &[])],
+        vec![reader, state(shelf, &held, now)],
+        now,
+    );
+    kernel.set_entropy(RestartEntropy(10_000));
+    start(&mut kernel, HOLDER);
+    kernel.nodes[READER].core.enable_observations();
+    let baseline = kernel.trace.len();
+    let mut requests = Vec::new();
+    kernel.command(READER, Command::Start);
+    for _ in 0..STEP_BOUND {
+        if let Some((
+            READER,
+            HOLDER,
+            token,
+            Verb::Get {
+                shelf: asked,
+                recognition,
+            },
+        )) = kernel.front_get()
+            && asked == shelf.placement()
+        {
+            requests.push(token);
+            if let Recognition::Bloom { bloom, .. } = recognition {
+                assert!(bloom.has_high_false_positive_risk());
+            }
+        }
+        if requests.len() == 32 || pull_finished(&kernel.trace[baseline..], shelf) {
+            break;
+        }
+        assert!(
+            kernel.step_or_fire_deadline(),
+            "sweep stalled before finishing"
+        );
+    }
+    let trace = &kernel.trace[baseline..];
+    assert!(pull_finished(trace, shelf), "finite sweep did not finish");
+    assert_eq!(
+        requests, [requests[0]; 5],
+        "challenge and every page use the same request"
+    );
+    let pages: Vec<_> = trace
+        .iter()
+        .filter_map(|item| match item {
+            Trace::Data {
+                from: HOLDER,
+                to: READER,
+                count,
+            } => Some(*count),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pages, [v0::BATCH, v0::BATCH, 1, 0]);
+    assert_eq!(
+        holdings(&kernel, READER),
+        held.iter().map(VerifiedBox::id).collect()
+    );
+}

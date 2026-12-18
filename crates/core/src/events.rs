@@ -4061,8 +4061,21 @@ impl Node {
         if let Some(discovery) = self.pulls.get_mut(&id) {
             match ask.kind {
                 AskKind::Index { .. } => discovery.pull.record_index_issue(ask.remote, deadline),
-                AskKind::Get { .. } if foreground => discovery.pull.holder_issued(ask.remote),
-                AskKind::Get { .. } => discovery.pull.holder_moved_background(ask.remote),
+                AskKind::Get { fingerprint } => {
+                    // A consumer can join an open ask after its same-token
+                    // Bloom round has already replaced the initial GET.
+                    let sent = match self.attempts.get(&token).map(|attempt| &attempt.verb) {
+                        Some(Verb::Get {
+                            recognition: Recognition::Bloom { fingerprint, .. },
+                            ..
+                        }) => *fingerprint,
+                        _ => fingerprint,
+                    };
+                    discovery.pull.holder_issued(ask.remote, sent);
+                    if !foreground {
+                        discovery.pull.holder_moved_background(ask.remote);
+                    }
+                }
             }
             self.observe(|| PolicyObservation::AskIssued {
                 pull: id,
@@ -6927,7 +6940,8 @@ impl Node {
         let token = attempt.metadata.request;
         let key = token.context.ring;
         let finite_get = attempt.finite_get();
-        let equal = self.fingerprint(key, ask.shelf)? == snapshot && all_admitted;
+        let current = self.fingerprint(key, ask.shelf)?;
+        let equal = current == snapshot && all_admitted;
         // A negotiated finite cut ends at its empty DATA, not at a
         // duplicate-only round or fingerprint equality mid-cut.
         // Invalid/unadmitted content keeps its ordinary terminal path.
@@ -6971,10 +6985,13 @@ impl Node {
                 if continues {
                     discovery.pull.observe_continued_data(equal);
                 } else {
-                    released |=
-                        discovery
-                            .pull
-                            .observe_data(ask.remote, nonempty, equal, all_admitted);
+                    released |= discovery.pull.observe_data(
+                        ask.remote,
+                        nonempty,
+                        equal,
+                        all_admitted,
+                        current,
+                    );
                 }
             }
         }
@@ -7307,7 +7324,15 @@ impl Node {
             },
         };
         attempt.delivered = false;
-        Ok(vec![attempt.send_current_round()?])
+        let send = attempt.send_current_round()?;
+        for consumer in self.asks.consumers(token) {
+            if let Some(discovery) = self.pulls.get_mut(&consumer) {
+                discovery
+                    .pull
+                    .holder_recognition_sent(ask.remote, fingerprint);
+            }
+        }
+        Ok(vec![send])
     }
     fn queue_received_box(&mut self, boxed: &VerifiedBox, consumers: &[PullId], holder: NodeId) {
         self.queue_received_box_at(boxed, consumers, holder, self.current_wall());
@@ -16470,7 +16495,7 @@ mod observation_tests {
         assert!(node.attempts.remove(&first_token).is_some());
         assert_eq!(node.asks.close(first_token), vec![id]);
         let pull = &mut node.pulls.get_mut(&id).unwrap().pull;
-        assert!(pull.observe_data(peer.id, false, false, true));
+        assert!(pull.observe_data(peer.id, false, false, true, current));
         assert_eq!(pull.holder_membership(peer.id), (false, false, true));
 
         let second = node.resume_waiters(&mut entropy).unwrap();
@@ -16484,7 +16509,7 @@ mod observation_tests {
                 .get_mut(&id)
                 .unwrap()
                 .pull
-                .observe_data(peer.id, true, false, true);
+                .observe_data(peer.id, true, false, true, current);
         }
         let pull = &mut node.pulls.get_mut(&id).unwrap().pull;
         let residual = pull.holder_membership(peer.id);
@@ -16523,7 +16548,7 @@ mod observation_tests {
             .get_mut(&id)
             .unwrap()
             .pull
-            .observe_data(remote, false, false, true);
+            .observe_data(remote, false, false, true, [0; 16]);
         node.close_failed_reader(index_token);
         assert!(node.resume_waiters(&mut entropy).unwrap().is_empty());
         assert!(!node.asks.owns(id));
