@@ -145,9 +145,13 @@ nonce and tag. Only the inner plaintext is padded.
 The prototype uses a fixed 12-bit card shelf rung and the current Network Epoch
 for both placement and reads. `airgraph-chat` authors a 2-hour conversation
 clock and uses `CONTACT_WINDOW_HOURS` for the knock retry window. Private
-runtime schema 28 records both knock queues, the acceptance cache and durable
-reply candidates; earlier stores require
-re-provisioning.
+runtime schema 29 records the knock queues, acceptance cache, reply
+candidates, and first-contact opening state. Earlier stores require
+re-provisioning. The fresh single-device generation-1 profile authors B's
+genesis PREKEY after reply placement and A's DESIGNATE and genesis PREKEY
+before its first text. First contact uses aligned family clocks of at most
+64 hours and requires an explicit local prekey policy. Multi-epoch root
+selection and recurring prekeys are outside this profile.
 
 The bootstrap dial uses the SPEC 2.1 BIP-39 English alphabet and hash recipes.
 M1 lowercases ASCII DNS labels (including existing A-labels), strips one final
@@ -164,14 +168,19 @@ heal/contact/governance product flows, native IPv6 acceptance and external
 crypto review. Store/ABI schemas are independent namespaces and are never
 inferred from v0.
 
-## M1 content inner envelope
+## M1 stream inner envelope
 
 The single typed `schema::InnerEnvelope` working plaintext is
-`[v,conv_id,[epoch,counter],parents,ts,[TYPE_CONTENT,payload],k_attested,sender_sig]`.
+`[v,conv_id,[epoch,counter],parents,ts,body,k_attested,sender_sig]`.
 The exact signature preimage is the canonical first seven fields, including
 position. This array is untyped; no new object tag is allocated. It is entirely
-inside content encryption. The M1 decoder accepts only TYPE_CONTENT as the body;
-protocol bodies are not ordinary content or a fallback parsing route.
+inside content encryption. The decoder accepts `[TYPE_CONTENT,payload]`,
+`TYPE_PREKEY_ENTRY`, and `TYPE_FATE` in the body slot. CONTENT preserves
+its original encoding. PREKEY and FATE carry their existing independent
+body signatures as well as the envelope sender signature, and use ordinary
+ENTRIES pieces. Genesis PREKEY has a signed half-open window beginning at
+the entry's epoch, no superseded key, and no burn flag. DESIGNATE uses the
+existing FATE verb and binds the exact acceptance transcript.
 `k_attested` reports the device's live read depth at signing time. `k-band`
 is a local receive signal and adds no field to this envelope.
 

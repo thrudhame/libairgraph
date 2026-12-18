@@ -1,21 +1,25 @@
 use airgraph_core::contract::{ByteLimit, WallTime};
 use airgraph_core::first_contact::card_shelf;
-use airgraph_core::identity::{author_fingerprint, decode_shareable_card};
-use airgraph_core::recovery::Snapshot;
-use airgraph_core::tenant::Shelf;
+use airgraph_core::identity::{author_fingerprint, cert_digest, decode_shareable_card};
+use airgraph_core::receiver::{VerifiedEntry, verify_open_entry};
+use airgraph_core::recovery::{Conversation, Snapshot};
+use airgraph_core::tenant::{Shelf, VerifiedBox};
 use airgraph_store::{BoxRole, FileStore, OpenMode};
 use airgraph_transport::blocking::{BlockingNode, BlockingOptions, BlockingRing, ReaderLevers};
 use airgraph_transport::driver::{Output, recover_reference_snapshot};
 use airgraph_transport::provision::provision_fresh_kit;
 use airgraph_transport::trace::{AskKind, PolicyObservation, Trace};
-use airgraph_transport::{KnockTerms, NodeEvent};
-use airgraph_wire::schema::encode_placement;
-use airgraph_wire::v0::{PULL_SECS, REQUEST_LIFETIME_SECS};
+use airgraph_transport::{KnockTerms, NodeEvent, OwnedEvent};
+use airgraph_wire::schema::{BoxFrame, EntryBody, encode_placement};
+use airgraph_wire::v0::{NETWORK_EPOCH_HOURS, PULL_SECS, REQUEST_LIFETIME_SECS};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write as _};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -23,6 +27,8 @@ const CHILD: &str = "AIRGRAPH_ACCEPT_JOURNEY_CHILD";
 const DEPTH: u16 = 4;
 // The fixed contact-card profile is independent of the nodes' read depth.
 const CARD_DEPTH: u16 = 12;
+const JOURNEY_EPOCH: u64 = 7000;
+const JOURNEY_WALL: u64 = (JOURNEY_EPOCH * NETWORK_EPOCH_HOURS + 33) * 3600;
 const DELIVERY_WAIT: Duration = Duration::from_secs(2 * PULL_SECS + REQUEST_LIFETIME_SECS);
 const POLL: Duration = Duration::from_millis(20);
 
@@ -67,6 +73,66 @@ fn loopback() -> UdpSocket {
     UdpSocket::bind("127.0.0.1:0").unwrap()
 }
 
+// Each restarted process uses the same test origin. After opening, the
+// injected wall advances with monotonic elapsed time, including pull wakes.
+struct JourneyClock {
+    wall: Arc<AtomicU64>,
+    initial: u64,
+    opened: Instant,
+}
+
+impl JourneyClock {
+    fn new(started: u64) -> Self {
+        let elapsed = SystemTime::UNIX_EPOCH
+            .elapsed()
+            .unwrap()
+            .as_secs()
+            .saturating_sub(started);
+        let initial = JOURNEY_WALL + elapsed;
+        Self {
+            wall: Arc::new(AtomicU64::new(initial)),
+            initial,
+            opened: Instant::now(),
+        }
+    }
+
+    fn open(&self, options: BlockingOptions) -> BlockingNode {
+        BlockingNode::open_with_wall_clock(options, 64 * 1024 * 1024, Arc::clone(&self.wall))
+            .unwrap()
+    }
+
+    fn tick(&self) {
+        self.wall.store(
+            self.initial + self.opened.elapsed().as_secs(),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+struct Seed {
+    node: BlockingNode,
+    clock: JourneyClock,
+    started: u64,
+}
+
+impl Seed {
+    fn open(options: BlockingOptions) -> Self {
+        let started = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let clock = JourneyClock::new(started);
+        let node = clock.open(options);
+        Self {
+            node,
+            clock,
+            started,
+        }
+    }
+
+    fn poll(&mut self) -> Option<OwnedEvent> {
+        self.clock.tick();
+        self.node.poll_event(POLL).unwrap()
+    }
+}
+
 fn report_output(output: Output) {
     use PolicyObservation::{
         AskIssued, DataVerified, IndexAccepted, PullFinished, RegisterAccepted,
@@ -100,6 +166,36 @@ fn report_output(output: Output) {
                 state.peer_proven,
                 state.peer_genesis,
             ),
+            NodeEvent::PublishCommitted { key, entry_id, .. } => {
+                println!(
+                    "published {} {key} {}",
+                    row.command.unwrap().0,
+                    hex(&entry_id)
+                );
+            }
+            NodeEvent::PublishFull { .. } | NodeEvent::PublishRejected { .. } => {
+                panic!("publication failed: {:?}", row.event)
+            }
+            NodeEvent::ContentPlaced {
+                conv_id, entry_id, ..
+            } => {
+                println!("placed {} {}", hex(&conv_id), hex(&entry_id));
+            }
+            NodeEvent::Message {
+                conv_id,
+                author_cert,
+                entry_id,
+                payload,
+                ..
+            } => {
+                println!(
+                    "message {} {} {} {}",
+                    hex(&conv_id),
+                    hex(&author_cert),
+                    hex(&entry_id),
+                    hex(&payload)
+                );
+            }
             _ => {}
         },
         Output::Observation(Trace::Policy(observation)) => match observation {
@@ -165,7 +261,12 @@ fn reply_journey_child() {
         .unwrap()
         .parse()
         .unwrap();
-    let mut node = BlockingNode::open(options(Path::new(&path), bind, Some(seed))).unwrap();
+    let started = std::env::var("AIRGRAPH_ACCEPT_JOURNEY_STARTED")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let clock = JourneyClock::new(started);
+    let mut node = clock.open(options(Path::new(&path), bind, Some(seed)));
     node.enable_observations().unwrap();
     let (send, commands) = mpsc::channel();
     std::thread::spawn(move || {
@@ -176,11 +277,25 @@ fn reply_journey_child() {
         }
     });
     loop {
+        clock.tick();
         match commands.try_recv() {
             Ok(line) => {
                 let (command, argument) = line.split_once(' ').unwrap_or((&line, ""));
                 match command {
                     "card" => println!("card {}", node.export_card().unwrap().unwrap()),
+                    "list" => {
+                        let states = node.list_conversation_states().unwrap();
+                        for state in &states {
+                            println!(
+                                "state {} {:?} {} {}",
+                                hex(&state.conv_id),
+                                state.capability,
+                                state.peer_proven,
+                                state.peer_genesis
+                            );
+                        }
+                        println!("listed {}", states.len());
+                    }
                     "start" => {
                         node.start().unwrap();
                         println!("started");
@@ -205,6 +320,18 @@ fn reply_journey_child() {
                         node.accept_knock(thread_id(argument)).unwrap();
                         println!("accepted");
                     }
+                    "publish" => {
+                        let (conversation, rest) = argument.split_once(' ').unwrap();
+                        let (key, text) = rest.split_once(' ').unwrap();
+                        let id = node
+                            .submit_keyed_publish(
+                                thread_id(conversation),
+                                key.parse().unwrap(),
+                                text.as_bytes().to_vec(),
+                            )
+                            .unwrap();
+                        println!("submitted {key} {}", id.0);
+                    }
                     "exit" => break,
                     _ => panic!("unknown test command: {command}"),
                 }
@@ -213,7 +340,17 @@ fn reply_journey_child() {
             Err(TryRecvError::Empty) => {}
         }
         if let Some(output) = node.poll_output(POLL).unwrap() {
+            let receipt = match &output {
+                Output::Event(row) => match &row.event {
+                    NodeEvent::Message { entry_id, .. } => Some(*entry_id),
+                    _ => None,
+                },
+                _ => None,
+            };
             report_output(output);
+            if let Some(entry_id) = receipt {
+                node.acknowledge(entry_id).unwrap();
+            }
         }
         std::io::stdout().flush().unwrap();
     }
@@ -226,12 +363,13 @@ struct Participant {
 }
 
 impl Participant {
-    fn open(path: &Path, bind: SocketAddr, seed: SocketAddr) -> Self {
+    fn open(path: &Path, bind: SocketAddr, seed: SocketAddr, started: u64) -> Self {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "reply_journey_child", "--nocapture", "--quiet"])
             .env(CHILD, path)
             .env("AIRGRAPH_ACCEPT_JOURNEY_BIND", bind.to_string())
             .env("AIRGRAPH_ACCEPT_JOURNEY_SEED", seed.to_string())
+            .env("AIRGRAPH_ACCEPT_JOURNEY_STARTED", started.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -258,7 +396,8 @@ impl Participant {
         input.flush().unwrap();
     }
 
-    fn wait_for(&mut self, seed: &mut BlockingNode, matches: impl Fn(&str) -> bool) -> String {
+    #[track_caller]
+    fn wait_for(&mut self, seed: &mut Seed, matches: impl Fn(&str) -> bool) -> String {
         let deadline = Instant::now() + DELIVERY_WAIT;
         loop {
             self.transcript.extend(self.lines.try_iter());
@@ -270,7 +409,7 @@ impl Participant {
                 "no matching participant output: {:?}",
                 self.transcript
             );
-            seed.poll_event(POLL).unwrap();
+            seed.poll();
         }
     }
 
@@ -278,6 +417,36 @@ impl Participant {
         self.command("exit");
         assert!(self.child.wait().unwrap().success());
         self.transcript.extend(self.lines.iter());
+    }
+
+    fn assert_fresh(&mut self, seed: &mut Seed) {
+        self.command("list");
+        assert_eq!(
+            self.wait_for(seed, |line| line.starts_with("listed ")),
+            "listed 0"
+        );
+    }
+
+    fn assert_reopened(&mut self, seed: &mut Seed, conv: [u8; 32]) {
+        self.command("list");
+        assert_eq!(
+            self.wait_for(seed, |line| line.starts_with("listed ")),
+            "listed 1"
+        );
+        assert!(
+            self.transcript
+                .contains(&format!("state {} Writable true true", hex(&conv)))
+        );
+    }
+
+    fn publish(&mut self, seed: &mut Seed, conv: [u8; 32], key: u64, text: &str) -> [u8; 32] {
+        self.command(&format!("publish {} {key} {text}", hex(&conv)));
+        let submitted = format!("submitted {key} ");
+        let receipt = self.wait_for(seed, |line| line.starts_with(&submitted));
+        let command = receipt.strip_prefix(&submitted).unwrap();
+        let prefix = format!("published {command} {key} ");
+        let published = self.wait_for(seed, |line| line.starts_with(&prefix));
+        thread_id(published.strip_prefix(&prefix).unwrap())
     }
 }
 
@@ -293,7 +462,7 @@ impl Drop for Participant {
 fn provision(root: &Path, name: &str) -> PathBuf {
     let path = root.join(name);
     std::fs::create_dir(&path).unwrap();
-    let now = WallTime(SystemTime::UNIX_EPOCH.elapsed().unwrap());
+    let now = WallTime(Duration::from_secs(JOURNEY_WALL));
     provision_fresh_kit(&path, now).unwrap();
     path.join("state")
 }
@@ -339,6 +508,123 @@ fn assert_holder_route(
     panic!("no matching registration, INDEX, GET and DATA: {registrations:?} {before_notice:?}");
 }
 
+fn exchange(
+    sender: &mut Participant,
+    receiver: &mut Participant,
+    seed: &mut Seed,
+    conv: [u8; 32],
+    cert: [u8; 32],
+    key: u64,
+    text: &str,
+) -> [u8; 32] {
+    let id = sender.publish(seed, conv, key, text);
+    let (conv, entry) = (hex(&conv), hex(&id));
+    let placed = format!("placed {conv} {entry}");
+    sender.wait_for(seed, |line| line == placed);
+    let message = format!(
+        "message {conv} {} {entry} {}",
+        hex(&cert),
+        hex(text.as_bytes())
+    );
+    receiver.wait_for(seed, |line| line == message);
+    id
+}
+
+fn exact_local_stream(store: &FileStore, conv: &Conversation) -> Vec<VerifiedEntry> {
+    let author = conv.author.as_ref().unwrap();
+    let cert = cert_digest(&author.identity.local.cert).unwrap();
+    let tip = author.high_water().unwrap();
+    let mut entries = BTreeMap::new();
+    for file in store.box_files().unwrap().filter(|file| {
+        file.header.role == BoxRole::Own && file.header.conversation == Some(conv.knowledge.conv_id)
+    }) {
+        let bytes = store.read_box_body(file.body).unwrap();
+        let frame = BoxFrame::decode(&bytes).unwrap();
+        let paid = Shelf::from_placement(frame.placement);
+        let boxed = VerifiedBox::verify(bytes, paid).unwrap();
+        let opened =
+            verify_open_entry(&conv.knowledge, &boxed, &[tip.epoch], 0..tip.counter + 1, 8)
+                .unwrap_or_else(|error| {
+                    panic!("cannot reopen own box {}: {error:?}", hex(&boxed.id()))
+                });
+        for entry in opened.entries {
+            assert_eq!(entry.author_cert, cert);
+            assert!(entries.insert(entry.position, entry).is_none());
+        }
+    }
+    entries.into_values().collect()
+}
+
+fn verify_streams(
+    alice_path: &Path,
+    bob_path: &Path,
+    conv_id: [u8; 32],
+    alice_text: [[u8; 32]; 2],
+    bob_text: [[u8; 32]; 2],
+) {
+    let alice_store = FileStore::open(alice_path, OpenMode::Existing).unwrap();
+    let alice = recovered(&alice_store);
+    let alice_conv = &alice.conversations[&conv_id];
+    let bob_store = FileStore::open(bob_path, OpenMode::Existing).unwrap();
+    let bob = recovered(&bob_store);
+    let bob_conv = &bob.conversations[&conv_id];
+    let a = exact_local_stream(&alice_store, alice_conv);
+    let b = exact_local_stream(&bob_store, bob_conv);
+    let [fate, a_genesis, alice_first, alice_next] = a.as_slice() else {
+        panic!("expected four entries in A's stream, found {}", a.len())
+    };
+    let [b_genesis, bob_first, bob_next] = b.as_slice() else {
+        panic!("expected three entries in B's stream, found {}", b.len())
+    };
+    let journal = &bob.accepted_knocks[0];
+    let EntryBody::Fate(designate) = &fate.body else {
+        panic!("A stream starts with DESIGNATE")
+    };
+    assert!(designate.winner.is_none());
+    assert_eq!(designate.transcript_hash, journal.accepted.transcript_hash);
+    assert_eq!(
+        designate.accepter_ephemeral,
+        journal.accepted.binding.ephemeral_public
+    );
+    assert_eq!(
+        &designate.reply_entropy,
+        journal.accepted.binding.reply_entropy.as_bytes()
+    );
+    for entry in [a_genesis, b_genesis] {
+        let EntryBody::Prekey(prekey) = &entry.body else {
+            panic!("expected genesis PREKEY")
+        };
+        assert_eq!(prekey.conv_id, conv_id);
+        assert_eq!(prekey.cert_digest, entry.author_cert);
+        assert_eq!(prekey.start_epoch, entry.position.epoch);
+        assert!(prekey.supersedes.is_none());
+        assert!(!prekey.burn);
+    }
+    for (stream, receiver) in [(&a, bob_conv), (&b, alice_conv)] {
+        assert!(stream[0].parents.is_empty());
+        for pair in stream.windows(2) {
+            assert_eq!(pair[1].parents, [pair[0].entry_id]);
+        }
+        for entry in stream {
+            assert!(
+                receiver
+                    .reader
+                    .audit_entry_ids()
+                    .any(|row| row == (entry.entry_id, true))
+            );
+        }
+    }
+    for (entries, ids) in [
+        ([alice_first, alice_next], alice_text),
+        ([bob_first, bob_next], bob_text),
+    ] {
+        for (entry, id) in entries.into_iter().zip(ids) {
+            assert!(matches!(entry.body, EntryBody::Content(_)));
+            assert_eq!(entry.entry_id, id);
+        }
+    }
+}
+
 #[test]
 fn reply_uses_tenant_custody_and_survives_both_process_restarts() {
     let temp = tempfile::tempdir().unwrap();
@@ -346,25 +632,31 @@ fn reply_uses_tenant_custody_and_survives_both_process_restarts() {
     let [seed_addr, alice_addr, bob_addr] = sockets.each_ref().map(|s| s.local_addr().unwrap());
     drop(sockets);
     let seed_path = temp.path().join("seed");
-    let mut seed = BlockingNode::open(options(&seed_path, seed_addr, None)).unwrap();
-    seed.start().unwrap();
+    let mut seed = Seed::open(options(&seed_path, seed_addr, None));
+    seed.node.start().unwrap();
     let deadline = Instant::now() + DELIVERY_WAIT;
     let (seed_id, epoch) = loop {
         assert!(Instant::now() < deadline, "seed did not become ready");
-        if let Some(output) = seed.poll_event(POLL).unwrap()
+        if let Some(output) = seed.poll()
             && let NodeEvent::LocalReady { id, epoch, .. } = output.event
         {
             break (hex(&id), epoch);
         }
     };
+    assert_eq!(
+        epoch, JOURNEY_EPOCH,
+        "seed uses the controlled journey epoch"
+    );
 
     let alice_path = provision(temp.path(), "alice");
     let bob_path = provision(temp.path(), "bob");
-    let mut bob = Participant::open(&bob_path, bob_addr, seed_addr);
+    let mut bob = Participant::open(&bob_path, bob_addr, seed_addr, seed.started);
+    bob.assert_fresh(&mut seed);
     bob.command("card");
     let bob_card = bob.wait_for(&mut seed, |line| line.starts_with("card "));
     let (bob_contact, _) = decode_shareable_card(&bob_card[5..]).unwrap();
-    let mut alice = Participant::open(&alice_path, alice_addr, seed_addr);
+    let mut alice = Participant::open(&alice_path, alice_addr, seed_addr, seed.started);
+    alice.assert_fresh(&mut seed);
     alice.command("card");
     let alice_card = alice.wait_for(&mut seed, |line| line.starts_with("card "));
     let (alice_contact, _) = decode_shareable_card(&alice_card[5..]).unwrap();
@@ -374,12 +666,12 @@ fn reply_uses_tenant_custody_and_survives_both_process_restarts() {
     alice.command(&format!("knock {}", &bob_card[5..]));
     alice.wait_for(&mut seed, |line| line == "queued");
     let deadline = Instant::now() + DELIVERY_WAIT;
-    while seed.store_status().unwrap().held_for_others == 0 {
+    while seed.node.store_status().unwrap().held_for_others == 0 {
         assert!(
             Instant::now() < deadline,
             "seed never took custody of the invitation"
         );
-        seed.poll_event(POLL).unwrap();
+        seed.poll();
     }
 
     bob.command("start");
@@ -426,6 +718,7 @@ fn reply_uses_tenant_custody_and_survives_both_process_restarts() {
     let id = drop.boxed.id();
     let e_b = journal.accepted.binding.ephemeral_public;
     let conv = journal.accepted.keys.conv_id;
+    let bob_cert = cert_digest(&journal.accepted.cert).unwrap();
     let pins: Vec<_> = store
         .box_files()
         .unwrap()
@@ -435,7 +728,7 @@ fn reply_uses_tenant_custody_and_survives_both_process_restarts() {
     assert_eq!(pins[0].header.role, BoxRole::Acceptance);
     std::mem::drop(store);
 
-    let mut bob = Participant::open(&bob_path, bob_addr, seed_addr);
+    let mut bob = Participant::open(&bob_path, bob_addr, seed_addr, seed.started);
     bob.command("start");
     let ready = bob.wait_for(&mut seed, |line| line.starts_with("ready "));
     let holder = ready.strip_prefix("ready ").unwrap();
@@ -443,12 +736,19 @@ fn reply_uses_tenant_custody_and_survives_both_process_restarts() {
     bob.wait_for(&mut seed, |line| {
         line.starts_with("register ") && line.ends_with(&registered_shelf)
     });
+    let bob_ready = format!("conversation {} Writable false false", hex(&conv));
+    bob.wait_for(&mut seed, |line| line == bob_ready);
     let expected = format!("candidate {thread} {} {} {epoch}", hex(&e_b), hex(&conv));
     alice.wait_for(&mut seed, |line| line == expected);
-    let installed = format!("conversation {} Undesignated ", hex(&conv));
-    alice.wait_for(&mut seed, |line| line.starts_with(&installed));
+    let installed = format!("conversation {} Undesignated true true", hex(&conv));
+    alice.wait_for(&mut seed, |line| line == installed);
     alice.close();
     let first_alice = alice.transcript.clone();
+    assert!(
+        !first_alice
+            .iter()
+            .any(|line| line.starts_with("message ") || line.starts_with("placed "))
+    );
     assert_eq!(
         alice
             .transcript
@@ -470,12 +770,66 @@ fn reply_uses_tenant_custody_and_survives_both_process_restarts() {
         saved.conversations.keys().copied().collect::<Vec<_>>(),
         [conv]
     );
+    assert!(
+        saved.conversations[&conv]
+            .author
+            .as_ref()
+            .unwrap()
+            .high_water()
+            .is_none()
+    );
+    let alice_cert = cert_digest(
+        &saved.conversations[&conv]
+            .author
+            .as_ref()
+            .unwrap()
+            .identity
+            .local
+            .cert,
+    )
+    .unwrap();
     std::mem::drop(store);
 
-    let mut alice = Participant::open(&alice_path, alice_addr, seed_addr);
+    let mut alice = Participant::open(&alice_path, alice_addr, seed_addr, seed.started);
     alice.command("start");
     let finished = format!("finished {}", shelf_name(shelf));
     alice.wait_for(&mut seed, |line| line == finished);
+    let first = exchange(
+        &mut alice,
+        &mut bob,
+        &mut seed,
+        conv,
+        alice_cert,
+        1,
+        "hello Bob",
+    );
+    let proven = format!("conversation {} Writable true false", hex(&conv));
+    let genesis = format!("conversation {} Writable true true", hex(&conv));
+    let proof = bob
+        .transcript
+        .iter()
+        .position(|line| line == &proven)
+        .unwrap();
+    let prekey = bob
+        .transcript
+        .iter()
+        .position(|line| line == &genesis)
+        .unwrap();
+    let delivered = bob
+        .transcript
+        .iter()
+        .position(|line| line.starts_with("message ") && line.contains(&hex(&first)))
+        .unwrap();
+    assert!(proof < prekey && prekey < delivered);
+    let reply = exchange(
+        &mut bob,
+        &mut alice,
+        &mut seed,
+        conv,
+        bob_cert,
+        1,
+        "hello Alice",
+    );
     alice.close();
     assert!(
         !alice
@@ -485,6 +839,7 @@ fn reply_uses_tenant_custody_and_survives_both_process_restarts() {
     );
     let store = FileStore::open(&alice_path, OpenMode::Existing).unwrap();
     assert_eq!(recovered(&store).acceptance_candidates.len(), 1);
+    std::mem::drop(store);
 
     bob.close();
     assert_holder_route(&first_alice, &bob.transcript, holder, shelf, id, &expected);
@@ -508,8 +863,66 @@ fn reply_uses_tenant_custody_and_survives_both_process_restarts() {
             .any(|file| file.header.role == BoxRole::Tenant)
     );
     assert!(holdings.iter().all(|file| file.body == pins[0].body));
+    std::mem::drop(store);
 
-    seed.stop().unwrap();
+    let mut alice_after = Participant::open(&alice_path, alice_addr, seed_addr, seed.started);
+    let mut bob_after = Participant::open(&bob_path, bob_addr, seed_addr, seed.started);
+    alice_after.assert_reopened(&mut seed, conv);
+    bob_after.assert_reopened(&mut seed, conv);
+    alice_after.command("start");
+    bob_after.command("start");
+    alice_after.wait_for(&mut seed, |line| line.starts_with("ready "));
+    bob_after.wait_for(&mut seed, |line| line.starts_with("ready "));
+    assert_eq!(
+        alice_after.publish(&mut seed, conv, 1, "must not resend"),
+        first
+    );
+    assert_eq!(
+        bob_after.publish(&mut seed, conv, 1, "must not resend"),
+        reply
+    );
+    let next_a = exchange(
+        &mut alice_after,
+        &mut bob_after,
+        &mut seed,
+        conv,
+        alice_cert,
+        2,
+        "back again",
+    );
+    let next_b = exchange(
+        &mut bob_after,
+        &mut alice_after,
+        &mut seed,
+        conv,
+        bob_cert,
+        2,
+        "still here",
+    );
+    alice_after.close();
+    bob_after.close();
+    verify_streams(
+        &alice_path,
+        &bob_path,
+        conv,
+        [first, next_a],
+        [reply, next_b],
+    );
+    for (participant, id) in [
+        (&alice, first),
+        (&bob, reply),
+        (&alice_after, next_a),
+        (&bob_after, next_b),
+    ] {
+        let placed: Vec<_> = participant
+            .transcript
+            .iter()
+            .filter(|line| line.starts_with("placed "))
+            .collect();
+        assert_eq!(placed, [&format!("placed {} {}", hex(&conv), hex(&id))]);
+    }
+
+    seed.node.stop().unwrap();
     std::mem::drop(seed);
     let store = FileStore::open(&seed_path, OpenMode::Existing).unwrap();
     let card_placement = encode_placement(&card.placement());
