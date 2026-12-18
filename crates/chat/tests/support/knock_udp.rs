@@ -59,8 +59,17 @@ impl LiveParticipant {
         seed: &mut airgraph_transport::blocking::BlockingNode,
         matches: impl Fn(&str) -> bool,
     ) -> String {
+        self.wait_for_within(seed, std::time::Duration::from_secs(90), matches)
+    }
+
+    pub(super) fn wait_for_within(
+        &mut self,
+        seed: &mut airgraph_transport::blocking::BlockingNode,
+        wait: std::time::Duration,
+        matches: impl Fn(&str) -> bool,
+    ) -> String {
         use std::time::{Duration, Instant};
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let deadline = Instant::now() + wait;
         while Instant::now() < deadline {
             while let Ok(line) = self.lines.try_recv() {
                 self.transcript.push(line.clone());
