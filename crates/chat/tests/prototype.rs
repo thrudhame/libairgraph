@@ -6,8 +6,11 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+#[path = "support/delivery_wait.rs"]
+mod delivery_wait;
 #[path = "support/knock_udp.rs"]
 mod knock_udp;
+use delivery_wait::DELIVERY_WAIT;
 
 fn local_socket() -> UdpSocket {
     UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
@@ -215,11 +218,11 @@ fn fixed_shelf_overflow_preserves_both_directions_of_chat_history_on_restart() {
     for index in 0..12 {
         let sent = format!("message from Bob {index:02}");
         bob.command(&format!("/send Charlie {sent}"));
-        charlie.wait_for(&mut seed, |line| line.ends_with(&sent));
+        charlie.wait_for_within(&mut seed, DELIVERY_WAIT, |line| line.ends_with(&sent));
         expected.insert(("out".to_owned(), sent));
         let received = format!("reply from Charlie {index:02}");
         charlie.command(&format!("/send Bob {received}"));
-        bob.wait_for(&mut seed, |line| line.ends_with(&received));
+        bob.wait_for_within(&mut seed, DELIVERY_WAIT, |line| line.ends_with(&received));
         expected.insert(("in".to_owned(), received));
     }
     bob.stop();

@@ -5,6 +5,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+#[path = "support/delivery_wait.rs"]
+mod delivery_wait;
+use delivery_wait::DELIVERY_WAIT;
+
 const WAIT: Duration = Duration::from_secs(150);
 
 fn free_address() -> SocketAddr {
@@ -26,8 +30,8 @@ fn lines(stream: impl Read + Send + 'static) -> Receiver<String> {
     rx
 }
 
-fn wait_for(lines: &Receiver<String>, predicate: impl Fn(&str) -> bool) {
-    let deadline = Instant::now() + WAIT;
+fn wait_for(lines: &Receiver<String>, wait: Duration, predicate: impl Fn(&str) -> bool) {
+    let deadline = Instant::now() + wait;
     let mut seen = Vec::new();
     loop {
         let line = lines
@@ -78,12 +82,12 @@ impl Participant {
     }
 
     fn ready(&self) {
-        wait_for(&self.out, |line| line == "ready");
+        wait_for(&self.out, WAIT, |line| line == "ready");
     }
 
     fn joined_peer(&self, expected: SocketAddr) {
         let pointer = format!("pointer: {expected}");
-        wait_for(&self.trace, |line| {
+        wait_for(&self.trace, WAIT, |line| {
             line.contains("JoinAccepted") && line.contains(&pointer)
         });
     }
@@ -141,7 +145,7 @@ fn no_input_survives_eof_then_stops_cleanly_on_both_signals() {
         let addr = free_address();
         let mut hub =
             Participant::start(&root.path().join(directory), addr, &[addr], &["--no-input"]);
-        wait_for(&hub.out, |line| {
+        wait_for(&hub.out, WAIT, |line| {
             line.starts_with("No established conversations.")
         });
         assert_eq!(
@@ -185,9 +189,13 @@ fn established_chat_peers_exchange_messages_using_the_disk_hub_as_seed() {
     charlie.joined_peer(addr);
     charlie.ready();
     bob.send("/send Charlie message from Bob");
-    wait_for(&charlie.out, |line| line.contains("message from Bob"));
+    wait_for(&charlie.out, DELIVERY_WAIT, |line| {
+        line.contains("message from Bob")
+    });
     charlie.send("/send Bob reply from Charlie");
-    wait_for(&bob.out, |line| line.contains("reply from Charlie"));
+    wait_for(&bob.out, DELIVERY_WAIT, |line| {
+        line.contains("reply from Charlie")
+    });
     charlie.stop();
     bob.stop();
     hub.interrupt(libc::SIGINT);
