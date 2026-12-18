@@ -145,7 +145,8 @@ nonce and tag. Only the inner plaintext is padded.
 The prototype uses a fixed 12-bit card shelf rung and the current Network Epoch
 for both placement and reads. `airgraph-chat` authors a 2-hour conversation
 clock and uses `CONTACT_WINDOW_HOURS` for the knock retry window. Private
-runtime schema 27 records both knock queues; earlier stores require
+runtime schema 28 records both knock queues, the acceptance cache and durable
+reply candidates; earlier stores require
 re-provisioning.
 
 The bootstrap dial uses the SPEC 2.1 BIP-39 English alphabet and hash recipes.

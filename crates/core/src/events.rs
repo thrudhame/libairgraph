@@ -2287,7 +2287,7 @@ impl Node {
         self.rings.get(&key).map(|work| work.ring.peer())
     }
     fn network_epoch(clock: ClockSample) -> u64 {
-        clock.wall.0.as_secs() / (v0::NETWORK_EPOCH_HOURS * 3600)
+        crate::first_contact::wall_epoch(clock.wall)
     }
     fn ttl() -> Duration {
         crate::clock::TENANT_TTL

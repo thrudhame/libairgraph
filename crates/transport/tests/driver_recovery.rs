@@ -461,6 +461,13 @@ fn phase2_schema_26_store_is_refused_without_rewriting_the_checkpoint() {
     );
 }
 
+#[test]
+fn reply_journey_schema_27_store_is_refused_without_rewriting_the_checkpoint() {
+    // Exact Snapshot::default() bytes from a59f441.
+    let fixture = include_str!("fixtures/schema-27-empty-runtime.hex");
+    assert_rejects_legacy_runtime_snapshot(27, fixture);
+}
+
 fn assert_rejects_legacy_runtime_snapshot(schema: u32, fixture: &str) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("state");

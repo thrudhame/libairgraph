@@ -135,7 +135,7 @@ fn r3_external_only_count_matches_live_reference_roles() {
             match file.header.role {
                 BoxRole::Own | BoxRole::Census => own.insert(file.body),
                 BoxRole::Tenant | BoxRole::Indexer => external.insert(file.body),
-                BoxRole::Fork | BoxRole::Processing => false,
+                BoxRole::Fork | BoxRole::Processing | BoxRole::Acceptance => false,
             };
         }
         assert_eq!(external.difference(&own).count(), expected);

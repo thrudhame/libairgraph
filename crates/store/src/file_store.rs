@@ -467,9 +467,7 @@ impl FileStore {
     fn usage_with_group_bytes(&self, facts: u64, receipts: u64) -> Result<StoreUsage, StoreError> {
         let (body_bytes, body_count, reference_count, box_reference_bytes) =
             self.boxes()?.counts()?;
-        let shelf_bytes = body_bytes
-            .checked_add(box_reference_bytes)
-            .ok_or_else(usage_overflow)?;
+        let shelf_bytes = self.boxes()?.shelf_bytes()?;
         let reference_bytes = box_reference_bytes
             .checked_add(facts)
             .and_then(|n| n.checked_add(receipts))
@@ -693,10 +691,11 @@ impl FileStore {
         &mut self,
         forks: &std::collections::BTreeSet<[u8; 32]>,
         census: &std::collections::BTreeSet<([u8; 32], u64)>,
+        acceptances: &std::collections::BTreeSet<([u8; 32], u64)>,
     ) -> Result<(), StoreError> {
         self.active()?;
         let boxes = self.boxes.as_mut().expect("open boxes");
-        let result = boxes.prune_checkpoint_refs(forks, census, self.faults.as_mut());
+        let result = boxes.prune_checkpoint_refs(forks, census, acceptances, self.faults.as_mut());
         self.retire_on_error(result)
     }
 
@@ -1653,7 +1652,7 @@ mod tests {
             .unwrap();
 
         store
-            .prune_checkpoint_references(&BTreeSet::new(), &BTreeSet::new())
+            .prune_checkpoint_references(&BTreeSet::new(), &BTreeSet::new(), &BTreeSet::new())
             .unwrap();
         assert_eq!(store.box_files().unwrap().count(), 4);
         store

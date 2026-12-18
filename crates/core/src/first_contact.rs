@@ -24,7 +24,8 @@ use airgraph_wire::v0::{
 use zeroize::{Zeroize, Zeroizing};
 
 mod wal;
-pub use wal::{InboundKnock, OutboundKnock};
+pub(crate) use wal::wall_epoch;
+pub use wal::{AcceptanceCandidate, AcceptedKnock, InboundKnock, OutboundKnock, ReplyDrop};
 
 pub mod accept;
 

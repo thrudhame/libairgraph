@@ -494,6 +494,22 @@ fn plan_retained_boxes<'a>(
             body: BoxBody::New(record.boxed.bytes()),
         });
     }
+    for (boxed, until) in &uploads.acceptances {
+        let paid = encode_placement(&boxed.placement().placement());
+        writes.push(archive_write(
+            BoxHeader {
+                own_commit: None,
+                role: BoxRole::Acceptance,
+                protocol_id: boxed.id(),
+                shelf: paid,
+                placement: paid,
+                expires: until.0.as_secs(),
+                conversation: None,
+                ring: [0; 9],
+            },
+            boxed,
+        ));
+    }
     Ok(deposits)
 }
 
@@ -646,6 +662,7 @@ fn prune_evidence_references(
     store.prune_checkpoint_references(
         &snapshot.fork_body_references(),
         &snapshot.census.body_references(),
+        &snapshot.acceptance_references(),
     )?;
     Ok(())
 }
@@ -725,6 +742,7 @@ enum OpenBox {
     Placed(PlacedBox),
     Processing(Option<VerifiedBox>),
     Census(BTreeMap<u64, ArchivedHeartbeat>),
+    Acceptance(bool),
 }
 
 fn restored_expiry(received: WallTime) -> u64 {
@@ -771,11 +789,13 @@ fn verify_open_body(
     refs: &[BoxFile],
     now: WallTime,
     trials: &CensusTrials,
+    snapshot: Option<&Snapshot>,
 ) -> Vec<OpenBox> {
     let needs_frame = |file: &BoxFile| {
         file.key.expires > now.0.as_secs()
             && match file.header.role {
                 BoxRole::Fork => false,
+                BoxRole::Acceptance => snapshot.is_some(),
                 BoxRole::Census => trials.contains_key(&(file.body, file.key.expires)),
                 _ => true,
             }
@@ -814,10 +834,45 @@ fn verify_open_body(
                     }
                     OpenBox::Census(proofs)
                 }
+                BoxRole::Acceptance => OpenBox::Acceptance(
+                    file.header.shelf == file.header.placement
+                        && file.header.conversation.is_none()
+                        && file.header.ring == [0; 9]
+                        && matches!(
+                            check_placed_reference(file, frame.as_ref()),
+                            PlacedBox::Keep(..)
+                        )
+                        && snapshot.is_some_and(|value| {
+                            frame.as_ref().is_some_and(|boxed| {
+                                value.validate_acceptance_body(boxed, file.key.expires)
+                            })
+                        }),
+                ),
                 BoxRole::Fork => OpenBox::Ignore,
             }
         })
         .collect()
+}
+
+fn validate_open_acceptances(
+    store: &FileStore,
+    snapshot: &Snapshot,
+    now: WallTime,
+    verdicts: &mut BTreeMap<BoxKey, OpenBox>,
+) -> Result<(), DriverError> {
+    let mut expected = snapshot.live_acceptance_references(now);
+    for file in store
+        .box_files()?
+        .filter(|file| file.header.role == BoxRole::Acceptance)
+    {
+        if matches!(verdicts.remove(&file.key), Some(OpenBox::Acceptance(true))) {
+            expected.remove(&(file.body, file.key.expires));
+        }
+    }
+    if !expected.is_empty() {
+        return Err(DriverError::PersistenceProtocol);
+    }
+    Ok(())
 }
 
 fn archived_deposit_scope(header: &BoxHeader) -> Option<(RingKey, u64)> {
@@ -1233,6 +1288,7 @@ impl Durability {
             || !uploads.deposits.is_empty()
             || !uploads.fork.is_empty()
             || !uploads.census.is_empty()
+            || !uploads.acceptances.is_empty()
             || uploads
                 .processing
                 .iter()
@@ -1481,6 +1537,17 @@ impl Durability {
             writes: &writes,
             removals: &[],
         };
+        // Exact reply cache writes are private overflow. The fixed shelf
+        // line prices their later serving references, not the journal.
+        if !uploads.acceptances.is_empty()
+            && self.disk_space.is_some()
+            && self
+                .store
+                .fit_replace_checkpoint(&checkpoint, &[], self.checkpoint_limit()?)?
+                .is_none()
+        {
+            return Ok(ArchiveExecution::PublishRefused);
+        }
         let mut evicted = Vec::new();
         let mut data_admitted = None;
         let receipt = match operation {
@@ -2102,13 +2169,17 @@ impl Node {
                     let snapshot = store
                         .recover_metadata()
                         .map_err(DriverError::from)
-                        .and_then(|recovery| recover_snapshot(store, &recovery, limit));
+                        .and_then(|recovery| recover_snapshot(store, &recovery, limit))
+                        .map(std::rc::Rc::new);
                     let trials = snapshot
                         .as_ref()
                         .map(|value| census_trials(value, sample.wall))
                         .unwrap_or_default();
+                    let verification = snapshot.as_ref().ok().cloned();
                     prepared = Some(snapshot);
-                    move |body, refs: &[BoxFile]| verify_open_body(body, refs, sample.wall, &trials)
+                    move |body, refs: &[BoxFile]| {
+                        verify_open_body(body, refs, sample.wall, &trials, verification.as_deref())
+                    }
                 },
             )
             .map_err(|error| {
@@ -2119,7 +2190,9 @@ impl Node {
                 }
             })?;
             let recovery = store.recover_metadata()?;
-            let mut snapshot = prepared.expect("prepared snapshot on successful open")?;
+            let mut snapshot =
+                std::rc::Rc::try_unwrap(prepared.expect("prepared snapshot on successful open")?)
+                    .map_err(|_| DriverError::PersistenceProtocol)?;
             store.prune_reference_facts()?;
             let geometry = airgraph_wire::derive_box_geometry()
                 .map_err(|_| DriverError::PersistenceProtocol)?;
@@ -2128,6 +2201,7 @@ impl Node {
             }
             let processing =
                 recover_processing_references(&mut store, &snapshot, sample.wall, &mut boxes)?;
+            validate_open_acceptances(&store, &snapshot, sample.wall, &mut boxes)?;
             reconcile_piece_body_availability(&store, &mut snapshot)?;
             prune_evidence_references(&mut store, &snapshot)?;
             let verified = apply_open_box_verdicts(&store, &mut snapshot, sample.wall, boxes)?;
@@ -4342,7 +4416,13 @@ mod tests {
         let trials = census_trials(snapshot, now);
         let mut verdicts = BTreeMap::new();
         for (hash, refs) in by_body {
-            let answers = verify_open_body(store.read_box_body(hash)?, &refs, now, &trials);
+            let answers = verify_open_body(
+                store.read_box_body(hash)?,
+                &refs,
+                now,
+                &trials,
+                Some(snapshot),
+            );
             verdicts.extend(refs.iter().map(|file| file.key).zip(answers));
         }
         apply_open_box_verdicts(store, snapshot, now, verdicts)
