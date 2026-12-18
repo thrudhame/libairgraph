@@ -63,7 +63,29 @@ impl Node {
             self.wait_for_emission_key(publication);
             return Ok(Vec::new());
         }
-        match conv.author.as_ref().unwrap().can_queue(&payload) {
+        let author = conv.author.as_ref().unwrap();
+        let fits = if conv.emission.policy == EmissionPolicy::Now
+            && let Some(opening) = &conv.opening
+            && opening.origin.is_requester()
+            && !matches!(opening.local, crate::opening::LocalOpening::Placed(_))
+        {
+            let controls = if opening.local == crate::opening::LocalOpening::Due {
+                2
+            } else {
+                0
+            };
+            author.fits_after_opening(
+                conv_id,
+                conv.knowledge.clock.epoch(wall),
+                wall,
+                self.kcontrol.read_depth(),
+                controls,
+                &payload,
+            )
+        } else {
+            author.can_queue(&payload)
+        };
+        match fits {
             Ok(true) => {}
             Ok(false) | Err(AuthorError::Size) => {
                 return publication
@@ -112,7 +134,7 @@ impl Node {
                 || !self.emission_can_try(&conv_id, queue.blocked_at)
                 || self.publication_waits(&conv_id)
                 || self.validate_publication(conv_id).is_err()
-                || self.validate_content_lane(conv_id).is_err()
+                || !self.emission_release_allowed(conv_id)
             {
                 continue;
             }
@@ -149,6 +171,9 @@ impl Node {
                 Err(_) => return Err(StepError::InvalidInput),
             };
             if count == 0 {
+                if conv.opening.is_some() {
+                    continue;
+                }
                 return Err(StepError::InvalidInput);
             }
             if due != 0 || count < len {
@@ -176,7 +201,7 @@ impl Node {
                 let due = conv.emission.deadline()?;
                 if self.publication_waits(id)
                     || self.validate_publication(*id).is_err()
-                    || self.validate_content_lane(*id).is_err()
+                    || !self.emission_release_allowed(*id)
                     || !self.emission_can_try(id, conv.emission.blocked_at)
                 {
                     return None;
@@ -211,8 +236,12 @@ impl Node {
     pub(super) fn reserve_emission(
         &mut self,
         release: EmissionRelease,
+        entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
         let conv_id = release.conv_id;
+        if self.requester_opening_due(conv_id) {
+            return self.reserve_opening(conv_id, release.target, entropy);
+        }
         let transaction = TransactionId(
             self.state
                 .transaction
@@ -255,6 +284,14 @@ impl Node {
                 .abandon_uncommitted();
         }
         effects
+    }
+
+    fn emission_release_allowed(&self, id: ConversationId) -> bool {
+        if self.requester_opening_due(id) {
+            self.opening_can_start(id)
+        } else {
+            self.validate_content_lane(id).is_ok()
+        }
     }
 
     pub(super) fn commit_emission(

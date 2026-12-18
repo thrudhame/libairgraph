@@ -380,6 +380,12 @@ impl Reader {
             .is_some_and(|branches| branches.len() > 1)
     }
 
+    pub(crate) fn has_install_at(&self, position: EntryPosition) -> bool {
+        self.entries
+            .get(&position)
+            .is_some_and(|branches| branches.values().any(|entry| entry.installed))
+    }
+
     pub(crate) fn original_receipt(
         &self,
         body: [u8; 32],

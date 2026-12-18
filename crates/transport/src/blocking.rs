@@ -363,6 +363,12 @@ impl BlockingNode {
         self.call(|rt, node| rt.block_on(node.list_conversations()))
     }
 
+    pub fn list_conversation_states(
+        &mut self,
+    ) -> Result<Vec<crate::ConversationState>, BlockingError> {
+        self.call(|rt, node| rt.block_on(node.list_conversation_states()))
+    }
+
     pub fn acknowledge(&mut self, entry_id: [u8; 32]) -> Result<u64, BlockingError> {
         self.call(move |rt, node| rt.block_on(node.acknowledge(entry_id)).map(|id| id.0))
     }

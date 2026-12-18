@@ -11,7 +11,7 @@ use airgraph_crypto::digest::hash_canonical;
 use airgraph_wire::codec::{Value, WireError};
 use airgraph_wire::schema::{PrekeyEntry, b, tuple, u};
 use airgraph_wire::v0::NETWORK_EPOCH_HOURS;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use crate::stream::Position;
@@ -193,9 +193,16 @@ impl PeerOpening {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum OpeningPredecessor {
+    Designation,
+    Genesis,
+}
+
 pub(crate) struct BlockedOpening {
     pub(crate) parent: [u8; 32],
     pub(crate) box_id: [u8; 32],
+    pub(crate) predecessor: OpeningPredecessor,
 }
 
 pub(crate) struct Opening {
@@ -225,6 +232,25 @@ impl Opening {
         }
     }
 
+    pub(crate) fn parent_ready(&self, link: &BlockedOpening) -> bool {
+        if self.peer.failed {
+            return false;
+        }
+        match link.predecessor {
+            OpeningPredecessor::Designation => self
+                .peer
+                .fate
+                .is_some_and(|entry| entry.entry_id == link.parent),
+            OpeningPredecessor::Genesis => {
+                self.peer.first_content.is_some()
+                    || self
+                        .peer
+                        .genesis
+                        .is_some_and(|entry| entry.entry_id == link.parent)
+            }
+        }
+    }
+
     pub(crate) fn value(&self) -> Value {
         Value::Array(vec![
             self.origin.value(),
@@ -241,6 +267,10 @@ impl Opening {
                             b(id),
                             b(&blocked.parent),
                             b(&blocked.box_id),
+                            u(match blocked.predecessor {
+                                OpeningPredecessor::Designation => 0,
+                                OpeningPredecessor::Genesis => 1,
+                            }),
                         ])
                     })
                     .collect(),
@@ -270,7 +300,7 @@ impl Opening {
         let peer = PeerOpening::restore(&fields[4], origin, epoch0)?;
         let mut blocked = BTreeMap::new();
         for row in fields[5].array()? {
-            let row = tuple(row, 4)?;
+            let row = tuple(row, 5)?;
             let position = Position::from_value(&row[0])?;
             let id = row[1].fixed()?;
             let parent = row[2].fixed()?;
@@ -283,6 +313,11 @@ impl Opening {
                         BlockedOpening {
                             parent,
                             box_id: row[3].fixed()?,
+                            predecessor: match row[4].uint()? {
+                                0 => OpeningPredecessor::Designation,
+                                1 => OpeningPredecessor::Genesis,
+                                _ => return Err(BAD),
+                            },
                         },
                     )
                     .is_some()
@@ -479,6 +514,23 @@ impl Prekeys {
 }
 
 impl Snapshot {
+    pub(crate) fn retire_unowned_processing(&mut self) {
+        let blocked: BTreeSet<_> = self
+            .conversations
+            .values()
+            .filter_map(|conv| conv.opening.as_ref())
+            .flat_map(|opening| opening.blocked.values().map(|link| link.box_id))
+            .collect();
+        self.batch.processing.retain(|id, _| {
+            blocked.contains(id)
+                || self
+                    .batch
+                    .remaining
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(id))
+        });
+    }
+
     pub(crate) fn validate_openings(&self) -> Result<(), WireError> {
         for accepted in &self.accepted_knocks {
             let origin = ContactOrigin::Accepter {
@@ -616,6 +668,33 @@ impl Snapshot {
 }
 
 impl Conversation {
+    pub(crate) fn opening_needs_history(&self) -> bool {
+        self.opening.as_ref().is_some_and(|opening| {
+            !opening.peer.failed
+                && (opening.peer.genesis.is_none()
+                    || !opening.origin.is_requester() && opening.peer.first_content.is_none())
+        })
+    }
+
+    pub(crate) fn private_live_receive(&self, private_live: bool) -> bool {
+        private_live && !self.opening_needs_history()
+    }
+
+    pub(crate) fn receive_epochs(
+        &self,
+        now: WallTime,
+        private_live: bool,
+    ) -> std::ops::RangeInclusive<u64> {
+        let epochs = self
+            .knowledge
+            .receive_epochs(now, self.private_live_receive(private_live));
+        if let Some(opening) = &self.opening {
+            (*epochs.start()).max(opening.epoch0)..=*epochs.end()
+        } else {
+            epochs
+        }
+    }
+
     pub(crate) fn from_first_contact(
         offer: &KnockOffer,
         accepted: &OpenedAcceptance,

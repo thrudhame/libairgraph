@@ -584,7 +584,7 @@ impl ProcessingBatch {
         )
     }
 
-    fn restore(value: &Value) -> Result<Self, WireError> {
+    fn restore(value: &Value, blocked: &BTreeSet<[u8; 32]>) -> Result<Self, WireError> {
         let progress = tuple(value, 6)?;
         let Value::Bool(marker_durable) = progress[2] else {
             return Err(WireError::Schema("marker"));
@@ -613,7 +613,7 @@ impl ProcessingBatch {
             let id = row[0].fixed()?;
             let placement = Shelf::from_value(&row[1])?;
             let boxed = VerifiedBox::transfer_restore(&row[2], placement)?;
-            if remaining.as_ref().is_none_or(|ids| !ids.contains(&id))
+            if (remaining.as_ref().is_none_or(|ids| !ids.contains(&id)) && !blocked.contains(&id))
                 || boxed.id() != id
                 || boxed.placement() != placement
                 || processing
@@ -2231,6 +2231,7 @@ impl Snapshot {
                 acceptance_changed |= thread.close_window(now);
             }
         }
+        let expired_processing = wall_due && self.batch.erase_expired(now, ttl);
         let mut evidence_changed = false;
         let mut publications_changed = false;
         let mut expired_receipts = Vec::new();
@@ -2239,6 +2240,16 @@ impl Snapshot {
                 opening_changed |= conv.prekeys.erase_due(now);
             }
             let first = *conv.knowledge.clock.recovery_epochs(now).start();
+            if let Some(opening) = &mut conv.opening {
+                let before = opening.blocked.len();
+                opening.blocked.retain(|(position, _), link| {
+                    position.epoch >= first && self.batch.processing.contains_key(&link.box_id)
+                });
+                if before != opening.blocked.len() {
+                    opening.peer.failed |= opening.peer.first_content.is_none();
+                    opening_changed = true;
+                }
+            }
             let expired = conv
                 .reader
                 .expire_receipts(wall_due.then_some(now), epoch_due.then_some(first));
@@ -2262,6 +2273,9 @@ impl Snapshot {
                 self.acknowledged.remove(&id);
             }
         }
+        if opening_changed {
+            self.retire_unowned_processing();
+        }
         let fact_expiry = evidence_changed
             | self
                 .process_coverage
@@ -2273,7 +2287,8 @@ impl Snapshot {
                     })
                 }));
         self.compact_reference_facts |= fact_expiry;
-        (wall_due && (self.batch.erase_expired(now, ttl) | self.dropped_boxes.prune_dropped(now)))
+        expired_processing
+            | (wall_due && self.dropped_boxes.prune_dropped(now))
             | fact_expiry
             | publications_changed
             | acceptance_changed
@@ -2695,6 +2710,11 @@ fn parse_snapshot(
             item[2].clone(),
         ));
     }
+    let blocked: BTreeSet<_> = conversations
+        .values()
+        .filter_map(|conv| conv.opening.as_ref())
+        .flat_map(|opening| opening.blocked.values().map(|link| link.box_id))
+        .collect();
     let snapshot = Snapshot {
         transaction: TransactionId(fields[1].uint()?),
         airplane,
@@ -2713,7 +2733,7 @@ fn parse_snapshot(
             .iter()
             .map(Value::fixed)
             .collect::<Result<_, _>>()?,
-        batch: ProcessingBatch::restore(&fields[8])?,
+        batch: ProcessingBatch::restore(&fields[8], &blocked)?,
         indexers,
         deposit_uploads: fields[12]
             .array()?
