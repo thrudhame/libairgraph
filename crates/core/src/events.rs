@@ -33,7 +33,7 @@ use crate::recovery::{
     encode_persist, exact_operation_bytes,
 };
 use crate::registration::{Ladder, Registrations};
-use crate::ring::{Lookup, NamedLookup, OwnIdWalk, Ring, RingPhase};
+use crate::ring::{Lookup, NamedLookup, OwnIdWalk, PathObservation, Ring, RingPhase};
 use crate::seats::{NodeId, class_of, seat_members, stripe_member};
 use crate::stream::{Position, erase_value, stream_shelf};
 use crate::tenant::{
@@ -3071,8 +3071,13 @@ impl Node {
             match effect {
                 Effect::Send(mut envelope)
                     if envelope.metadata.origin == envelope.metadata.recipient
-                        && self.peer_for(envelope.metadata.request.context.ring)
-                            == Some(envelope.metadata.origin) =>
+                        && self
+                            .rings
+                            .get(&envelope.metadata.request.context.ring)
+                            .is_some_and(|work| {
+                                work.ring.accepts(envelope.metadata.request.context)
+                                    && work.ring.peer().id == envelope.metadata.origin.id
+                            }) =>
                 {
                     envelope.metadata.origin_validation = OriginValidation::ReturnRoutable;
                     envelope.metadata.reverse_path =
@@ -3104,25 +3109,39 @@ impl Node {
         let configs = self.config.rings.clone();
         for config in configs {
             let mut seeds = config.seeds.clone();
-            if let Some(saved) = self
+            let saved = self
                 .state
                 .rings
                 .iter()
-                .find(|saved| saved.context.ring == config.key)
-            {
+                .find(|saved| saved.context.ring == config.key);
+            if let Some(saved) = saved {
                 for pointer in &saved.seeds {
                     if !seeds.contains(pointer) {
                         seeds.push(*pointer);
                     }
                 }
             }
-            let saved = self.state.rings.iter().find(|saved| {
-                saved.context.ring == config.key
-                    && saved.peer.pointer == config.pointer
-                    && saved.epoch == epoch
-            });
-            let ring = if let Some(saved) = saved {
-                Ring::restore(saved.context, saved.peer, epoch, seeds, v0::K_REPLY)
+            let ring = if let Some(saved) = saved.filter(|saved| saved.epoch == epoch) {
+                // A warm resume still has the observation state. On a
+                // process restart the configured address is the bind address.
+                let observed = self
+                    .rings
+                    .get(&config.key)
+                    .filter(|work| {
+                        work.ring.context() == saved.context && work.ring.peer() == saved.peer
+                    })
+                    .map_or_else(
+                        || saved.peer.pointer != config.pointer,
+                        |work| work.ring.pointer_observed(),
+                    );
+                Ring::restore(
+                    saved.context,
+                    saved.peer,
+                    epoch,
+                    seeds,
+                    v0::K_REPLY,
+                    observed,
+                )
             } else {
                 let mut ring = Ring::own_id_join(
                     config.key,
@@ -3133,12 +3152,7 @@ impl Node {
                     entropy,
                 )
                 .map_err(StepError::Entropy)?;
-                if let Some(retired) = self
-                    .state
-                    .rings
-                    .iter()
-                    .find(|saved| saved.context.ring == config.key)
-                {
+                if let Some(retired) = saved {
                     // A restored invalid identity must not recycle its generation.
                     ring = Ring::restore(
                         GenerationContext {
@@ -3156,6 +3170,7 @@ impl Node {
                         epoch,
                         ring.seeds().to_vec(),
                         v0::K_REPLY,
+                        false,
                     );
                 }
                 ring
@@ -5618,6 +5633,14 @@ impl Node {
             if metadata.origin != metadata.recipient {
                 return Err(StepError::InvalidInput);
             }
+            if metadata.origin != attempt.metadata.origin {
+                return Ok(Vec::new());
+            }
+            // Keep the exact peer pair of an already queued loopback even if
+            // the ring adopted its first observed pointer while it waited.
+            let verb = airgraph_wire::schema::decode_verb(envelope.body.as_slice())
+                .map_err(|_| StepError::InvalidInput)?;
+            return self.dispatch_request(metadata, verb, forward_round, false, entropy, read);
         }
         let body = envelope.body.as_slice();
         let verb = match airgraph_wire::schema::decode_verb(body) {
@@ -9423,21 +9446,32 @@ impl Node {
             return Ok(Vec::new());
         }
         let work = self.rings.get_mut(&context.ring).expect("ring");
-        if !work
+        let observation = work
             .ring
             .apply_validated_path(pointer, Self::network_epoch(clock), entropy)
-            .map_err(StepError::Entropy)?
-        {
+            .map_err(StepError::Entropy)?;
+        if observation == PathObservation::Unchanged {
             return Ok(Vec::new());
+        }
+        let own = work.ring.peer();
+        work.directory.replace_identity(own);
+        for config in &mut self.config.rings {
+            if config.key == context.ring {
+                config.pointer = pointer;
+            }
+        }
+        if observation == PathObservation::Adopted {
+            work.helper.adopt_own_pointer(pointer);
+            self.registrations.update_local_member(context, own);
+            return self.persist(AfterDurable::Effects(Vec::new()));
         }
         work.helper = Helper::new(
             work.ring.context(),
-            work.ring.peer(),
+            own,
             v0::HELPER_PAIRS,
             Duration::from_secs(v0::HELPER_ABSOLUTE_SECS),
             None,
         );
-        work.directory.replace_identity(work.ring.peer());
         work.histories.clear_current();
         work.join = None;
         self.observe_retired_asks(Some(context));
@@ -9446,11 +9480,6 @@ impl Node {
         self.registration_lookups
             .retain(|(ring, _), _| *ring != context.ring);
         self.registrations.retire_context(context);
-        for config in &mut self.config.rings {
-            if config.key == context.ring {
-                config.pointer = pointer;
-            }
-        }
         self.persist(AfterDurable::Start)
     }
     fn local_session_input(&mut self, value: &Value) -> Result<Effects, StepError> {
@@ -13377,6 +13406,266 @@ mod observation_tests {
         Input::Durable(persist.transaction)
     }
 
+    fn start_identity_ring(
+        config: NodeConfig,
+        snapshot: Snapshot,
+        clock: ClockSample,
+        entropy: &mut Sequence,
+    ) -> (Node, Snapshot) {
+        let mut node = Node::new(config).unwrap();
+        node.install_restored(snapshot);
+        let effects = node
+            .step(Command::Start.encode(CommandId(1)).unwrap(), clock, entropy)
+            .unwrap();
+        let PersistOperation::Erase { state, .. } = checkpoint(&effects) else {
+            panic!("startup checkpoint must retain the existing erase boundary");
+        };
+        let saved = Snapshot::decode(state).unwrap();
+        node.step(persistence_receipt(effects), clock, entropy)
+            .unwrap();
+        (node, saved)
+    }
+
+    fn identity_fixture() -> (NodeConfig, ClockSample, SavedRing) {
+        let mut config = pull_input().0.config;
+        config.rings[0].pointer = "10.0.0.1:1700".parse().unwrap();
+        let clock = ClockSample {
+            wall: WallTime(Duration::from_secs(v0::NETWORK_EPOCH_HOURS * 3600 + 1)),
+            monotonic: MonotonicTime(Duration::ZERO),
+        };
+        let saved = SavedRing {
+            context: GenerationContext {
+                ring: config.rings[0].key,
+                generation: Generation(7),
+            },
+            peer: holder_peer(5),
+            epoch: Node::network_epoch(clock),
+            seeds: vec![holder_peer(6).pointer],
+        };
+        (config, clock, saved)
+    }
+
+    fn observe_own_pointer(
+        node: &mut Node,
+        context: GenerationContext,
+        pointer: SocketAddr,
+        entropy: &mut dyn Entropy,
+    ) -> Effects {
+        node.step(
+            observed_pointer_input(context, pointer).unwrap(),
+            node.last_clock,
+            entropy,
+        )
+        .unwrap()
+    }
+
+    fn confirm_current_pointer(
+        node: &mut Node,
+        context: GenerationContext,
+        entropy: &mut dyn Entropy,
+    ) {
+        let pointer = node.peer_for(context.ring).unwrap().pointer;
+        assert!(observe_own_pointer(node, context, pointer, entropy).is_empty());
+    }
+
+    #[test]
+    fn identity_stability_reopen_keeps_public_identity_on_a_private_bind() {
+        let (config, clock, saved) = identity_fixture();
+        let context = saved.context;
+        let peer = saved.peer;
+        let mut entropy = Sequence(0);
+        let (mut node, reopened) = start_identity_ring(
+            config,
+            Snapshot {
+                rings: vec![saved],
+                ..Snapshot::default()
+            },
+            clock,
+            &mut entropy,
+        );
+        assert_eq!(reopened.rings[0].context, context);
+        assert_eq!(reopened.rings[0].peer, peer);
+        assert_eq!(node.context_for(context.ring), Some(context));
+        assert_eq!(node.peer_for(context.ring), Some(peer));
+
+        confirm_current_pointer(&mut node, context, &mut entropy);
+        assert_eq!(node.peer_for(context.ring), Some(peer));
+        let mut moved = peer.pointer;
+        moved.set_port(moved.port() + 1);
+        let effects = observe_own_pointer(&mut node, context, moved, &mut entropy);
+        assert!(matches!(
+            checkpoint(&effects),
+            PersistOperation::Erase { .. }
+        ));
+        assert_eq!(
+            node.context_for(context.ring).unwrap().generation,
+            Generation(context.generation.0 + 1)
+        );
+        let replacement = node.peer_for(context.ring).unwrap();
+        assert_ne!(replacement.id, peer.id);
+        assert_eq!(replacement.pointer, moved);
+    }
+
+    #[test]
+    fn identity_stability_adoption_updates_live_authority_and_the_checkpoint() {
+        use crate::helper::{ForwardRefusal, ScopeUpdate};
+
+        let (config, clock, saved) = identity_fixture();
+        let mut entropy = Sequence(0);
+        let (mut node, _) = start_identity_ring(config, Snapshot::default(), clock, &mut entropy);
+        let key = saved.context.ring;
+        let context = node.context_for(key).unwrap();
+        let own = node.peer_for(key).unwrap();
+        let observed = saved.peer.pointer;
+        let requester = RequesterSession {
+            requester: holder_peer(6),
+            session: [1; 16],
+        };
+        let target = holder_peer(7);
+        let helper = &mut node.rings.get_mut(&key).unwrap().helper;
+        assert_eq!(
+            helper.observe_find_node(
+                requester,
+                OriginValidation::ReturnRoutable,
+                target.id,
+                &[target],
+                clock.wall,
+            ),
+            ScopeUpdate::Replaced
+        );
+        let deadline_count = node.deadlines.len();
+        let effects = observe_own_pointer(&mut node, context, observed, &mut entropy);
+        let PersistOperation::Replace { state } = checkpoint(&effects) else {
+            panic!("adoption is an ordinary replacement, not a rejoin checkpoint");
+        };
+        let snapshot = Snapshot::decode(state).unwrap();
+        assert_eq!(node.context_for(key), Some(context));
+        let adopted = Peer {
+            pointer: observed,
+            ..own
+        };
+        assert_eq!(node.peer_for(key), Some(adopted));
+        assert_eq!(node.config.rings[0].pointer, observed);
+        assert_eq!(snapshot.rings[0].context, context);
+        assert_eq!(snapshot.rings[0].peer, adopted);
+        let work = node.rings.get_mut(&key).unwrap();
+        let directory = work.directory.snapshot();
+        assert_eq!(
+            directory.array().unwrap()[2],
+            airgraph_wire::schema::pointer_value(observed)
+        );
+        assert_eq!(
+            work.helper.admit_forward(
+                requester,
+                OriginValidation::ReturnRoutable,
+                observed,
+                1,
+                true,
+                clock.wall,
+            ),
+            Err(ForwardRefusal::Loop)
+        );
+        assert_eq!(
+            work.helper
+                .admit_forward(
+                    requester,
+                    OriginValidation::ReturnRoutable,
+                    target.pointer,
+                    1,
+                    true,
+                    clock.wall,
+                )
+                .unwrap()
+                .target,
+            target
+        );
+
+        let durable_effects = node
+            .step(persistence_receipt(effects), clock, &mut entropy)
+            .unwrap();
+        assert!(!durable_effects.iter().any(|effect| matches!(
+            effect, Effect::ArmDeadline(deadline) if matches!(deadline.token.scope, DeadlineScope::Ring(_))
+        )));
+        assert_eq!(node.deadlines.len(), deadline_count);
+        let (reopened, _) =
+            start_identity_ring(identity_fixture().0, snapshot, clock, &mut entropy);
+        assert_eq!(reopened.peer_for(key), Some(adopted));
+        assert_eq!(reopened.context_for(key), Some(context));
+
+        let mut changed = observed;
+        changed.set_port(changed.port() + 1);
+        let effects = observe_own_pointer(&mut node, context, changed, &mut entropy);
+        assert!(matches!(
+            checkpoint(&effects),
+            PersistOperation::Erase { .. }
+        ));
+        assert_eq!(
+            node.context_for(key).unwrap().generation,
+            Generation(context.generation.0 + 1)
+        );
+        assert_ne!(node.peer_for(key).unwrap().id, own.id);
+    }
+
+    #[test]
+    fn identity_stability_reopen_fences_a_moved_public_node_on_observation() {
+        let (mut config, clock, saved) = identity_fixture();
+        let context = saved.context;
+        let previous = saved.peer;
+        let mut moved = previous.pointer;
+        moved.set_port(moved.port() + 1);
+        config.rings[0].pointer = moved;
+        let mut entropy = Sequence(0);
+        let (mut node, _) = start_identity_ring(
+            config,
+            Snapshot {
+                rings: vec![saved],
+                ..Snapshot::default()
+            },
+            clock,
+            &mut entropy,
+        );
+        assert_eq!(node.peer_for(context.ring), Some(previous));
+        assert_eq!(node.context_for(context.ring), Some(context));
+        let effects = observe_own_pointer(&mut node, context, moved, &mut entropy);
+        assert!(matches!(
+            checkpoint(&effects),
+            PersistOperation::Erase { .. }
+        ));
+        assert_eq!(
+            node.context_for(context.ring).unwrap().generation,
+            Generation(context.generation.0 + 1)
+        );
+        let replacement = node.peer_for(context.ring).unwrap();
+        assert_ne!(replacement.id, previous.id);
+        assert_eq!(replacement.pointer, moved);
+    }
+
+    #[test]
+    fn identity_stability_previous_network_epoch_still_draws_a_fresh_identity() {
+        let (config, clock, mut saved) = identity_fixture();
+        let key = saved.context.ring;
+        let generation = saved.context.generation;
+        let previous = saved.peer;
+        saved.epoch -= 1;
+        let bind = config.rings[0].pointer;
+        let (node, _) = start_identity_ring(
+            config,
+            Snapshot {
+                rings: vec![saved],
+                ..Snapshot::default()
+            },
+            clock,
+            &mut Sequence(0),
+        );
+        assert_eq!(
+            node.context_for(key).unwrap().generation,
+            Generation(generation.0 + 1)
+        );
+        let replacement = node.peer_for(key).unwrap();
+        assert_ne!(replacement.id, previous.id);
+        assert_eq!(replacement.pointer, bind);
+    }
+
     fn node_deadlines(effects: &[Effect]) -> Vec<Deadline> {
         effects
             .iter()
@@ -13458,6 +13747,7 @@ mod observation_tests {
             .try_into()
             .expect("one initial cadence");
         let context = node.context_for(ring).unwrap();
+        confirm_current_pointer(&mut node, context, &mut entropy);
         let rejoin = observed_pointer_input(context, changed).unwrap();
         let receipt = persistence_receipt(node.step(rejoin, now, &mut entropy).unwrap());
         let effects = node.step(receipt, now, &mut entropy).unwrap();
@@ -13967,6 +14257,7 @@ mod observation_tests {
             node.install_restored(snapshot);
             node.reconnect_inventory = Some(ReconnectInventory::new([key]));
             let old_context = node.context_for(key).unwrap();
+            confirm_current_pointer(&mut node, old_context, &mut entropy);
             let first = cadence(&mut node, &mut entropy);
             let sent = queries(&node, &first);
             let original = &node.restored_writers[&owner].rings[&key];
@@ -14828,7 +15119,7 @@ mod observation_tests {
         let own = node.peer_for(key).unwrap();
         let context = node.context_for(key).unwrap();
         let ring = &mut node.rings.get_mut(&key).unwrap().ring;
-        *ring = Ring::restore(context, own, 0, vec![], 1);
+        *ring = Ring::restore(context, own, 0, vec![], 1, false);
         assert!(ring.joined(context));
         assert!(ring.registrations_scheduled(context));
         wake_contact(&mut node, key, seed);
@@ -15053,6 +15344,7 @@ mod observation_tests {
                 node.restore_tenants();
                 assert!(node.tenants.contains_key(&shelf));
             } else {
+                confirm_current_pointer(&mut node, query.request.context, &mut entropy);
                 let mut pointer = query.origin.pointer;
                 pointer.set_port(9001);
                 let changed = observed_pointer_input(query.request.context, pointer).unwrap();
@@ -15846,6 +16138,7 @@ mod observation_tests {
                 assert!(!node.tenants.contains_key(&shelf));
             } else {
                 let context = node.context_for(key).unwrap();
+                confirm_current_pointer(&mut node, context, &mut WakeEntropy);
                 let mut pointer = node.peer_for(key).unwrap().pointer;
                 pointer.set_port(9001);
                 let effects = node
@@ -20931,7 +21224,7 @@ mod observation_tests {
         let ring = &mut node.rings.get_mut(&context.ring).unwrap().ring;
         // The bridge and target share an XOR bucket. The target's validated
         // reply pair must still be usable if the old-wins book keeps the bridge.
-        *ring = Ring::restore(context, query.origin, 0, vec![], 1);
+        *ring = Ring::restore(context, query.origin, 0, vec![], 1, false);
         ring.observe_contact(
             context,
             Contact {
@@ -21047,6 +21340,7 @@ mod observation_tests {
         let target = holder_peer(9);
         let (mut node, mut entropy, pull, _, query) = listed_holder(target);
         let context = query.request.context;
+        confirm_current_pointer(&mut node, context, &mut entropy);
         let changed = observed_pointer_input(context, holder_peer(55).pointer).unwrap();
         let effects = node.step(changed, node.last_clock, &mut entropy).unwrap();
         assert!(matches!(effects.as_slice(), [Effect::Persist(_)]));
@@ -21054,6 +21348,100 @@ mod observation_tests {
         assert!(!node.pulls.contains_key(&pull));
         assert!(!node.attempts.contains_key(&query.request));
         assert!(node.contact_resolutions.is_empty());
+    }
+
+    #[test]
+    fn identity_stability_adoption_preserves_pending_registration_and_reader_work() {
+        let target = holder_peer(9);
+        let (mut node, mut entropy, pull, seed, query) = listed_holder(target);
+        let context = query.request.context;
+        let key = context.ring;
+        let shelf = node.pulls[&pull].pull.shelf;
+        let scope = shelf_ring_key(key, shelf);
+        let listings = vec![ListingEntry {
+            id: target.id,
+            write_depth: 4,
+        }];
+        node.listings.insert(scope, listings.clone());
+        let holders = node.known_holders[&scope].clone();
+        assert!(holders.contains(&target.id));
+
+        node.registrations.select_current(
+            context,
+            0,
+            (shelf, 4),
+            [(seed, None), (query.origin, None)].into_iter(),
+        );
+        let mut jobs = node.registrations.jobs();
+        let adopted = holder_peer(55).pointer;
+        for job in &mut jobs {
+            if job.member == query.origin {
+                job.member.pointer = adopted;
+            }
+        }
+        let effects = observe_own_pointer(&mut node, context, adopted, &mut entropy);
+        node.step(persistence_receipt(effects), node.last_clock, &mut entropy)
+            .unwrap();
+        assert_eq!(node.context_for(key), Some(context));
+        assert_eq!(node.registrations.jobs(), jobs);
+        assert_eq!(node.listings[&scope], listings);
+        assert_eq!(node.known_holders[&scope], holders);
+        assert!(node.pulls.contains_key(&pull));
+        assert!(node.attempts.contains_key(&query.request));
+
+        let effects = receive_answer(&mut node, query, b03_nodes(target), &mut entropy);
+        assert!(wake_requests(&effects).any(|(send, verb)| {
+            send.metadata.request.context == context
+                && send.metadata.origin.id == query.origin.id
+                && send.metadata.origin.pointer == adopted
+                && send.metadata.recipient == target
+                && matches!(verb, Verb::Get { .. })
+        }));
+    }
+
+    #[test]
+    fn identity_stability_adoption_keeps_a_queued_self_registration_local() {
+        use crate::registration::JobState;
+
+        let (mut node, mut entropy, key) = wake_node(10);
+        let own = node.peer_for(key).unwrap();
+        let context = node.context_for(key).unwrap();
+        let shelf = Shelf::cut(4, [0; 32]).unwrap();
+        node.registrations
+            .select_current(context, 0, (shelf, 4), [(own, None)].into_iter());
+        let deadline = DeadlineToken {
+            scope: DeadlineScope::Ring(context),
+            id: DeadlineId(0),
+        };
+        node.registrations
+            .arm_initial(context, (shelf, 4), deadline);
+        let send = node
+            .send_registration_jobs(key, Some(deadline), &mut entropy)
+            .unwrap();
+        let [Effect::Send(mut envelope)]: [Effect; 1] = send.try_into().unwrap() else {
+            panic!("expected one local REGISTER");
+        };
+        let token = envelope.metadata.request;
+        envelope.metadata.origin_validation = OriginValidation::ReturnRoutable;
+        envelope.metadata.reverse_path = Some(ReversePathToken(token.id.0));
+
+        let effects =
+            observe_own_pointer(&mut node, context, holder_peer(55).pointer, &mut entropy);
+        node.step(persistence_receipt(effects), node.last_clock, &mut entropy)
+            .unwrap();
+        assert!(node.registrations.has_attempt(token));
+        let effects = node
+            .step(Input::Network(*envelope), node.last_clock, &mut entropy)
+            .unwrap();
+        let effects = node
+            .step(persistence_receipt(effects), node.last_clock, &mut entropy)
+            .unwrap();
+        assert!(
+            effects
+                .iter()
+                .all(|effect| !matches!(effect, Effect::Send(_)))
+        );
+        assert_eq!(node.registrations.jobs()[0].state, JobState::Accepted);
     }
 
     #[test]

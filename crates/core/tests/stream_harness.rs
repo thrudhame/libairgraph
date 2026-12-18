@@ -807,6 +807,15 @@ fn pointer_adapter_and_wrong_durable_results_cannot_bypass_fences() {
             .all(|effect| !matches!(effect, Effect::Send(_)))
     );
     let original = node.context_for(context().ring).unwrap();
+    assert!(
+        node.step(
+            observed_pointer_input(original, peer(1).pointer).unwrap(),
+            clock,
+            &mut entropy,
+        )
+        .unwrap()
+        .is_empty()
+    );
     let mut changed = peer(1).pointer;
     changed.set_port(1701);
     let effects = node
@@ -3694,6 +3703,10 @@ fn node_census_persists_once_then_pulls_before_merge_and_survives_pointer_rejoin
     let original = kernel.nodes[0].core.context_for(context().ring).unwrap();
     kernel.input(
         0,
+        observed_pointer_input(original, peer(1).pointer).unwrap(),
+    );
+    kernel.input(
+        0,
         observed_pointer_input(original, peer(3).pointer).unwrap(),
     );
     kernel.until(|kernel| kernel.nodes[0].core.context_for(context().ring) != Some(original));
@@ -3916,6 +3929,7 @@ fn retained_seed_pointers_restore_without_old_book_authority() {
         saved.epoch,
         saved.seeds.clone(),
         16,
+        false,
     );
     assert_eq!(ring.peer(), peer(1));
     assert_eq!(ring.seeds(), &[peer(9).pointer]);

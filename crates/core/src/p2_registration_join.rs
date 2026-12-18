@@ -158,6 +158,7 @@ fn b14_refresh_uses_current_contacts() {
         find(&concurrent, own.id).is_empty(),
         "a live refresh owns its frontier"
     );
+    confirm_current_pointer(&mut node, lookups[0].request.context, &mut entropy);
     let changed = observed_pointer_input(lookups[0].request.context, remote(9, 9).pointer).unwrap();
     let change = node.step(changed, node.last_clock, &mut entropy).unwrap();
     let durable = persistence_receipt(change);

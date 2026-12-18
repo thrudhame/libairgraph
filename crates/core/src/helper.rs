@@ -96,6 +96,9 @@ impl Helper {
     pub fn context(&self) -> GenerationContext {
         self.context
     }
+    pub(crate) fn adopt_own_pointer(&mut self, pointer: SocketAddr) {
+        self.own.pointer = pointer;
+    }
     pub fn expire(&mut self, now: WallTime) {
         self.expire_roots(now);
     }

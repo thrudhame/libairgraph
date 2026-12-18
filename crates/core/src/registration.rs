@@ -63,6 +63,13 @@ impl Registrations {
     pub fn jobs(&self) -> Vec<RegistrationJob> {
         self.jobs.values().map(|entry| entry.job).collect()
     }
+    pub(crate) fn update_local_member(&mut self, context: GenerationContext, own: Peer) {
+        for entry in self.jobs.values_mut() {
+            if entry.job.context == context && entry.job.member.id == own.id {
+                entry.job.member = own;
+            }
+        }
+    }
     pub fn begin_attempt(&mut self, shelf: Shelf, member: [u8; 32], token: RequestToken) -> bool {
         let Some(entry) = self.jobs.values_mut().find(|entry| {
             entry.job.context == token.context

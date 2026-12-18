@@ -292,11 +292,19 @@ pub enum RingPhase {
     Offline,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathObservation {
+    Unchanged,
+    Adopted,
+    Retired,
+}
+
 #[derive(Debug)]
 pub struct Ring {
     context: GenerationContext,
     id: NodeId,
     pointer: SocketAddr,
+    pointer_observed: bool,
     epoch: u64,
     phase: RingPhase,
     book: Book,
@@ -321,11 +329,13 @@ impl Ring {
         epoch: u64,
         seeds: Vec<SocketAddr>,
         bucket_capacity: usize,
+        pointer_observed: bool,
     ) -> Self {
         Self {
             context,
             id: peer.id,
             pointer: peer.pointer,
+            pointer_observed,
             epoch,
             phase: RingPhase::Joining,
             book: Book::new(peer.id, context.ring.family, bucket_capacity),
@@ -349,6 +359,7 @@ impl Ring {
             },
             id,
             pointer,
+            pointer_observed: false,
             epoch,
             phase: RingPhase::Joining,
             book: Book::new(id, key.family, bucket_capacity),
@@ -367,6 +378,9 @@ impl Ring {
     }
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+    pub(crate) fn pointer_observed(&self) -> bool {
+        self.pointer_observed
     }
     pub fn phase(&self) -> RingPhase {
         self.phase
@@ -490,12 +504,21 @@ impl Ring {
         pointer: SocketAddr,
         epoch: u64,
         entropy: &mut dyn Entropy,
-    ) -> Result<bool, EntropyError> {
-        if pointer == self.pointer && epoch == self.epoch {
-            return Ok(false);
+    ) -> Result<PathObservation, EntropyError> {
+        if epoch == self.epoch {
+            if pointer == self.pointer {
+                self.pointer_observed = true;
+                return Ok(PathObservation::Unchanged);
+            }
+            if !self.pointer_observed {
+                self.pointer = pointer;
+                self.pointer_observed = true;
+                return Ok(PathObservation::Adopted);
+            }
         }
         self.start_rejoin_fence(pointer, epoch, entropy)?;
-        Ok(true)
+        self.pointer_observed = true;
+        Ok(PathObservation::Retired)
     }
     pub fn joined(&mut self, context: GenerationContext) -> bool {
         if self.accepts(context) && self.phase == RingPhase::Joining {

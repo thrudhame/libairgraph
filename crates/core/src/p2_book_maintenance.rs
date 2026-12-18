@@ -380,6 +380,11 @@ fn retired_probe_and_calendar_cannot_populate_pointer_only_rejoin() {
     let premature = h.step(Input::Deadline(token));
     assert!(requests(&premature, Verb::Ping).is_empty());
     let old = ping_to(&h.advance(30 + PROBE_SECS), remote);
+    let own = h.own();
+    assert!(
+        h.step(observed_pointer_input(old.request.context, own.pointer).unwrap())
+            .is_empty()
+    );
     let diff = observed_pointer_input(old.request.context, peer(99).pointer).unwrap();
     let effects = h.step(diff);
     h.step(persistence_receipt(effects));
