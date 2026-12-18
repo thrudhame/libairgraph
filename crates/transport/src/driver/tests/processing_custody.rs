@@ -34,6 +34,7 @@ fn options(path: PathBuf, create: bool) -> OpenOptions {
             state_limit: STATE_LIMIT,
             max_derive_ahead_epochs: 128,
             max_counter_trials: 1024,
+            prekey_policy: None,
         },
         store_limits: limits(),
     }

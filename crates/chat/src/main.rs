@@ -382,6 +382,7 @@ fn chat_node_options(
         },
         read_depth: recipe.initial_read_depth,
         minimum_depth: recipe.k_min,
+        prekey_policy: None,
     }
 }
 

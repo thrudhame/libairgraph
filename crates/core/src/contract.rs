@@ -376,6 +376,10 @@ pub enum CommandRejection {
     KnockLifetimeOver,
     AcceptanceRejected,
     AcceptanceFull,
+    UnsupportedContactEpoch,
+    PrekeyPolicyRequired,
+    OpeningPending,
+    OpeningFailed,
     ForgetRequiresListener,
     MissingKnowledge,
     MissingAuthor,
@@ -399,6 +403,14 @@ impl fmt::Display for CommandRejection {
             Self::KnockLifetimeOver => f.write_str("the invitation lifetime has ended"),
             Self::AcceptanceRejected => f.write_str("could not build the invitation acceptance"),
             Self::AcceptanceFull => f.write_str("no room for the acceptance checkpoint"),
+            Self::UnsupportedContactEpoch => {
+                f.write_str("first contact requires a conversation epoch of at most 64 hours")
+            }
+            Self::PrekeyPolicyRequired => {
+                f.write_str("first-contact prekey publication requires an explicit valid policy")
+            }
+            Self::OpeningPending => f.write_str("conversation opening has not been placed"),
+            Self::OpeningFailed => f.write_str("conversation opening failed"),
             Self::ForgetRequiresListener => {
                 write!(f, "only an imported listener conversation can be forgotten")
             }

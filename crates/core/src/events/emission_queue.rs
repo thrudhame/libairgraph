@@ -112,6 +112,7 @@ impl Node {
                 || !self.emission_can_try(&conv_id, queue.blocked_at)
                 || self.publication_waits(&conv_id)
                 || self.validate_publication(conv_id).is_err()
+                || self.validate_content_lane(conv_id).is_err()
             {
                 continue;
             }
@@ -175,6 +176,7 @@ impl Node {
                 let due = conv.emission.deadline()?;
                 if self.publication_waits(id)
                     || self.validate_publication(*id).is_err()
+                    || self.validate_content_lane(*id).is_err()
                     || !self.emission_can_try(id, conv.emission.blocked_at)
                 {
                     return None;

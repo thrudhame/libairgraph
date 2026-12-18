@@ -245,6 +245,7 @@ unsafe fn options(raw: AgNodeOptions) -> Result<BlockingOptions, Failure> {
         levers,
         read_depth: raw.read_depth,
         minimum_depth: raw.minimum_depth,
+        prekey_policy: None,
     })
 }
 

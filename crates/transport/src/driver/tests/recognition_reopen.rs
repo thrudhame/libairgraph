@@ -180,6 +180,7 @@ pub(super) fn history_options(path: &Path, rings: &[RingKey]) -> OpenOptions {
             state_limit: ByteLimit(1024 * 1024),
             max_derive_ahead_epochs: 128,
             max_counter_trials: 128,
+            prekey_policy: None,
         },
     }
 }
@@ -704,6 +705,7 @@ async fn r1_census_retries_normal_admission_and_exact_duplicate_does_not_write()
                 state_limit: limit,
                 max_derive_ahead_epochs: 128,
                 max_counter_trials: 128,
+                prekey_policy: None,
             },
         };
         let rounds = if duplicate { 1 } else { 3 };
@@ -941,6 +943,7 @@ async fn r1_archived_holder_reopens_every_durable_member_cut() {
                 state_limit: ByteLimit(1024 * 1024),
                 max_derive_ahead_epochs: 128,
                 max_counter_trials: 128,
+                prekey_policy: None,
             },
             store_limits: limits(),
         },

@@ -1127,6 +1127,7 @@ fn b23_core_join(
         state_limit: ByteLimit(64 * 1024),
         max_derive_ahead_epochs: 2,
         max_counter_trials: 2,
+        prekey_policy: None,
     })
     .unwrap();
     let mut entropy = OsEntropy;

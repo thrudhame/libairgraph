@@ -214,6 +214,17 @@ impl std::fmt::Debug for Opening {
 }
 
 impl Opening {
+    pub(crate) fn new(origin: ContactOrigin, epoch0: u64) -> Self {
+        Self {
+            origin,
+            epoch0,
+            reply_placed: false,
+            local: LocalOpening::Due,
+            peer: PeerOpening::default(),
+            blocked: BTreeMap::new(),
+        }
+    }
+
     pub(crate) fn value(&self) -> Value {
         Value::Array(vec![
             self.origin.value(),
@@ -296,6 +307,14 @@ pub(crate) struct StoredPrekey {
 }
 
 impl StoredPrekey {
+    pub(crate) fn from_genesis(body: PrekeyEntry, position: Position) -> Result<Self, WireError> {
+        if body.start_epoch != position.epoch || body.supersedes.is_some() || body.burn {
+            return Err(BAD);
+        }
+        let digest = hash_canonical(&body.value()?).map_err(|_| BAD)?;
+        Ok(Self { body, digest })
+    }
+
     fn value(&self) -> Value {
         Value::Array(vec![
             self.body.value().expect("validated prekey"),
@@ -461,6 +480,19 @@ impl Prekeys {
 
 impl Snapshot {
     pub(crate) fn validate_openings(&self) -> Result<(), WireError> {
+        for accepted in &self.accepted_knocks {
+            let origin = ContactOrigin::Accepter {
+                thread_id: accepted.thread_id,
+            };
+            if self
+                .conversations
+                .get(&accepted.accepted.keys.conv_id)
+                .and_then(|conv| conv.opening.as_ref())
+                .is_none_or(|opening| opening.origin != origin)
+            {
+                return Err(BAD);
+            }
+        }
         for candidate in &self.acceptance_candidates {
             let expected = ContactOrigin::Requester {
                 thread_id: candidate.thread_id,
@@ -580,6 +612,43 @@ impl Snapshot {
             _ => {}
         }
         Ok(())
+    }
+}
+
+impl Conversation {
+    pub(crate) fn from_first_contact(
+        offer: &KnockOffer,
+        accepted: &OpenedAcceptance,
+        identity: &crate::identity::SelfIdentity,
+        origin: ContactOrigin,
+        epoch0: u64,
+    ) -> Result<Self, WireError> {
+        use crate::author::{Author, WriterIdentity};
+        let knowledge = Knowledge::from_first_contact(offer, accepted, identity, origin, epoch0)
+            .map_err(|_| BAD)?;
+        let local = knowledge
+            .writers
+            .iter()
+            .find(|row| row.cert == identity.local().cert)
+            .ok_or(BAD)?;
+        let tip = local
+            .tip
+            .as_ref()
+            .ok_or(BAD)?
+            .advance(epoch0, 0)
+            .map_err(|_| BAD)?;
+        let author = Author::new(
+            WriterIdentity {
+                local: identity.local().clone(),
+                stream_index: local.stream_index,
+            },
+            tip,
+            None,
+            Vec::new(),
+        );
+        let mut conv = Self::new(knowledge, Some(author));
+        conv.opening = Some(Opening::new(origin, epoch0));
+        Ok(conv)
     }
 }
 

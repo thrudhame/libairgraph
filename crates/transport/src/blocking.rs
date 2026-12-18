@@ -34,6 +34,7 @@ pub struct BlockingOptions {
     pub levers: ReaderLevers,
     pub read_depth: u16,
     pub minimum_depth: u16,
+    pub prekey_policy: Option<airgraph_core::opening::PrekeyPolicy>,
 }
 
 #[derive(Debug)]
@@ -128,6 +129,7 @@ fn node_options(options: BlockingOptions) -> Result<OpenOptions, BlockingError> 
             state_limit: ByteLimit(usize::MAX),
             max_derive_ahead_epochs: 128,
             max_counter_trials: 1024,
+            prekey_policy: options.prekey_policy,
         },
         store_limits: StoreLimits {
             max_state_bytes: usize::MAX,
@@ -423,6 +425,7 @@ mod tests {
             },
             read_depth: 4,
             minimum_depth: 4,
+            prekey_policy: None,
         }
     }
 
