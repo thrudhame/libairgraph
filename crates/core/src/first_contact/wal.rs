@@ -17,6 +17,7 @@ pub struct OutboundKnock {
     pub first_drop: Option<WallTime>,
     pub posted_epochs: BTreeSet<u64>,
     pub observed_epoch: Option<u64>,
+    pub crossed_epoch: bool,
     pub window_closed: bool,
     pub thread: KnockThread,
 }
@@ -28,6 +29,7 @@ impl OutboundKnock {
             first_drop: None,
             posted_epochs: BTreeSet::new(),
             observed_epoch: None,
+            crossed_epoch: false,
             window_closed: false,
             thread,
         }
@@ -60,7 +62,21 @@ impl OutboundKnock {
         self.first_drop
             .get_or_insert(WallTime(Duration::from_secs(now.0.as_secs())));
         self.observed_epoch = self.observed_epoch.max(Some(epoch));
+        self.crossed_epoch |= self
+            .first_drop
+            .is_some_and(|first| epoch != wall_epoch(first));
         self.posted_epochs.insert(epoch)
+    }
+
+    pub(crate) fn observe_epoch(&mut self, epoch: u64) -> bool {
+        let Some(first) = self.first_drop else {
+            return false;
+        };
+        let changed = (!self.crossed_epoch && epoch != wall_epoch(first))
+            || self.observed_epoch.is_none_or(|old| epoch > old);
+        self.crossed_epoch |= epoch != wall_epoch(first);
+        self.observed_epoch = self.observed_epoch.max(Some(epoch));
+        changed
     }
 
     pub(crate) fn close_window(&mut self, now: WallTime) -> bool {
@@ -92,11 +108,12 @@ impl OutboundKnock {
             ),
             Value::Bool(self.window_closed),
             self.observed_epoch.map_or(Value::Null, Value::Uint),
+            Value::Bool(self.crossed_epoch),
         ])
     }
 
     pub(crate) fn restore(value: &Value, local: &SelfIdentity) -> Result<Self, WireError> {
-        let a = tuple(value, 11)?;
+        let a = tuple(value, 12)?;
         let bad = |_| WireError::Schema("outbound knock authority");
         let recipient = Card::from_value(&a[1])?;
         let offer = KnockOffer::from_fields(tuple(&a[2], 10)?)?;
@@ -143,12 +160,21 @@ impl OutboundKnock {
             Value::Null => None,
             ref epoch => Some(epoch.uint()?),
         };
+        let Value::Bool(crossed_epoch) = a[11] else {
+            return Err(WireError::Schema("observed invitation epoch"));
+        };
         let window_seconds = offer.terms.window_hours.saturating_mul(3600);
         let valid = match first_drop {
-            None => posted_epochs.is_empty() && observed_epoch.is_none() && !window_closed,
+            None => {
+                posted_epochs.is_empty()
+                    && observed_epoch.is_none()
+                    && !crossed_epoch
+                    && !window_closed
+            }
             Some(first) => {
                 let end = first.0.saturating_add(Duration::from_secs(window_seconds));
                 posted_epochs.first() == Some(&wall_epoch(first))
+                    && (crossed_epoch || observed_epoch == Some(wall_epoch(first)))
                     && posted_epochs.last().is_some_and(|epoch| {
                         observed_epoch.is_some_and(|observed| observed >= *epoch)
                             && epoch.saturating_mul(airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600)
@@ -164,6 +190,7 @@ impl OutboundKnock {
             first_drop,
             posted_epochs,
             observed_epoch,
+            crossed_epoch,
             window_closed,
             thread: KnockThread {
                 recipient,

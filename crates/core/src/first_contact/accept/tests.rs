@@ -202,6 +202,7 @@ fn acceptance_records_round_trip_exact_body_and_rederive_the_candidate() {
             first_drop: Some(clock(EPOCH)),
             posted_epochs: [EPOCH].into(),
             observed_epoch: Some(EPOCH),
+            crossed_epoch: false,
             window_closed: false,
             thread,
         }],

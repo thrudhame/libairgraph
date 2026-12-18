@@ -303,6 +303,279 @@ fn receipt_among_effects(effects: Effects) -> Input {
 }
 
 #[test]
+fn restored_accepter_finishes_own_history_for_genesis_without_application_text() {
+    let (mut bob, mut entropy, ring) = wake_node(1);
+    let thread = admitted_invitation(&mut bob, &mut entropy, 0);
+    let accepted = bob
+        .accept_knock(thread.keys.thread_id, &mut entropy)
+        .unwrap();
+    let saved = phase2_checkpoint(&accepted);
+    let row = &saved.accepted_knocks[0];
+    let id = row.accepted.keys.conv_id;
+    let shelf = covering_read_shelf(row.drops()[&0].boxed.placement()).unwrap();
+    bob.tenants
+        .insert(shelf, Tenant::new(shelf, Node::ttl(), usize::MAX));
+    open_write_gate(&mut bob, ring, shelf);
+    let placement = bob
+        .step(persistence_receipt(accepted), bob.last_clock, &mut entropy)
+        .unwrap();
+    let placed = phase2_checkpoint(
+        &placement
+            .into_iter()
+            .filter(|effect| matches!(effect, Effect::Persist(_)))
+            .collect(),
+    );
+
+    let (mut restarted, _, ring) = wake_node(1);
+    restarted.config.prekey_policy = bob.config.prekey_policy;
+    restarted.install_restored(placed);
+    assert!(restarted.emission_active.is_empty());
+    assert!(restarted.waiting_publications.is_empty());
+    assert!(restarted.advance_openings(&mut entropy).unwrap().is_none());
+    assert!(restarted.ready_own_writer().is_none());
+
+    let context = restarted.context_for(ring).unwrap();
+    restarted
+        .restored_writers
+        .get_mut(&id)
+        .unwrap()
+        .rings
+        .get_mut(&ring)
+        .unwrap()
+        .context = Some(context);
+    assert_eq!(restarted.ready_own_writer(), Some(id));
+    let effects = restarted
+        .step(Input::ClockAdvanced, restarted.last_clock, &mut entropy)
+        .unwrap();
+    let persistence = effects
+        .into_iter()
+        .filter(|effect| matches!(effect, Effect::Persist(_)))
+        .collect();
+    let PersistOperation::ReserveIntent { scope, .. } = checkpoint(&persistence) else {
+        panic!("the automatic genesis must reserve after the own-history fence");
+    };
+    assert_eq!(scope.conv_id, id);
+    assert_eq!(scope.count, 1);
+}
+
+#[test]
+fn requester_controls_place_before_text_and_accepter_reopens_blocked_text() {
+    use crate::first_contact::{AcceptanceCandidate, CandidateRoot, OutboundKnock};
+    use crate::identity::provision_fresh_identity;
+    use crate::opening::LocalOpening;
+    use airgraph_crypto::Secret;
+    use airgraph_wire::schema::EntryBody;
+
+    let (mut bob, mut entropy, _) = wake_node(1);
+    bob.online = false;
+    let thread = admitted_invitation(&mut bob, &mut entropy, 0);
+    let clock = bob.last_clock;
+    let acceptance = bob
+        .accept_knock(thread.keys.thread_id, &mut entropy)
+        .unwrap();
+    bob.step(persistence_receipt(acceptance), clock, &mut entropy)
+        .unwrap();
+    let (mut alice, _, ring) = wake_node(2);
+    let requester = provision_fresh_identity(&Secret::new([3; 32]), Secret::new([4; 32])).unwrap();
+    let accepted = crate::first_contact::accept::open_acceptance(
+        &requester,
+        &thread,
+        0,
+        &bob.state.accepted_knocks[0].drops()[&0].boxed,
+    )
+    .unwrap();
+    let conv_id = accepted.keys.conv_id;
+    let thread_id = thread.keys.thread_id;
+    alice.config.prekey_policy = bob.config.prekey_policy;
+    alice.state.self_identity = Some(requester);
+    let mut outbound = OutboundKnock::queued(clock.wall, thread);
+    assert!(outbound.record_release(0, clock.wall));
+    alice.state.outbound_knocks.push(outbound);
+    alice.state.acceptance_candidates.push(AcceptanceCandidate {
+        thread_id,
+        found_epoch: 0,
+        accepted,
+        root: CandidateRoot::Pending,
+    });
+    wake_contact(&mut alice, ring, holder_peer(61));
+    let install = alice.install_candidate().unwrap().unwrap();
+    alice
+        .step(persistence_receipt(install), clock, &mut entropy)
+        .unwrap();
+
+    let publish = Command::PublishKeyed {
+        conv_id,
+        key: 57,
+        payload: b"first".to_vec(),
+    };
+    let queue = alice
+        .step(publish.encode(CommandId(1)).unwrap(), clock, &mut entropy)
+        .unwrap();
+    let intent = alice
+        .step(receipt_among_effects(queue), clock, &mut entropy)
+        .unwrap();
+    let controls = alice
+        .step(receipt_among_effects(intent), clock, &mut entropy)
+        .unwrap();
+    let PersistOperation::CommitExact { state, .. } = checkpoint(&controls) else {
+        panic!("two opening controls before first text")
+    };
+    let mut exact = Snapshot::decode(state).unwrap();
+    let opening = exact.outbox[0].clone();
+    let conv = &exact.conversations[&conv_id];
+    assert_eq!(conv.emission.items.len(), 1);
+    assert!(conv.publication_result(57).is_none());
+    let entries = crate::receiver::verify_open_entry(
+        &conv.knowledge,
+        &opening.boxed,
+        &[opening.position.epoch],
+        opening.first_counter()..opening.first_counter() + 2,
+        8,
+    )
+    .unwrap()
+    .entries;
+    let [fate, genesis] = entries.as_slice() else {
+        panic!("one piece carrying DESIGNATE and PREKEY")
+    };
+    assert!(matches!(&fate.body, EntryBody::Fate(fate) if fate.winner.is_none()));
+    assert!(fate.parents.is_empty());
+    assert!(matches!(genesis.body, EntryBody::Prekey(_)));
+    assert_eq!(genesis.parents, [fate.entry_id]);
+
+    let next = conv
+        .knowledge
+        .clock
+        .boundary(opening.position.epoch + 1)
+        .unwrap();
+    assert!(exact.erase_expired(next, Node::ttl()));
+    let stale = &exact.conversations[&conv_id];
+    assert!(matches!(
+        stale.opening.as_ref().unwrap().local,
+        LocalOpening::Failed(_)
+    ));
+    assert_eq!(stale.emission.items.len(), 1);
+    assert!(stale.publication_result(57).is_none());
+
+    let shelf = covering_read_shelf(opening.boxed.placement()).unwrap();
+    alice
+        .tenants
+        .entry(shelf)
+        .or_insert_with(|| Tenant::new(shelf, Node::ttl(), usize::MAX));
+    open_write_gate(&mut alice, ring, shelf);
+    let placement = alice
+        .step(receipt_among_effects(controls), clock, &mut entropy)
+        .unwrap();
+    let (placed, _) = c16_checkpoint(&placement);
+    assert_eq!(placed.conversations[&conv_id].emission.items.len(), 1);
+    assert!(placed.outbox.is_empty());
+    let intent = alice
+        .step(receipt_among_effects(placement), clock, &mut entropy)
+        .unwrap();
+    let text = alice
+        .step(receipt_among_effects(intent), clock, &mut entropy)
+        .unwrap();
+    let PersistOperation::CommitExact { state, .. } = checkpoint(&text) else {
+        panic!("the ordinary text gets its own exact write after opening placement")
+    };
+    let sent = Snapshot::decode(state).unwrap();
+    let text = &sent.outbox[0];
+    assert_eq!(
+        sent.conversations[&conv_id]
+            .publication_result(57)
+            .unwrap()
+            .entry_id,
+        text.entry_id
+    );
+
+    let received = replay_opening_box(&mut bob, &mut entropy, &text.boxed);
+    assert!(
+        !received
+            .iter()
+            .any(|event| matches!(event, NodeEvent::Message { .. }))
+    );
+    let before = &bob.state.conversations[&conv_id];
+    assert!(!before.opening.as_ref().unwrap().blocked.is_empty());
+    assert!(bob.state.batch.processing.contains_key(&text.boxed.id()));
+    assert!(bob.requires_process(&text.boxed.body_hash()));
+    let image = bob.state.encode(bob.config.state_limit).unwrap();
+    let mut reopened = Node::new(bob.config).unwrap();
+    assert!(
+        reopened
+            .step(Input::Restore(image), clock, &mut entropy)
+            .unwrap()
+            .is_empty()
+    );
+
+    let received = replay_opening_box(&mut reopened, &mut entropy, &opening.boxed);
+    let mut progress = received.iter().filter_map(|event| match event {
+        NodeEvent::ConversationChanged(state) => Some((state.peer_proven, state.peer_genesis)),
+        NodeEvent::Message {
+            entry_id, payload, ..
+        } => {
+            assert_eq!(
+                (*entry_id, payload.as_slice()),
+                (text.entry_id, b"first".as_slice())
+            );
+            Some((false, false))
+        }
+        _ => None,
+    });
+    assert_eq!(progress.next(), Some((true, false)));
+    assert_eq!(progress.next(), Some((true, true)));
+    assert_eq!(progress.next(), Some((false, false)));
+    assert_eq!(progress.next(), None);
+    assert!(reopened.state.batch.processing.is_empty());
+    assert!(!reopened.requires_process(&text.boxed.body_hash()));
+}
+
+fn replay_opening_box(
+    node: &mut Node,
+    entropy: &mut Sequence,
+    boxed: &VerifiedBox,
+) -> Vec<NodeEvent> {
+    node.next_batch.insert(
+        boxed.id(),
+        BodyWork {
+            boxed: boxed.clone(),
+            received: node.current_wall(),
+            replay: false,
+        },
+    );
+    let mut received = Vec::new();
+    let mut effects = node.schedule_open_entries().unwrap();
+    while !effects.is_empty() {
+        let mut next = Vec::new();
+        for effect in effects {
+            match effect {
+                Effect::Persist(request) => next.extend(
+                    node.step(
+                        persistence_receipt(vec![Effect::Persist(request)]),
+                        node.last_clock,
+                        entropy,
+                    )
+                    .unwrap(),
+                ),
+                Effect::ArmDeadline(deadline)
+                    if node
+                        .deadlines
+                        .get(&deadline.token)
+                        .is_some_and(Task::is_open_entries) =>
+                {
+                    next.extend(
+                        node.step(Input::Deadline(deadline.token), node.last_clock, entropy)
+                            .unwrap(),
+                    );
+                }
+                Effect::Emit(event) => received.push(decode_event(&event).unwrap()),
+                _ => {}
+            }
+        }
+        effects = next;
+    }
+    received
+}
+
+#[test]
 fn accepting_an_older_invitation_requires_two_receipts_before_registration() {
     let (mut node, mut entropy, key) = wake_node(1);
     node.kcontrol = KControl::new(16, 16);

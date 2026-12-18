@@ -3546,6 +3546,25 @@ impl Node {
             _ => Err(DriverError::PersistenceProtocol),
         }
     }
+
+    pub async fn list_conversation_states(
+        &mut self,
+    ) -> Result<Vec<crate::ConversationState>, DriverError> {
+        let id = self
+            .command_boundary(Command::ListConversationStates, true)
+            .await?;
+        let index = self.events.iter().position(|output| matches!(
+            output, Output::Event(OwnedEvent { command: Some(command), event: NodeEvent::ConversationStates(_) })
+                if *command == id
+        )).ok_or(DriverError::PersistenceProtocol)?;
+        match self.events.remove(index) {
+            Some(Output::Event(OwnedEvent {
+                event: NodeEvent::ConversationStates(rows),
+                ..
+            })) => Ok(rows),
+            _ => Err(DriverError::PersistenceProtocol),
+        }
+    }
     pub async fn acknowledge(&mut self, entry_id: [u8; 32]) -> Result<CommandId, DriverError> {
         self.command_boundary(Command::Acknowledge { entry_id }, true)
             .await

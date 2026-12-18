@@ -93,6 +93,13 @@ fn report_output(output: Output) {
                 hex(&e_b),
                 hex(&conv_id)
             ),
+            NodeEvent::ConversationChanged(state) => println!(
+                "conversation {} {:?} {} {}",
+                hex(&state.conv_id),
+                state.capability,
+                state.peer_proven,
+                state.peer_genesis,
+            ),
             _ => {}
         },
         Output::Observation(Trace::Policy(observation)) => match observation {
@@ -438,6 +445,8 @@ fn reply_uses_tenant_custody_and_survives_both_process_restarts() {
     });
     let expected = format!("candidate {thread} {} {} {epoch}", hex(&e_b), hex(&conv));
     alice.wait_for(&mut seed, |line| line == expected);
+    let installed = format!("conversation {} Undesignated ", hex(&conv));
+    alice.wait_for(&mut seed, |line| line.starts_with(&installed));
     alice.close();
     let first_alice = alice.transcript.clone();
     assert_eq!(
@@ -457,7 +466,10 @@ fn reply_uses_tenant_custody_and_survives_both_process_restarts() {
     assert_eq!(candidate.found_epoch, epoch);
     assert_eq!(candidate.accepted.binding.ephemeral_public, e_b);
     assert_eq!(candidate.accepted.keys.conv_id, conv);
-    assert!(saved.conversations.is_empty());
+    assert_eq!(
+        saved.conversations.keys().copied().collect::<Vec<_>>(),
+        [conv]
+    );
     std::mem::drop(store);
 
     let mut alice = Participant::open(&alice_path, alice_addr, seed_addr);

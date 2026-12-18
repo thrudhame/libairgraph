@@ -150,9 +150,14 @@ impl Node {
                         own_shelves.entry(shelf).or_default().insert(conv_id);
                     }
                 }
-                // Only the initial reconnect inventory or the exact restored
-                // writer's unmapped pass can discover unheld historical shelves.
-                if (reconnect || own)
+                // Reconnect, own-history verification, and an incomplete peer
+                // opening can each discover unheld historical shelves.
+                let opening_peer = conv.opening_needs_history()
+                    && conv
+                        .author
+                        .as_ref()
+                        .is_some_and(|author| row.stream_index != author.identity.stream_index);
+                if (reconnect || own || opening_peer)
                     && let Some(tip) = &row.tip
                 {
                     for epoch in knowledge.clock.recovery_epochs(wall).rev() {

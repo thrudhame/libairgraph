@@ -129,6 +129,8 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> Result<(AgEvent, Vec<u8>)
         }
         NodeEvent::Conversations(_) => unreachable!("the driver owns list command replies"),
         NodeEvent::Knocks(_)
+        | NodeEvent::ConversationChanged(_)
+        | NodeEvent::ConversationStates(_)
         | NodeEvent::KnockReceived { .. }
         | NodeEvent::AcceptanceCandidate { .. } => {
             unreachable!("first-contact events are Rust-only")

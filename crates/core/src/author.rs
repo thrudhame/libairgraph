@@ -321,6 +321,27 @@ impl Author {
             [payload],
         )? == 1)
     }
+
+    pub(crate) fn fits_after_opening(
+        &self,
+        conv_id: [u8; 32],
+        epoch: u64,
+        now: WallTime,
+        depth: u16,
+        controls: usize,
+        payload: &[u8],
+    ) -> Result<bool, AuthorError> {
+        let first = reserve_position(self.high_water, epoch).ok_or(AuthorError::Position)?;
+        let first_content = batch_position(first, controls)?;
+        Ok(entries_batch_fits(
+            conv_id,
+            first_content,
+            &[[0; 32]],
+            now.0.as_secs(),
+            depth,
+            [payload],
+        )? == 1)
+    }
     pub fn commit_entry(
         &mut self,
         durable_intent: TransactionId,

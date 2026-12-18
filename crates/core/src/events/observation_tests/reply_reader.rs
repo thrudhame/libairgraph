@@ -31,6 +31,147 @@ fn terms() -> KnockTerms {
     }
 }
 
+fn stored_candidate() -> (Node, Sequence, [u8; 32]) {
+    use crate::first_contact::{
+        AcceptanceCandidate, CandidateRoot, OutboundKnock, accept::open_acceptance,
+    };
+    let (mut node, mut entropy, _, bob, _) = contacts();
+    node.online = false;
+    let alice = node.state.self_identity.as_ref().unwrap();
+    let (card, pq) = decode_shareable_card(&bob.export_card().unwrap()).unwrap();
+    let thread = build_knock_thread(alice, card, &pq, terms(), &mut entropy).unwrap();
+    let knock = seal_knock_drop(&thread, 0, M1_CARD_DEPTH, &mut entropy).unwrap();
+    let admitted = open_knock_drop(&bob, 0, M1_CARD_DEPTH, &knock).unwrap();
+    let reply = build_acceptance(
+        &bob,
+        &admitted,
+        |stream_index| {
+            vec![WriterRow {
+                card: bob.card(),
+                generation: 1,
+                cert: bob.local().cert,
+                stream_index,
+                status: 0,
+                tip: None,
+            }]
+        },
+        &mut entropy,
+    )
+    .unwrap()
+    .recordable()
+    .seal_drop(
+        &admitted.keys,
+        0,
+        node.kcontrol.read_depth() + 1,
+        &mut entropy,
+    )
+    .unwrap();
+    let accepted = open_acceptance(alice, &thread, 0, &reply).unwrap();
+    let conv_id = accepted.keys.conv_id;
+    let thread_id = thread.keys.thread_id;
+    let now = node.current_wall();
+    let mut outbound = OutboundKnock::queued(now, thread);
+    assert!(outbound.record_release(0, now));
+    node.state.outbound_knocks.push(outbound);
+    node.state.acceptance_candidates.push(AcceptanceCandidate {
+        thread_id,
+        found_epoch: 0,
+        accepted,
+        root: CandidateRoot::Pending,
+    });
+    (node, entropy, conv_id)
+}
+
+#[test]
+fn restores_and_installs_non_crossed_candidate_without_any_local_stream_entry() {
+    let (node, mut entropy, conv_id) = stored_candidate();
+    let clock = node.last_clock;
+    let mut reopened = Node::new(node.config).unwrap();
+    let image = node.state.encode(reopened.config.state_limit).unwrap();
+    let mut effects = reopened
+        .step(Input::Restore(image), clock, &mut entropy)
+        .unwrap();
+    if effects.is_empty() {
+        effects = reopened
+            .step(Input::ClockAdvanced, clock, &mut entropy)
+            .unwrap();
+    }
+    let state = phase2_checkpoint(&effects);
+    let conv = &state.conversations[&conv_id];
+    assert_eq!(
+        state.acceptance_candidates[0].root,
+        crate::first_contact::CandidateRoot::Settled {
+            epoch0: 0,
+            witness: None
+        }
+    );
+    assert_eq!(
+        conv.opening.as_ref().unwrap().local,
+        crate::opening::LocalOpening::Due
+    );
+    assert!(conv.author.as_ref().unwrap().high_water().is_none());
+    assert!(conv.prekeys.own.is_none());
+    assert!(state.outbox.is_empty());
+}
+
+#[test]
+fn observed_epoch_turn_holds_candidate_after_restore_with_clock_rollback() {
+    let (mut node, mut entropy, conv_id) = stored_candidate();
+    assert!(node.state.outbound_knocks[0].observe_epoch(1));
+    let image = node.state.encode(node.config.state_limit).unwrap();
+    let mut reopened = Node::new(node.config).unwrap();
+    let effects = reopened
+        .step(Input::Restore(image), node.last_clock, &mut entropy)
+        .unwrap();
+    assert!(effects.is_empty());
+    assert_eq!(
+        reopened.conversation_state(conv_id).capability,
+        ConversationCapability::WaitingForRoot
+    );
+    assert_eq!(
+        reopened.opening_queues_publication(conv_id),
+        Err(CommandRejection::OpeningPending)
+    );
+}
+
+#[test]
+fn same_edition_late_install_pulls_the_peers_historical_stream() {
+    let (mut node, mut entropy, conv_id) = stored_candidate();
+    let ring = node.config.rings[0].key;
+    node.online = true;
+    wake_contact(&mut node, ring, holder_peer(61));
+    node.last_clock.wall = WallTime(Duration::from_secs(24 * 3600));
+    let activation = node.install_candidate().unwrap().unwrap();
+    node.step(
+        persistence_receipt(activation),
+        node.last_clock,
+        &mut entropy,
+    )
+    .unwrap();
+    let conv = &node.state.conversations[&conv_id];
+    let local = conv.author.as_ref().unwrap().identity.stream_index;
+    let remote = conv
+        .knowledge
+        .writers
+        .iter()
+        .find(|row| row.stream_index != local)
+        .unwrap();
+    let now = node.current_wall();
+    assert!(!conv.knowledge.clock.held_epochs(now).contains(&0));
+    assert!(conv.receive_epochs(now, true).contains(&0));
+    let shelf = stream_shelf(
+        &conv.knowledge.secret,
+        &remote.stream_index,
+        0,
+        node.kcontrol.read_depth(),
+    )
+    .unwrap();
+    assert!(
+        node.active_reader_pull(node.context_for(ring).unwrap(), shelf)
+            .is_some()
+    );
+}
+
 #[test]
 fn current_reply_owner_records_each_authenticated_device_once() {
     let (mut node, mut entropy, ring, bob, bob_two) = contacts();

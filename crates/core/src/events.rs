@@ -60,12 +60,14 @@ use zeroize::{Zeroize, Zeroizing};
 mod depth_work;
 mod discovery_pace;
 mod emission_queue;
+mod first_contact_opening;
 mod knocks;
 mod opening_publication;
 mod pull_schedule;
 pub use depth_work::DepthObservation;
 use depth_work::DepthWork;
 use discovery_pace::DiscoveryPace;
+pub use first_contact_opening::{ConversationCapability, ConversationState};
 use pull_schedule::{PullPriority, PullScope, covering_read_shelf};
 
 pub const COMMAND_SCHEMA: SchemaVersion = SchemaVersion(4);
@@ -166,6 +168,7 @@ pub enum Command {
         author_fingerprint: [u8; 32],
     },
     ListConversations,
+    ListConversationStates,
     SendKnock {
         card: String,
         terms: crate::first_contact::KnockTerms,
@@ -215,6 +218,7 @@ impl Command {
                 b(&author_fingerprint),
             ]),
             Self::ListConversations => Value::Array(vec![Value::Uint(7)]),
+            Self::ListConversationStates => Value::Array(vec![Value::Uint(15)]),
             Self::SendKnock { card, terms } => Value::Array(vec![
                 Value::Uint(12),
                 Value::Text(card),
@@ -294,6 +298,7 @@ fn decode_command_value(value: &Value) -> Result<Command, StepError> {
             author_fingerprint: fields[2].fixed().map_err(bad)?,
         }),
         (7, 1) => Ok(Command::ListConversations),
+        (15, 1) => Ok(Command::ListConversationStates),
         (5, 3) => Ok(Command::PublishTo {
             conv_id: fields[1].fixed().map_err(bad)?,
             payload: fields[2].bytes().map_err(bad)?.to_vec(),
@@ -347,6 +352,8 @@ pub use knocks::{KnockInfo, Knocks};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeEvent {
+    ConversationChanged(ConversationState),
+    ConversationStates(Vec<ConversationState>),
     Conversations(Vec<ConversationInfo>),
     Knocks(Knocks),
     KnockReceived {
@@ -534,6 +541,11 @@ pub enum AskDecision {
 
 fn event_value(event: &NodeEvent) -> Value {
     match event {
+        NodeEvent::ConversationChanged(state) => Value::Array(vec![Value::Uint(23), state.value()]),
+        NodeEvent::ConversationStates(rows) => Value::Array(vec![
+            Value::Uint(24),
+            Value::Array(rows.iter().map(ConversationState::value).collect()),
+        ]),
         NodeEvent::Knocks(rows) => Value::Array(vec![
             Value::Uint(20),
             Value::Array(rows.outbound.iter().map(KnockInfo::value).collect()),
@@ -890,6 +902,17 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
             conv_id: fields[3].fixed().map_err(bad)?,
             found_epoch: fields[4].uint().map_err(bad)?,
         }),
+        (23, 2) => Ok(NodeEvent::ConversationChanged(ConversationState::parse(
+            &fields[1],
+        )?)),
+        (24, 2) => Ok(NodeEvent::ConversationStates(
+            fields[1]
+                .array()
+                .map_err(bad)?
+                .iter()
+                .map(ConversationState::parse)
+                .collect::<Result<_, _>>()?,
+        )),
         _ => Err(StepError::InvalidInput),
     }
 }
@@ -1618,6 +1641,7 @@ enum AfterDurable {
     CensusCommitted(Shelf),
     AcceptanceRecorded(Box<knocks::PendingAcceptance>),
     AcceptancePlaced(Box<knocks::PendingPlacement>),
+    CandidateInstalled(ConversationId),
     AppAck([u8; 32]),
     KnockQueued,
     KnockDeposits(Vec<knocks::KnockDeposit>),
@@ -7630,7 +7654,7 @@ impl Node {
     ) {
         let blob = boxed.id();
         let hash = boxed.body_hash();
-        if !self.requires_process(&hash) {
+        if self.opening_body_blocked(blob) || !self.requires_process(&hash) {
             return;
         }
         let held = self.holding_index.original(&self.state.held, blob, hash);
@@ -7682,7 +7706,7 @@ impl Node {
                 conversation: conv_id,
             };
             let knowledge = &conv.knowledge;
-            let eligible = knowledge.receive_epochs(wall, private_live);
+            let eligible = conv.receive_epochs(wall, private_live);
             if self.pending_open.contains_key(&key)
                 || self
                     .state
@@ -7799,11 +7823,19 @@ impl Node {
         expires: WallTime,
         read: &mut ReadBoxBody<'_>,
     ) -> Result<(Vec<NodeEvent>, Option<ProcessCounters>), StepError> {
+        use crate::opening::{BlockedOpening, OpeningEntry};
+        use first_contact_opening::{OpeningAction, classify_contact_entry};
         let wall = self.current_wall();
         let private_live = self.private_receive_is_live();
         let conv_id = scanner.conv_id();
         let authenticated = scanner.authenticated();
         let piece_id = PieceId::of(authenticated.signer(), &authenticated.piece);
+        let acceptance = self
+            .state
+            .accepted_knocks
+            .iter()
+            .find(|row| row.accepted.keys.conv_id == conv_id)
+            .map(|row| &row.accepted);
         let conv = self
             .state
             .conversations
@@ -7813,6 +7845,7 @@ impl Node {
         let piece_conflict = self.state.piece_history.conflicted(piece_id);
         let mut pin_source = false;
         let mut opened_receipt = false;
+        let mut released_processing = false;
         let hash = source.body_hash();
         let admission = if piece_conflict {
             EntryAdmission::EvidenceOnly
@@ -7824,24 +7857,13 @@ impl Node {
             .author
             .as_ref()
             .is_none_or(|author| author.identity.local.cert.device_pub != authenticated.signer());
-        let awaiting_requester = peer
-            && conv
-                .opening
-                .as_ref()
-                .is_some_and(|opening| !opening.origin.is_requester());
         for entry in entries {
-            let peer_genesis = if peer
-                && let airgraph_wire::schema::EntryBody::Prekey(body) = &entry.body
-                && conv
-                    .opening
-                    .as_ref()
-                    .is_some_and(|opening| opening.origin.is_requester())
-            {
-                crate::opening::StoredPrekey::from_genesis(body.clone(), entry.position).ok()
+            let mut action = if peer && !piece_conflict {
+                classify_contact_entry(conv.opening.as_ref(), acceptance, &entry)
             } else {
-                None
+                OpeningAction::Ordinary
             };
-            let entry_admission = if awaiting_requester {
+            let entry_admission = if !action.installs() {
                 EntryAdmission::EvidenceOnly
             } else {
                 admission
@@ -7849,16 +7871,77 @@ impl Node {
             let installation = conv
                 .reader
                 .record_received(&entry, hash, entry_admission, expires);
-            if matches!(installation, Installation::New | Installation::Older)
-                && let Some(genesis) = peer_genesis
-                && let Some(opening) = conv.opening.as_mut()
-                && opening.peer.genesis.is_none()
+            if peer
+                && !piece_conflict
+                && let Some(opening) = &mut conv.opening
             {
-                opening.peer.genesis = Some(crate::opening::OpeningEntry {
-                    position: entry.position,
-                    entry_id: entry.entry_id,
-                });
-                conv.prekeys.peer = Some(genesis);
+                let key = (entry.position, entry.entry_id);
+                if let OpeningAction::Wait(parent, predecessor) = action
+                    && installation == Installation::EvidenceOnly
+                {
+                    let box_id = source.id();
+                    if let std::collections::btree_map::Entry::Vacant(link) =
+                        opening.blocked.entry(key)
+                    {
+                        link.insert(BlockedOpening {
+                            parent,
+                            box_id,
+                            predecessor,
+                        });
+                        self.state
+                            .batch
+                            .processing
+                            .entry(box_id)
+                            .or_insert_with(|| {
+                                (
+                                    source.clone(),
+                                    WallTime(expires.0.saturating_sub(Self::ttl())),
+                                )
+                            });
+                    }
+                    action = OpeningAction::Reject;
+                } else {
+                    released_processing |= opening.blocked.remove(&key).is_some();
+                }
+                let opening_disputed = installation == Installation::Fork
+                    && [
+                        opening.peer.fate,
+                        opening.peer.genesis,
+                        opening.peer.first_content,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|point| point.position == entry.position);
+                if opening_disputed {
+                    action = OpeningAction::Fail;
+                }
+                let apply = matches!(installation, Installation::New | Installation::Older)
+                    || opening_disputed
+                    || matches!(action, OpeningAction::Fail)
+                        && installation == Installation::EvidenceOnly;
+                if apply {
+                    let before = ConversationState::installed(conv);
+                    let point = OpeningEntry {
+                        position: entry.position,
+                        entry_id: entry.entry_id,
+                    };
+                    action.apply(conv, point);
+                    let after = ConversationState::installed(conv);
+                    if before != after {
+                        events.push(NodeEvent::ConversationChanged(after));
+                    }
+                    if let Some(row) = self
+                        .state
+                        .acceptance_candidates
+                        .iter_mut()
+                        .find(|row| row.accepted.keys.conv_id == conv_id)
+                        && let crate::first_contact::CandidateRoot::Settled { witness, .. } =
+                            &mut row.root
+                        && entry_admission == EntryAdmission::Install
+                    {
+                        witness.get_or_insert(point);
+                    }
+                }
             }
             if peer {
                 conv.reader.record_attestation(&entry);
@@ -7879,7 +7962,7 @@ impl Node {
                         .process_coverage
                         .dispute_position(conv_id, entry.stream_position());
                     let archive = conv.knowledge.clock.recovery_epochs(wall);
-                    let epochs = conv.knowledge.receive_epochs(wall, private_live);
+                    let epochs = conv.receive_epochs(wall, private_live);
                     let maximum_derive = self
                         .config
                         .max_derive_ahead_epochs
@@ -7940,7 +8023,7 @@ impl Node {
                 (
                     Installation::New | Installation::Older | Installation::Duplicate,
                     Some(content),
-                ) if !piece_conflict
+                ) if entry_admission == EntryAdmission::Install
                     && !self.state.acknowledged.contains(&entry.entry_id)
                     && (installation != Installation::Duplicate
                         || replay && conv.reader.is_original_unforked_receipt(&entry)) =>
@@ -7971,13 +8054,21 @@ impl Node {
                 }
                 _ => {}
             }
-            if installation != Installation::Duplicate {
+            if installation != Installation::Duplicate
+                && (conv.opening.is_none() || entry_admission == EntryAdmission::Install)
+            {
                 self.state.batch.completed.insert(entry.entry_id);
             }
         }
-        let complete = scanner
-            .completed_positions()
-            .filter(|_| !piece_conflict && !awaiting_requester);
+        let complete = scanner.completed_positions().filter(|(positions, _)| {
+            !piece_conflict
+                && (conv.opening.is_none()
+                    || !peer
+                    || positions.iter().all(|&position| {
+                        conv.reader
+                            .has_install_at((authenticated.cert, scanner.stream(), position))
+                    }))
+        });
         let coverage = complete.and_then(|(positions, all_verified)| {
             (all_verified
                 && positions.iter().all(|&position| {
@@ -8005,6 +8096,9 @@ impl Node {
                 blob_ref: authenticated.piece.frag.blob_ref,
             });
         }
+        if released_processing {
+            self.state.retire_unowned_processing();
+        }
         Ok((events, coverage))
     }
 
@@ -8015,9 +8109,7 @@ impl Node {
     fn requires_process_in_phase(&self, hash: &[u8; 32], private_live: bool) -> bool {
         self.state.conversations.is_empty()
             || self.state.conversations.values().any(|conv| {
-                let epochs = conv
-                    .knowledge
-                    .receive_epochs(self.current_wall(), private_live);
+                let epochs = conv.receive_epochs(self.current_wall(), private_live);
                 !self
                     .state
                     .process_coverage
@@ -8026,7 +8118,16 @@ impl Node {
     }
 
     fn context_covered(&self, hash: &[u8; 32], knowledge: &crate::identity::Knowledge) -> bool {
-        let epochs = knowledge.receive_epochs(self.current_wall(), self.private_receive_is_live());
+        let now = self.current_wall();
+        let private_live = self.private_receive_is_live();
+        let epochs = self
+            .state
+            .conversations
+            .get(&knowledge.conv_id)
+            .map_or_else(
+                || knowledge.receive_epochs(now, private_live),
+                |conv| conv.receive_epochs(now, private_live),
+            );
         self.state.process_coverage.covers(hash, knowledge, &epochs)
     }
 
@@ -8037,7 +8138,7 @@ impl Node {
         proof: &ProcessProof,
     ) -> Vec<ReceiptMember> {
         let knowledge = &conv.knowledge;
-        if !knowledge
+        if !conv
             .receive_epochs(self.current_wall(), self.private_receive_is_live())
             .contains(&proof.epoch)
             || self.state.piece_history.conflicted(proof.piece)
@@ -8215,6 +8316,9 @@ impl Node {
         let needs_body = |boxed: &VerifiedBox| {
             let id = boxed.id();
             let hash = boxed.body_hash();
+            if self.opening_body_blocked(id) {
+                return false;
+            }
             if self
                 .state
                 .batch
@@ -8339,7 +8443,7 @@ impl Node {
         self.state
             .conversations
             .values()
-            .any(|conv| conv.knowledge.needs_private_wipe(cutoff))
+            .any(|conv| !conv.opening_needs_history() && conv.knowledge.needs_private_wipe(cutoff))
     }
 
     // Called only with no write in flight. The authority comes from the
@@ -8350,6 +8454,9 @@ impl Node {
         };
         let mut changed = false;
         for conv in self.state.conversations.values_mut() {
+            if conv.opening_needs_history() {
+                continue;
+            }
             changed |= conv
                 .knowledge
                 .wipe_private_slice(cutoff, self.config.max_derive_ahead_epochs)
@@ -8489,7 +8596,18 @@ impl Node {
     }
 
     fn complete_body_when_idle(&mut self, id: [u8; 32]) -> bool {
-        !self.pending_open.keys().any(|key| key.blob == id) && self.state.batch.finish_body(&id)
+        if self.pending_open.keys().any(|key| key.blob == id) {
+            return false;
+        }
+        if self.opening_body_blocked(id) {
+            return self
+                .state
+                .batch
+                .remaining
+                .as_mut()
+                .is_some_and(|ids| ids.remove(&id));
+        }
+        self.state.batch.finish_body(&id)
     }
 
     fn expire_batch_work(&mut self, now: WallTime, private_live: bool) {
@@ -8510,8 +8628,7 @@ impl Node {
                  scanner, received, ..
              }| {
                 let live = conversations.get(&scanner.conv_id()).is_some_and(|conv| {
-                    conv.knowledge
-                        .receive_epochs(now, private_live)
+                    conv.receive_epochs(now, private_live)
                         .contains(&scanner.epoch())
                 }) && !crate::clock::receipt_expired(*received, Self::ttl(), now);
                 if !live && self.state.batch.processing.contains_key(&key.blob) {
@@ -8594,7 +8711,13 @@ impl Node {
             return self.probe_receive_bodies(read);
         }
         if self.pending_open.is_empty() {
-            if !self.state.batch.processing.is_empty() {
+            if self
+                .state
+                .batch
+                .processing
+                .keys()
+                .any(|&id| !self.opening_body_blocked(id))
+            {
                 return Err(StepError::InvalidInput);
             }
             // All available work was processed or expired. Restored missing
@@ -8895,6 +9018,7 @@ impl Node {
         entropy: &mut dyn Entropy,
     ) -> Result<(), StepError> {
         self.record_completed_epochs(previous_wall, clock.wall)?;
+        self.observe_contact_epoch();
         let private_live = self.private_receive_is_live();
         for (id, writer) in &mut self.restored_writers {
             writer.expire_candidates(clock.wall);
@@ -8925,6 +9049,21 @@ impl Node {
             || examined
             || self.state.recovery_floor_changed(previous_wall, clock.wall);
         let archive_managed = self.committed_serving.is_some();
+        let at_risk: Vec<_> = if wall_due || epoch_due {
+            self.state
+                .conversations
+                .iter()
+                .filter_map(|(&id, conv)| {
+                    let opening = conv.opening.as_ref()?;
+                    (!opening.peer.failed
+                        && (matches!(opening.local, crate::opening::LocalOpening::Committed(..))
+                            || !opening.blocked.is_empty()))
+                    .then_some(id)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.scrub_pending |= self.state.erase_due(
             clock.wall,
             Self::ttl(),
@@ -8933,6 +9072,17 @@ impl Node {
             backwards,
             !archive_managed,
         );
+        let failed: Vec<_> = at_risk
+            .into_iter()
+            .filter_map(|id| {
+                let state = self.conversation_state(id);
+                let opening = self.state.conversations[&id].opening.as_ref().unwrap();
+                (opening.peer.failed
+                    || matches!(opening.local, crate::opening::LocalOpening::Failed(_)))
+                .then_some(NodeEvent::ConversationChanged(state))
+            })
+            .collect();
+        self.calendar_events.extend(failed);
         if wall_due {
             // Early removal can leave a stale lower bound, but a sweep always
             // replaces it, so that stale bound cannot trigger another sweep.
@@ -8966,6 +9116,7 @@ impl Node {
             );
         let private_live = self.private_receive_is_live();
         for conv in self.state.conversations.values_mut() {
+            let private_live = conv.private_live_receive(private_live);
             let knowledge = &mut conv.knowledge;
             self.scrub_pending |= knowledge
                 .advance_receive_clock(
@@ -9135,6 +9286,10 @@ impl Node {
                 }
             }
             Command::ListConversations => self.conversation_output(envelope.id),
+            Command::ListConversationStates => Ok(vec![Self::emit(
+                NodeEvent::ConversationStates(self.conversation_states()),
+                Some(envelope.id),
+            )]),
             Command::SendKnock { card, terms } => self.queue_knock(&card, terms, entropy),
             Command::AcceptKnock { thread_id } => self.accept_knock(thread_id, entropy),
             Command::ListKnocks => self.knock_output(envelope.id),
@@ -9232,12 +9387,20 @@ impl Node {
                 AfterDurable::AcceptanceRecorded(work) => work.installing_thread(),
                 _ => None,
             });
+        let provisional = self
+            .pending
+            .as_ref()
+            .and_then(|(_, pending)| match pending {
+                AfterDurable::CandidateInstalled(conv_id) => Some(*conv_id),
+                _ => None,
+            });
         let rows = self
             .state
             .conversations
             .iter()
-            .filter(|(_, conv)| {
-                !matches!(conv.opening.as_ref().map(|opening| opening.origin),
+            .filter(|&(&conv_id, conv)| {
+                Some(conv_id) != provisional
+                    && !matches!(conv.opening.as_ref().map(|opening| opening.origin),
                     Some(crate::opening::ContactOrigin::Accepter { thread_id })
                         if Some(thread_id) == installing)
             })
@@ -9333,6 +9496,12 @@ impl Node {
             .iter()
             .map(|(publication, _)| publication.conv_id)
             .chain(self.emission_active.iter().copied())
+            .chain(
+                self.restored_writers
+                    .keys()
+                    .copied()
+                    .filter(|&id| self.accepter_genesis_due(id)),
+            )
             .filter(|id| {
                 self.restored_writers
                     .get(id)
@@ -9735,10 +9904,15 @@ impl Node {
         {
             return Ok(vec![publication.committed(key, result)]);
         }
-        let delayed = use_emission_policy
-            && self.state.conversations.get(&conv_id).is_some_and(|conv| {
-                conv.emission.policy != EmissionPolicy::Now || !conv.emission.items.is_empty()
-            });
+        let opening_queue = match self.opening_queues_publication(conv_id) {
+            Ok(queue) => queue,
+            Err(rejection) => return publication.rejected(rejection),
+        };
+        let delayed = opening_queue
+            || use_emission_policy
+                && self.state.conversations.get(&conv_id).is_some_and(|conv| {
+                    conv.emission.policy != EmissionPolicy::Now || !conv.emission.items.is_empty()
+                });
         if !delayed
             && !self.store_can_reclaim
             && self.store_room.is_some_and(|(remaining, _)| remaining == 0)
@@ -9749,9 +9923,6 @@ impl Node {
             )]);
         }
         if let Err(rejection) = self.validate_publication(conv_id) {
-            return publication.rejected(rejection);
-        }
-        if let Err(rejection) = self.validate_content_lane(conv_id) {
             return publication.rejected(rejection);
         }
         if delayed {
@@ -10152,11 +10323,28 @@ impl Node {
                 effects
             }
             AfterDurable::AcceptanceRecorded(work) => {
+                let new = work.installing_thread();
                 self.finish_acceptance_record(*work, AcceptanceReceipt(()))?;
-                Vec::new()
+                if let Some(thread) = new {
+                    let id = self
+                        .state
+                        .accepted_knocks
+                        .iter()
+                        .find(|row| row.thread_id == thread)
+                        .ok_or(StepError::InvalidInput)?
+                        .accepted
+                        .keys
+                        .conv_id;
+                    self.finish_contact_install(id, entropy, read)?
+                } else {
+                    Vec::new()
+                }
             }
             AfterDurable::AcceptancePlaced(work) => {
                 self.finish_acceptance_placement(*work, entropy)?
+            }
+            AfterDurable::CandidateInstalled(id) => {
+                self.finish_contact_install(id, entropy, read)?
             }
             AfterDurable::AppAck(_) => Vec::new(),
             AfterDurable::KnockQueued => self.schedule_all_knock_posts(entropy)?,
@@ -10196,7 +10384,8 @@ impl Node {
             effects.extend(self.persist(AfterDurable::Start)?);
             return Ok(effects);
         }
-        if batch_finished {
+        self.queue_ready_opening_bodies();
+        if batch_finished || !self.next_batch.is_empty() {
             effects.extend(self.schedule_open_entries()?);
         }
         if !self.placed_outbox.is_empty() && self.pending.is_none() {
@@ -10204,6 +10393,9 @@ impl Node {
         }
         if self.scrub_pending && self.pending.is_none() {
             return self.persist_scrub(effects);
+        }
+        if self.pending.is_none() {
+            effects.extend(self.release_failed_opening_waiters()?);
         }
         Ok(effects)
     }
@@ -10300,9 +10492,24 @@ impl Node {
             Some(publication.command),
         )])
     }
-    fn checkpoint_placement(&mut self, effects: Effects) -> Result<Effects, StepError> {
+    fn checkpoint_placement(&mut self, mut effects: Effects) -> Result<Effects, StepError> {
+        let openings: Vec<_> = self
+            .state
+            .outbox
+            .iter()
+            .filter(|entry| {
+                self.placed_outbox.contains(&entry.transaction) && !entry.control_offsets.is_empty()
+            })
+            .map(|entry| entry.conv_id)
+            .collect();
         self.state
             .retire_placed(&std::mem::take(&mut self.placed_outbox));
+        effects.extend(openings.into_iter().map(|id| {
+            Self::emit(
+                NodeEvent::ConversationChanged(self.conversation_state(id)),
+                None,
+            )
+        }));
         self.persist_scrub(effects)
     }
     fn persist_scrub(&mut self, mut effects: Effects) -> Result<Effects, StepError> {
@@ -10354,9 +10561,19 @@ impl Node {
         payload.zeroize();
         validity.get(&entry_id).is_some_and(|until| *until > now)
             && state.conversations.get(&conv_id).is_some_and(|conv| {
-                conv.knowledge
-                    .receive_epochs(now, private_live)
+                conv.receive_epochs(now, private_live)
                     .contains(&position.epoch)
+                    || conv.opening.as_ref().is_some_and(|opening| {
+                        opening.peer.first_content.is_some_and(|entry| {
+                            entry.entry_id == entry_id
+                                && entry.position == position
+                                && conv
+                                    .knowledge
+                                    .clock
+                                    .recovery_epochs(now)
+                                    .contains(&position.epoch)
+                        })
+                    })
             })
     }
 
@@ -11308,7 +11525,11 @@ impl Node {
                 let mut state = Snapshot::decode(state)?;
                 state.erase_expired(clock.wall, Self::ttl());
                 self.install_restored(state);
-                return Ok(Vec::new());
+                self.observe_contact_epoch();
+                if self.scrub_pending {
+                    return self.persist_scrub(Vec::new());
+                }
+                return Ok(self.install_candidate()?.unwrap_or_default());
             }
             Input::Command(envelope) => self.handle_command(envelope, clock, entropy, deferred)?,
             Input::Network(envelope) => {
@@ -11367,6 +11588,10 @@ impl Node {
         }
         effects = self.loopback_effects(effects);
         while self.pending.is_none() && !self.poisoned {
+            if let Some(install) = self.install_candidate()? {
+                effects.extend(install);
+                break;
+            }
             let posting = self.advance_knock_deposits(entropy)?;
             effects.extend(self.loopback_effects(posting));
             if self.pending.is_some() {
@@ -11411,7 +11636,7 @@ impl Node {
                 continue;
             }
             if let Some(release) = self.ready_emission()? {
-                effects.extend(self.reserve_emission(release)?);
+                effects.extend(self.reserve_emission(release, entropy)?);
                 break;
             }
             let Some((queued, round)) = self.queued.pop_front() else {
