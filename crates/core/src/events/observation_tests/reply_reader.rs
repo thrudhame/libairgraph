@@ -6,6 +6,7 @@ use crate::first_contact::{
 use crate::identity::{WriterRow, decode_shareable_card, provision_fresh_identity};
 use airgraph_crypto::Secret;
 
+mod crossed;
 mod lifetime;
 
 fn contacts() -> (
@@ -32,6 +33,11 @@ fn terms() -> KnockTerms {
 }
 
 fn stored_candidate() -> (Node, Sequence, [u8; 32]) {
+    let (node, entropy, conv_id, _) = stored_candidate_with_reply();
+    (node, entropy, conv_id)
+}
+
+fn stored_candidate_with_reply() -> (Node, Sequence, [u8; 32], VerifiedBox) {
     use crate::first_contact::{
         AcceptanceCandidate, CandidateRoot, OutboundKnock, accept::open_acceptance,
     };
@@ -79,7 +85,7 @@ fn stored_candidate() -> (Node, Sequence, [u8; 32]) {
         accepted,
         root: CandidateRoot::Pending,
     });
-    (node, entropy, conv_id)
+    (node, entropy, conv_id, reply)
 }
 
 #[test]

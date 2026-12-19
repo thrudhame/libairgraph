@@ -12,11 +12,15 @@ use crate::recovery::Conversation;
 use airgraph_wire::schema::EntryBody;
 use std::ops::RangeInclusive;
 
+mod witness;
+pub(super) use witness::CandidateWitnesses;
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct CandidateReadCut {
     epochs: RangeInclusive<u64>,
     posted: BTreeSet<u64>,
     depth: u16,
+    clock: FamilyClock,
 }
 
 struct CandidateRead<'a> {
@@ -58,6 +62,7 @@ pub(super) struct CandidatePull {
 pub(super) struct CandidateBody {
     pub(super) source: BodyWork,
     pub(super) tick: u64,
+    piece: crate::receiver::WitnessPiece,
 }
 
 fn candidate_read<'a>(
@@ -126,17 +131,14 @@ fn stage_candidate_body(
         return true;
     };
     for tick in ticks {
-        if !matches!(
-            crate::receiver::authenticate_candidate_piece(
-                &owner.candidate.accepted.keys.conv_secret,
-                owner.row,
-                tick,
-                &frame,
-            ),
-            Ok(Some(_))
-        ) {
+        let Ok(Some(piece)) = crate::receiver::WitnessPiece::authenticate(
+            &owner.candidate.accepted.keys.conv_secret,
+            owner.row,
+            tick,
+            &frame,
+        ) else {
             continue;
-        }
+        };
         if !boxed.is_archived() {
             let Some(remaining) = room.checked_sub(boxed.byte_len()) else {
                 return false;
@@ -152,6 +154,7 @@ fn stage_candidate_body(
                     replay: false,
                 },
                 tick,
+                piece,
             },
         );
         break;
@@ -287,15 +290,15 @@ impl Node {
 
     fn stage_candidate_retained(&mut self, read: &mut ReadBoxBody<'_>) {
         let now = self.current_wall();
-        let mut room = self.candidate_body_room();
+        self.candidate_retained.clear();
         for candidate in &self.state.acceptance_candidates {
             let Some((owner, _)) = candidate_read(&self.state, candidate, now) else {
                 continue;
             };
-            let bodies = self
-                .candidate_bodies
-                .entry(candidate.accepted.keys.conv_id)
-                .or_default();
+            let id = candidate.accepted.keys.conv_id;
+            let known = self.candidate_bodies.entry(id).or_default();
+            let mut depths = BTreeMap::<u16, BTreeSet<Shelf>>::new();
+            let mut selected = BTreeMap::<[u8; 32], BodyWork>::new();
             let held = self
                 .state
                 .held
@@ -308,17 +311,71 @@ impl Node {
                 .values()
                 .map(|(boxed, received)| (boxed, received));
             for (boxed, &received) in held.chain(processing) {
-                if !receipt_expired(received, Self::ttl(), now) {
-                    stage_candidate_body(
-                        bodies,
-                        &owner,
-                        owner.epochs.clone(),
-                        boxed,
-                        received,
-                        read,
-                        &mut room,
-                    );
+                let hash = boxed.body_hash();
+                if receipt_expired(received, Self::ttl(), now) {
+                    continue;
                 }
+                if let Some(body) = known.get_mut(&hash) {
+                    body.source.received = body.source.received.min(received);
+                    continue;
+                }
+                let paid = boxed.placement();
+                let stamps = depths.entry(paid.depth()).or_insert_with(|| {
+                    owner
+                        .epochs
+                        .clone()
+                        .map(|tick| owner.shelf(tick, paid.depth()))
+                        .collect()
+                });
+                if stamps.contains(&paid) {
+                    selected
+                        .entry(hash)
+                        .and_modify(|body| {
+                            body.received = body.received.min(received);
+                        })
+                        .or_insert_with(|| BodyWork {
+                            boxed: boxed.clone(),
+                            received,
+                            replay: false,
+                        });
+                }
+            }
+            self.candidate_retained
+                .extend(selected.into_values().map(|work| (id, work)));
+        }
+        self.probe_candidate_retained(read);
+    }
+
+    fn probe_candidate_retained(&mut self, read: &mut ReadBoxBody<'_>) {
+        if self.candidate_retained.is_empty() {
+            return;
+        }
+        let now = self.current_wall();
+        let mut room = self.candidate_body_room();
+        for _ in 0..self.candidate_retained.len().min(v0::BATCH) {
+            let (id, work) = self
+                .candidate_retained
+                .pop_front()
+                .expect("finite retained cut");
+            let Some((owner, _)) = self
+                .state
+                .acceptance_candidates
+                .iter()
+                .find(|candidate| candidate.accepted.keys.conv_id == id)
+                .and_then(|candidate| candidate_read(&self.state, candidate, now))
+            else {
+                continue;
+            };
+            if !receipt_expired(work.received, Self::ttl(), now) {
+                stage_candidate_body(
+                    self.candidate_bodies.entry(id).or_default(),
+                    &owner,
+                    owner.epochs.clone(),
+                    &work.boxed,
+                    work.received,
+                    read,
+                    &mut room,
+                );
             }
         }
     }
@@ -424,6 +481,7 @@ impl Node {
                         epochs: plan.epochs,
                         posted: posted.clone(),
                         depth,
+                        clock: plan.clock,
                     },
                 ))
             })
@@ -438,6 +496,7 @@ impl Node {
             });
             !bodies.is_empty()
         });
+        self.prune_candidate_witnesses();
         if self.candidate_read_cut == cut {
             return Ok(Vec::new());
         }
@@ -489,29 +548,39 @@ impl Node {
             let Some(epoch0) = first_contact_epoch(posted, offer.terms.epoch_hours) else {
                 continue;
             };
-            let origin = ContactOrigin::Requester {
-                thread_id: candidate.thread_id,
-                e_b: candidate.accepted.binding.ephemeral_public,
-            };
-            let Ok(conv) =
-                Conversation::from_first_contact(offer, &candidate.accepted, local, origin, epoch0)
-            else {
-                continue;
-            };
-            let id = conv.knowledge.conv_id;
-            self.state.conversations.insert(id, conv);
-            self.state.acceptance_candidates[index].root = CandidateRoot::Settled {
-                epoch0,
-                witness: None,
-            };
-            let result = self.persist(AfterDurable::CandidateInstalled(id));
-            if result.is_err() {
-                self.state.conversations.remove(&id);
-                self.state.acceptance_candidates[index].root = CandidateRoot::Pending;
+            if let Some(conv) = candidate_conversation(candidate, offer, local, epoch0) {
+                return self
+                    .finish_candidate_preparation(index, conv, epoch0, None)
+                    .map(Some);
             }
-            return result.map(Some);
         }
         Ok(None)
+    }
+
+    fn finish_candidate_preparation(
+        &mut self,
+        index: usize,
+        conv: Conversation,
+        epoch0: u64,
+        witness: Option<OpeningEntry>,
+    ) -> Result<Effects, StepError> {
+        let id = conv.knowledge.conv_id;
+        self.state.conversations.insert(id, conv);
+        self.state.acceptance_candidates[index].root = CandidateRoot::Settled { epoch0, witness };
+        let result = self.persist(AfterDurable::CandidateInstalled(id));
+        if result.is_err() {
+            self.state.conversations.remove(&id);
+            self.state.acceptance_candidates[index].root = CandidateRoot::Pending;
+        }
+        result
+    }
+
+    pub(super) fn requester_root_held(&self, conv_id: ConversationId) -> bool {
+        matches!(&self.pending,
+            Some((_, AfterDurable::CandidateInstalled(id))) if *id == conv_id
+        ) || self.state.acceptance_candidates.iter().any(|candidate| {
+            candidate.accepted.keys.conv_id == conv_id && candidate.root == CandidateRoot::Pending
+        })
     }
 
     pub(super) fn finish_contact_install(
@@ -534,7 +603,12 @@ impl Node {
 
     pub(super) fn conversation_state(&self, conv_id: ConversationId) -> ConversationState {
         use ConversationCapability::*;
-        let Some(conv) = self.state.conversations.get(&conv_id) else {
+        let Some(conv) = self
+            .state
+            .conversations
+            .get(&conv_id)
+            .filter(|_| !self.requester_root_held(conv_id))
+        else {
             return ConversationState {
                 conv_id,
                 capability: WaitingForRoot,
@@ -632,6 +706,19 @@ impl Node {
     }
 }
 
+fn candidate_conversation(
+    candidate: &AcceptanceCandidate,
+    offer: &crate::first_contact::KnockOffer,
+    local: &crate::identity::SelfIdentity,
+    epoch0: u64,
+) -> Option<Conversation> {
+    let origin = ContactOrigin::Requester {
+        thread_id: candidate.thread_id,
+        e_b: candidate.accepted.binding.ephemeral_public,
+    };
+    Conversation::from_first_contact(offer, &candidate.accepted, local, origin, epoch0).ok()
+}
+
 pub(super) enum OpeningAction {
     Ordinary,
     Designate,
@@ -698,9 +785,21 @@ pub(super) fn classify_contact_entry(
     if opening.peer.failed || entry.position.epoch < opening.epoch0 {
         return Reject;
     }
+    if opening.origin.is_requester() {
+        if matches!(entry.body, EntryBody::Prekey(_))
+            && let Some(previous) = opening.peer.genesis
+        {
+            return if previous.entry_id == entry.entry_id {
+                Ordinary
+            } else {
+                Reject
+            };
+        }
+        return classify_first_b_entry(entry);
+    }
     match &entry.body {
         EntryBody::Fate(fate) => {
-            let Some(accepted) = acceptance.filter(|_| !opening.origin.is_requester()) else {
+            let Some(accepted) = acceptance else {
                 return Reject;
             };
             if !airgraph_crypto::constant_time_eq(
@@ -738,23 +837,13 @@ pub(super) fn classify_contact_entry(
             let Ok(prekey) = StoredPrekey::from_genesis(body.clone(), entry.position) else {
                 return Reject;
             };
-            let install = Genesis(Box::new(prekey));
-            if opening.origin.is_requester() {
-                if entry.parents.is_empty() {
-                    install
-                } else {
-                    Reject
-                }
-            } else {
-                predecessor(
-                    entry,
-                    opening.peer.fate,
-                    OpeningPredecessor::Designation,
-                    install,
-                )
-            }
+            predecessor(
+                entry,
+                opening.peer.fate,
+                OpeningPredecessor::Designation,
+                Genesis(Box::new(prekey)),
+            )
         }
-        EntryBody::Content(_) if opening.origin.is_requester() => Ordinary,
         EntryBody::Content(_) => {
             if opening
                 .peer
@@ -781,5 +870,18 @@ pub(super) fn classify_contact_entry(
                 )
             }
         }
+    }
+}
+
+fn classify_first_b_entry(entry: &VerifiedEntry) -> OpeningAction {
+    match &entry.body {
+        EntryBody::Content(_) => OpeningAction::Ordinary,
+        EntryBody::Prekey(body) if entry.parents.is_empty() => {
+            match StoredPrekey::from_genesis(body.clone(), entry.position) {
+                Ok(prekey) => OpeningAction::Genesis(Box::new(prekey)),
+                Err(_) => OpeningAction::Reject,
+            }
+        }
+        _ => OpeningAction::Reject,
     }
 }

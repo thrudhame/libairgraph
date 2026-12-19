@@ -109,20 +109,15 @@ impl Node {
         &self,
         id: ConversationId,
     ) -> Result<bool, CommandRejection> {
+        if self.requester_root_held(id) {
+            return Err(CommandRejection::OpeningPending);
+        }
         let Some(opening) = self
             .state
             .conversations
             .get(&id)
             .and_then(|conv| conv.opening.as_ref())
         else {
-            if self
-                .state
-                .acceptance_candidates
-                .iter()
-                .any(|row| row.accepted.keys.conv_id == id)
-            {
-                return Err(CommandRejection::OpeningPending);
-            }
             return Ok(false);
         };
         if opening.origin.is_requester() && !opening.peer.failed {

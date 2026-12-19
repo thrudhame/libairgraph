@@ -282,7 +282,7 @@ impl Node {
         }
     }
 
-    fn attach_candidate_owners(&mut self, id: PullId, shelf: Shelf) {
+    pub(super) fn attach_candidate_owners(&mut self, id: PullId, shelf: Shelf) {
         if let Some(plan) = self.candidate_shelves().remove(&shelf) {
             self.candidate_pulls
                 .entry(id)
@@ -292,6 +292,7 @@ impl Node {
                     seen: None,
                 })
                 .owners = plan.owners;
+            self.reply_only_pulls.remove(&id);
         }
     }
 

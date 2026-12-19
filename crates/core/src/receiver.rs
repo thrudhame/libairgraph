@@ -15,6 +15,7 @@ use airgraph_wire::schema::{DeviceCert, EntryBody, InnerEnvelope, Piece, PrekeyE
 use airgraph_wire::v0::TYPE_ENTRIES;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1525,17 +1526,17 @@ pub(crate) struct AuthenticatedPiece {
 pub(crate) enum BodyProbe {
     NoSeal,
     Rejected,
-    Authenticated(AuthenticatedPiece),
+    Authenticated(Box<AuthenticatedPiece>),
     Ready(ProcessScanner),
 }
 
 struct OpenContext {
-    authenticated: AuthenticatedPiece,
+    authenticated: Arc<AuthenticatedPiece>,
     stream_index: [u8; 16],
     writer_generation: u64,
     conv: [u8; 32],
     tip: crate::stream::Tip,
-    encrypted: Vec<Option<Vec<u8>>>,
+    encrypted: Arc<[Option<Vec<u8>>]>,
 }
 
 /// A work cursor is not a protocol counter ceiling. Each encrypted entry has
@@ -1646,7 +1647,7 @@ impl EntryScanner {
             Ok(material) => BodyProbe::Ready(ProcessScanner::from_context(
                 piece.into_context(knowledge, row, material),
             )),
-            Err(_) => BodyProbe::Authenticated(piece),
+            Err(_) => BodyProbe::Authenticated(Box::new(piece)),
         }
     }
 
@@ -1830,7 +1831,7 @@ pub fn verify_open_entry(
     let context =
         open_context(knowledge, &frame, |_| epochs, maximum_derive)?.ok_or(ReceiveError::Seal)?;
     let mut entries = Vec::new();
-    for encrypted in &context.encrypted {
+    for encrypted in context.encrypted.iter() {
         let encrypted = encrypted.as_deref().expect("strict encrypted slot");
         let mut found = None;
         for counter in counters.clone() {
@@ -1843,12 +1844,13 @@ pub fn verify_open_entry(
     }
     validate_batch(&entries)?;
     entries.sort_by_key(|entry| entry.position);
+    let authenticated = Arc::into_inner(context.authenticated).expect("unshared strict receive");
     Ok(OpenedPiece {
         conv_id: context.conv,
-        cert: context.authenticated.cert,
-        signer: context.authenticated.signer(),
-        piece: context.authenticated.piece,
-        epoch: context.authenticated.epoch,
+        cert: authenticated.cert,
+        signer: authenticated.signer(),
+        piece: authenticated.piece,
+        epoch: authenticated.epoch,
         entries,
     })
 }
@@ -2023,17 +2025,6 @@ fn authenticate_stream_piece(
     }))
 }
 
-/// Validate the B-signed piece, independently of any hypothesis for its inner keys.
-pub(crate) fn authenticate_candidate_piece(
-    secret: &airgraph_crypto::Secret<32>,
-    row: &WriterRow,
-    epoch: u64,
-    frame: &CheckedFrame,
-) -> Result<Option<AuthenticatedPiece>, ReceiveError> {
-    let cert = cert_digest(&row.cert).map_err(|_| ReceiveError::Certificate)?;
-    authenticate_stream_piece(secret, row, None, cert, epoch, frame)
-}
-
 struct EntryMaterial {
     tip: crate::stream::Tip,
     encrypted: Vec<Option<Vec<u8>>>,
@@ -2049,17 +2040,22 @@ impl AuthenticatedPiece {
         row: &WriterRow,
         maximum_derive: u64,
     ) -> Result<EntryMaterial, ReceiveError> {
-        let payload = decode_strict(&self.piece.payload).map_err(|_| ReceiveError::Shape)?;
-        let fields = tuple(&payload, 2).map_err(|_| ReceiveError::Shape)?;
-        if fields[0].uint().map_err(|_| ReceiveError::Shape)? != u64::from(TYPE_ENTRIES) {
-            return Err(ReceiveError::Shape);
-        }
+        let encrypted = self.encrypted_slots()?;
         let tip = row
             .tip
             .as_ref()
             .ok_or(ReceiveError::Unopenable)?
             .advance(self.epoch, maximum_derive)
             .map_err(|_| ReceiveError::Unopenable)?;
+        Ok(EntryMaterial { tip, encrypted })
+    }
+
+    fn encrypted_slots(&self) -> Result<Vec<Option<Vec<u8>>>, ReceiveError> {
+        let payload = decode_strict(&self.piece.payload).map_err(|_| ReceiveError::Shape)?;
+        let fields = tuple(&payload, 2).map_err(|_| ReceiveError::Shape)?;
+        if fields[0].uint().map_err(|_| ReceiveError::Shape)? != u64::from(TYPE_ENTRIES) {
+            return Err(ReceiveError::Shape);
+        }
         let encrypted = fields[1]
             .array()
             .map_err(|_| ReceiveError::Shape)?
@@ -2069,7 +2065,7 @@ impl AuthenticatedPiece {
         if encrypted.is_empty() {
             return Err(ReceiveError::Shape);
         }
-        Ok(EntryMaterial { tip, encrypted })
+        Ok(encrypted)
     }
 
     fn open_context(
@@ -2092,14 +2088,180 @@ impl AuthenticatedPiece {
         material: EntryMaterial,
     ) -> OpenContext {
         OpenContext {
-            authenticated: self,
+            authenticated: Arc::new(self),
             stream_index: row.stream_index,
             writer_generation: row.generation,
             conv: knowledge.conv_id,
             tip: material.tip,
-            encrypted: material.encrypted,
+            encrypted: material.encrypted.into(),
         }
     }
+}
+
+/// A checked B ENTRIES piece shared by all starting-epoch hypotheses.
+pub(crate) struct WitnessPiece {
+    authenticated: Arc<AuthenticatedPiece>,
+    encrypted: Arc<[Option<Vec<u8>>]>,
+}
+
+impl WitnessPiece {
+    pub(crate) fn authenticate(
+        secret: &airgraph_crypto::Secret<32>,
+        row: &WriterRow,
+        epoch: u64,
+        frame: &CheckedFrame,
+    ) -> Result<Option<Self>, ReceiveError> {
+        let cert = cert_digest(&row.cert).map_err(|_| ReceiveError::Certificate)?;
+        let Some(authenticated) = authenticate_stream_piece(secret, row, None, cert, epoch, frame)?
+        else {
+            return Ok(None);
+        };
+        let encrypted = authenticated.encrypted_slots()?;
+        Ok(Some(Self {
+            authenticated: Arc::new(authenticated),
+            encrypted: encrypted.into(),
+        }))
+    }
+
+    pub(crate) fn piece_id(&self) -> crate::piece_history::PieceId {
+        crate::piece_history::PieceId::of(self.authenticated.signer(), &self.authenticated.piece)
+    }
+
+    pub(crate) fn trials(
+        &self,
+        conv: [u8; 32],
+        row: &WriterRow,
+        tip: crate::stream::Tip,
+    ) -> WitnessTrials {
+        debug_assert_eq!(tip.epoch, self.authenticated.epoch);
+        WitnessTrials(EntryTrials::new(OpenContext {
+            authenticated: Arc::clone(&self.authenticated),
+            stream_index: row.stream_index,
+            writer_generation: row.generation,
+            conv,
+            tip,
+            encrypted: Arc::clone(&self.encrypted),
+        }))
+    }
+}
+
+pub(crate) struct WitnessTrials(EntryTrials);
+
+impl WitnessTrials {
+    pub(crate) fn advance(
+        &mut self,
+        budget: &mut u64,
+        eligible: impl Fn(&VerifiedEntry) -> bool,
+    ) -> Option<crate::opening::OpeningEntry> {
+        while let Some((_, result)) = self.0.trial(budget) {
+            if let Ok(Some(entry)) = result
+                && eligible(&entry)
+            {
+                return Some(crate::opening::OpeningEntry {
+                    position: entry.position,
+                    entry_id: entry.entry_id,
+                });
+            }
+        }
+        None
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.0.next.iter().all(Option::is_none)
+    }
+}
+
+#[test]
+fn witness_checks_inner_scope_and_resumes_one_member_without_waiting_for_its_siblings() {
+    use crate::identity::mint_device_cert;
+    use crate::stream::Tip;
+    use airgraph_crypto::Secret;
+    use airgraph_crypto::aead::aead_seal;
+    use airgraph_crypto::sign::{public_key, sign};
+    use airgraph_wire::schema::{Card, FragHeader};
+
+    let device = Secret::new([11; 32]);
+    let certificate = mint_device_cert(&Secret::new([10; 32]), public_key(&device)).unwrap();
+    let cert = cert_digest(&certificate).unwrap();
+    let row = WriterRow {
+        card: Card {
+            persona_pub: certificate.persona_pub,
+            h_next: [0; 32],
+            pq_fp: [0; 32],
+        },
+        generation: 1,
+        cert: certificate,
+        stream_index: [9; 16],
+        status: 0,
+        tip: None,
+    };
+    let conv = [17; 32];
+    let tip = Tip {
+        epoch: 4,
+        chain: Secret::new([29; 32]),
+    };
+    let encrypted = |conv_id, signed_counter, nonce: u8, counter, signer| {
+        let mut inner = InnerEnvelope {
+            conv_id,
+            position: Position {
+                epoch: 4,
+                counter: signed_counter,
+            },
+            parents: vec![[21; 32]],
+            ts: 0,
+            body: EntryBody::content(b"witness".to_vec()),
+            k_attested: 4,
+            sender_sig: [0; 64],
+        };
+        inner.sender_sig = sign(signer, &encode_inner_secret(&inner, false).unwrap());
+        aead_seal(
+            &tip.message_key(counter).unwrap(),
+            &[nonce; 24],
+            &[],
+            &encode_inner_secret(&inner, true).unwrap(),
+        )
+        .unwrap()
+    };
+    let valid = encrypted(conv, 3, 4, 3, &device);
+    let expected = crate::opening::OpeningEntry {
+        position: Position {
+            epoch: 4,
+            counter: 3,
+        },
+        entry_id: hash_raw(&valid),
+    };
+    let piece = WitnessPiece {
+        authenticated: Arc::new(AuthenticatedPiece {
+            cert,
+            certificate,
+            device_key: check_device_signing_key(&certificate.device_pub).unwrap(),
+            piece: Piece {
+                frag: FragHeader {
+                    kind: 0,
+                    blob_ref: [0; 32],
+                    index: 0,
+                    count: 1,
+                },
+                payload: Vec::new(),
+                piece_sig: [0; 64],
+            },
+            epoch: 4,
+        }),
+        encrypted: vec![
+            Some(encrypted([19; 32], 0, 1, 0, &device)),
+            Some(encrypted(conv, 1, 2, 0, &device)),
+            Some(encrypted(conv, 0, 3, 0, &Secret::new([12; 32]))),
+            Some(vec![1, 2, 3]),
+            Some(valid),
+        ]
+        .into(),
+    };
+    let mut trials = piece.trials(conv, &row, tip);
+    for _ in 0..10 {
+        assert!(trials.advance(&mut 1, |_| true).is_none());
+    }
+    assert_eq!(trials.advance(&mut 1, |_| true), Some(expected));
+    assert!(!trials.exhausted());
 }
 
 fn recover_signed_branch(
