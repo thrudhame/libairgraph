@@ -111,21 +111,22 @@ impl CookieJar {
         let epoch = wall_secs / COOKIE_EPOCH_SECS;
         match self.epoch {
             None => self.epoch = Some(epoch),
-            Some(current) if epoch > current => {
+            Some(current) if epoch != current => {
                 let mut bytes = Zeroizing::new([0; 32]);
                 fill_random(bytes.as_mut())?;
                 let old = std::mem::replace(&mut self.current, Secret::new(*bytes));
-                self.previous = if epoch - current == 1 {
-                    Some((current, old))
-                } else {
-                    None
-                };
+                self.previous = (epoch.checked_sub(current) == Some(1)).then_some((current, old));
                 self.epoch = Some(epoch);
-                let previous = self.previous.as_ref().map(|(epoch, _)| *epoch);
-                self.accepted
-                    .retain(|_, accepted| *accepted == epoch || Some(*accepted) == previous);
+                if epoch < current {
+                    // Revisiting an epoch starts with fresh keys and no
+                    // accepted records from its earlier use.
+                    self.accepted.clear();
+                } else {
+                    let previous = self.previous.as_ref().map(|(epoch, _)| *epoch);
+                    self.accepted
+                        .retain(|_, accepted| *accepted == epoch || Some(*accepted) == previous);
+                }
             }
-            Some(current) if epoch < current => return Err(MoverError::Expired),
             _ => {}
         }
         Ok(())
@@ -852,5 +853,54 @@ pub fn classify_delivery(
             Ok(Some(NetworkOutcome::Refused))
         }
         _ => Err(MoverError::WrongPeer),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookie_rollback_completes_a_fresh_handshake_and_discards_old_state() {
+        let local = "127.0.0.1:1701".parse().unwrap();
+        let observed = "127.0.0.1:1700".parse().unwrap();
+        let now = Duration::ZERO;
+        let mut jar = CookieJar::generate().unwrap();
+        let complete_handshake = |jar: &mut CookieJar, wall_secs, now| {
+            let mut initiator = Initiator::begin(local, now).unwrap();
+            let challenge = jar
+                .challenge(local, observed, initiator.hello(), wall_secs)
+                .expect("a valid Hello must get a challenge even after a wall-clock rollback");
+            let confirm = initiator.accept_challenge(local, &challenge, now).unwrap();
+            let (responder, ready) =
+                accept_confirm(jar, local, observed, &confirm, wall_secs, now).unwrap();
+            jar.record_confirm(&responder).unwrap();
+            let established = initiator.finish_ready(local, &ready, now).unwrap();
+            assert_eq!(established.id(), responder.id());
+            confirm
+        };
+
+        let earlier = complete_handshake(&mut jar, COOKIE_EPOCH_SECS, now);
+        complete_handshake(&mut jar, 2 * COOKIE_EPOCH_SECS, now);
+        assert_eq!(jar.accepted.len(), 2);
+        assert!(jar.previous.is_some());
+
+        let later = now + Duration::from_secs(1);
+        let fresh = complete_handshake(&mut jar, COOKIE_EPOCH_SECS, later);
+        assert_eq!(jar.epoch, Some(1));
+        assert!(jar.previous.is_none());
+        assert_eq!(jar.accepted.len(), 1);
+        assert_eq!(jar.accepted.get(&fresh.session), Some(&1));
+        assert!(
+            accept_confirm(
+                &mut jar,
+                local,
+                observed,
+                &earlier,
+                COOKIE_EPOCH_SECS,
+                later
+            )
+            .is_err()
+        );
     }
 }
