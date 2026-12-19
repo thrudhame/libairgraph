@@ -2177,6 +2177,9 @@ pub struct Node {
     knock_posts: HashSet<(GenerationContext, NodeId)>,
     sealed_knocks: HashMap<(u64, NodeId), VerifiedBox>,
     card_read: Option<knocks::CardRead>,
+    own_card_first_epoch: Option<u64>,
+    own_card_last_epoch: Option<u64>,
+    own_card_shelves: BTreeSet<Shelf>,
     knock_deposits: Vec<knocks::KnockDeposit>,
     reply_pulls: HashMap<PullId, Vec<knocks::ReplyOwner>>,
     reply_only_pulls: HashSet<PullId>,
@@ -2299,6 +2302,9 @@ impl Node {
             knock_posts: HashSet::new(),
             sealed_knocks: HashMap::new(),
             card_read: None,
+            own_card_first_epoch: None,
+            own_card_last_epoch: None,
+            own_card_shelves: BTreeSet::new(),
             knock_deposits: Vec::new(),
             reply_pulls: HashMap::new(),
             reply_only_pulls: HashSet::new(),
@@ -2421,7 +2427,10 @@ impl Node {
         self.rings.get(&key).map(|work| work.ring.peer())
     }
     fn network_epoch(clock: ClockSample) -> u64 {
-        crate::first_contact::wall_epoch(clock.wall)
+        Self::network_epoch_at(clock.wall)
+    }
+    fn network_epoch_at(wall: WallTime) -> u64 {
+        crate::first_contact::wall_epoch(wall)
     }
     fn ttl() -> Duration {
         crate::clock::TENANT_TTL
@@ -2908,7 +2917,19 @@ impl Node {
         self.candidate_retained.clear();
         self.candidate_witnesses = CandidateWitnesses::default();
         self.sealed_knocks.clear();
+        if self
+            .state
+            .self_identity
+            .as_ref()
+            .map(|identity| identity.card())
+            != state.self_identity.as_ref().map(|identity| identity.card())
+        {
+            self.own_card_first_epoch = None;
+            self.own_card_last_epoch = None;
+            self.own_card_shelves.clear();
+        }
         self.state = state;
+        self.refresh_own_card_shelves(Self::network_epoch(self.last_clock));
         self.holding_index.rebuild(&self.state.held);
         self.snapshot_expiry = self.state.next_expiry(self.current_wall(), Self::ttl());
         self.expiry_imported = false;
@@ -2944,6 +2965,7 @@ impl Node {
             .insert(self.state.held.len(), shelf, &boxed);
         self.state.held.push((shelf, boxed, received));
         self.note_custody_expiry(received);
+        self.note_own_card_receipt(received);
     }
 
     // Promotion from a durable custody pin still needs a serving reference.
@@ -3357,6 +3379,7 @@ impl Node {
         entropy: &mut dyn Entropy,
     ) -> Result<(), StepError> {
         let epoch = Self::network_epoch(clock);
+        self.refresh_own_card_shelves(epoch);
         let configs = self.config.rings.clone();
         for config in configs {
             let mut seeds = config.seeds.clone();
@@ -9182,6 +9205,12 @@ impl Node {
         clock: ClockSample,
         entropy: &mut dyn Entropy,
     ) -> Result<(), StepError> {
+        let epoch = Self::network_epoch(clock);
+        if epoch != Self::network_epoch_at(previous_wall)
+            || self.own_card_first_epoch.is_none() && self.state.self_identity.is_some()
+        {
+            self.refresh_own_card_shelves(epoch);
+        }
         self.record_completed_epochs(previous_wall, clock.wall)?;
         self.observe_contact_epoch();
         let private_live = self.private_receive_is_live();
@@ -9304,7 +9333,6 @@ impl Node {
         if private_live {
             self.retire_pending_plaintext(clock.wall);
         }
-        let epoch = Self::network_epoch(clock);
         self.sealed_knocks.retain(|&(edition, thread), _| {
             edition == epoch
                 && self

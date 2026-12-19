@@ -79,22 +79,36 @@ fn own_card_copies_stay_servable_without_registering_their_ladder() {
     };
     let epoch_length = Duration::from_secs(v0::NETWORK_EPOCH_HOURS * 3600);
     let span = Node::ttl().as_secs().div_ceil(epoch_length.as_secs());
-    let current = span + 1;
+    let current = 2 * span + 1;
     let cases = [
         ("no holding", None, false),
-        ("own current card", Some((true, current)), false),
-        ("own previous card", Some((true, current - 1)), false),
-        ("own older card", Some((true, current - span)), true),
-        ("another card", Some((false, current)), true),
+        ("own current card", Some((true, current, current)), false),
+        ("own previous card", Some((true, current - 1, current)), false),
+        (
+            "own card received late in its placement epoch",
+            Some((true, current - span, current - span)),
+            false,
+        ),
+        (
+            "own card received two epochs after placement",
+            Some((true, current - 2 * span, current - span)),
+            false,
+        ),
+        ("another card", Some((false, current, current)), true),
     ];
     for (label, placement, registers) in cases {
         let (mut node, mut entropy, ring_key) = wake_node(1);
         node.kcontrol = KControl::new(4, 4);
-        node.last_clock.wall = WallTime(epoch_length * current as u32);
+        let current_wall = WallTime(epoch_length * current as u32);
+        let received = placement.map_or(current_wall, |(_, _, epoch)| {
+            WallTime(epoch_length * epoch as u32 + epoch_length - Duration::from_secs(1))
+                .min(current_wall)
+        });
+        node.last_clock.wall = received;
         let local = identity(11);
         let another = identity(13);
         let sender = identity(15);
-        let held = placement.map(|(own, epoch)| {
+        let held = placement.map(|(own, epoch, _)| {
             let recipient = if own { &local } else { &another };
             let thread = build_knock_thread(
                 &sender,
@@ -122,14 +136,24 @@ fn own_card_copies_stay_servable_without_registering_their_ladder() {
         node.state.self_identity = Some(local);
         node.initialize_rings(node.last_clock, &mut entropy)
             .unwrap();
-        let ring = &mut node.rings.get_mut(&ring_key).unwrap().ring;
-        let context = ring.context();
-        assert!(ring.joined(context));
-        assert!(ring.registrations_scheduled(context));
         if let Some((floor, boxed, received)) = &held {
             assert_eq!(node.merge_tenant(*floor, vec![boxed.clone()], *received).new_boxes, 1);
             node.hold_box((*floor, boxed.clone(), *received));
         }
+        if received != current_wall {
+            node.online = false;
+            let clock = ClockSample {
+                wall: current_wall,
+                ..node.last_clock
+            };
+            node.step(Input::ClockAdvanced, clock, &mut entropy).unwrap();
+            node.initialize_rings(clock, &mut entropy).unwrap();
+            node.online = true;
+        }
+        let ring = &mut node.rings.get_mut(&ring_key).unwrap().ring;
+        let context = ring.context();
+        assert!(ring.joined(context));
+        assert!(ring.registrations_scheduled(context));
         let assert_custody_and_ladder = |node: &Node, phase| {
             let actual: BTreeSet<_> = node
                 .registrations
