@@ -716,14 +716,14 @@ impl Pull {
         id: NodeId,
         nonempty: bool,
         fingerprints_equal: bool,
-        all_admitted: bool,
+        holder_answered: bool,
         current: Fingerprint,
     ) -> bool {
         self.in_flight.remove(&id);
         if self.phase == PullPhase::Complete || self.finished.contains(&id) {
             return false;
         }
-        if !all_admitted {
+        if !holder_answered {
             self.holders.retain(|holder| *holder != id);
             self.reconnect_holder_finished(id);
             return false;

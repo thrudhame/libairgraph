@@ -1119,6 +1119,65 @@ fn full_tenant_reads_verified_content_without_merging_it() {
     assert!(kernel.recovered(1).held.is_empty());
 }
 
+#[test]
+fn mixed_retention_page_delivers_both_payloads() {
+    use airgraph_core::tenant::Shelf;
+    use kernel::{Kernel, Trace};
+    let root = tempfile::tempdir().unwrap();
+    let now = wall(72000);
+    let writer = snapshot(7);
+    let reader = listener(&writer);
+    let payloads = [b"first on the page".as_slice(), b"second on the page"];
+    let boxes = [0, 1].map(|counter| {
+        let tag = 80 + counter as u8;
+        let mut case = inner_case(counter, 1);
+        case.payload = payloads[counter as usize];
+        authenticated_batch_variant(&writer, &[case], tag, [tag; 32])
+    });
+    let shelf = Shelf::cut(0, [0; 32]).unwrap();
+    let holder = Snapshot {
+        held: boxes
+            .iter()
+            .map(|boxed| (shelf, boxed.clone(), now))
+            .collect(),
+        ..Snapshot::default()
+    };
+    let config = NodeConfig {
+        tenant_capacity: boxes[0].bytes().len(),
+        ..network_config(2, vec![peer(1).pointer])
+    };
+    let mut kernel = Kernel::new(
+        root.path(),
+        vec![network_config(1, vec![]), config],
+        vec![holder, reader],
+        now,
+    );
+    kernel.command(0, Command::Start);
+    kernel.until(|kernel| ready(kernel, 0));
+    let start = kernel.trace.len();
+    kernel.command(1, Command::Start);
+    let marker = kernel.until_process_marker(1, start);
+    assert!(kernel.trace[start..marker].iter().any(|trace| {
+        matches!(
+            trace,
+            Trace::Data {
+                from: 0,
+                to: 1,
+                count: 2
+            }
+        )
+    }));
+    let snapshot = kernel.recovered(1);
+    assert_eq!(snapshot.held.len(), 1);
+    assert_eq!(installed_entry_ids(&snapshot).len(), payloads.len());
+    kernel.drain();
+    for payload in payloads {
+        assert!(kernel.events.iter().any(|(owner, event)| {
+            *owner == 1 && matches!(event, NodeEvent::Message { payload: observed, .. } if observed == payload)
+        }));
+    }
+}
+
 fn listener(writer: &Snapshot) -> Snapshot {
     let knowledge = knowledge(writer);
     Snapshot::with_conversation(
