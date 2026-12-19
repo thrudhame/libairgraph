@@ -1775,6 +1775,7 @@ struct ReaderDataPage {
     process: bool,
     received: WallTime,
     offers: Vec<VerifiedBox>,
+    read_only_overflow: Vec<VerifiedBox>,
     duplicates: Vec<NodeId>,
     accepted: Option<usize>,
     retired: BTreeSet<[u8; 32]>,
@@ -3018,10 +3019,11 @@ impl Node {
             .chain(
                 self.pending
                     .iter()
-                    .flat_map(|(_, after)| match after {
-                        AfterDurable::ReaderData(page) if page.process => page.offers.as_slice(),
-                        _ => &[],
+                    .filter_map(|(_, after)| match after {
+                        AfterDurable::ReaderData(page) if page.process => Some(page),
+                        _ => None,
                     })
+                    .flat_map(|page| page.offers.iter().chain(&page.read_only_overflow))
                     .map(VerifiedBox::body_hash)
                     .filter(|hash| self.requires_process(hash)),
             )
@@ -7043,13 +7045,14 @@ impl Node {
                 let candidate_fits = self.observe_candidate_data(ask, &consumers, &verified, read);
                 let read_only =
                     real_pull && (candidate_only_read || self.read_only_card(ask.shelf).is_some());
-                let (offers, duplicates, rejected) =
-                    if self.exact_data_admission && real_pull && !read_only {
-                        self.offer_verified_data(ask.shelf, &verified)
-                    } else {
-                        (Vec::new(), Vec::new(), false)
-                    };
-                if single_copy_checked && offers.is_empty() {
+                let exact_admission = self.exact_data_admission && real_pull && !read_only;
+                let exact_data = exact_admission
+                    .then(|| self.offer_verified_data(ask.shelf, &verified, usize::MAX));
+                if single_copy_checked
+                    && exact_data
+                        .as_ref()
+                        .is_none_or(|(offers, ..)| offers.is_empty())
+                {
                     effects.extend(self.finish_copy_consumers(
                         &consumers, ask, &verified, snapshot, entropy, read,
                     )?);
@@ -7096,6 +7099,7 @@ impl Node {
                         process: false,
                         received: self.current_wall(),
                         offers: Vec::new(),
+                        read_only_overflow: Vec::new(),
                         duplicates: Vec::new(),
                         accepted: None,
                         retired: BTreeSet::new(),
@@ -7145,18 +7149,23 @@ impl Node {
                         }
                     }
                 }
-                if !offers.is_empty() {
+                let (offers, duplicates, mut read_only_overflow, rejected) = exact_data
+                    .unwrap_or_else(|| {
+                        self.offer_verified_data(ask.shelf, &verified, self.archive_tenant_slots())
+                    });
+                if exact_admission && !offers.is_empty() {
                     return self.persist(AfterDurable::ReaderData(Box::new(ReaderDataPage {
                         attempt,
                         ask,
                         consumers,
                         snapshot,
                         nonempty,
-                        all_valid: all_valid && !rejected,
+                        all_valid,
                         single_copy_checked,
                         process,
                         received: now,
                         offers,
+                        read_only_overflow,
                         duplicates,
                         accepted: None,
                         retired: BTreeSet::new(),
@@ -7164,42 +7173,24 @@ impl Node {
                         knock_events,
                     })));
                 }
-                let mut new = Vec::new();
-                let mut read_only = Vec::new();
-                let mut slots = self.archive_tenant_slots();
-                let mut admission = Vec::new();
-                if !verified.is_empty() {
-                    self.reader_membership.read(ask.shelf, true, |projection| {
-                        let known = projection.known_ids(ask.shelf, &self.state.dropped_boxes, now);
-                        verified.retain(|boxed| !known.contains_key(&boxed.id()));
-                    });
-                }
-                for boxed in verified {
-                    if !self.holding_index.contains(ask.shelf, boxed.id()) {
-                        if slots == 0 {
-                            read_only.push(boxed);
-                            continue;
-                        }
-                        slots -= 1;
-                        new.push(boxed.clone());
-                    }
-                    admission.push(self.holding(&boxed));
-                }
-                let merged = if admission.is_empty() {
+                let merged = if offers.is_empty() {
                     MergeResult {
                         new_boxes: 0,
                         rejected: 0,
                     }
                 } else {
+                    let admission = offers.iter().map(|boxed| self.holding(boxed)).collect();
                     self.merge_tenant(ask.shelf, admission, now)
                 };
-                let all_admitted = all_valid && merged.rejected == 0 && read_only.is_empty();
-                let new: Vec<_> = new
-                    .into_iter()
-                    .filter(|boxed| self.tenants[&ask.shelf].contains_id(&boxed.id()))
-                    .collect();
-                for boxed in &new {
-                    self.hold_box((ask.shelf, boxed.clone(), now));
+                let all_admitted = all_valid && !rejected && merged.rejected == 0;
+                let mut new = Vec::new();
+                for boxed in offers {
+                    if self.tenants[&ask.shelf].contains_id(&boxed.id()) {
+                        self.hold_box((ask.shelf, boxed.clone(), now));
+                        new.push(boxed);
+                    } else {
+                        read_only_overflow.push(boxed);
+                    }
                 }
                 self.withhold_merge(
                     ask.shelf,
@@ -7207,7 +7198,7 @@ impl Node {
                     entropy,
                 )?;
                 if process {
-                    for boxed in new.iter().chain(&read_only) {
+                    for boxed in new.iter().chain(&read_only_overflow) {
                         self.queue_received_box(boxed, &consumers, ask.remote);
                     }
                 }
@@ -7222,6 +7213,7 @@ impl Node {
                     process,
                     received: now,
                     offers: Vec::new(),
+                    read_only_overflow: Vec::new(),
                     duplicates: Vec::new(),
                     accepted: None,
                     retired: BTreeSet::new(),
@@ -7238,7 +7230,7 @@ impl Node {
                     read,
                 )?;
                 if !new.is_empty()
-                    || process && !read_only.is_empty()
+                    || process && !read_only_overflow.is_empty()
                     || census_changed
                     || knock_changed
                 {
@@ -7264,7 +7256,8 @@ impl Node {
         &mut self,
         shelf: Shelf,
         verified: &[VerifiedBox],
-    ) -> (Vec<VerifiedBox>, Vec<NodeId>, bool) {
+        mut slots: usize,
+    ) -> (Vec<VerifiedBox>, Vec<NodeId>, Vec<VerifiedBox>, bool) {
         let mut available = self
             .tenants
             .get(&shelf)
@@ -7272,7 +7265,7 @@ impl Node {
         let mut seen = BTreeSet::new();
         let mut offers = Vec::new();
         let mut duplicates = Vec::new();
-        let mut rejected = false;
+        let mut read_only_overflow = Vec::new();
         if !verified.is_empty() {
             let now = self.current_wall();
             self.reader_membership.read(shelf, true, |projection| {
@@ -7286,16 +7279,18 @@ impl Node {
                         if self.holding_index.contains(shelf, id) {
                             duplicates.push(id);
                         }
-                    } else if boxed.byte_len() <= available {
+                    } else if slots != 0 && boxed.byte_len() <= available {
+                        slots -= 1;
                         available -= boxed.byte_len();
                         offers.push(boxed.clone());
                     } else {
-                        rejected = true;
+                        read_only_overflow.push(boxed.clone());
                     }
                 }
             });
         }
-        (offers, duplicates, rejected)
+        let rejected = !read_only_overflow.is_empty();
+        (offers, duplicates, read_only_overflow, rejected)
     }
 
     fn reader_bloom(
@@ -7362,13 +7357,14 @@ impl Node {
             )?);
         }
         let all_admitted = page.all_valid
+            && page.read_only_overflow.is_empty()
             && added == page.offers.len()
             && page
                 .duplicates
                 .iter()
                 .all(|id| self.holding_index.contains(shelf, *id));
         if live && page.process {
-            for boxed in &page.offers {
+            for boxed in page.offers.iter().chain(&page.read_only_overflow) {
                 if !page.retired.contains(&boxed.body_hash()) {
                     self.queue_received_box_at(
                         boxed,
@@ -7397,6 +7393,7 @@ impl Node {
             consumers,
             snapshot,
             nonempty,
+            all_valid: page_valid,
             single_copy_checked,
             ..
         } = page;
@@ -7405,10 +7402,11 @@ impl Node {
         let finite_get = attempt.finite_get();
         let current = self.fingerprint(key, ask.shelf)?;
         let equal = current == snapshot && all_admitted;
-        // A negotiated finite cut ends at its empty DATA, not at a
-        // duplicate-only round or fingerprint equality mid-cut.
-        // Invalid/unadmitted content keeps its ordinary terminal path.
-        let continues = finite_get && nonempty && all_admitted;
+        // A negotiated finite cut ends on valid empty DATA. Local custody
+        // refusal does not end acquisition; invalid wire data still does.
+        let continues = finite_get && nonempty && page_valid;
+        let finished_valid_sweep = finite_get && !nonempty && page_valid;
+        let holder_answered = all_admitted || finished_valid_sweep;
         if continues {
             attempt.purpose = Pending::Reader;
             attempt.delivered = false;
@@ -7417,7 +7415,7 @@ impl Node {
         } else {
             // A failed nonempty page ends the walk, but cannot prove
             // absence for a copy consumer on an incomplete finite cut.
-            let finite_copy_seen = if finite_get && !nonempty {
+            let finite_copy_seen = if finished_valid_sweep {
                 attempt.finite_copy_seen.take()
             } else {
                 None
@@ -7427,7 +7425,7 @@ impl Node {
                 ask,
                 &consumers,
                 ReaderDataDisposition {
-                    tenant_admitted: all_admitted,
+                    tenant_admitted: holder_answered,
                     copy_checked: single_copy_checked || finite_copy_seen.is_some(),
                 },
             );
@@ -7452,7 +7450,7 @@ impl Node {
                         ask.remote,
                         nonempty,
                         equal,
-                        all_admitted,
+                        holder_answered,
                         current,
                     );
                 }
@@ -12734,9 +12732,10 @@ mod observation_tests {
 
     #[test]
     fn f1_retention_finite_data_waits_for_exact_admission() {
-        for admitted in [false, true] {
+        for (admitted, invalid_last) in [(false, false), (true, false), (true, true)] {
             let (mut node, mut entropy, pull, _) = pull_input();
             node.online = true;
+            node.enable_request_observations();
             node.config.tenant_capacity = usize::MAX;
             node.new_archive_boxes = Some(Vec::new());
             node.reference_fact_mode = true;
@@ -12811,8 +12810,61 @@ mod observation_tests {
                 )
                 .unwrap();
             assert_eq!(node.holding_index.contains(shelf, boxed.id()), admitted);
-            assert_eq!(released.iter().any(|effect| matches!(effect, Effect::Send(network) if network.metadata.request == token)), admitted);
-            assert_eq!(node.asks.ask(token).is_some(), admitted);
+            assert!(released.iter().any(|effect| matches!(effect, Effect::Send(network) if network.metadata.request == token)));
+            assert!(node.asks.ask(token).is_some());
+
+            let later = make_heartbeat(0, 1, &mut entropy).unwrap();
+            let effects = receive_answer(
+                &mut node,
+                sent.metadata,
+                Response::Data(Verb::Data {
+                    shelf: shelf.placement(),
+                    snapshot: [0; 16],
+                    boxes: vec![later.bytes().to_vec()],
+                }),
+                &mut entropy,
+            );
+            let [Effect::Persist(persist)] = effects.as_slice() else {
+                panic!("later DATA must wait for its image");
+            };
+            node.confirm_data_admission(persist.transaction, 0).unwrap();
+            let released = node
+                .finish_durable(
+                    persist.transaction,
+                    node.last_clock,
+                    &mut entropy,
+                    &mut |_| None,
+                )
+                .unwrap();
+            assert!(released.iter().any(|effect| matches!(effect, Effect::Send(network) if network.metadata.request == token)));
+            assert!(node.next_batch.contains_key(&later.id()));
+            assert!(!node.holding_index.contains(shelf, later.id()));
+
+            let boxes = if invalid_last {
+                vec![vec![0; later.byte_len()]]
+            } else {
+                Vec::new()
+            };
+            let terminal = receive_answer(
+                &mut node,
+                sent.metadata,
+                Response::Data(Verb::Data {
+                    shelf: shelf.placement(),
+                    snapshot: [0; 16],
+                    boxes,
+                }),
+                &mut entropy,
+            );
+            assert!(!terminal.iter().any(|effect| matches!(effect, Effect::Send(network) if network.metadata.request == token)));
+            assert!(node.asks.ask(token).is_none());
+            let expected = if invalid_last {
+                AskDecision::Failed(token)
+            } else {
+                AskDecision::Answered(token)
+            };
+            assert!(node.take_observations().iter().any(|observation| {
+                matches!(observation, PolicyObservation::AskPath(path) if path.decision == expected)
+            }));
         }
     }
 
@@ -15872,10 +15924,16 @@ mod observation_tests {
                     expected
                 );
             });
-            let (offers, _, rejected) =
-                node.offer_verified_data(shelf, &[held, withheld, removed, expired.clone()]);
-            assert_eq!(offers, [expired]);
+            let page = [held, withheld, removed, expired.clone()];
+            let (offers, _, overflow, rejected) =
+                node.offer_verified_data(shelf, &page, usize::MAX);
+            assert_eq!(offers.as_slice(), std::slice::from_ref(&expired));
+            assert!(overflow.is_empty());
             assert!(!rejected);
+            let (offers, _, overflow, rejected) = node.offer_verified_data(shelf, &page, 0);
+            assert!(offers.is_empty());
+            assert_eq!(overflow, [expired]);
+            assert!(rejected);
         }
 
         #[test]
