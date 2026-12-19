@@ -1328,6 +1328,10 @@ enum Pending {
     Directory(Box<DirectoryFlight>),
     ResolveContact(NodeId),
     CopyFind(CopyKey, Shelf),
+    KnockDeposit {
+        context: GenerationContext,
+        thread: NodeId,
+    },
     Register,
     Reader,
     Probe(Box<crate::book::Probe>),
@@ -1514,7 +1518,7 @@ impl Attempt {
                 Response::Nodes(_),
             ) => true,
             (
-                Pending::Register | Pending::Carry,
+                Pending::Register | Pending::Carry | Pending::KnockDeposit { .. },
                 _,
                 Response::Accepted | Response::Refused { .. },
             ) => true,
@@ -2171,6 +2175,7 @@ pub struct Node {
     copy_work: HashMap<CopyKey, CopyWork>,
     copy_consumers: HashMap<PullId, CopyKey>,
     knock_posts: HashSet<(GenerationContext, NodeId)>,
+    sealed_knocks: HashMap<(u64, NodeId), VerifiedBox>,
     card_read: Option<knocks::CardRead>,
     knock_deposits: Vec<knocks::KnockDeposit>,
     reply_pulls: HashMap<PullId, Vec<knocks::ReplyOwner>>,
@@ -2292,6 +2297,7 @@ impl Node {
             copy_work: HashMap::new(),
             copy_consumers: HashMap::new(),
             knock_posts: HashSet::new(),
+            sealed_knocks: HashMap::new(),
             card_read: None,
             knock_deposits: Vec::new(),
             reply_pulls: HashMap::new(),
@@ -2901,6 +2907,7 @@ impl Node {
         self.candidate_bodies.clear();
         self.candidate_retained.clear();
         self.candidate_witnesses = CandidateWitnesses::default();
+        self.sealed_knocks.clear();
         self.state = state;
         self.holding_index.rebuild(&self.state.held);
         self.snapshot_expiry = self.state.next_expiry(self.current_wall(), Self::ttl());
@@ -4666,6 +4673,26 @@ impl Node {
         );
         Ok(())
     }
+
+    fn knock_post_pending(&self, context: GenerationContext, epoch: u64, thread: NodeId) -> bool {
+        self.knock_posts.contains(&(context, thread))
+            || self.copy_work.iter().any(|(copy, work)| {
+                copy.ring == context.ring
+                    && work.epoch == epoch
+                    && work.primary_thread == Some(thread)
+            })
+            || self
+                .knock_deposits
+                .iter()
+                .any(|deposit| deposit.context == context && deposit.thread == thread)
+            || matches!(&self.pending, Some((_, AfterDurable::KnockDeposits(deposits)))
+                if deposits.iter().any(|deposit| deposit.context == context && deposit.thread == thread))
+            || self.attempts.values().any(|attempt| {
+                matches!(attempt.purpose, Pending::KnockDeposit { context: owner, thread: id }
+                    if owner == context && id == thread)
+            })
+    }
+
     fn advance_copies(
         &mut self,
         key: RingKey,
@@ -4752,6 +4779,12 @@ impl Node {
                 self.schedule_ask(consumer, ask, entropy, &mut effects)?;
             }
         }
+        self.prune_finished_copy_work(key);
+        self.prune_ask_observations();
+        Ok(effects)
+    }
+
+    fn prune_finished_copy_work(&mut self, key: RingKey) {
         let finished: Vec<_> = self
             .copy_work
             .iter()
@@ -4771,8 +4804,6 @@ impl Node {
                 self.copy_consumers.remove(&work.consumer);
             }
         }
-        self.prune_ask_observations();
-        Ok(effects)
     }
     fn finish_copy_consumers(
         &mut self,
@@ -4826,34 +4857,38 @@ impl Node {
                     .map_err(|_| StepError::InvalidInput)?,
             );
             let epoch = work.epoch;
-            if snapshot != own_set && finish_copy_check(&check, held_ids) {
+            if snapshot == own_set || !finish_copy_check(&check, held_ids) {
                 if let Some(thread) = work.primary_thread {
-                    self.knock_deposits.push(knocks::KnockDeposit {
-                        thread,
-                        context: ask.context,
-                        member: check.member,
-                        epoch,
-                        boxed: work.boxed.clone(),
-                    });
-                    continue;
+                    self.knock_posts.insert((ask.context, thread));
                 }
-                let Some(bytes) = work.boxed.read_body(read) else {
-                    continue;
-                };
-                effects.push(self.send_request(
-                    copy.ring,
-                    check.member,
-                    Verb::Deposit {
-                        shelf: check.shelf.placement(),
-                        snapshot: own_set,
-                        epoch,
-                        boxes: vec![bytes],
-                    },
-                    Pending::Carry,
-                    None,
-                    entropy,
-                )?);
+                continue;
             }
+            if let Some(thread) = work.primary_thread {
+                self.knock_deposits.push(knocks::KnockDeposit {
+                    thread,
+                    context: ask.context,
+                    member: check.member,
+                    epoch,
+                    boxed: work.boxed.clone(),
+                });
+                continue;
+            }
+            let Some(bytes) = work.boxed.read_body(read) else {
+                continue;
+            };
+            effects.push(self.send_request(
+                copy.ring,
+                check.member,
+                Verb::Deposit {
+                    shelf: check.shelf.placement(),
+                    snapshot: own_set,
+                    epoch,
+                    boxes: vec![bytes],
+                },
+                Pending::Carry,
+                None,
+                entropy,
+            )?);
         }
         Ok(effects)
     }
@@ -6809,6 +6844,12 @@ impl Node {
             (Pending::Register, Response::Refused { closer }) => {
                 effects.extend(self.registration_failed(token, Some(closer), entropy)?);
             }
+            (Pending::KnockDeposit { context, thread }, Response::Accepted) => {
+                if self.context_for(key) == Some(context) {
+                    self.knock_posts.insert((context, thread));
+                }
+            }
+            (Pending::KnockDeposit { .. }, Response::Refused { .. }) => {}
             (Pending::Probe(probe), Response::Pong) => {
                 let now = self.current_wall();
                 self.rings
@@ -7512,6 +7553,7 @@ impl Node {
                     }
                 }
             }
+            self.prune_finished_copy_work(ask.context.ring);
         }
     }
 
@@ -7571,6 +7613,7 @@ impl Node {
                 {
                     lookup.failed(metadata.recipient.id);
                 }
+                effects.extend(self.advance_copies(key, entropy)?);
             }
             Pending::Register => {
                 effects.extend(self.registration_failed(metadata.request, None, entropy)?);
@@ -7590,7 +7633,7 @@ impl Node {
             ),
             Pending::HelperProbe(..) => {}
             Pending::Reader => self.close_failed_reader(metadata.request),
-            Pending::Carry | Pending::Wake { .. } => {}
+            Pending::Carry | Pending::KnockDeposit { .. } | Pending::Wake { .. } => {}
             Pending::Forward {
                 upstream, scope, ..
             } => {
@@ -9023,6 +9066,7 @@ impl Node {
         self.copy_work.clear();
         self.copy_consumers.clear();
         self.knock_posts.clear();
+        self.sealed_knocks.clear();
         self.card_read = None;
         self.asks = AskPool::new(v0::DEVICE_CONNECTIONS);
         for work in self.rings.values_mut() {
@@ -9261,6 +9305,14 @@ impl Node {
             self.retire_pending_plaintext(clock.wall);
         }
         let epoch = Self::network_epoch(clock);
+        self.sealed_knocks.retain(|&(edition, thread), _| {
+            edition == epoch
+                && self
+                    .state
+                    .outbound_knocks
+                    .iter()
+                    .any(|row| row.thread.keys.thread_id == thread && !row.window_closed)
+        });
         self.retire_inactive_reply_reads()?;
         if self
             .card_read
