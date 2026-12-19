@@ -182,15 +182,27 @@ fn independent_identities_deliver_a_knock_through_a_udp_seed() {
     );
     bob_live.command("/knocks");
     let row = bob_live.wait_for(&mut seed, |line| line.starts_with("Inbound"));
-    assert!(
-        row.contains(&alice_fingerprint[..8]) && row.ends_with("hello bob"),
-        "{row}"
+    let fields: Vec<_> = row.split('\t').collect();
+    assert_eq!(fields.len(), 5, "{row}");
+    assert_eq!(fields[0], "Inbound");
+    let thread_id = fields[1];
+    assert_eq!(thread_id.len(), 64);
+    assert_eq!(
+        fields[2..],
+        [alice_fingerprint.as_str(), "unverified", "hello bob"]
     );
     println!("{notice}\n{row}");
     bob_live.stop();
     alice.stop();
     let inbound = successful_text(session(&bob, "--interactive", &[], "/knocks\n/quit\n"));
-    assert!(inbound.contains(&row), "{inbound}");
+    assert!(
+        inbound.contains(&format!(
+            "Inbound {} from {} (unverified): hello bob",
+            &thread_id[..8],
+            &alice_fingerprint[..8],
+        )),
+        "{inbound}"
+    );
     let outbound = successful_text(session(&alice_data, "--plain", &[], "/knocks\n/quit\n"));
     assert!(
         outbound
