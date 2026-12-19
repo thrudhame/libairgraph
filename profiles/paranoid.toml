@@ -7,3 +7,6 @@ k_min = 4
 initial_read_depth = 4
 epoch_hours = 2
 tenant_ttl_hours = 128
+# Provisional chat opening values: 32 h validity + 8 h settlement at 2 h per epoch.
+prekey_window_epochs = 16
+prekey_settle_epochs = 4

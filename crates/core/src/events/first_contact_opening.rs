@@ -174,19 +174,79 @@ pub enum ConversationCapability {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContactRole {
+    Requester,
+    Accepter,
+}
+
+/// Local provenance, without any of the handshake's key material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContactOriginInfo {
+    pub thread_id: [u8; 32],
+    pub role: ContactRole,
+}
+
+impl From<ContactOrigin> for ContactOriginInfo {
+    fn from(origin: ContactOrigin) -> Self {
+        match origin {
+            ContactOrigin::Requester { thread_id, .. } => Self {
+                thread_id,
+                role: ContactRole::Requester,
+            },
+            ContactOrigin::Accepter { thread_id } => Self {
+                thread_id,
+                role: ContactRole::Accepter,
+            },
+        }
+    }
+}
+
+impl ContactOriginInfo {
+    fn value(self) -> Value {
+        let role = match self.role {
+            ContactRole::Requester => 0,
+            ContactRole::Accepter => 1,
+        };
+        Value::Array(vec![b(&self.thread_id), Value::Uint(role)])
+    }
+
+    fn parse(value: &Value) -> Result<Self, StepError> {
+        let bad = |_| StepError::InvalidInput;
+        let fields = tuple(value, 2).map_err(bad)?;
+        let role = match fields[1].uint().map_err(bad)? {
+            0 => ContactRole::Requester,
+            1 => ContactRole::Accepter,
+            _ => return Err(StepError::InvalidInput),
+        };
+        Ok(Self {
+            thread_id: fields[0].fixed().map_err(bad)?,
+            role,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConversationState {
     pub conv_id: [u8; 32],
     pub capability: ConversationCapability,
     pub peer_proven: bool,
     pub peer_genesis: bool,
+    /// Digest of the local device certificate, when a writer is installed.
+    pub local_author: Option<[u8; 32]>,
+    pub contact_origin: Option<ContactOriginInfo>,
 }
 
 impl ConversationState {
     pub(super) fn installed(conv: &Conversation) -> Self {
         use ConversationCapability::*;
         let conv_id = conv.knowledge.conv_id;
+        let local_author = conv.author.as_ref().map(|author| {
+            // DeviceCert::value is always a canonical array.
+            crate::identity::cert_digest(&author.identity.local.cert)
+                .expect("device certificate has an array encoding")
+        });
         let Some(opening) = &conv.opening else {
-            let capability = if conv.author.is_some() {
+            let capability = if local_author.is_some() {
                 Writable
             } else {
                 Listener
@@ -196,6 +256,8 @@ impl ConversationState {
                 capability,
                 peer_proven: false,
                 peer_genesis: false,
+                local_author,
+                contact_origin: None,
             };
         };
         let capability = match opening.local {
@@ -216,6 +278,22 @@ impl ConversationState {
             capability,
             peer_proven,
             peer_genesis,
+            local_author,
+            contact_origin: Some(opening.origin.into()),
+        }
+    }
+
+    fn awaiting_root(conv_id: ConversationId, thread_id: Option<[u8; 32]>) -> Self {
+        Self {
+            conv_id,
+            capability: ConversationCapability::WaitingForRoot,
+            peer_proven: false,
+            peer_genesis: false,
+            local_author: None,
+            contact_origin: thread_id.map(|thread_id| ContactOriginInfo {
+                thread_id,
+                role: ContactRole::Requester,
+            }),
         }
     }
 
@@ -225,12 +303,15 @@ impl ConversationState {
             Value::Uint(u64::from(self.capability as u8)),
             Value::Bool(self.peer_proven),
             Value::Bool(self.peer_genesis),
+            self.local_author.map_or(Value::Null, |id| b(&id)),
+            self.contact_origin
+                .map_or(Value::Null, ContactOriginInfo::value),
         ])
     }
 
     pub(super) fn parse(value: &Value) -> Result<Self, StepError> {
         let bad = |_| StepError::InvalidInput;
-        let fields = tuple(value, 4).map_err(bad)?;
+        let fields = tuple(value, 6).map_err(bad)?;
         let capability = match fields[1].uint().map_err(bad)? {
             0 => ConversationCapability::Listener,
             1 => ConversationCapability::WaitingForRoot,
@@ -248,6 +329,14 @@ impl ConversationState {
             capability,
             peer_proven: *peer_proven,
             peer_genesis: *peer_genesis,
+            local_author: match &fields[4] {
+                Value::Null => None,
+                id => Some(id.fixed().map_err(bad)?),
+            },
+            contact_origin: match &fields[5] {
+                Value::Null => None,
+                origin => Some(ContactOriginInfo::parse(origin)?),
+            },
         })
     }
 }
@@ -609,12 +698,14 @@ impl Node {
             .get(&conv_id)
             .filter(|_| !self.requester_root_held(conv_id))
         else {
-            return ConversationState {
+            return ConversationState::awaiting_root(
                 conv_id,
-                capability: WaitingForRoot,
-                peer_proven: false,
-                peer_genesis: false,
-            };
+                self.state
+                    .acceptance_candidates
+                    .iter()
+                    .find(|candidate| candidate.accepted.keys.conv_id == conv_id)
+                    .map(|candidate| candidate.thread_id),
+            );
         };
         let mut state = ConversationState::installed(conv);
         if conv.opening.is_some() && self.validate_publication(conv_id).is_err() {
@@ -624,21 +715,18 @@ impl Node {
     }
 
     pub(super) fn conversation_states(&self) -> Vec<ConversationState> {
-        let ids: BTreeSet<_> = self
+        let mut rows: BTreeMap<_, _> = self
             .state
             .conversations
             .keys()
-            .copied()
-            .chain(
-                self.state
-                    .acceptance_candidates
-                    .iter()
-                    .map(|candidate| candidate.accepted.keys.conv_id),
-            )
+            .map(|&id| (id, self.conversation_state(id)))
             .collect();
-        ids.into_iter()
-            .map(|id| self.conversation_state(id))
-            .collect()
+        for candidate in &self.state.acceptance_candidates {
+            let id = candidate.accepted.keys.conv_id;
+            rows.entry(id)
+                .or_insert_with(|| ConversationState::awaiting_root(id, Some(candidate.thread_id)));
+        }
+        rows.into_values().collect()
     }
 
     pub(super) fn release_failed_opening_waiters(&mut self) -> Result<Effects, StepError> {
@@ -883,5 +971,41 @@ fn classify_first_b_entry(entry: &VerifiedEntry) -> OpeningAction {
             }
         }
         _ => OpeningAction::Reject,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_conversation_events_round_trip_local_metadata() {
+        let accepter = ConversationState {
+            conv_id: [1; 32],
+            capability: ConversationCapability::GenesisPending,
+            peer_proven: false,
+            peer_genesis: false,
+            local_author: Some([2; 32]),
+            contact_origin: Some(ContactOriginInfo {
+                thread_id: [3; 32],
+                role: ContactRole::Accepter,
+            }),
+        };
+        let listener = ConversationState {
+            conv_id: [4; 32],
+            capability: ConversationCapability::Listener,
+            local_author: None,
+            contact_origin: None,
+            ..accepter
+        };
+        for event in [
+            NodeEvent::ConversationChanged(accepter),
+            NodeEvent::ConversationStates(vec![accepter, listener]),
+        ] {
+            let Effect::Emit(envelope) = Node::emit(event.clone(), None) else {
+                panic!("expected a Rust conversation event");
+            };
+            assert_eq!(decode_event(&envelope), Ok(event));
+        }
     }
 }

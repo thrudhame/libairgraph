@@ -1,6 +1,7 @@
 use airgraph_chat_contacts::{Contacts, FILE_NAME, Id, hex};
 use airgraph_core::contract::CommandId;
 use airgraph_core::identity::{author_fingerprint, decode_shareable_card};
+use airgraph_core::opening::PrekeyPolicy;
 use airgraph_transport::blocking::{
     BlockingError, BlockingNode, BlockingOptions, BlockingRing, ReaderLevers, ShelfLimit,
 };
@@ -382,7 +383,10 @@ fn chat_node_options(
         },
         read_depth: recipe.initial_read_depth,
         minimum_depth: recipe.k_min,
-        prekey_policy: None,
+        prekey_policy: Some(PrekeyPolicy {
+            window_epochs: recipe.prekey_window_epochs,
+            settle_epochs: recipe.prekey_settle_epochs,
+        }),
     }
 }
 
@@ -1227,6 +1231,18 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_configures_prekey_policy_for_both_profiles() {
+        for profile in profiles::PROFILE_NAMES {
+            let recipe = profiles::load_recipe(profile).unwrap();
+            let addr = "127.0.0.1:1701".parse().unwrap();
+            let options = chat_node_options(Path::new("kit"), addr, vec![addr], &recipe);
+            let policy = options.prekey_policy.expect("chat has an opening policy");
+            assert_eq!(policy.window_epochs, 16);
+            assert_eq!(policy.settle_epochs, 4);
+        }
+    }
 
     #[test]
     fn hub_flags_parse_and_report_invalid_combinations() {
