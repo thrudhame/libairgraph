@@ -273,6 +273,7 @@ impl Node {
             .ok_or(StepError::InvalidInput)?;
         let mut page = CardPage::default();
         let mut repeated = Vec::new();
+        let previous_knocks = self.state.inbound_knocks.len();
         for boxed in boxes {
             if !read.seen.insert(boxed.id()) {
                 continue;
@@ -316,6 +317,13 @@ impl Node {
                 },
                 None,
             ));
+        }
+        if let Some(prune_at) = self.state.inbound_knocks[previous_knocks..]
+            .iter()
+            .map(crate::recovery::inbound_knock_prune_at)
+            .min()
+        {
+            self.note_snapshot_expiry(prune_at);
         }
         for thread in repeated {
             page.changed |= self.repeat_accepted_knock(thread, epoch)?;

@@ -119,6 +119,15 @@ fn admitted_invitation(
     entropy: &mut Sequence,
     epoch: u64,
 ) -> crate::first_contact::KnockThread {
+    admitted_invitation_with_window(node, entropy, epoch, 96).0
+}
+
+fn admitted_invitation_with_window(
+    node: &mut Node,
+    entropy: &mut Sequence,
+    epoch: u64,
+    window_hours: u64,
+) -> (crate::first_contact::KnockThread, VerifiedBox) {
     use crate::first_contact::{KnockTerms, M1_CARD_DEPTH, build_knock_thread, seal_knock_drop};
     use crate::identity::{decode_shareable_card, provision_fresh_identity};
     use airgraph_crypto::Secret;
@@ -132,7 +141,7 @@ fn admitted_invitation(
         &pq,
         KnockTerms {
             epoch_hours: 8,
-            window_hours: 96,
+            window_hours,
             intro: None,
         },
         entropy,
@@ -145,9 +154,158 @@ fn admitted_invitation(
         settle_epochs: 2,
     });
     let shelf = node.prepare_card_read(epoch).unwrap().unwrap();
-    let admitted = node.read_card_boxes(shelf, &[boxed]).unwrap();
+    let admitted = node
+        .read_card_boxes(shelf, std::slice::from_ref(&boxed))
+        .unwrap();
     assert_eq!(admitted.effects.len(), 1);
-    thread
+    (thread, boxed)
+}
+
+#[test]
+fn new_knocks_require_an_answerable_epoch() {
+    use crate::first_contact::KnockTerms;
+    use crate::identity::provision_fresh_identity;
+    use airgraph_crypto::Secret;
+
+    let (mut node, mut entropy, _) = wake_node(1);
+    node.online = false;
+    let identity = |seed: u8| {
+        provision_fresh_identity(&Secret::new([seed; 32]), Secret::new([seed + 1; 32])).unwrap()
+    };
+    node.state.self_identity = Some(identity(9));
+    let card = identity(11).export_card().unwrap();
+    let command = |epoch_hours| {
+        Command::SendKnock {
+            card: card.clone(),
+            terms: KnockTerms {
+                epoch_hours,
+                window_hours: 64,
+                intro: None,
+            },
+        }
+        .encode(CommandId(1))
+        .unwrap()
+    };
+    let clock = node.last_clock;
+    assert_eq!(
+        node.step(command(128), clock, &mut entropy).unwrap_err(),
+        StepError::CommandRejected(CommandRejection::KnockRejected)
+    );
+    assert!(node.state.outbound_knocks.is_empty());
+    let write = node.step(command(64), clock, &mut entropy).unwrap();
+    assert_eq!(
+        phase2_checkpoint(&write).outbound_knocks[0]
+            .thread
+            .offer
+            .terms
+            .epoch_hours,
+        64
+    );
+}
+
+#[test]
+fn expired_same_epoch_knocks_remain_deduplicated_across_reopen() {
+    let (mut node, mut entropy, _) = wake_node(1);
+    node.last_clock.wall = WallTime(Duration::ZERO);
+    let (_, boxed) = admitted_invitation_with_window(&mut node, &mut entropy, 0, 1);
+    let expired = node.state.inbound_knocks[0].accept_until();
+    let received = node.state.inbound_knocks[0].received;
+    let prune_at = WallTime(Duration::from_secs(v0::NETWORK_EPOCH_HOURS * 3600));
+    assert_eq!(node.snapshot_expiry, Some(prune_at));
+    let saved = node.state.encode(node.config.state_limit).unwrap();
+    let clock = ClockSample {
+        wall: expired,
+        ..node.last_clock
+    };
+    let mut reopened = Node::new(node.config).unwrap();
+    reopened
+        .step(Input::Restore(saved), clock, &mut entropy)
+        .unwrap();
+    assert_eq!(reopened.snapshot_expiry, Some(prune_at));
+    let shelf = reopened.prepare_card_read(0).unwrap().unwrap();
+    let page = reopened.read_card_boxes(shelf, &[boxed]).unwrap();
+    assert!(page.effects.is_empty());
+    assert!(!page.changed);
+    assert_eq!(reopened.state.inbound_knocks.len(), 1);
+    assert_eq!(reopened.state.inbound_knocks[0].received, received);
+}
+
+#[test]
+fn expired_inbound_knocks_erase_at_the_later_deadline() {
+    let (mut node, mut entropy, _) = wake_node(1);
+    node.online = false;
+    let epoch_end = WallTime(Duration::from_secs(v0::NETWORK_EPOCH_HOURS * 3600));
+    node.last_clock.wall = WallTime(epoch_end.0 - Duration::from_secs(2 * 3600));
+    let expired = admitted_invitation_with_window(&mut node, &mut entropy, 0, 1)
+        .0
+        .keys
+        .thread_id;
+    let accepted = admitted_invitation_with_window(&mut node, &mut entropy, 0, 1)
+        .0
+        .keys
+        .thread_id;
+    let live = admitted_invitation(&mut node, &mut entropy, 0)
+        .keys
+        .thread_id;
+    let mut acceptance = node
+        .step(
+            Command::AcceptKnock {
+                thread_id: accepted,
+            }
+            .encode(CommandId(1))
+            .unwrap(),
+            node.last_clock,
+            &mut entropy,
+        )
+        .unwrap();
+    while let Some(transaction) = acceptance.iter().find_map(|effect| match effect {
+        Effect::Persist(persist) => Some(persist.transaction),
+        _ => None,
+    }) {
+        acceptance = node
+            .step(Input::Durable(transaction), node.last_clock, &mut entropy)
+            .unwrap();
+    }
+    assert!(
+        node.pending.is_none(),
+        "acceptance must reach its durable cut"
+    );
+    let clock = ClockSample {
+        wall: epoch_end,
+        ..node.last_clock
+    };
+    let erase = node
+        .step(Input::ClockAdvanced, clock, &mut entropy)
+        .unwrap();
+    let saved = erase
+        .iter()
+        .find_map(|effect| {
+            if let Effect::Persist(persist) = effect
+                && let crate::recovery::PersistOperation::Erase { state, .. } =
+                    decode_persist(persist).unwrap()
+            {
+                Some(Snapshot::decode(state).unwrap())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected erase checkpoint with {} remaining inbound knocks (next wall expiry: {:?}): {erase:?}",
+                node.state.inbound_knocks.len(),
+                node.snapshot_expiry
+            )
+        });
+    for state in [&node.state, &saved] {
+        let inbound: BTreeSet<_> = state
+            .inbound_knocks
+            .iter()
+            .map(|row| row.opened.keys.thread_id)
+            .collect();
+        assert_eq!(inbound, BTreeSet::from([accepted, live]));
+        assert!(!inbound.contains(&expired));
+        assert_eq!(state.accepted_knocks[0].thread_id, accepted);
+    }
 }
 
 #[test]
