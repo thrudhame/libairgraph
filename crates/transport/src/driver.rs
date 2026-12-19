@@ -71,6 +71,7 @@ type LegacyOwners = BTreeMap<HoldingKey, Option<[u8; 32]>>;
 type CensusTrials = BTreeMap<([u8; 32], u64), BTreeSet<u64>>;
 
 const STORE_MEASURING_LINE: u64 = 8 * 1024 * 1024;
+const RECEIVE_TURN_CUT: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShelfLimit {
@@ -4118,18 +4119,27 @@ impl Node {
         receive_until: Option<Instant>,
         mut take: impl FnMut(&mut VecDeque<Output>) -> Option<Output>,
     ) -> Result<Option<Output>, DriverError> {
-        let receive_open = || begin && receive_until.is_none_or(|until| Instant::now() < until);
+        let receive_open = |received_count| {
+            received_count < RECEIVE_TURN_CUT
+                && begin
+                && receive_until.is_none_or(|until| Instant::now() < until)
+        };
         let mut receive_warnings = Vec::new();
         let result: Result<_, DriverError> = async {
+            let mut received_count = 0usize;
             let mut foreground_reaped = self.settle_store().await?;
             if self.cleanup_error.is_some() {
                 return Ok(None);
             }
             // An awakened datagram was already dequeued before the cut. A
             // settlement turn can apply it but cannot read another socket.
-            let mut next =
-                awakened.or_else(|| receive_open().then(|| self.ready_datagram()).flatten());
+            let mut next = awakened.or_else(|| {
+                receive_open(received_count)
+                    .then(|| self.ready_datagram())
+                    .flatten()
+            });
             while let Some((ring, received)) = next {
+                received_count += 1;
                 match received {
                     Ok(DatagramRead::Warning(warning)) => {
                         receive_warnings.push(Output::PollWarning(warning));
@@ -4151,7 +4161,9 @@ impl Node {
                     self.service_turn_owed = true;
                     return Ok(Some(output));
                 }
-                next = receive_open().then(|| self.ready_datagram()).flatten();
+                next = receive_open(received_count)
+                    .then(|| self.ready_datagram())
+                    .flatten();
             }
             // Flush even when ingress queued app output: this turn owns the
             // timer work deferred by ingest_ready.
@@ -4711,6 +4723,102 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn install_receive_cut_fixture(node: &mut Node, ring: RingKey) -> Arc<AtomicUsize> {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&reads);
+        let mut ready = 0..65;
+        // Keep one datagram ready past the cut. The finite backlog lets the
+        // unbounded implementation return so the regression fails cleanly.
+        node.receive_fixture = Some(Box::new(move || {
+            ready.next().map(|_| {
+                count.fetch_add(1, Ordering::Relaxed);
+                (ring, Err(MoverError::Limit))
+            })
+        }));
+        reads
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn receive_cut_zero_wait_runs_calendar_and_mover_before_next_datagram() {
+        use airgraph_wire::mover_frame::{FrameKind, decode_frame};
+
+        let (_root, mut node, peer, ctx, remote) = request_path_nodes(false).await;
+        make_join_due(&mut node, ctx.ring);
+        assert!(request_path_queue(&mut node, ctx, remote).is_none());
+        let reads = install_receive_cut_fixture(&mut node, ctx.ring);
+
+        let output = node.poll_output(Duration::ZERO).await.unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), 64);
+        assert!(matches!(
+            output,
+            Some(Output::Event(OwnedEvent {
+                event: NodeEvent::LocalReady { ring, .. },
+                ..
+            })) if ring == ctx.ring
+        ));
+        let (packet, _) = tokio::time::timeout(Duration::from_secs(5), peer.receive_datagram())
+            .await
+            .expect("mover tick must send the pending hello")
+            .unwrap();
+        assert_eq!(decode_frame(&packet).unwrap().kind, FrameKind::Hello);
+        assert!(!node.service_turn_owed);
+
+        node.poll_output(Duration::ZERO).await.unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), 65);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn receive_cut_keyed_wait_yields_with_a_datagram_and_receipt_outstanding() {
+        use std::future::Future;
+
+        let root = tempfile::tempdir().unwrap();
+        let ring = context(0).ring;
+        let mut options = recognition_reopen::history_options(&root.path().join("node"), &[ring]);
+        options.create = true;
+        let mut node = Node::open_with_wall_clock(
+            options,
+            STORE_MEASURING_LINE,
+            Arc::new(AtomicU64::new(1000)),
+        )
+        .unwrap();
+        let unrelated = node.command(Command::Status).unwrap();
+        let mut held = store_worker::HeldImage::on(&node);
+        node.running = true;
+        node.command(Command::Start).unwrap();
+        (&mut held.entered).await.unwrap();
+        let conv = [33; 32];
+        let command = node
+            .command(Command::PublishKeyed {
+                conv_id: conv,
+                key: 7,
+                payload: b"missing conversation".to_vec(),
+            })
+            .unwrap();
+        let reads = install_receive_cut_fixture(&mut node, ring);
+        let read_before_receipt = {
+            let mut publishing = std::pin::pin!(node.wait_for_publish(command, conv, 7));
+            poll_fn(|cx| {
+                assert!(publishing.as_mut().poll(cx).is_pending());
+                Poll::Ready(reads.load(Ordering::Relaxed))
+            })
+            .await
+        };
+        held.observed.send(()).unwrap();
+        assert!(held.join());
+        assert_eq!(read_before_receipt, 64);
+
+        assert!(matches!(
+            node.wait_for_publish(command, conv, 7).await,
+            Err(DriverError::Core(StepError::CommandRejected(
+                CommandRejection::MissingKnowledge
+            )))
+        ));
+        assert!(matches!(
+            node.events.front(),
+            Some(Output::Event(OwnedEvent { command: Some(id), .. })) if *id == unrelated
+        ));
     }
 
     #[tokio::test(flavor = "current_thread")]
