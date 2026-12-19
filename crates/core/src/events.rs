@@ -67,7 +67,9 @@ mod pull_schedule;
 pub use depth_work::DepthObservation;
 use depth_work::DepthWork;
 use discovery_pace::DiscoveryPace;
-use first_contact_opening::{CandidateBody, CandidatePull, CandidateReadCut, CandidateShelf};
+use first_contact_opening::{
+    CandidateBody, CandidatePull, CandidateReadCut, CandidateShelf, CandidateWitnesses,
+};
 pub use first_contact_opening::{ConversationCapability, ConversationState};
 use pull_schedule::{PullPriority, PullScope, covering_read_shelf};
 
@@ -1609,6 +1611,7 @@ enum Task {
     BookMaintenance(RingKey),
     Registrations(RingKey),
     OpenEntries,
+    CandidateWitness,
     ReportOpenFailure(StepError),
     VerifyOwnHistory,
     RetryReceipt(WallTime),
@@ -2173,6 +2176,8 @@ pub struct Node {
     candidate_pulls: HashMap<PullId, CandidatePull>,
     candidate_read_cut: BTreeMap<ConversationId, CandidateReadCut>,
     candidate_bodies: BTreeMap<ConversationId, BTreeMap<[u8; 32], CandidateBody>>,
+    candidate_retained: VecDeque<(ConversationId, BodyWork)>,
+    candidate_witnesses: CandidateWitnesses,
     acceptance_ready: BTreeMap<([u8; 32], u64), GenerationContext>,
     acceptance_pulls: BTreeSet<Shelf>,
     acceptance_refused: BTreeSet<([u8; 32], u64)>,
@@ -2292,6 +2297,8 @@ impl Node {
             candidate_pulls: HashMap::new(),
             candidate_read_cut: BTreeMap::new(),
             candidate_bodies: BTreeMap::new(),
+            candidate_retained: VecDeque::new(),
+            candidate_witnesses: CandidateWitnesses::default(),
             acceptance_ready: BTreeMap::new(),
             acceptance_pulls: BTreeSet::new(),
             acceptance_refused: BTreeSet::new(),
@@ -2603,7 +2610,9 @@ impl Node {
             if self.new_archive_boxes.is_some()
                 && matches!(
                     after,
-                    AfterDurable::BatchSealed(_) | AfterDurable::Offline { sealed: true }
+                    AfterDurable::BatchSealed(_)
+                        | AfterDurable::Offline { sealed: true }
+                        | AfterDurable::CandidateInstalled(_)
                 )
             {
                 self.archive_processing_bodies();
@@ -2888,6 +2897,8 @@ impl Node {
         self.candidate_pulls.clear();
         self.candidate_read_cut.clear();
         self.candidate_bodies.clear();
+        self.candidate_retained.clear();
+        self.candidate_witnesses = CandidateWitnesses::default();
         self.state = state;
         self.holding_index.rebuild(&self.state.held);
         self.snapshot_expiry = self.state.next_expiry(self.current_wall(), Self::ttl());
@@ -6953,8 +6964,17 @@ impl Node {
                         .get(consumer)
                         .is_some_and(|work| work.seen.is_some())
                 });
-                let candidate_fits = self.observe_candidate_data(ask, &consumers, &verified, read);
                 let reply_events = self.read_reply_boxes(&consumers, ask.shelf, &verified)?;
+                if !reply_events.is_empty() {
+                    // The same verified page can carry ACCEPT and B's
+                    // stream at a shared prefix, even without tenant room.
+                    for &consumer in &consumers {
+                        if self.pulls.contains_key(&consumer) {
+                            self.attach_candidate_owners(consumer, ask.shelf);
+                        }
+                    }
+                }
+                let candidate_fits = self.observe_candidate_data(ask, &consumers, &verified, read);
                 let read_only =
                     real_pull && (candidate_only_read || self.read_only_card(ask.shelf).is_some());
                 let (offers, duplicates, rejected) =
@@ -7824,7 +7844,7 @@ impl Node {
                 self.config.max_derive_ahead_epochs.max(archive_span),
             );
             let piece = match &probe {
-                BodyProbe::Authenticated(piece) => piece,
+                BodyProbe::Authenticated(piece) => piece.as_ref(),
                 BodyProbe::Ready(scanner) => scanner.authenticated(),
                 BodyProbe::NoSeal => {
                     examined.insert(conv_id, ExaminedScope::examined(knowledge, &eligible));
@@ -8633,11 +8653,11 @@ impl Node {
                 .map(|body| body.boxed.id())
                 .collect(),
         );
-        self.retain_processing_bodies();
+        self.retain_processing_bodies_from(0);
         Ok(true)
     }
 
-    fn retain_processing_bodies(&mut self) {
+    fn retain_processing_bodies_from(&mut self, first: usize) {
         // Use the same first holding per ID as restart. A shorter-lived or
         // differently framed holding cannot stand in for this exact work.
         let mut holdings = BTreeMap::new();
@@ -8651,7 +8671,7 @@ impl Node {
             .map(|entry| entry.boxed.body_hash())
             .collect();
         let mut first_receipt = None::<WallTime>;
-        for work in &self.batch_bodies {
+        for work in self.batch_bodies.iter().skip(first) {
             let id = work.boxed.id();
             let hash = work.boxed.body_hash();
             if holdings.get(&id).is_some_and(|(boxed, received)| {
@@ -9015,7 +9035,9 @@ impl Node {
         let network: Vec<_> = self
             .deadlines
             .iter()
-            .filter(|(_, task)| !task.is_open_entries() && !matches!(task, Task::Emission))
+            .filter(|(_, task)| {
+                !task.is_open_entries() && !matches!(task, Task::Emission | Task::CandidateWitness)
+            })
             .map(|(token, _)| *token)
             .collect();
         for token in &network {
@@ -9368,6 +9390,11 @@ impl Node {
                 match verified {
                     Ok(knowledge) => {
                         let conv = knowledge.conv_id;
+                        if self.requester_root_held(conv) {
+                            return Err(StepError::CommandRejected(
+                                CommandRejection::OpeningPending,
+                            ));
+                        }
                         if let Some(held) = self.state.conversations.get_mut(&conv) {
                             held.knowledge = knowledge;
                         } else {
@@ -9383,10 +9410,7 @@ impl Node {
                 }
             }
             Command::ListConversations => self.conversation_output(envelope.id),
-            Command::ListConversationStates => Ok(vec![Self::emit(
-                NodeEvent::ConversationStates(self.conversation_states()),
-                Some(envelope.id),
-            )]),
+            Command::ListConversationStates => Ok(self.conversation_states_output(envelope.id)),
             Command::SendKnock { card, terms } => self.queue_knock(&card, terms, entropy),
             Command::AcceptKnock { thread_id } => self.accept_knock(thread_id, entropy),
             Command::ListKnocks => self.knock_output(envelope.id),
@@ -9515,6 +9539,38 @@ impl Node {
             })
             .collect::<Result<_, StepError>>()?;
         Ok(vec![Self::emit(NodeEvent::Conversations(rows), Some(id))])
+    }
+
+    fn conversation_states_output(&self, id: CommandId) -> Effects {
+        vec![Self::emit(
+            NodeEvent::ConversationStates(self.conversation_states()),
+            Some(id),
+        )]
+    }
+
+    /// Check capability at first command admission, before the driver can
+    /// wait for a store receipt or the core can queue a deferred command.
+    #[doc(hidden)]
+    pub fn reject_root_held_publication(
+        &self,
+        command: &Command,
+        id: CommandId,
+        deferred: bool,
+    ) -> Option<Result<Effects, StepError>> {
+        let (conv_id, key) = match command {
+            Command::PublishTo { conv_id, .. } => (*conv_id, None),
+            Command::PublishKeyed { conv_id, key, .. } => (*conv_id, Some(*key)),
+            _ => return None,
+        };
+        (self.requester_root_held(conv_id) && !self.poisoned).then(|| {
+            Publication {
+                conv_id,
+                command: id,
+                key,
+                deferred,
+            }
+            .rejected(CommandRejection::OpeningPending)
+        })
     }
 
     fn track_own_pull(&mut self, ring: RingKey, pull: PullId, owners: BTreeSet<ConversationId>) {
@@ -11256,6 +11312,7 @@ impl Node {
         };
         match task {
             Task::OpenEntries => return self.resume_open_entries(read),
+            Task::CandidateWitness => return self.advance_candidate_witness(read),
             Task::ReportOpenFailure(error) => return Err(error),
             Task::RetryReceipt(_) => return self.resume_receipt_retry(read),
             Task::Emission => {
@@ -11271,6 +11328,7 @@ impl Node {
             Task::Join(key) => self.begin_join(key, entropy),
             Task::VerifyOwnHistory => self.verify_own_history(read),
             Task::OpenEntries
+            | Task::CandidateWitness
             | Task::ReportOpenFailure(_)
             | Task::RetryReceipt(_)
             | Task::Emission => {
@@ -11561,14 +11619,21 @@ impl Node {
         // Diagnostics observe the current owner, including a pending durable
         // transition. Sampling must not run calendar work or queue a command.
         if let Input::Command(envelope) = &input
-            && matches!(Command::decode(envelope), Ok(Command::Status))
+            && let Ok(command) = Command::decode(envelope)
         {
-            return Ok(vec![self.status_effect(envelope.id)]);
-        }
-        if let Input::Command(envelope) = &input
-            && matches!(Command::decode(envelope), Ok(Command::ListConversations))
-        {
-            return self.conversation_output(envelope.id);
+            match command {
+                Command::Status => return Ok(vec![self.status_effect(envelope.id)]),
+                Command::ListConversations => return self.conversation_output(envelope.id),
+                Command::ListConversationStates => {
+                    return Ok(self.conversation_states_output(envelope.id));
+                }
+                _ => {}
+            }
+            if let Some(rejected) =
+                self.reject_root_held_publication(&command, envelope.id, deferred)
+            {
+                return rejected;
+            }
         }
         let previous_wall = self.last_clock.wall;
         self.last_clock = clock;
@@ -11626,7 +11691,12 @@ impl Node {
                 if self.scrub_pending {
                     return self.persist_scrub(Vec::new());
                 }
-                return Ok(self.install_candidate()?.unwrap_or_default());
+                if let Some(install) = self.install_candidate()? {
+                    return Ok(install);
+                }
+                let mut effects = self.refresh_candidate_reads(entropy, read)?;
+                effects.extend(self.schedule_candidate_witness()?);
+                return Ok(effects);
             }
             Input::Command(envelope) => self.handle_command(envelope, clock, entropy, deferred)?,
             Input::Network(envelope) => {
@@ -11751,6 +11821,7 @@ impl Node {
         }
         if self.pending.is_none() && !self.poisoned {
             effects.extend(self.schedule_emission()?);
+            effects.extend(self.schedule_candidate_witness()?);
         }
         Ok(self.filter_current_effects(effects))
     }

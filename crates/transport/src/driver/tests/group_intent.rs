@@ -46,6 +46,137 @@ fn author_node(path: PathBuf) -> (Node, [u8; 32]) {
     (open(path), conv_id)
 }
 
+fn pending_first_contact(path: PathBuf) -> (Node, [u8; 32]) {
+    use airgraph_core::first_contact::accept::{build_acceptance, open_acceptance};
+    use airgraph_core::first_contact::{
+        AcceptanceCandidate, CandidateRoot, KnockTerms, OutboundKnock, build_knock_thread,
+        open_knock_drop, seal_knock_drop,
+    };
+    use airgraph_core::identity::{WriterRow, decode_shareable_card, provision_fresh_identity};
+    use airgraph_crypto::Secret;
+
+    let mut entropy = OsEntropy;
+    let alice = provision_fresh_identity(&Secret::new([81; 32]), Secret::new([82; 32])).unwrap();
+    let bob = provision_fresh_identity(&Secret::new([83; 32]), Secret::new([84; 32])).unwrap();
+    let (card, pq) = decode_shareable_card(&bob.export_card().unwrap()).unwrap();
+    let thread = build_knock_thread(
+        &alice,
+        card,
+        &pq,
+        KnockTerms {
+            epoch_hours: 8,
+            window_hours: 96,
+            intro: None,
+        },
+        &mut entropy,
+    )
+    .unwrap();
+    let knock = seal_knock_drop(&thread, 0, 12, &mut entropy).unwrap();
+    let admitted = open_knock_drop(&bob, 0, 12, &knock).unwrap();
+    let reply = build_acceptance(
+        &bob,
+        &admitted,
+        |stream_index| {
+            vec![WriterRow {
+                card,
+                generation: 1,
+                cert: bob.local().cert,
+                stream_index,
+                status: 0,
+                tip: None,
+            }]
+        },
+        &mut entropy,
+    )
+    .unwrap();
+    let exact = reply
+        .recordable()
+        .seal_drop(&admitted.keys, 0, 5, &mut entropy)
+        .unwrap();
+    let accepted = open_acceptance(&alice, &thread, 0, &exact).unwrap();
+    let thread_id = thread.keys.thread_id;
+    let conv_id = accepted.keys.conv_id;
+    let started = WallTime(Duration::from_secs(NOW));
+    let outbound = OutboundKnock {
+        first_drop: Some(started),
+        posted_epochs: [0].into(),
+        observed_epoch: Some(0),
+        ..OutboundKnock::queued(started, thread)
+    };
+    let saved = Snapshot {
+        airplane: true,
+        self_identity: Some(alice),
+        outbound_knocks: vec![outbound],
+        acceptance_candidates: vec![AcceptanceCandidate {
+            thread_id,
+            found_epoch: 0,
+            accepted,
+            root: CandidateRoot::Pending,
+        }],
+        ..Snapshot::default()
+    };
+    let initial = to_store(saved.encode_reference_state(LIMIT).unwrap());
+    drop(
+        FileStore::open_exclusive(&path, OpenMode::CreateWithOrdinalProof(initial), limits())
+            .unwrap(),
+    );
+    (open(path), conv_id)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn opening_admission_rejects_while_the_install_replacement_is_parked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("first-contact");
+    let (mut node, conv_id) = pending_first_contact(path.clone());
+    let prior = std::fs::read(path.join("current.agstore")).unwrap();
+    let install = node.step(Input::ClockAdvanced).unwrap();
+    assert!(matches!(install.effects.as_slice(), [Effect::Persist(_)]));
+
+    let (release, wait) = std::sync::mpsc::channel();
+    let parked = node.worker.submit(false, move |_| wait.recv());
+    node.drive_effects(install).unwrap();
+    assert!(node.store_busy());
+    let rejected = tokio::select! {
+        biased;
+        result = node.publish(conv_id, b"unkeyed before install".to_vec()) => result,
+        _ = std::future::ready(()) => panic!("unkeyed admission waited for the store"),
+    };
+    assert!(matches!(
+        rejected,
+        Err(DriverError::Core(StepError::CommandRejected(
+            CommandRejection::OpeningPending
+        )))
+    ));
+    let keyed = tokio::select! {
+        biased;
+        result = node.publish_keyed(conv_id, 74, b"keyed before install".to_vec()) => result.unwrap(),
+        _ = std::future::ready(()) => panic!("keyed admission waited for the store"),
+    };
+    assert!(matches!(
+        node.events.pop_front(),
+        Some(Output::Event(OwnedEvent {
+            command: Some(command),
+            event: NodeEvent::PublishRejected { conv_id: id, rejection: CommandRejection::OpeningPending },
+        })) if command == keyed && id == conv_id
+    ));
+    assert!(node.deferred.is_empty());
+    assert_eq!(std::fs::read(path.join("current.agstore")).unwrap(), prior);
+
+    release.send(()).unwrap();
+    parked.await.unwrap().unwrap();
+    node.wait_fixture().unwrap();
+    let image =
+        node.store_fixture(|durable| recover_reference_snapshot(&durable.store, LIMIT).unwrap());
+    let author = image.conversations[&conv_id].author.as_ref().unwrap();
+    assert!(author.high_water().is_none());
+    assert!(
+        image.conversations[&conv_id]
+            .publication_result(74)
+            .is_none()
+    );
+    assert!(image.outbox.is_empty());
+}
+
 fn ea4_pin_non_evictable_body(node: &mut Node) -> u64 {
     let expires = airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600;
     let boxed = airgraph_core::census::make_heartbeat(0, 1, &mut OsEntropy).unwrap();

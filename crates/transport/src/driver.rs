@@ -2337,13 +2337,18 @@ impl Node {
         }
         Ok(node)
     }
-    fn command(&mut self, command: Command) -> Result<CommandId, DriverError> {
+    fn allocate_command(&mut self) -> Result<CommandId, DriverError> {
         let id = CommandId(self.next_command);
         self.next_command = self
             .next_command
             .checked_add(1)
             .filter(|next| *next < u64::MAX)
             .ok_or(DriverError::CounterExhausted)?;
+        Ok(id)
+    }
+
+    fn command(&mut self, command: Command) -> Result<CommandId, DriverError> {
+        let id = self.allocate_command()?;
         self.input(command.encode(id)?)?;
         Ok(id)
     }
@@ -3179,6 +3184,21 @@ impl Node {
         command: Command,
         wait: bool,
     ) -> Result<CommandId, DriverError> {
+        let next = CommandId(self.next_command);
+        if let Some(rejected) = self
+            .core
+            .reject_root_held_publication(&command, next, false)
+        {
+            let id = self.allocate_command()?;
+            let effects = rejected?;
+            self.step_sequence = self.step_sequence.saturating_add(1);
+            self.drive_effects(ProducedEffects {
+                input: CoreInput::Command(id),
+                step: self.step_sequence,
+                effects,
+            })?;
+            return Ok(id);
+        }
         self.wait_foreground().await?;
         let line = self.measuring_line.0;
         if self.disk_space.is_none() && self.cut.status.usage.shelf_bytes >= line {

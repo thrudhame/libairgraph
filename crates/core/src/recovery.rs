@@ -518,7 +518,7 @@ pub struct SavedRing {
     pub seeds: Vec<std::net::SocketAddr>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ProcessingBatch {
     pub number: u64,
     /// Redundant entry IDs for active progress only; retired in the marker image.

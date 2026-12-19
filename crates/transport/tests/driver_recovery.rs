@@ -21,6 +21,9 @@ use airgraph_wire::schema::{Card, b};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[path = "driver_recovery/crossed.rs"]
+mod crossed;
+
 fn limits() -> StoreLimits {
     StoreLimits {
         max_state_bytes: 8 * 1024 * 1024,

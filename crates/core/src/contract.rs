@@ -409,7 +409,7 @@ impl fmt::Display for CommandRejection {
             Self::PrekeyPolicyRequired => {
                 f.write_str("first-contact prekey publication requires an explicit valid policy")
             }
-            Self::OpeningPending => f.write_str("conversation opening has not been placed"),
+            Self::OpeningPending => f.write_str("conversation opening is pending"),
             Self::OpeningFailed => f.write_str("conversation opening failed"),
             Self::ForgetRequiresListener => {
                 write!(f, "only an imported listener conversation can be forgotten")
