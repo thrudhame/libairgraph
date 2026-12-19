@@ -1,6 +1,7 @@
 use crate::mode::Mode;
 use crate::{history, local_time};
 use airgraph_chat_contacts::{Id, hex};
+use airgraph_transport::{ContactRole, ConversationCapability, ConversationState, KnockInfo};
 use std::borrow::Cow;
 use std::io::{self, Write};
 
@@ -82,6 +83,18 @@ pub fn error(out: &mut impl Write, mode: Mode, detail: impl std::fmt::Display) -
     }
 }
 
+pub fn command_error(
+    out: &mut impl Write,
+    mode: Mode,
+    code: &str,
+    detail: impl std::fmt::Display,
+) -> io::Result<()> {
+    match mode {
+        Mode::Plain => error(out, mode, format_args!("{code} {detail}")),
+        Mode::Interactive => error(out, mode, detail),
+    }
+}
+
 pub fn contact_card(out: &mut impl Write, fingerprint: &Id, encoded: &str) -> io::Result<()> {
     writeln!(out, "Persona fingerprint: {}", &hex(fingerprint)[..8])?;
     writeln!(out, "{encoded}")
@@ -95,50 +108,234 @@ pub fn knock(
     unverified: bool,
     intro: Option<&[u8]>,
 ) -> io::Result<()> {
+    knock_description(out, label, &hex(thread)[..8], persona, unverified, intro)?;
+    writeln!(out)
+}
+
+fn knock_description(
+    out: &mut impl Write,
+    label: &str,
+    thread: &str,
+    persona: &Id,
+    unverified: bool,
+    intro: Option<&[u8]>,
+) -> io::Result<()> {
     let direction = if unverified { "from" } else { "to" };
-    write!(
-        out,
-        "{label} {} {direction} {}",
-        &hex(thread)[..8],
-        &hex(persona)[..8]
-    )?;
+    write!(out, "{label} {thread} {direction} {}", &hex(persona)[..8])?;
     if unverified {
         write!(out, " (unverified)")?;
     }
     if let Some(intro) = intro {
-        let text = String::from_utf8_lossy(intro);
-        let inert = one_line(&text).replace(
-            [
-                '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
-                '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
-            ],
-            " ",
-        );
-        write!(out, ": {inert}")?;
-    }
-    writeln!(out)
-}
-
-pub fn knocks(out: &mut impl Write, rows: airgraph_transport::Knocks) -> io::Result<()> {
-    if rows.outbound.is_empty() && rows.inbound.is_empty() {
-        return writeln!(out, "No knocks.");
-    }
-    for (label, unverified, rows) in [
-        ("Outbound", false, rows.outbound),
-        ("Inbound", true, rows.inbound),
-    ] {
-        for row in rows {
-            knock(
-                out,
-                label,
-                &row.thread_id,
-                &row.persona_fingerprint,
-                unverified,
-                row.intro.as_deref(),
-            )?;
-        }
+        write!(out, ": {}", knock_intro(intro))?;
     }
     Ok(())
+}
+
+fn knock_intro(intro: &[u8]) -> String {
+    one_line(&String::from_utf8_lossy(intro)).replace(
+        [
+            '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+            '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ],
+        " ",
+    )
+}
+
+pub fn knock_row(
+    out: &mut impl Write,
+    mode: Mode,
+    thread_prefix: &str,
+    row: &KnockInfo,
+    role: ContactRole,
+    linked: bool,
+) -> io::Result<()> {
+    let (label, state) = match (role, linked) {
+        (ContactRole::Requester, false) => ("Outbound", "outbound"),
+        (ContactRole::Requester, true) => ("Outbound", "reply-received"),
+        (ContactRole::Accepter, false) => ("Inbound", "unverified"),
+        (ContactRole::Accepter, true) => ("Inbound", "accepted"),
+    };
+    match mode {
+        Mode::Plain => writeln!(
+            out,
+            "{label}\t{}\t{}\t{state}\t{}",
+            hex(&row.thread_id),
+            hex(&row.persona_fingerprint),
+            row.intro.as_deref().map_or_else(String::new, knock_intro),
+        ),
+        Mode::Interactive => {
+            knock_description(
+                out,
+                label,
+                thread_prefix,
+                &row.persona_fingerprint,
+                role == ContactRole::Accepter,
+                row.intro.as_deref(),
+            )?;
+            if linked {
+                write!(out, " [{state}]")?;
+            }
+            writeln!(out)
+        }
+    }
+}
+
+pub fn status(mode: Mode, capability: ConversationCapability) -> &'static str {
+    use ConversationCapability::*;
+    match (mode, capability) {
+        (Mode::Plain, WaitingForRoot) => "awaiting-witness",
+        (Mode::Plain, Undesignated) => "ready-for-first-send",
+        (Mode::Plain, GenesisPending) => "opening",
+        (Mode::Plain, Writable) => "ready",
+        (Mode::Plain, Listener) => "listener",
+        (Mode::Plain, OpeningFailed) => "opening-failed",
+        (Mode::Interactive, WaitingForRoot) => "Awaiting witness",
+        (Mode::Interactive, Undesignated) => "Ready for first message",
+        (Mode::Interactive, GenesisPending) => "Opening",
+        (Mode::Interactive, Writable) => "Ready to chat",
+        (Mode::Interactive, Listener) => "Listener (read only)",
+        (Mode::Interactive, OpeningFailed) => "Opening failed",
+    }
+}
+
+pub fn peer_status(mode: Mode, row: ConversationState) -> &'static str {
+    let Some(origin) = row.contact_origin else {
+        return "-";
+    };
+    match (mode, row.peer_proven, row.peer_genesis) {
+        (Mode::Plain, true, true) => "peer-ready",
+        (Mode::Interactive, true, true) => "peer ready",
+        (Mode::Plain, false, genesis) if genesis || origin.role == ContactRole::Accepter => {
+            "awaiting-proof"
+        }
+        (Mode::Interactive, false, genesis) if genesis || origin.role == ContactRole::Accepter => {
+            "awaiting proof"
+        }
+        (Mode::Plain, _, _) => "awaiting-peer-genesis",
+        (Mode::Interactive, _, _) => "awaiting peer genesis",
+    }
+}
+
+pub fn conversation_changed(
+    out: &mut impl Write,
+    mode: Mode,
+    row: ConversationState,
+    prefix: &str,
+    nickname: Option<&str>,
+) -> io::Result<()> {
+    let status = status(mode, row.capability);
+    let peer = peer_status(mode, row);
+    match mode {
+        Mode::Plain => {
+            write!(
+                out,
+                "conversation-changed\t{}\t{status}\t{peer}",
+                hex(&row.conv_id)
+            )?;
+            if let Some(nickname) = nickname {
+                write!(out, "\t{}", one_line(nickname))?;
+            }
+            writeln!(out)
+        }
+        Mode::Interactive => {
+            write!(out, "Conversation {prefix}")?;
+            if let Some(nickname) = nickname {
+                write!(out, " [{}]", one_line(nickname))?;
+            }
+            write!(out, ": {status}")?;
+            if peer != "-" {
+                write!(out, "; {peer}")?;
+            }
+            writeln!(out, ".")
+        }
+    }
+}
+
+pub fn acceptance_candidate(
+    out: &mut impl Write,
+    mode: Mode,
+    thread: Id,
+    conv: Id,
+    prefix: &str,
+    capability: Option<ConversationCapability>,
+) -> io::Result<()> {
+    match mode {
+        Mode::Plain => writeln!(
+            out,
+            "acceptance-candidate\t{}\t{}",
+            hex(&thread),
+            hex(&conv)
+        ),
+        Mode::Interactive => {
+            let status = capability.map_or("No longer listed", |cap| status(mode, cap));
+            writeln!(
+                out,
+                "Reply received for knock {}. Conversation {prefix}: {status}.",
+                &hex(&thread)[..8],
+            )
+        }
+    }
+}
+
+pub fn accepted(
+    out: &mut impl Write,
+    mode: Mode,
+    thread: Id,
+    thread_prefix: &str,
+    row: ConversationState,
+    conv_prefix: &str,
+    repeated: bool,
+) -> io::Result<()> {
+    match mode {
+        Mode::Plain => {
+            let tag = if repeated {
+                "already-accepted"
+            } else {
+                "accepted"
+            };
+            writeln!(out, "{tag}\t{}\t{}", hex(&thread), hex(&row.conv_id))
+        }
+        Mode::Interactive if repeated => writeln!(
+            out,
+            "Knock {thread_prefix} was already accepted as {conv_prefix}."
+        ),
+        Mode::Interactive => writeln!(
+            out,
+            "Accepted knock {thread_prefix}. Conversation {conv_prefix}: {}.",
+            status(mode, row.capability)
+        ),
+    }
+}
+
+pub fn opened(
+    out: &mut impl Write,
+    mode: Mode,
+    row: ConversationState,
+    label: &str,
+) -> io::Result<()> {
+    let label = one_line(label);
+    let status = status(mode, row.capability);
+    match mode {
+        Mode::Plain => writeln!(out, "opened\t{}\t{status}\t{label}", hex(&row.conv_id)),
+        Mode::Interactive => {
+            let peer = peer_status(mode, row);
+            if peer == "-" {
+                writeln!(out, "Opened {label}. {status}.")
+            } else {
+                writeln!(out, "Opened {label}. {status}; {peer}.")
+            }
+        }
+    }
+}
+
+pub fn send_submitted(out: &mut impl Write, mode: Mode, id: &Id) -> io::Result<()> {
+    match mode {
+        Mode::Plain => writeln!(out, "send-submitted\t{}", hex(id)),
+        Mode::Interactive => writeln!(
+            out,
+            "Opening this conversation; message submitted for sending."
+        ),
+    }
 }
 
 pub fn snippet(text: &str) -> String {
@@ -282,6 +479,30 @@ mod tests {
         assert_eq!(
             terminal.out,
             b"Connecting...\n[ark]> \r\x1b[2K[12:00] [new in bob] bob: hi\n[ark]> "
+        );
+    }
+
+    #[test]
+    fn live_conversation_notice_redraws_the_new_active_prompt() {
+        let mut terminal = Terminal::new(Vec::new(), Mode::Interactive);
+        terminal.show(b"", None).unwrap();
+        let row = ConversationState {
+            conv_id: [0xab; 32],
+            capability: ConversationCapability::Writable,
+            peer_proven: true,
+            peer_genesis: false,
+            local_author: Some([1; 32]),
+            contact_origin: Some(airgraph_transport::ContactOriginInfo {
+                thread_id: [2; 32],
+                role: ContactRole::Accepter,
+            }),
+        };
+        let mut lines = Vec::new();
+        conversation_changed(&mut lines, Mode::Interactive, row, "abababab", Some("Bob")).unwrap();
+        terminal.show(&lines, Some("Bob")).unwrap();
+        assert_eq!(
+            terminal.out,
+            b"> \r\x1b[2KConversation abababab [Bob]: Ready to chat; awaiting peer genesis.\n[Bob]> "
         );
     }
 

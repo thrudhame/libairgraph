@@ -1,5 +1,5 @@
 use airgraph_chat_contacts::{Contacts, FILE_NAME, Id, hex};
-use airgraph_core::contract::CommandId;
+use airgraph_core::contract::{CommandId, CommandRejection};
 use airgraph_core::identity::{author_fingerprint, decode_shareable_card};
 use airgraph_core::opening::PrekeyPolicy;
 use airgraph_transport::blocking::{
@@ -8,9 +8,14 @@ use airgraph_transport::blocking::{
 use airgraph_transport::driver::{DriverError, Output, OwnedEvent, SystemClock};
 use airgraph_transport::provision::provision_fresh_kit;
 use airgraph_transport::udp::{SocketError, SocketOperation};
-use airgraph_transport::{ConversationInfo, KnockTerms, MoverError, NodeEvent};
+#[cfg(test)]
+use airgraph_transport::{ContactOriginInfo, KnockInfo};
+use airgraph_transport::{
+    ContactRole, ConversationCapability, ConversationState, KnockTerms, Knocks, MoverError,
+    NodeEvent,
+};
 use clap::Parser;
-use history::{Direction, Log, PendingSend, PendingSends, Record};
+use history::{Direction, Log, PendingSends, Record};
 use mode::Mode;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +33,8 @@ use std::time::{Duration, Instant};
 
 mod dial;
 mod dns;
+#[cfg(test)]
+mod first_contact_tests;
 mod history;
 mod local_time;
 mod mode;
@@ -38,7 +45,7 @@ mod render;
 
 const POLL: Duration = Duration::from_millis(25);
 const DEFAULT_HISTORY_COUNT: usize = 20;
-const HELP: &str = "/list | /card | /connect <airgraph1:...> [intro...] | /knocks | /open <target> | /send <target> <text> | /history [n] | /name <ID prefix> <nickname> | /probe [n] | /help | /quit";
+const HELP: &str = "/list | /card | /connect <airgraph1:...> [intro...] | /knocks | /accept <knock ID or unique hex prefix> | /open <target> | /send <target> <text> | /history [n] | /name <conversation ID or unique hex prefix> <nickname> | /probe [n] | /help | /quit";
 const HUB_HELP: &str = "Startup options: --distribution-centre (tenant every floor shelf) | --shelf-limit <BYTES|disk> | --no-input (plain output until interrupted)";
 const CONTACT_WINDOW_HOURS: u64 = airgraph_wire::v0::NETWORK_EPOCH_HOURS;
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -111,6 +118,7 @@ enum Input<'a> {
     Card,
     Connect(&'a str, Option<&'a str>),
     Knocks,
+    Accept(&'a str),
     Open(&'a str),
     Send(Cow<'a, str>, &'a str),
     History(usize),
@@ -133,6 +141,8 @@ fn input(line: &str) -> std::result::Result<Input<'_>, &'static str> {
         ("/list", "") => Ok(Input::List),
         ("/card", "") => Ok(Input::Card),
         ("/knocks", "") => Ok(Input::Knocks),
+        ("/accept", selector) if is_hex_prefix(selector) => Ok(Input::Accept(selector)),
+        ("/accept", _) => Err("Usage: /accept <knock ID or unique hex prefix>"),
         ("/connect", "") => Err("Usage: /connect <airgraph1:...> [intro...]"),
         ("/connect", args) => {
             let (card, intro) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
@@ -153,7 +163,7 @@ fn input(line: &str) -> std::result::Result<Input<'_>, &'static str> {
             Some((id, name)) if !name.trim_start().is_empty() => {
                 Ok(Input::Name(id, name.trim_start()))
             }
-            _ => Err("Usage: /name <ID prefix> <nickname>"),
+            _ => Err("Usage: /name <conversation ID or unique hex prefix> <nickname>"),
         },
         ("/probe", "") => Ok(Input::Probe(probe::DEFAULT_COUNT)),
         ("/probe", args) => args
@@ -163,6 +173,24 @@ fn input(line: &str) -> std::result::Result<Input<'_>, &'static str> {
         (word, _) if word.starts_with('/') => Err("Unknown command or arguments; use /help."),
         _ => Ok(Input::Publish(line)),
     }
+}
+
+fn is_hex_prefix(value: &str) -> bool {
+    (1..=64).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn unique_prefix<'a>(id: &'a str, others: impl Iterator<Item = &'a str>) -> &'a str {
+    let width = others
+        .filter(|other| *other != id)
+        .map(|other| {
+            id.bytes()
+                .zip(other.bytes())
+                .take_while(|(a, b)| a == b)
+                .count()
+                + 1
+        })
+        .fold(8, usize::max);
+    &id[..width]
 }
 
 fn send_input(args: &str) -> std::result::Result<Input<'_>, &'static str> {
@@ -449,40 +477,25 @@ fn printable(payload: &[u8]) -> Option<&str> {
 }
 
 struct Conversation {
-    id: Id,
+    state: ConversationState,
     hex: String,
-    local_author: Option<Id>,
     log: Log,
     unread: usize,
     probe: Option<probe::Batch>,
 }
 
 impl Conversation {
-    fn new(info: ConversationInfo, directory: &Path) -> io::Result<Self> {
+    fn new(state: ConversationState, directory: &Path) -> io::Result<Self> {
         Ok(Self {
-            id: info.conv_id,
-            hex: hex(&info.conv_id),
-            local_author: info.local_author,
-            log: Log::open(directory, &info.conv_id)?,
+            state,
+            hex: hex(&state.conv_id),
+            log: Log::open(directory, &state.conv_id)?,
             unread: 0,
             probe: None,
         })
     }
 
-    fn short_id(&self) -> &str {
-        &self.hex[..8]
-    }
-
-    fn label<'a>(&'a self, contacts: &'a Contacts) -> &'a str {
-        contacts
-            .nickname(&self.id)
-            .unwrap_or_else(|| self.short_id())
-    }
-
     fn start_probe(&mut self, count: u32) -> Result<()> {
-        if self.local_author.is_none() {
-            return Err("This conversation has no local writer.".into());
-        }
         if self.probe.is_some() {
             return Err("A probe is already running in this conversation.".into());
         }
@@ -494,10 +507,9 @@ impl Conversation {
         &mut self,
         label: &str,
         out: &mut impl Write,
-        publish: impl FnOnce(Id, String) -> Result<()>,
-    ) -> Result<()> {
+    ) -> io::Result<Option<probe::Probe>> {
         let Some(batch) = &mut self.probe else {
-            return Ok(());
+            return Ok(None);
         };
         if let Some(timed_out) = batch.timeout(Instant::now()) {
             writeln!(
@@ -509,15 +521,9 @@ impl Conversation {
         if batch.completed() {
             write_probe_summary(out, label, batch)?;
             self.probe = None;
-        } else if let Some(probe) = batch.start_next(Instant::now(), probe::unix_ms()) {
-            publish(self.id, probe.text())?;
-            writeln!(
-                out,
-                "[{label}] Probe {} sent (send_ms={}).",
-                probe.seq, probe.sent_ms
-            )?;
+            return Ok(None);
         }
-        Ok(())
+        Ok(batch.start_next(Instant::now(), probe::unix_ms()))
     }
 }
 
@@ -579,8 +585,64 @@ struct Chat {
     ready: bool,
 }
 
+#[derive(Debug)]
+struct CommandIssue {
+    code: &'static str,
+    detail: Cow<'static, str>,
+}
+
+impl CommandIssue {
+    fn new(code: &'static str, detail: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            code,
+            detail: detail.into(),
+        }
+    }
+
+    fn render(&self, out: &mut impl Write, mode: Mode) -> io::Result<()> {
+        render::command_error(out, mode, self.code, &self.detail)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SendTarget<'a> {
+    Active,
+    Selector(&'a str),
+    Id(Id),
+}
+
+fn send_hold(state: ConversationState) -> Option<CommandIssue> {
+    use ConversationCapability::*;
+    let (code, detail) = match state.capability {
+        WaitingForRoot => (
+            "awaiting-witness",
+            "Message not queued; retry when this conversation can send.",
+        ),
+        GenesisPending
+            if state
+                .contact_origin
+                .is_none_or(|origin| origin.role != ContactRole::Requester) =>
+        {
+            (
+                "opening-pending",
+                "Message not queued; retry when this conversation can send.",
+            )
+        }
+        Listener => (
+            "listener",
+            "Message not queued; this conversation has no local writer.",
+        ),
+        OpeningFailed => (
+            "opening-failed",
+            "Message not queued; the opening failed. Ask your contact to start a new invitation.",
+        ),
+        _ => return None,
+    };
+    Some(CommandIssue::new(code, detail))
+}
+
 impl Chat {
-    fn new(rows: Vec<ConversationInfo>, contact_file: PathBuf) -> Result<Self> {
+    fn new(rows: Vec<ConversationState>, contact_file: PathBuf) -> Result<Self> {
         let contacts = Contacts::load(&contact_file)
             .map_err(|e| format!("{}: {e}", contact_file.display()))?;
         let data = contact_file
@@ -589,40 +651,102 @@ impl Chat {
             .unwrap_or(Path::new("."));
         let history_directory = history::open_directory(data)?;
         let pending = PendingSends::load(&history_directory)?;
-        let active = (rows.len() == 1).then(|| rows[0].conv_id);
-        let conversations = rows
-            .into_iter()
-            .map(|row| Ok((row.conv_id, Conversation::new(row, &history_directory)?)))
-            .collect::<io::Result<_>>()?;
-        Ok(Self {
-            conversations,
+        let mut chat = Self {
+            conversations: BTreeMap::new(),
             contact_file,
             contacts,
             history_directory,
             pending,
-            active,
+            active: None,
             ready: false,
-        })
+        };
+        chat.reconcile(rows)?;
+        Ok(chat)
+    }
+
+    fn reconcile(&mut self, rows: Vec<ConversationState>) -> io::Result<Vec<Id>> {
+        let mut seen = BTreeSet::new();
+        let mut changed = Vec::new();
+        for state in rows {
+            let id = state.conv_id;
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(row) = self.conversations.get_mut(&id) {
+                if row.state.capability != state.capability
+                    || render::peer_status(Mode::Plain, row.state)
+                        != render::peer_status(Mode::Plain, state)
+                {
+                    changed.push(id);
+                }
+                row.state = state;
+            } else {
+                self.conversations
+                    .insert(id, Conversation::new(state, &self.history_directory)?);
+                changed.push(id);
+            }
+        }
+        self.conversations.retain(|id, _| seen.contains(id));
+        self.active = self.active.filter(|id| seen.contains(id));
+        if self.active.is_none()
+            && self.conversations.len() == 1
+            && let Some((&id, row)) = self.conversations.first_key_value()
+            && row.state.capability != ConversationCapability::WaitingForRoot
+        {
+            self.active = Some(id);
+            self.conversations.get_mut(&id).expect("sole row").unread = 0;
+        }
+        Ok(changed)
+    }
+
+    fn show_changes(&self, ids: Vec<Id>, mode: Mode, out: &mut impl Write) -> io::Result<()> {
+        for id in ids {
+            render::conversation_changed(
+                out,
+                mode,
+                self.conversations[&id].state,
+                self.prefix(&id),
+                self.contacts.nickname(&id),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn refresh(
+        &mut self,
+        mode: Mode,
+        out: &mut impl Write,
+        query: impl FnOnce() -> std::result::Result<Vec<ConversationState>, BlockingError>,
+    ) -> Result<()> {
+        let changed = self.reconcile(query()?)?;
+        self.show_changes(changed, mode, out)?;
+        Ok(())
     }
 
     fn resolve(&self, selector: &str, by_name: bool) -> Result<Id> {
-        let prefix = (!selector.is_empty() && selector.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| selector.to_ascii_lowercase());
+        let prefix = is_hex_prefix(selector).then(|| selector.to_ascii_lowercase());
+        if let Some(prefix) = &prefix
+            && prefix.len() == 64
+            && let Some(row) = self.conversations.values().find(|row| row.hex == *prefix)
+        {
+            return Ok(row.state.conv_id);
+        }
         let mut matches = self.conversations.values().filter(|row| {
-            (by_name && self.contacts.nickname(&row.id) == Some(selector))
+            (by_name && self.contacts.nickname(&row.state.conv_id) == Some(selector))
                 || prefix.as_ref().is_some_and(|p| row.hex.starts_with(p))
         });
         let id = matches
             .next()
             .ok_or("No matching conversation; use /list.")?
-            .id;
+            .state
+            .conv_id;
         if matches.next().is_some() {
             return Err("Ambiguous conversation; use a longer ID prefix.".into());
         }
         Ok(id)
     }
 
-    fn select(&mut self, selector: &str) -> Result<&str> {
+    fn select(&mut self, selector: &str) -> Result<Id> {
         let id = self.resolve(selector, true)?;
         self.active = Some(id);
         let row = self
@@ -630,12 +754,36 @@ impl Chat {
             .get_mut(&id)
             .expect("selected conversation");
         row.unread = 0;
-        Ok(row.label(&self.contacts))
+        Ok(id)
+    }
+
+    fn prefix(&self, id: &Id) -> &str {
+        unique_prefix(
+            &self.conversations[id].hex,
+            self.conversations.values().map(|row| row.hex.as_str()),
+        )
+    }
+
+    fn label(&self, id: &Id) -> &str {
+        self.contacts
+            .nickname(id)
+            .unwrap_or_else(|| self.prefix(id))
+    }
+
+    fn incoming_label(&self, id: &Id, mode: Mode) -> Cow<'_, str> {
+        let label = self.label(id);
+        let display = render::one_line(label);
+        match mode {
+            Mode::Plain if display != label || self.resolve(label, true).ok() != Some(*id) => {
+                Cow::Borrowed(&self.conversations[id].hex)
+            }
+            Mode::Plain => Cow::Borrowed(label),
+            Mode::Interactive => Cow::Owned(display),
+        }
     }
 
     fn active_label(&self) -> Option<&str> {
-        self.active
-            .map(|id| self.conversations[&id].label(&self.contacts))
+        self.active.map(|id| self.label(&id))
     }
 
     fn send_target(&self, selector: Option<&str>) -> Result<Id> {
@@ -647,6 +795,183 @@ impl Chat {
         }
     }
 
+    fn check_send(
+        &self,
+        target: SendTarget<'_>,
+    ) -> std::result::Result<ConversationState, CommandIssue> {
+        let id = match target {
+            SendTarget::Active => self.send_target(None),
+            SendTarget::Selector(selector) => self.send_target(Some(selector)),
+            SendTarget::Id(id) => Ok(id),
+        }
+        .map_err(|error| CommandIssue::new("send-target", error.to_string()))?;
+        let row = self.conversations.get(&id).ok_or_else(|| {
+            CommandIssue::new("send-target", "No matching conversation; use /list.")
+        })?;
+        if let Some(hold) = send_hold(row.state) {
+            return Err(hold);
+        }
+        Ok(row.state)
+    }
+
+    fn admit_send(
+        &mut self,
+        target: SendTarget<'_>,
+        mode: Mode,
+        out: &mut impl Write,
+        query: impl FnOnce() -> std::result::Result<Vec<ConversationState>, BlockingError>,
+    ) -> Result<Option<ConversationState>> {
+        if let Ok(state) = self.check_send(target) {
+            return Ok(Some(state));
+        }
+        self.refresh(mode, out, query)?;
+        match self.check_send(target) {
+            Ok(state) => Ok(Some(state)),
+            Err(hold) => {
+                hold.render(out, mode)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn contact_link(&self, thread: Id, role: ContactRole) -> Option<ConversationState> {
+        self.conversations.values().find_map(|row| {
+            row.state
+                .contact_origin
+                .is_some_and(|origin| origin.thread_id == thread && origin.role == role)
+                .then_some(row.state)
+        })
+    }
+
+    fn inbound_threads(&self, knocks: &Knocks) -> BTreeSet<Id> {
+        knocks
+            .inbound
+            .iter()
+            .map(|row| row.thread_id)
+            .chain(self.conversations.values().filter_map(|row| {
+                let origin = row.state.contact_origin?;
+                (origin.role == ContactRole::Accepter).then_some(origin.thread_id)
+            }))
+            .collect()
+    }
+
+    fn resolve_knock(
+        &self,
+        knocks: &Knocks,
+        selector: &str,
+    ) -> std::result::Result<Id, CommandIssue> {
+        // The parser has already limited selectors to at most a full ID.
+        // An exact full ID cannot share its prefix with a distinct candidate.
+        let selector = selector.to_ascii_lowercase();
+        let mut matches = self
+            .inbound_threads(knocks)
+            .into_iter()
+            .filter(|thread| hex(thread).starts_with(&selector));
+        match (matches.next(), matches.next()) {
+            (Some(thread), None) => Ok(thread),
+            (Some(_), Some(_)) => Err(CommandIssue::new(
+                "ambiguous-knock",
+                "Use more hex digits from /knocks.",
+            )),
+            _ => {
+                let outbound = knocks
+                    .outbound
+                    .iter()
+                    .any(|row| hex(&row.thread_id).starts_with(&selector));
+                let detail = if outbound {
+                    "Only inbound knocks can be accepted."
+                } else {
+                    "No matching inbound knock; use /knocks."
+                };
+                Err(CommandIssue::new("unknown-knock", detail))
+            }
+        }
+    }
+
+    fn accept(
+        &mut self,
+        selector: &str,
+        knocks: &Knocks,
+        mode: Mode,
+        out: &mut impl Write,
+        submit: impl FnOnce(Id) -> std::result::Result<Vec<ConversationState>, BlockingError>,
+    ) -> Result<()> {
+        let thread = match self.resolve_knock(knocks, selector) {
+            Ok(id) => id,
+            Err(issue) => return Ok(issue.render(out, mode)?),
+        };
+        let thread_hex = hex(&thread);
+        let inbound: Vec<_> = self.inbound_threads(knocks).iter().map(hex).collect();
+        let prefix = unique_prefix(&thread_hex, inbound.iter().map(String::as_str));
+        if let Some(row) = self.contact_link(thread, ContactRole::Accepter) {
+            render::accepted(
+                out,
+                mode,
+                thread,
+                prefix,
+                row,
+                self.prefix(&row.conv_id),
+                true,
+            )?;
+            return Ok(());
+        }
+        let rows = match submit(thread) {
+            Ok(rows) => rows,
+            Err(BlockingError::CommandRejected(rejection)) => {
+                return Ok(accept_rejection(rejection).render(out, mode)?);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let changes = self.reconcile(rows)?;
+        let row = self
+            .contact_link(thread, ContactRole::Accepter)
+            .ok_or_else(|| io::Error::other("accepted knock has no durable local conversation"))?;
+        render::accepted(
+            out,
+            mode,
+            thread,
+            prefix,
+            row,
+            self.prefix(&row.conv_id),
+            false,
+        )?;
+        self.show_changes(changes, mode, out)?;
+        Ok(())
+    }
+
+    fn knocks(&self, knocks: &Knocks, mode: Mode, out: &mut impl Write) -> io::Result<()> {
+        let count = knocks.outbound.len() + knocks.inbound.len();
+        match mode {
+            Mode::Plain => writeln!(out, "knocks\t{count}")?,
+            Mode::Interactive if count == 0 => return writeln!(out, "No knocks."),
+            Mode::Interactive => {}
+        }
+        let inbound: Vec<_> = self.inbound_threads(knocks).iter().map(hex).collect();
+        let outbound: Vec<_> = knocks
+            .outbound
+            .iter()
+            .map(|row| hex(&row.thread_id))
+            .collect();
+        for (role, rows, ids) in [
+            (ContactRole::Requester, &knocks.outbound, &outbound),
+            (ContactRole::Accepter, &knocks.inbound, &inbound),
+        ] {
+            for row in rows {
+                let id = hex(&row.thread_id);
+                let prefix = unique_prefix(&id, ids.iter().map(String::as_str));
+                render::knock_row(
+                    out,
+                    mode,
+                    prefix,
+                    row,
+                    role,
+                    self.contact_link(row.thread_id, role).is_some(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn history(&self, count: usize, out: &mut impl Write) -> io::Result<()> {
         if let Some(id) = self.active {
             for record in self.conversations[&id].log.tail(count) {
@@ -656,36 +981,98 @@ impl Chat {
         Ok(())
     }
 
-    fn resume_pending(&mut self, node: &mut BlockingNode) -> Result<()> {
-        for (&key, pending) in &mut self.pending.items {
-            submit_pending(node, key, pending)?;
+    fn resume_pending(
+        &mut self,
+        node: &mut BlockingNode,
+        mode: Mode,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        // Reconcile exact keys before applying the gate for new sends.
+        let keys: Vec<_> = self.pending.items.keys().copied().collect();
+        for key in keys {
+            self.submit_pending(node, key, mode, out)?;
         }
         Ok(())
     }
 
-    fn publish_committed(&mut self, conversation: Id, key: u64, entry_id: Id) -> io::Result<()> {
-        if let Some(pending) = self.pending.items.get(&key) {
-            if pending.conversation != conversation {
-                return Err(io::Error::other(
-                    "chat publish receipt conversation mismatch",
-                ));
+    fn submit_pending(
+        &mut self,
+        node: &mut BlockingNode,
+        key: u64,
+        mode: Mode,
+        out: &mut impl Write,
+    ) -> Result<bool> {
+        let pending = self
+            .pending
+            .items
+            .get_mut(&key)
+            .expect("staged publication");
+        let id = pending.conversation;
+        match node.submit_keyed_publish(id, key, pending.text.as_bytes().to_vec()) {
+            Ok(command) => {
+                pending.command = Some(command);
+                Ok(true)
             }
-            let row = self
-                .conversations
-                .get_mut(&conversation)
-                .ok_or_else(|| io::Error::other("chat publish receipt for unknown conversation"))?;
-            row.log.append(Record::new(
-                history::unix_elapsed().as_secs(),
-                Direction::Out,
-                entry_id,
-                pending.text.clone(),
-            ))?;
-            self.pending.remove(&self.history_directory, key)?;
+            Err(BlockingError::CommandRejected(rejection)) => {
+                let keep = rejection == CommandRejection::OpeningFailed;
+                if !keep {
+                    self.pending.remove(&self.history_directory, key)?;
+                }
+                publish_rejection(rejection, id, keep).render(out, mode)?;
+                Ok(false)
+            }
+            Err(error) => {
+                let detail = format!(
+                    "Submission outcome is unknown for {}. Text retained locally: {error}",
+                    hex(&id),
+                );
+                render::command_error(out, mode, "submit-fault", detail)?;
+                Ok(false)
+            }
         }
-        Ok(())
     }
 
-    fn publish_failed(&mut self, command: Option<CommandId>, conversation: Id) -> io::Result<()> {
+    fn publish_committed(
+        &mut self,
+        conversation: Id,
+        key: u64,
+        entry_id: Id,
+        mode: Mode,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        let Some(pending) = self.pending.items.get(&key) else {
+            return Ok(());
+        };
+        if pending.conversation != conversation || !self.is_installed(conversation) {
+            return render::command_error(
+                out,
+                mode,
+                "unattributed-commit",
+                format_args!(
+                    "Cannot attribute a publish receipt for {}; text retained locally.",
+                    hex(&conversation)
+                ),
+            );
+        }
+        let row = self
+            .conversations
+            .get_mut(&conversation)
+            .expect("installed conversation");
+        row.log.append(Record::new(
+            history::unix_elapsed().as_secs(),
+            Direction::Out,
+            entry_id,
+            pending.text.clone(),
+        ))?;
+        self.pending.remove(&self.history_directory, key)
+    }
+
+    fn publish_failed(
+        &mut self,
+        command: Option<CommandId>,
+        conversation: Id,
+        keep: bool,
+    ) -> io::Result<bool> {
         let key = command.and_then(|command| {
             self.pending.items.iter().find_map(|(&key, pending)| {
                 (pending.command == Some(command) && pending.conversation == conversation)
@@ -693,9 +1080,17 @@ impl Chat {
             })
         });
         if let Some(key) = key {
-            self.pending.remove(&self.history_directory, key)?;
+            if keep {
+                self.pending
+                    .items
+                    .get_mut(&key)
+                    .expect("matched command")
+                    .command = None;
+            } else {
+                self.pending.remove(&self.history_directory, key)?;
+            }
         }
-        Ok(())
+        Ok(key.is_some())
     }
 
     fn rename(&mut self, selector: &str, nickname: &str) -> Result<()> {
@@ -708,29 +1103,39 @@ impl Chat {
     }
 
     fn list(&self, mode: Mode, out: &mut impl Write) -> io::Result<()> {
-        if mode == Mode::Interactive {
-            if self.conversations.is_empty() {
+        match mode {
+            Mode::Plain => writeln!(out, "conversations\t{}", self.conversations.len())?,
+            Mode::Interactive if self.conversations.is_empty() => {
                 return writeln!(out, "No established conversations.");
             }
-            writeln!(out, "  Nickname | ID | Unread | Last message")?;
+            Mode::Interactive => writeln!(
+                out,
+                "  Nickname | ID | Unread | Last message | Status | Peer"
+            )?,
         }
-        for row in self.conversations.values() {
-            let active = if self.active == Some(row.id) {
-                '*'
-            } else {
-                ' '
-            };
+        for (&id, row) in &self.conversations {
+            let active = if self.active == Some(id) { '*' } else { ' ' };
             let last = row
                 .log
                 .tail(1)
                 .last()
                 .map_or_else(|| "-".into(), |record| render::snippet(&record.text));
-            let label = row.label(&self.contacts);
-            let id = row.short_id();
+            let label = render::one_line(self.label(&id));
             let unread = row.unread;
+            let status = render::status(mode, row.state.capability);
+            let peer = render::peer_status(mode, row.state);
             match mode {
-                Mode::Plain => writeln!(out, "{label}\t{id}\t{unread}\t{last}")?,
-                Mode::Interactive => writeln!(out, "{active} {label} | {id} | {unread} | {last}")?,
+                Mode::Plain => writeln!(
+                    out,
+                    "{label}\t{}\t{unread}\t{last}\t{status}\t{peer}\t{}",
+                    &row.hex[..8],
+                    row.hex,
+                )?,
+                Mode::Interactive => writeln!(
+                    out,
+                    "{active} {label} | {} | {unread} | {last} | {status} | {peer}",
+                    self.prefix(&id),
+                )?,
             }
         }
         Ok(())
@@ -738,11 +1143,13 @@ impl Chat {
 
     fn event(
         &mut self,
-        event: NodeEvent,
+        event: OwnedEvent,
         now: Instant,
         mode: Mode,
         out: &mut impl Write,
-    ) -> io::Result<Option<Id>> {
+        query: impl FnOnce() -> std::result::Result<Vec<ConversationState>, BlockingError>,
+    ) -> Result<Option<Id>> {
+        let OwnedEvent { command, event } = event;
         match event {
             NodeEvent::LocalReady { .. } if !self.ready => {
                 self.ready = true;
@@ -751,11 +1158,22 @@ impl Chat {
                     Mode::Interactive => writeln!(out, "Ready.")?,
                 }
             }
-            NodeEvent::PublishFull { .. } => {
-                render::error(out, mode, "Message not sent: store full.")?;
+            NodeEvent::PublishFull { conv_id } => {
+                self.publish_failed(command, conv_id, false)?;
+                render::command_error(
+                    out,
+                    mode,
+                    "publish-full",
+                    format_args!(
+                        "Message not sent to {}: store full. Free space and retry.",
+                        hex(&conv_id)
+                    ),
+                )?;
             }
-            NodeEvent::PublishRejected { rejection, .. } => {
-                render::error(out, mode, format!("Could not publish: {rejection}"))?;
+            NodeEvent::PublishRejected { conv_id, rejection } => {
+                let keep = rejection == CommandRejection::OpeningFailed;
+                let matched = self.publish_failed(command, conv_id, keep)?;
+                publish_rejection(rejection, conv_id, keep && matched).render(out, mode)?;
             }
             NodeEvent::ContentFlagged { conv_id, .. } => {
                 writeln!(out, "[flag] content flagged in {}", &hex(&conv_id)[..8])?;
@@ -773,7 +1191,10 @@ impl Chat {
                 entry_id,
                 ..
             } => {
-                self.publish_committed(conv_id, key, entry_id)?;
+                if self.pending.items.contains_key(&key) && !self.is_installed(conv_id) {
+                    self.refresh(mode, out, query)?;
+                }
+                self.publish_committed(conv_id, key, entry_id, mode, out)?;
             }
             NodeEvent::Message {
                 conv_id,
@@ -782,36 +1203,70 @@ impl Chat {
                 payload,
                 ..
             } => {
+                if !self.is_installed(conv_id) {
+                    self.refresh(mode, out, query)?;
+                }
+                if !self.is_installed(conv_id) {
+                    render::command_error(
+                        out,
+                        mode,
+                        "unattributed-message",
+                        format_args!(
+                            "Cannot attribute a received message for {}; receipt left unacknowledged.",
+                            hex(&conv_id)
+                        ),
+                    )?;
+                    return Ok(None);
+                }
                 let recv_ms = probe::unix_ms();
-                if let Some(row) = self.conversations.get_mut(&conv_id) {
-                    if row.local_author == Some(author_cert) {
-                        return Ok(Some(entry_id));
-                    }
-                    let text = String::from_utf8_lossy(&payload);
-                    let fresh = row.log.append(Record::new(
-                        recv_ms / 1000,
-                        Direction::In,
-                        entry_id,
-                        text.into_owned(),
-                    ))?;
-                    if !fresh {
-                        return Ok(Some(entry_id));
-                    }
-                    let inactive = self.active != Some(conv_id);
-                    if inactive {
-                        row.unread += 1;
-                    }
-                    let label = self.contacts.nickname(&row.id).unwrap_or(&row.hex[..8]);
-                    if let Some(reply) = probe::parse_reply(&payload)
-                        && let Some(batch) = &mut row.probe
-                        && let Some(sample) = batch.accept(reply, now, recv_ms)
-                    {
-                        write_probe_sample(out, label, &entry_id, sample)?;
-                    } else if let Some(text) = printable(&payload) {
-                        render::message(out, mode, &local_time::now(), label, inactive, text)?;
-                    }
+                let label = self.incoming_label(&conv_id, mode).into_owned();
+                let row = self
+                    .conversations
+                    .get_mut(&conv_id)
+                    .expect("installed conversation");
+                if row.state.local_author == Some(author_cert) {
                     return Ok(Some(entry_id));
                 }
+                let text = String::from_utf8_lossy(&payload);
+                if !row.log.append(Record::new(
+                    recv_ms / 1000,
+                    Direction::In,
+                    entry_id,
+                    text.into_owned(),
+                ))? {
+                    return Ok(Some(entry_id));
+                }
+                let inactive = self.active != Some(conv_id);
+                if inactive {
+                    row.unread += 1;
+                }
+                if let Some(reply) = probe::parse_reply(&payload)
+                    && let Some(batch) = &mut row.probe
+                    && let Some(sample) = batch.accept(reply, now, recv_ms)
+                {
+                    write_probe_sample(out, &label, &entry_id, sample)?;
+                } else if let Some(text) = printable(&payload) {
+                    render::message(out, mode, &local_time::now(), &label, inactive, text)?;
+                }
+                return Ok(Some(entry_id));
+            }
+            NodeEvent::ConversationChanged(_) | NodeEvent::ConversationForgotten { .. } => {
+                // The event can be older than a command-triggered snapshot.
+                self.refresh(mode, out, query)?;
+            }
+            NodeEvent::AcceptanceCandidate {
+                thread_id, conv_id, ..
+            } => {
+                let changes = self.reconcile(query()?)?;
+                let fallback = hex(&conv_id);
+                let (prefix, capability) = self
+                    .conversations
+                    .get(&conv_id)
+                    .map_or((&fallback[..8], None), |row| {
+                        (self.prefix(&conv_id), Some(row.state.capability))
+                    });
+                render::acceptance_candidate(out, mode, thread_id, conv_id, prefix, capability)?;
+                self.show_changes(changes, mode, out)?;
             }
             NodeEvent::KnockReceived {
                 thread_id,
@@ -832,44 +1287,95 @@ impl Chat {
         Ok(None)
     }
 
-    fn start_probe(&mut self, count: u32) -> Result<()> {
-        let id = self.active.ok_or("Open a conversation first; use /list.")?;
+    fn is_installed(&self, id: Id) -> bool {
         self.conversations
-            .get_mut(&id)
-            .expect("selected conversation")
-            .start_probe(count)
+            .get(&id)
+            .is_some_and(|row| row.state.capability != ConversationCapability::WaitingForRoot)
     }
 
-    fn advance_probes(&mut self, node: &mut BlockingNode, out: &mut impl Write) -> Result<()> {
-        for row in self
+    fn advance_probes(
+        &mut self,
+        node: &mut BlockingNode,
+        mode: Mode,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        let ids: Vec<_> = self
             .conversations
-            .values_mut()
-            .filter(|row| row.probe.is_some())
-        {
-            let label = row.label(&self.contacts).to_owned();
-            row.advance_probe(&label, out, |id, text| {
-                stage_publish(&self.history_directory, &mut self.pending, node, id, text)
-            })?;
+            .iter()
+            .filter_map(|(&id, row)| row.probe.is_some().then_some(id))
+            .collect();
+        for id in ids {
+            if !self.conversations.contains_key(&id) {
+                continue;
+            }
+            let label = render::one_line(self.label(&id));
+            let row = self.conversations.get_mut(&id).expect("known probe row");
+            if let Some(probe) = row.advance_probe(&label, out)? {
+                if send_text(self, node, mode, out, SendTarget::Id(id), &probe.text())? {
+                    writeln!(
+                        out,
+                        "[{label}] Probe {} submitted (send_ms={}).",
+                        probe.seq, probe.sent_ms
+                    )?;
+                } else if let Some(row) = self.conversations.get_mut(&id) {
+                    row.probe = None;
+                }
+            }
         }
         Ok(())
     }
 }
 
-fn submit_pending(node: &mut BlockingNode, key: u64, send: &mut PendingSend) -> Result<()> {
-    send.command =
-        Some(node.submit_keyed_publish(send.conversation, key, send.text.as_bytes().to_vec())?);
-    Ok(())
+fn accept_rejection(rejection: CommandRejection) -> CommandIssue {
+    use CommandRejection::*;
+    let (code, detail) = match rejection {
+        UnknownKnockThread => ("unknown-knock", "No matching inbound knock; use /knocks."),
+        KnockLifetimeOver => (
+            "expired-knock",
+            "This knock has expired; ask your contact to send a new knock.",
+        ),
+        AcceptanceRejected => (
+            "acceptance-rejected",
+            "Could not accept this knock. Check /knocks or ask your contact to send a new one.",
+        ),
+        AcceptanceFull => (
+            "acceptance-full",
+            "The store has no room to accept this knock. Free space and retry.",
+        ),
+        UnsupportedContactEpoch => (
+            "unsupported-contact-epoch",
+            "This knock uses an unsupported conversation epoch. Ask your contact to send a new knock with a supported epoch.",
+        ),
+        PrekeyPolicyRequired => (
+            "prekey-policy-required",
+            "A valid chat opening profile is required to accept this knock.",
+        ),
+        _ => return CommandIssue::new("acceptance-rejected", rejection.to_string()),
+    };
+    CommandIssue::new(code, detail)
 }
 
-fn stage_publish(
-    directory: &Path,
-    pending: &mut PendingSends,
-    node: &mut BlockingNode,
-    id: Id,
-    text: String,
-) -> Result<()> {
-    let key = pending.stage(directory, id, text)?;
-    submit_pending(node, key, pending.items.get_mut(&key).expect("just staged"))
+fn publish_rejection(rejection: CommandRejection, id: Id, retained: bool) -> CommandIssue {
+    let id = hex(&id);
+    let (code, detail) = match rejection {
+        CommandRejection::OpeningPending => (
+            "opening-pending",
+            format!("Message not queued for {id}; retry when this conversation can send."),
+        ),
+        CommandRejection::OpeningFailed if retained => (
+            "opening-failed",
+            format!("Message not sent to {id}; opening failed. Text retained locally."),
+        ),
+        CommandRejection::OpeningFailed => (
+            "opening-failed",
+            format!("Message not sent to {id}; opening failed."),
+        ),
+        _ => (
+            "publish-rejected",
+            format!("Message not sent to {id}: {rejection}. Review the error before retrying."),
+        ),
+    };
+    CommandIssue::new(code, detail)
 }
 
 fn chat_output(
@@ -937,19 +1443,17 @@ fn trace_chat_event(event: &NodeEvent, out: &mut impl Write) -> io::Result<()> {
 fn apply_output(
     row: Output,
     chat: &mut Chat,
+    node: &mut BlockingNode,
     mode: Mode,
     trace: bool,
     lines: &mut impl Write,
-) -> io::Result<Option<Id>> {
+) -> Result<Option<Id>> {
     let Some(row) = chat_output(row, trace, lines, &mut io::stderr().lock())? else {
         return Ok(None);
     };
-    if let NodeEvent::PublishFull { conv_id } | NodeEvent::PublishRejected { conv_id, .. } =
-        &row.event
-    {
-        chat.publish_failed(row.command, *conv_id)?;
-    }
-    chat.event(row.event, Instant::now(), mode, lines)
+    chat.event(row, Instant::now(), mode, lines, || {
+        node.list_conversation_states()
+    })
 }
 
 fn console() -> io::Result<Receiver<io::Result<String>>> {
@@ -1007,13 +1511,15 @@ fn run_chat(
 ) -> Result<()> {
     let mut terminal = render::Terminal::new(out, mode);
     let mut lines = Vec::new();
-    chat.resume_pending(node)?;
+    chat.resume_pending(node, mode, &mut lines)?;
     if mode == Mode::Interactive {
         lines.extend_from_slice(b"Connecting...\n");
         chat.history(DEFAULT_HISTORY_COUNT, &mut lines)?;
     }
     if chat.conversations.is_empty() {
-        lines.extend_from_slice(b"No established conversations. Use /card, /connect, or /help.\n");
+        lines.extend_from_slice(
+            b"No established conversations. Use /card or /connect to start, /knocks and /accept to answer, or /help.\n",
+        );
     }
     terminal.show(&lines, chat.active_label())?;
     lines.clear();
@@ -1032,11 +1538,11 @@ fn run_chat(
                 Err(TryRecvError::Empty) => {}
             }
         }
-        chat.advance_probes(node, &mut lines)?;
+        chat.advance_probes(node, mode, &mut lines)?;
         terminal.show(&lines, chat.active_label())?;
         lines.clear();
         if let Some(row) = node.poll_output(POLL)? {
-            let entry = apply_output(row, chat, mode, trace, &mut lines)?;
+            let entry = apply_output(row, chat, node, mode, trace, &mut lines)?;
             terminal.show(&lines, chat.active_label())?;
             lines.clear();
             if let Some(entry) = entry {
@@ -1055,39 +1561,72 @@ fn run_command(
     out: &mut impl Write,
 ) -> Result<()> {
     match command {
-        Input::List => chat.list(mode, out)?,
+        Input::List => {
+            chat.refresh(mode, out, || node.list_conversation_states())?;
+            chat.list(mode, out)?;
+        }
         Input::Card => show_card(node, mode, out)?,
         Input::Connect(card, intro) => {
             send_contact_knock(card, intro, mode, out, |card, terms| {
                 node.send_knock(card, terms)
             })?
         }
-        Input::Knocks => render::knocks(out, node.list_knocks()?)?,
-        Input::Open(selector) => match chat.select(selector) {
-            Ok(label) => {
-                writeln!(out, "Opened {label}.")?;
-                if mode == Mode::Interactive {
-                    chat.history(DEFAULT_HISTORY_COUNT, out)?;
+        Input::Knocks => {
+            let knocks = node.list_knocks()?;
+            chat.refresh(mode, out, || node.list_conversation_states())?;
+            chat.knocks(&knocks, mode, out)?;
+        }
+        Input::Accept(selector) => {
+            let knocks = node.list_knocks()?;
+            chat.refresh(mode, out, || node.list_conversation_states())?;
+            chat.accept(selector, &knocks, mode, out, |id| {
+                node.accept_knock(id)?;
+                node.list_conversation_states()
+            })?;
+        }
+        Input::Open(selector) => {
+            chat.refresh(mode, out, || node.list_conversation_states())?;
+            match chat.select(selector) {
+                Ok(id) => {
+                    render::opened(out, mode, chat.conversations[&id].state, chat.label(&id))?;
+                    if mode == Mode::Interactive {
+                        chat.history(DEFAULT_HISTORY_COUNT, out)?;
+                    }
+                }
+                Err(error) => render::error(out, mode, error)?,
+            }
+        }
+        Input::Name(id, nickname) => {
+            chat.refresh(mode, out, || node.list_conversation_states())?;
+            match chat.rename(id, nickname) {
+                Ok(()) => writeln!(out, "Named {}.", render::one_line(nickname))?,
+                Err(error) => {
+                    render::error(out, mode, format!("Could not name conversation: {error}"))?
                 }
             }
-            Err(error) => render::error(out, mode, error)?,
-        },
-        Input::Name(id, nickname) => match chat.rename(id, nickname) {
-            Ok(()) => writeln!(out, "Named {nickname}.")?,
-            Err(error) => {
-                render::error(out, mode, format!("Could not name conversation: {error}"))?
+        }
+        Input::Probe(count) => {
+            if let Some(state) = chat.admit_send(SendTarget::Active, mode, out, || {
+                node.list_conversation_states()
+            })? && let Err(error) = chat
+                .conversations
+                .get_mut(&state.conv_id)
+                .expect("admitted conversation")
+                .start_probe(count)
+            {
+                render::error(out, mode, error)?;
             }
-        },
-        Input::Probe(count) => match chat.start_probe(count) {
-            Ok(()) => {}
-            Err(error) => render::error(out, mode, error)?,
-        },
+        }
         Input::History(count) => match chat.send_target(None) {
             Ok(_) => chat.history(count, out)?,
             Err(error) => render::error(out, mode, error)?,
         },
-        Input::Send(target, text) => send_text(chat, node, mode, out, Some(&target), text)?,
-        Input::Publish(text) => send_text(chat, node, mode, out, None, text)?,
+        Input::Send(target, text) => {
+            send_text(chat, node, mode, out, SendTarget::Selector(&target), text)?;
+        }
+        Input::Publish(text) => {
+            send_text(chat, node, mode, out, SendTarget::Active, text)?;
+        }
         Input::Help => writeln!(out, "{HELP}\n{HUB_HELP}")?,
         Input::Ignore | Input::Quit => {}
     }
@@ -1107,7 +1646,12 @@ fn send_contact_knock(
         intro: intro.map(|text| text.as_bytes().to_vec()),
     };
     match send(card.to_owned(), terms) {
-        Ok(_) => writeln!(out, "Knock queued.")?,
+        Ok(_) => {
+            writeln!(out, "Knock queued.")?;
+            if mode == Mode::Interactive {
+                writeln!(out, "Awaiting reply. Use /knocks.")?;
+            }
+        }
         Err(error) => render::error(out, mode, error)?,
     }
     Ok(())
@@ -1131,19 +1675,27 @@ fn send_text(
     node: &mut BlockingNode,
     mode: Mode,
     out: &mut impl Write,
-    target: Option<&str>,
+    target: SendTarget<'_>,
     text: &str,
-) -> Result<()> {
-    match chat.send_target(target) {
-        Ok(id) => stage_publish(
-            &chat.history_directory,
-            &mut chat.pending,
-            node,
-            id,
-            text.into(),
-        ),
-        Err(error) => Ok(render::error(out, mode, error)?),
+) -> Result<bool> {
+    let Some(state) = chat.admit_send(target, mode, out, || node.list_conversation_states())?
+    else {
+        return Ok(false);
+    };
+    let id = state.conv_id;
+    let key = chat
+        .pending
+        .stage(&chat.history_directory, id, text.into())?;
+    let submitted = chat.submit_pending(node, key, mode, out)?;
+    if submitted
+        && matches!(
+            state.capability,
+            ConversationCapability::Undesignated | ConversationCapability::GenesisPending
+        )
+    {
+        render::send_submitted(out, mode, &id)?;
     }
+    Ok(submitted)
 }
 
 fn drain_stopped_chat(
@@ -1154,7 +1706,7 @@ fn drain_stopped_chat(
     mut out: impl Write,
 ) -> Result<()> {
     while let Some(row) = node.poll_output(Duration::ZERO)? {
-        let entry = apply_output(row, chat, mode, trace, &mut out)?;
+        let entry = apply_output(row, chat, node, mode, trace, &mut out)?;
         out.flush()?;
         if let Some(entry) = entry {
             node.acknowledge(entry)?;
@@ -1198,7 +1750,7 @@ fn run(args: Args) -> Result<()> {
         );
     }
     save_supplied_seeds(&data, &supplied)?;
-    let mut chat = Chat::new(node.list_conversations()?, data.join(FILE_NAME))?;
+    let mut chat = Chat::new(node.list_conversation_states()?, data.join(FILE_NAME))?;
     let result = (|| {
         run_chat(
             &mut node,
@@ -1231,6 +1783,28 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listener(conv_id: Id) -> ConversationState {
+        ConversationState {
+            conv_id,
+            capability: ConversationCapability::Listener,
+            peer_proven: false,
+            peer_genesis: false,
+            local_author: None,
+            contact_origin: None,
+        }
+    }
+
+    fn no_refresh() -> std::result::Result<Vec<ConversationState>, BlockingError> {
+        panic!("an installed conversation did not need refreshing")
+    }
+
+    fn uncorrelated(event: NodeEvent) -> OwnedEvent {
+        OwnedEvent {
+            command: None,
+            event,
+        }
+    }
 
     #[test]
     fn chat_configures_prekey_policy_for_both_profiles() {
@@ -1356,10 +1930,7 @@ mod tests {
     #[test]
     fn prototype_addressed_send_keeps_the_active_conversation() {
         let dir = tempfile::tempdir().unwrap();
-        let conversations = [[0x11; 32], [0x22; 32]].map(|conv_id| ConversationInfo {
-            conv_id,
-            local_author: None,
-        });
+        let conversations = [[0x11; 32], [0x22; 32]].map(listener);
         let mut chat = Chat::new(conversations.to_vec(), dir.path().join(FILE_NAME)).unwrap();
         chat.rename("1111", "Friend").unwrap();
         chat.rename("2222", "Friend A").unwrap();
@@ -1374,14 +1945,7 @@ mod tests {
     fn prototype_auto_opens_a_single_conversation() {
         let dir = tempfile::tempdir().unwrap();
         let conv_id = [0x12; 32];
-        let chat = Chat::new(
-            vec![ConversationInfo {
-                conv_id,
-                local_author: None,
-            }],
-            dir.path().join(FILE_NAME),
-        )
-        .unwrap();
+        let chat = Chat::new(vec![listener(conv_id)], dir.path().join(FILE_NAME)).unwrap();
         assert_eq!(chat.active, Some(conv_id));
     }
 
@@ -1390,14 +1954,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conv_id = [0x12; 32];
         let entry_id = [0x23; 32];
-        let mut chat = Chat::new(
-            vec![ConversationInfo {
-                conv_id,
-                local_author: None,
-            }],
-            dir.path().join(FILE_NAME),
-        )
-        .unwrap();
+        let mut chat = Chat::new(vec![listener(conv_id)], dir.path().join(FILE_NAME)).unwrap();
         let event = NodeEvent::Message {
             conv_id,
             entry_id,
@@ -1409,8 +1966,14 @@ mod tests {
             payload: b"persist me".to_vec(),
         };
         assert_eq!(
-            chat.event(event, Instant::now(), Mode::Plain, &mut Vec::new())
-                .unwrap(),
+            chat.event(
+                uncorrelated(event),
+                Instant::now(),
+                Mode::Plain,
+                &mut Vec::new(),
+                no_refresh
+            )
+            .unwrap(),
             Some(entry_id)
         );
         let file = dir
@@ -1433,10 +1996,7 @@ mod tests {
     fn prototype_history_reconciles_the_exact_key_and_keeps_the_latest_five() {
         let dir = tempfile::tempdir().unwrap();
         let conv_id = [0x12; 32];
-        let rows = vec![ConversationInfo {
-            conv_id,
-            local_author: None,
-        }];
+        let rows = vec![listener(conv_id)];
         let path = dir.path().join(FILE_NAME);
         let mut chat = Chat::new(rows.clone(), path.clone()).unwrap();
         let keys: Vec<_> = (1..=6)
@@ -1456,8 +2016,14 @@ mod tests {
                     counter: i as u64,
                 },
             };
-            chat.event(event, Instant::now(), Mode::Plain, &mut Vec::new())
-                .unwrap();
+            chat.event(
+                uncorrelated(event),
+                Instant::now(),
+                Mode::Plain,
+                &mut Vec::new(),
+                no_refresh,
+            )
+            .unwrap();
         }
         assert!(chat.pending.items.is_empty());
         let reopened = Chat::new(rows, path).unwrap();
@@ -1481,14 +2047,7 @@ mod tests {
     fn prototype_history_write_failure_never_returns_an_ack() {
         let dir = tempfile::tempdir().unwrap();
         let conv_id = [0x12; 32];
-        let mut chat = Chat::new(
-            vec![ConversationInfo {
-                conv_id,
-                local_author: None,
-            }],
-            dir.path().join(FILE_NAME),
-        )
-        .unwrap();
+        let mut chat = Chat::new(vec![listener(conv_id)], dir.path().join(FILE_NAME)).unwrap();
         fs::create_dir(
             chat.history_directory
                 .join(format!("{}.jsonl", hex(&conv_id))),
@@ -1506,8 +2065,14 @@ mod tests {
         };
         let mut out = Vec::new();
         assert!(
-            chat.event(event, Instant::now(), Mode::Plain, &mut out)
-                .is_err()
+            chat.event(
+                uncorrelated(event),
+                Instant::now(),
+                Mode::Plain,
+                &mut out,
+                no_refresh
+            )
+            .is_err()
         );
         assert!(out.is_empty());
     }
@@ -1527,9 +2092,9 @@ mod tests {
             .unwrap();
         chat.pending.items.get_mut(&first).unwrap().command = Some(CommandId(8));
         chat.pending.items.get_mut(&second).unwrap().command = Some(CommandId(9));
-        chat.publish_failed(None, id).unwrap();
+        chat.publish_failed(None, id, false).unwrap();
         assert_eq!(chat.pending.items.len(), 2);
-        chat.publish_failed(Some(CommandId(8)), id).unwrap();
+        chat.publish_failed(Some(CommandId(8)), id, false).unwrap();
         assert!(!chat.pending.items.contains_key(&first));
         assert!(chat.pending.items.contains_key(&second));
     }
@@ -1568,7 +2133,11 @@ mod tests {
             },
             NodeEvent::PayloadComplete { blob_ref },
         ] {
-            assert_eq!(chat.event(event, now, Mode::Plain, &mut out).unwrap(), None);
+            assert_eq!(
+                chat.event(uncorrelated(event), now, Mode::Plain, &mut out, no_refresh)
+                    .unwrap(),
+                None
+            );
         }
         assert!(out.is_empty());
         for event in [
@@ -1578,7 +2147,11 @@ mod tests {
             },
             NodeEvent::PayloadConflict { blob_ref, index: 0 },
         ] {
-            assert_eq!(chat.event(event, now, Mode::Plain, &mut out).unwrap(), None);
+            assert_eq!(
+                chat.event(uncorrelated(event), now, Mode::Plain, &mut out, no_refresh)
+                    .unwrap(),
+                None
+            );
         }
         let output = String::from_utf8(out).unwrap();
         assert!(
@@ -1676,7 +2249,7 @@ mod tests {
                 let event = chat_output(row, trace, &mut out, &mut diagnostics)
                     .unwrap()
                     .unwrap();
-                chat.event(event.event, Instant::now(), Mode::Plain, &mut out)
+                chat.event(event, Instant::now(), Mode::Plain, &mut out, no_refresh)
                     .unwrap();
             }
             assert_eq!(!diagnostics.is_empty(), trace);
@@ -1765,28 +2338,22 @@ mod tests {
         let mut contacts = Contacts::default();
         contacts.set(&[0; 32], "Unknown").unwrap();
         contacts.save(&path, false).unwrap();
-        let rows = || {
-            [a, b]
-                .map(|conv_id| ConversationInfo {
-                    conv_id,
-                    local_author: None,
-                })
-                .to_vec()
-        };
+        let rows = || [a, b].map(listener).to_vec();
         let mut chat = Chat::new(rows(), path.clone()).unwrap();
         assert!(chat.select("Unknown").is_err());
         assert!(chat.select("abababab").is_err());
         assert!(chat.active.is_none());
-        assert_eq!(chat.select("ABABABABCD").unwrap(), "abababab");
+        assert_eq!(chat.select("ABABABABCD").unwrap(), b);
+        assert_eq!(chat.label(&b), "ababababc");
         assert_eq!(chat.active, Some(b));
         assert!(chat.rename("abababab", "Buddy").is_err());
         chat.rename("ababababcd", "Buddy").unwrap();
         assert!(chat.rename("ababababab", "Buddy").is_err());
-        assert_eq!(chat.select("Buddy").unwrap(), "Buddy");
-        assert_eq!(
-            Chat::new(rows(), path).unwrap().select("Buddy").unwrap(),
-            "Buddy"
-        );
+        assert_eq!(chat.select("Buddy").unwrap(), b);
+        assert_eq!(chat.label(&b), "Buddy");
+        let mut reopened = Chat::new(rows(), path).unwrap();
+        assert_eq!(reopened.select("Buddy").unwrap(), b);
+        assert_eq!(reopened.label(&b), "Buddy");
     }
 
     #[test]
@@ -1796,40 +2363,44 @@ mod tests {
         let b = [0x34; 32];
         let own = [0x56; 32];
         let rows = [a, b]
-            .map(|conv_id| ConversationInfo {
-                conv_id,
+            .map(|conv_id| ConversationState {
+                capability: ConversationCapability::Writable,
                 local_author: Some(own),
+                ..listener(conv_id)
             })
             .to_vec();
         let mut chat = Chat::new(rows, dir.path().join(FILE_NAME)).unwrap();
         chat.select("12121212").unwrap();
         chat.rename("34343434", "Buddy").unwrap();
-        let event = |author_cert| NodeEvent::Message {
-            conv_id: b,
-            author_cert,
-            entry_id: [7; 32],
-            position: airgraph_core::stream::Position {
-                epoch: 1,
-                counter: 0,
-            },
-            payload: b"hello".to_vec(),
+        let event = |author_cert| {
+            uncorrelated(NodeEvent::Message {
+                conv_id: b,
+                author_cert,
+                entry_id: [7; 32],
+                position: airgraph_core::stream::Position {
+                    epoch: 1,
+                    counter: 0,
+                },
+                payload: b"hello".to_vec(),
+            })
         };
         let now = Instant::now();
         let mut out = Vec::new();
         assert_eq!(
-            chat.event(event(own), now, Mode::Plain, &mut out).unwrap(),
+            chat.event(event(own), now, Mode::Plain, &mut out, no_refresh)
+                .unwrap(),
             Some([7; 32])
         );
         assert!(out.is_empty());
         assert_eq!(
-            chat.event(event([0; 32]), now, Mode::Plain, &mut out)
+            chat.event(event([0; 32]), now, Mode::Plain, &mut out, no_refresh)
                 .unwrap(),
             Some([7; 32])
         );
         assert_eq!(chat.conversations[&b].unread, 1);
         let output_before_duplicate = out.clone();
         assert_eq!(
-            chat.event(event([0; 32]), now, Mode::Plain, &mut out)
+            chat.event(event([0; 32]), now, Mode::Plain, &mut out, no_refresh)
                 .unwrap(),
             Some([7; 32])
         );
@@ -1838,15 +2409,14 @@ mod tests {
         chat.list(Mode::Interactive, &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("] Buddy: hello\n"));
-        assert!(text.contains("* 12121212 | 12121212 | 0 | -\n"));
-        assert!(text.contains("  Buddy | 34343434 | 1 | hello\n"));
+        assert!(text.contains("* 12121212 | 12121212 | 0 | - | Ready to chat | -\n"));
+        assert!(text.contains("  Buddy | 34343434 | 1 | hello | Ready to chat | -\n"));
         chat.select("Buddy").unwrap();
         let mut out = Vec::new();
         chat.list(Mode::Plain, &mut out).unwrap();
-        assert!(
-            String::from_utf8(out)
-                .unwrap()
-                .contains("Buddy\t34343434\t0\thello\n")
-        );
+        assert!(String::from_utf8(out).unwrap().contains(&format!(
+            "Buddy\t34343434\t0\thello\tready\t-\t{}\n",
+            hex(&b)
+        )));
     }
 }
