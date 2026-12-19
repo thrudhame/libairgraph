@@ -344,6 +344,9 @@ impl Session {
     pub(crate) fn age(&self, now: Duration) -> Duration {
         now.saturating_sub(self.born)
     }
+    pub(crate) fn activity(&self) -> Duration {
+        self.activity
+    }
     pub(crate) fn expires_at(&self) -> Duration {
         self.born
             .saturating_add(Duration::from_secs(SESSION_LIFETIME_SECS))

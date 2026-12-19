@@ -1602,36 +1602,48 @@ impl UdpMover {
         }
         Some(deadline)
     }
-    fn idle_draining_slot(&self) -> Option<[u8; 16]> {
-        self.sessions
+    fn session_has_work(&self, id: [u8; 16]) -> bool {
+        let uses_path = |path: ValidatedPath| path.session() == id;
+        let uses_relay =
+            |relay: RelayReturn| relay.ingress.session == id || uses_path(relay.upstream);
+        self.outgoing.iter().any(|(key, work)| {
+            key.session == id
+                || work.relay.is_some_and(uses_relay)
+                || work.endpoint_paths.iter().copied().any(uses_path)
+        }) || self.queued.iter().any(|work| {
+            work.reply_path.is_some_and(uses_path)
+                || work.reply_ingress.is_some_and(|key| key.session == id)
+                || work.relay.is_some_and(uses_relay)
+        }) || self
+            .incoming
+            .iter()
+            .any(|(key, incoming)| key.session == id || uses_path(incoming.path.path()))
+            || self.pending_origins.keys().any(|key| key.session == id)
+    }
+    fn evictable_idle_slot(&self) -> Option<[u8; 16]> {
+        let draining = self
+            .sessions
             .values()
             .filter_map(|session| {
                 let id = session.id();
                 let deadline = session.drain_deadline()?;
                 let peer = session.peer();
-                let uses_path = |path: ValidatedPath| path.session() == id;
-                let uses_relay =
-                    |relay: RelayReturn| relay.ingress.session == id || uses_path(relay.upstream);
-                let busy =
-                    Self::is_session_anchor(
-                        self.peers.get(&peer).copied(),
-                        self.responder.get(&peer),
-                        id,
-                    ) || self.outgoing.iter().any(|(key, work)| {
-                        key.session == id
-                            || work.relay.is_some_and(uses_relay)
-                            || work.endpoint_paths.iter().copied().any(uses_path)
-                    }) || self.queued.iter().any(|work| {
-                        work.reply_path.is_some_and(uses_path)
-                            || work.reply_ingress.is_some_and(|key| key.session == id)
-                            || work.relay.is_some_and(uses_relay)
-                    }) || self.incoming.iter().any(|(key, incoming)| {
-                        key.session == id || uses_path(incoming.path.path())
-                    }) || self.pending_origins.keys().any(|key| key.session == id);
-                (!busy).then_some((deadline, id))
+                let anchored = Self::is_session_anchor(
+                    self.peers.get(&peer).copied(),
+                    self.responder.get(&peer),
+                    id,
+                );
+                (!anchored && !self.session_has_work(id)).then_some((deadline, id))
             })
             .min()
-            .map(|(_, id)| id)
+            .map(|(_, id)| id);
+        draining.or_else(|| {
+            self.sessions
+                .values()
+                .filter(|session| !self.session_has_work(session.id()))
+                .min_by_key(|session| (session.activity(), session.id()))
+                .map(Session::id)
+        })
     }
     fn has_session_budget(&self, id: [u8; 16]) -> bool {
         self.session_active_sends(id) < MAX_SESSION_MESSAGES
@@ -1830,7 +1842,7 @@ impl UdpMover {
             return Ok(true);
         }
         let reclaim = if self.session_slots_occupied() >= MAX_SESSIONS {
-            let Some(id) = self.idle_draining_slot() else {
+            let Some(id) = self.evictable_idle_slot() else {
                 self.trace_slot_refusal(now);
                 return Ok(false);
             };
@@ -2891,7 +2903,7 @@ impl UdpMover {
                 } else {
                     let occupied = self.session_slots_occupied();
                     let reclaim = (occupied >= MAX_SESSIONS)
-                        .then(|| self.idle_draining_slot())
+                        .then(|| self.evictable_idle_slot())
                         .flatten();
                     if occupied >= MAX_SESSIONS && reclaim.is_none() {
                         self.trace_slot_refusal(now);
@@ -5575,6 +5587,73 @@ pub(crate) mod tests {
         assert!(mover.sessions.contains_key(&pinned));
         assert!(mover.sessions.contains_key(&[(MAX_SESSIONS - 1) as u8; 16]));
         assert!(mover.sessions.contains_key(&initiator.id()));
+    }
+
+    fn full_live_session_table() -> (UdpMover, [u8; 16], SocketAddr, Duration) {
+        let (mut mover, _, pinned) = transfer_pair();
+        let now = NOW + Duration::from_secs(1);
+        for index in 1..MAX_SESSIONS {
+            let peer = SocketAddr::from(([127, 0, 0, 2], 30000 + index as u16));
+            let id = [index as u8; 16];
+            let born = NOW + Duration::from_millis(if index == 3 { 2 } else { index as u64 });
+            mover.install_responder_session(Session::slot_fixture(id, peer, born), born);
+        }
+        mover
+            .sessions
+            .get_mut(&[1; 16])
+            .unwrap()
+            .control(FrameKind::Ready, [0; 32], vec![], now)
+            .unwrap();
+        assert_eq!(mover.session_slots_occupied(), MAX_SESSIONS);
+        let oldest_idle_peer = "127.0.0.2:30002".parse().unwrap();
+        (mover, pinned, oldest_idle_peer, now)
+    }
+
+    fn assert_oldest_idle_session_evicted(mover: &UdpMover, pinned: [u8; 16], peer: SocketAddr) {
+        assert_eq!(mover.session_slots_occupied(), MAX_SESSIONS);
+        assert!(!mover.sessions.contains_key(&[2; 16]));
+        assert!(!mover.peers.contains_key(&peer));
+        assert!(!mover.responder.contains_key(&peer));
+        assert!(mover.sessions.contains_key(&pinned));
+        assert!(mover.sessions.contains_key(&[1; 16]));
+        assert!(mover.sessions.contains_key(&[3; 16]));
+    }
+
+    #[tokio::test]
+    async fn full_live_session_table_accepts_inbound_confirm_by_evicting_oldest_idle() {
+        let (mut mover, pinned, oldest_idle_peer, now) = full_live_session_table();
+        let local = mover.local_addr().unwrap();
+        let incoming = "127.0.0.3:1700".parse().unwrap();
+        let mut initiator = Initiator::begin(local, now).unwrap();
+        let challenge = mover
+            .ingest(&initiator.hello().encode().unwrap(), incoming, 300, now)
+            .unwrap()
+            .datagrams
+            .pop()
+            .unwrap();
+        let confirm = initiator
+            .accept_challenge(local, &decode_frame(&challenge.bytes).unwrap(), now)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let ready = mover
+            .ingest(&confirm, incoming, 300, now)
+            .expect("valid CONFIRM can reclaim an idle established session");
+        assert_eq!(
+            decode_frame(&ready.datagrams[0].bytes).unwrap().kind,
+            FrameKind::Ready
+        );
+        assert_eq!(mover.peers[&incoming], initiator.id());
+        assert_oldest_idle_session_evicted(&mover, pinned, oldest_idle_peer);
+    }
+
+    #[tokio::test]
+    async fn full_live_session_table_starts_outbound_handshake_by_evicting_oldest_idle() {
+        let (mut mover, pinned, oldest_idle_peer, now) = full_live_session_table();
+        let outgoing = "127.0.0.3:1700".parse().unwrap();
+        assert!(mover.try_ensure_handshake(outgoing, now).unwrap());
+        assert!(mover.handshakes.contains_key(&outgoing));
+        assert_oldest_idle_session_evicted(&mover, pinned, oldest_idle_peer);
     }
 
     #[tokio::test]
