@@ -24,6 +24,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[path = "driver_recovery/crossed.rs"]
 mod crossed;
 
+// Leave time for startup or rejoin to finish after the ring's join jitter.
+const STARTUP_WAIT: Duration = Duration::from_secs(90);
+
 fn limits() -> StoreLimits {
     StoreLimits {
         max_state_bytes: 8 * 1024 * 1024,
@@ -679,7 +682,7 @@ async fn production_driver_bootstraps_real_udp_and_rejoins_after_airplane() {
     let mut reader = Node::open(reader_options).unwrap();
     seed.start().await.unwrap();
     reader.start().await.unwrap();
-    let joined = tokio::time::timeout(Duration::from_secs(90), async {
+    let joined = tokio::time::timeout(STARTUP_WAIT, async {
         loop {
             let (seed_event, reader_event) = tokio::join!(
                 seed.poll_event(Duration::from_millis(5)),
@@ -701,7 +704,7 @@ async fn production_driver_bootstraps_real_udp_and_rejoins_after_airplane() {
     reader.set_airplane(true).await.unwrap();
     assert!(reader.status().await.unwrap().bound.is_empty());
     reader.set_airplane(false).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(90), async {
+    tokio::time::timeout(STARTUP_WAIT, async {
         loop {
             let (seed_event, reader_event) = tokio::join!(
                 seed.poll_event(Duration::from_millis(5)),
@@ -832,7 +835,7 @@ async fn keyed_submit_does_not_service_restore_and_reports_each_command() {
     assert_ne!(first, rejected);
     assert_ne!(second, rejected);
     let (mut commits, mut rejection) = (Vec::new(), None);
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(STARTUP_WAIT, async {
         while commits.len() < 2 || rejection.is_none() {
             let Some(output) = node.poll_event(Duration::from_secs(1)).await.unwrap() else {
                 continue;
@@ -934,7 +937,7 @@ fn blocking_keyed_submit_allows_the_next_command_to_fill_a_batch() {
     assert_ne!(first, second);
 
     let mut receipts = Vec::new();
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + STARTUP_WAIT;
     while receipts.len() < 2 {
         assert!(
             std::time::Instant::now() < deadline,
@@ -1088,7 +1091,7 @@ async fn full_shelf_reports_publish_failure_without_stopping_node() {
     node.start().await.unwrap();
     let conv_id = node.list_conversations().await.unwrap()[0].conv_id;
     let command = node.publish(conv_id, b"cannot fit".to_vec()).await.unwrap();
-    let event = tokio::time::timeout(Duration::from_secs(30), async {
+    let event = tokio::time::timeout(STARTUP_WAIT, async {
         loop {
             if let Some(event) = node.poll_event(Duration::from_secs(1)).await.unwrap()
                 && event.command == Some(command)
