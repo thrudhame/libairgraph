@@ -552,25 +552,97 @@ impl Node {
         Ok(effects)
     }
 
+    fn own_card_receipt_span() -> u64 {
+        Self::ttl()
+            .as_secs()
+            .div_ceil(v0::NETWORK_EPOCH_HOURS * 3600)
+    }
+
+    fn earliest_own_card_epoch(&self, current: u64) -> u64 {
+        let span = Self::own_card_receipt_span();
+        self.state
+            .held
+            .iter()
+            .map(|(_, _, received)| Self::network_epoch_at(*received).saturating_sub(span))
+            .chain(
+                self.state
+                    .inbound_knocks
+                    .iter()
+                    .map(|row| row.opened.posted_epoch),
+            )
+            .chain(
+                self.state
+                    .accepted_knocks
+                    .iter()
+                    .map(|row| row.accept_epoch),
+            )
+            .chain(
+                self.state
+                    .outbound_knocks
+                    .iter()
+                    .filter_map(|row| row.posted_epochs.first().copied()),
+            )
+            .fold(current.saturating_sub(span), u64::min)
+    }
+
+    pub(super) fn refresh_own_card_shelves(&mut self, current: u64) {
+        if self.state.self_identity.is_some() {
+            // Without an earlier local record, recirculation delays beyond the
+            // receipt span across reopen depend on the open box-lifetime issue
+            // (SPEC_GAPS.md row 14), not a wider search of the 12-bit shelves.
+            self.extend_own_card_shelves(self.earliest_own_card_epoch(current), current);
+        }
+    }
+
+    pub(super) fn note_own_card_receipt(&mut self, received: WallTime) {
+        if self.state.self_identity.is_none() {
+            return;
+        }
+        let current = Self::network_epoch(self.last_clock);
+        let span = Self::own_card_receipt_span();
+        let first = self
+            .own_card_first_epoch
+            .unwrap_or_else(|| self.earliest_own_card_epoch(current))
+            .min(Self::network_epoch_at(received).saturating_sub(span))
+            .min(current.saturating_sub(span));
+        self.extend_own_card_shelves(first, current);
+    }
+
+    fn extend_own_card_shelves(&mut self, earliest: u64, current: u64) {
+        let first = earliest.min(self.own_card_first_epoch.unwrap_or(earliest));
+        let last = current.max(self.own_card_last_epoch.unwrap_or(current));
+        if self.own_card_first_epoch == Some(first) && self.own_card_last_epoch == Some(last) {
+            return;
+        }
+        let identity = self
+            .state
+            .self_identity
+            .as_ref()
+            .expect("own card installed");
+        let card = identity.card();
+        let backward = first..self.own_card_first_epoch.unwrap_or(first);
+        let forward = self.own_card_last_epoch.map_or(first, |epoch| epoch + 1)..=last;
+        for epoch in backward.chain(forward) {
+            let shelf =
+                card_shelf(&card, epoch, M1_CARD_DEPTH).expect("canonical card at fixed depth");
+            self.own_card_shelves.insert(shelf);
+        }
+        self.own_card_first_epoch = Some(first);
+        self.own_card_last_epoch = Some(last);
+    }
+
+    fn own_card_placement(&self, placement: Shelf) -> Result<bool, StepError> {
+        if self.state.self_identity.is_some() && self.own_card_first_epoch.is_none() {
+            return Err(StepError::InvalidInput);
+        }
+        Ok(self.own_card_shelves.contains(&placement))
+    }
+
     pub(super) fn registration_rungs(&self, placement: Shelf) -> Result<Vec<Shelf>, StepError> {
-        if placement.depth() == M1_CARD_DEPTH
-            && let Some(identity) = &self.state.self_identity
-        {
-            let current = Self::network_epoch(self.last_clock);
-            let span = Self::ttl()
-                .as_secs()
-                .div_ceil(v0::NETWORK_EPOCH_HOURS * 3600);
-            let first = current.saturating_sub(span.saturating_sub(1));
-            let card = identity.card();
-            for epoch in first..=current {
-                let shelf =
-                    card_shelf(&card, epoch, M1_CARD_DEPTH).map_err(|_| StepError::InvalidInput)?;
-                if placement == shelf {
-                    // The registration publishes the original write depth at
-                    // every ancestor. Keep the copy without advertising its ladder.
-                    return Ok(Vec::new());
-                }
-            }
+        if placement.depth() == M1_CARD_DEPTH && self.own_card_placement(placement)? {
+            // The registration publishes the original write depth at every
+            // ancestor. Keep the copy without advertising its ladder.
+            return Ok(Vec::new());
         }
         Ok(placement.ancestors(self.kcontrol.minimum_depth()))
     }

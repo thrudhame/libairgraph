@@ -933,6 +933,8 @@ fn refused_acceptance_leaves_no_act_and_expiry_keeps_the_dedup_record() {
 fn own_card_collision_suppresses_the_whole_registration_ladder() {
     let (mut node, mut entropy, _) = wake_node(1);
     admitted_invitation(&mut node, &mut entropy, 0);
+    node.initialize_rings(node.last_clock, &mut entropy)
+        .unwrap();
     let own = node.prepare_card_read(0).unwrap().unwrap();
     assert!(node.registration_rungs(own).unwrap().is_empty());
     let covering = own.ancestors(own.depth() - 1)[1];
