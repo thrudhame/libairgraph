@@ -11,8 +11,8 @@ use std::time::Duration;
 // Placement keys are 256 bits; one bit is needed for the write rung.
 pub(crate) const MAX_READ_DEPTH: u16 = 255;
 
-/// Apply the working census coefficient of one to the exact census estimate
-/// (big-endian weighted sum / distinct shelf count).
+/// Use floor(log2) of the exact census estimate (big-endian weighted sum /
+/// distinct shelf count), bounded below by the configured floor.
 pub fn census_cap_from_estimate(
     (weight, shelf_count): (&[u8], usize),
     minimum_depth: u16,
@@ -20,7 +20,7 @@ pub fn census_cap_from_estimate(
     let minimum_depth = usize::from(minimum_depth);
     // A finalized census has a nonzero shelf count. Divide byte by byte so
     // only the divisor and one quotient digit's intermediate must fit.
-    let divisor = shelf_count as u128 * 16;
+    let divisor = shelf_count as u128;
     let mut remainder = 0;
     for (index, &byte) in weight.iter().enumerate() {
         let dividend = (remainder << 8) | u128::from(byte);
@@ -45,8 +45,17 @@ pub enum Decision {
     CensusFall { depth: u16, cap: usize },
 }
 
-/// Decide one rung from the latest two counted rounds at the current depth.
-/// A census descent uses the same hysteresis and carries its cap for logging.
+fn census_fall(depth: u16, minimum_depth: u16, census_cap: Option<usize>) -> Option<Decision> {
+    let cap = census_cap?;
+    let effective = u16::try_from(cap.max(usize::from(minimum_depth))).ok()?;
+    (depth > effective).then_some(Decision::CensusFall {
+        depth: effective,
+        cap,
+    })
+}
+
+/// Clamp immediately to the census ceiling; otherwise use the latest two
+/// counted rounds at the current depth to decide a one-rung density change.
 pub fn decide(
     depth: u16,
     minimum_depth: u16,
@@ -55,17 +64,12 @@ pub fn decide(
     parent_sample: Option<usize>,
     target: usize,
 ) -> Decision {
+    if let Some(fall) = census_fall(depth, minimum_depth, census_cap) {
+        return fall;
+    }
     let [Some(previous), Some(latest)] = samples else {
         return Decision::Hold;
     };
-    if let Some(cap) = census_cap
-        && usize::from(depth) > cap.max(usize::from(minimum_depth))
-    {
-        return Decision::CensusFall {
-            depth: depth - 1,
-            cap,
-        };
-    }
     if depth < MAX_READ_DEPTH
         && census_cap.is_none_or(|cap| usize::from(depth) < cap)
         && target
@@ -227,6 +231,17 @@ impl KControl {
             parent_sample,
             DENSITY_TARGET,
         );
+        self.apply_decision(decision);
+        decision
+    }
+
+    pub(crate) fn clamp_to_census(&mut self, cap: Option<usize>) -> Option<Decision> {
+        let decision = census_fall(self.depth, self.minimum_depth, cap)?;
+        self.apply_decision(decision);
+        Some(decision)
+    }
+
+    fn apply_decision(&mut self, decision: Decision) {
         match decision {
             Decision::Rise(depth) | Decision::Fall(depth) | Decision::CensusFall { depth, .. } => {
                 self.depth = depth;
@@ -234,7 +249,6 @@ impl KControl {
             }
             Decision::Hold | Decision::MeasureParent => {}
         }
-        decision
     }
 }
 
@@ -338,42 +352,44 @@ mod tests {
     #[test]
     fn census_cap_uses_exact_estimate_and_respects_floor() {
         assert_eq!(census_cap_from_estimate((&[0], 1), 0), 0);
-        assert_eq!(census_cap_from_estimate((&[15], 1), 3), 3);
-        assert_eq!(census_cap_from_estimate((&[100], 1), 0), 2);
-        assert_eq!(census_cap_from_estimate((&[100], 1), 3), 3);
-        assert_eq!(census_cap_from_estimate((&[127], 2), 0), 1);
-        assert_eq!(census_cap_from_estimate((&[128], 2), 0), 2);
+        assert_eq!(census_cap_from_estimate((&[0], 1), 3), 3);
+        assert_eq!(census_cap_from_estimate((&[2], 3), 3), 3);
+        assert_eq!(census_cap_from_estimate((&[15], 1), 4), 4);
+        assert_eq!(census_cap_from_estimate((&[100], 1), 0), 6);
+        assert_eq!(census_cap_from_estimate((&[127], 2), 0), 5);
+        assert_eq!(census_cap_from_estimate((&[128], 2), 0), 6);
     }
 
     #[test]
     fn census_cap_handles_weights_at_full_protocol_depth() {
         let mut weight = [0; 33];
         weight[0] = 1; // 2^256
-        assert_eq!(census_cap_from_estimate((&weight, 1), 0), 252);
-        assert_eq!(census_cap_from_estimate((&weight, 3), 0), 250);
+        assert_eq!(census_cap_from_estimate((&weight, 1), 0), 256);
+        assert_eq!(census_cap_from_estimate((&weight, 3), 0), 254);
         assert_eq!(
             census_cap_from_estimate((&weight, usize::MAX), 0),
-            252 - usize::BITS as usize
+            256 - usize::BITS as usize
         );
     }
 
     #[test]
-    fn census_fall_reports_cap_and_waits_for_fresh_samples_each_rung() {
+    fn census_clamp_applies_at_once_across_rungs_without_samples() {
         let mut control = KControl::new(6, 0);
-        for depth in [5, 4, 3] {
-            assert_eq!(control.evaluate(Some(3), None), Decision::Hold);
-            sample(&mut control, 2 * D);
-            assert_eq!(control.evaluate(Some(3), None), Decision::Hold);
-            sample(&mut control, 2 * D);
-            assert_eq!(
-                control.evaluate(Some(3), None),
-                Decision::CensusFall { depth, cap: 3 }
-            );
-            assert_eq!(control.read_depth(), depth);
-        }
+        assert_eq!(
+            control.evaluate(Some(3), None),
+            Decision::CensusFall { depth: 3, cap: 3 }
+        );
+        assert_eq!(control.read_depth(), 3);
+        assert_eq!(control.samples, [None; 2]);
+
         sample(&mut control, 2 * D);
         sample(&mut control, 2 * D);
         assert_eq!(control.evaluate(Some(3), None), Decision::Hold);
+        assert_eq!(
+            control.evaluate(Some(1), None),
+            Decision::CensusFall { depth: 1, cap: 1 }
+        );
+        assert_eq!(control.samples, [None; 2]);
     }
 
     #[test]

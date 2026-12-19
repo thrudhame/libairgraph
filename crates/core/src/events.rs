@@ -2930,6 +2930,9 @@ impl Node {
             self.own_card_shelves.clear();
         }
         self.state = state;
+        if self.clamp_census_depth(self.census_depth_cap()) {
+            self.scrub_pending = true;
+        }
         self.refresh_own_card_shelves(Self::network_epoch(self.last_clock));
         self.holding_index.rebuild(&self.state.held);
         self.snapshot_expiry = self.state.next_expiry(self.current_wall(), Self::ttl());
@@ -3498,6 +3501,7 @@ impl Node {
             );
         }
         self.restore_tenants();
+        self.clamp_census_depth(self.census_depth_cap());
         Ok(())
     }
     fn restore_tenants(&mut self) {
@@ -9454,19 +9458,24 @@ impl Node {
         });
         self.acceptance_refused
             .retain(|&(_, edition)| edition == epoch);
-        if self.state.census.finalize(epoch).is_some()
-            && let Some(pressure) = self.state.census.pressure()
-        {
-            let (expected_numerator, expected_denominator) = pressure.expected.unzip();
-            self.calendar_events.push(NodeEvent::CensusPressure {
-                cohort: pressure.cohort,
-                read_depth: pressure.read_depth,
-                observed_heartbeats: pressure.observed_heartbeats,
-                observed_shelves: pressure.observed_shelves,
-                expected_numerator,
-                expected_denominator,
-            });
+        if self.state.census.finalize(epoch).is_some() {
+            if self.clamp_census_depth(self.census_depth_cap()) {
+                // The calendar checkpoint already owns the new depth. Ready
+                // rings refresh after that receipt; a rejoin opens its own reads.
+                self.depth_work.refresh_after_checkpoint = true;
+            }
             self.scrub_pending = true;
+            if let Some(pressure) = self.state.census.pressure() {
+                let (expected_numerator, expected_denominator) = pressure.expected.unzip();
+                self.calendar_events.push(NodeEvent::CensusPressure {
+                    cohort: pressure.cohort,
+                    read_depth: pressure.read_depth,
+                    observed_heartbeats: pressure.observed_heartbeats,
+                    observed_shelves: pressure.observed_shelves,
+                    expected_numerator,
+                    expected_denominator,
+                });
+            }
         }
         let changed: Vec<_> = self
             .rings

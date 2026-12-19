@@ -215,7 +215,9 @@ impl Node {
                 if let Some(deadline) = discovery.pull.index_pause() {
                     self.deadlines.remove(&deadline.token);
                 }
-                if let Some(tenant) = self.tenants.get_mut(&discovery.pull.shelf) {
+                if !discovery.pull.is_measurement()
+                    && let Some(tenant) = self.tenants.get_mut(&discovery.pull.shelf)
+                {
                     tenant.finish_pull();
                 }
             }
