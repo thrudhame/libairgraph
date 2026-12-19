@@ -515,7 +515,7 @@ An exact opening that misses its placement tick fails closed and keeps the
 queued text. Rust callers can query live capability and peer proof with
 `list_conversation_states`; controls do not produce `Message` or `ContentPlaced`.
 
-Private runtime schema 29 stores the opening cursor, pending links, and
+Private runtime schema 30 stores the opening cursor, pending links, and
 genesis prekeys. Local authoring takes an explicit `PrekeyPolicy`; the
 private key is erased at the signed window's end plus the configured settle
 period. Acceptance cache expiry does not retire a live conversation. The
@@ -696,13 +696,20 @@ and consumer-visible recovery belong to C04/C06/C09/C11.
 ## Retained protocol boundaries
 
 K-control owns one conversation read depth per device. The profile supplies
-the initial depth and floor. At a family epoch turn, core uses the completed
-INDEX walks for the previous-epoch shelves. It counts distinct registered
-device IDs, including the local ID if listed, and excludes orphan holders.
-More than half of a round's distinct shelves must have a listing; a missing
-listing is unmeasured. The lower median is one device sample. A density fall
-also uses a direct INDEX walk of the median shelf's parent, breaking ties by
-shelf key.
+the initial depth and floor. At a family epoch turn, core waits for any
+active ordinary pull of each previous-epoch shelf before starting a separate
+read-only shelf measurement. The measurement uses the usual holder discovery
+and GET/DATA walk. Its recognition and count share one set: IDs already
+held or remembered under the paid prefix, plus all IDs verified in the walk.
+It neither admits boxes nor creates tenancy, custody, registration, write
+duties, stream processing, or census samples. Ordinary pulls have the first
+turn for available holder slots and the shared foreground budget.
+
+The set is counted at the walk's end only if at least one holder completed
+successfully. A successful empty read can measure zero. More than half of a
+round's distinct shelves must measure. The lower median is one device sample;
+a density fall measures the median shelf's parent using the same read.
+Shelf key breaks median ties. Directory listing counts remain informational.
 
 Each step changes depth by one rung after two fresh samples. The latest
 finalized census estimate supplies a rise ceiling and can pace descent

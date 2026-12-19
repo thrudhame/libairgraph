@@ -250,12 +250,22 @@ fn family_samples(enabled: bool) -> (Vec<DepthObservation>, u16, bool) {
         .unwrap();
     reader_observations(&mut node, sweep, peer, &[], &mut entropy);
     let unrelated_floor_reads = node.tenants.len() == floor_shelves(4).len();
-    let listing: Vec<_> = (1..=2 * v0::REGISTRANT_DENSITY_TARGET)
-        .map(|serial| airgraph_wire::schema::ListingEntry {
-            id: [serial as u8 + 100; 32],
-            write_depth: 5,
+    let knowledge = &node.state.conversations.values().next().unwrap().knowledge;
+    let completed: BTreeSet<_> = (10..=11)
+        .flat_map(|epoch| {
+            knowledge.writers.iter().map(move |row| {
+                stream_shelf(&knowledge.secret, &row.stream_index, epoch, 4).unwrap()
+            })
         })
         .collect();
+    let expiry = WallTime(family.boundary(12).unwrap().0 + Node::ttl());
+    for shelf in completed {
+        for serial in 0..128u8 {
+            let mut id = shelf.key();
+            id[1] = serial;
+            node.state.dropped_boxes.record_dropped(shelf, id, expiry);
+        }
+    }
     for epoch in 11..=12 {
         let wall = family.boundary(epoch).unwrap();
         let clock = ClockSample {
@@ -265,7 +275,7 @@ fn family_samples(enabled: bool) -> (Vec<DepthObservation>, u16, bool) {
         let effects = node
             .step(Input::ClockAdvanced, clock, &mut entropy)
             .unwrap();
-        reader_observations(&mut node, effects, peer, &listing, &mut entropy);
+        reader_observations(&mut node, effects, peer, &[], &mut entropy);
     }
     (
         node.take_depth_observations(),

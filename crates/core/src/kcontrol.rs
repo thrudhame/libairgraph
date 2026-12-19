@@ -4,7 +4,7 @@ use crate::contract::WallTime;
 use crate::tenant::Shelf;
 use airgraph_wire::codec::{Value, WireError};
 use airgraph_wire::schema::tuple;
-use airgraph_wire::v0::REGISTRANT_DENSITY_TARGET;
+use airgraph_wire::v0::DENSITY_TARGET;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ pub fn census_cap_from_estimate(
     let minimum_depth = usize::from(minimum_depth);
     // A finalized census has a nonzero shelf count. Divide byte by byte so
     // only the divisor and one quotient digit's intermediate must fit.
-    let divisor = shelf_count as u128 * REGISTRANT_DENSITY_TARGET as u128;
+    let divisor = shelf_count as u128 * 16;
     let mut remainder = 0;
     for (index, &byte) in weight.iter().enumerate() {
         let dividend = (remainder << 8) | u128::from(byte);
@@ -77,7 +77,7 @@ pub fn decide(
     if depth > minimum_depth && previous.max(latest) <= target / 2 {
         return match parent_sample {
             None => Decision::MeasureParent,
-            Some(registrants) if registrants <= target => Decision::Fall(depth - 1),
+            Some(boxes) if boxes <= target => Decision::Fall(depth - 1),
             Some(_) => Decision::Hold,
         };
     }
@@ -126,7 +126,7 @@ impl DepthCheckpoint {
             Value::Null => Ok(None),
             value => usize::try_from(value.uint()?)
                 .map(Some)
-                .map_err(|_| WireError::Schema("registrant count")),
+                .map_err(|_| WireError::Schema("shelf box count")),
         };
         let samples = [count(&fields[1])?, count(&fields[2])?];
         if samples[0].is_some() && samples[1].is_none() {
@@ -192,15 +192,15 @@ impl KControl {
     }
 
     /// Record a round only if a strict majority of current-depth shelves has
-    /// a completed listing. Return the representative shelf for a parent read.
+    /// a completed measurement. Return the representative shelf for a parent read.
     pub fn record_round(&mut self, shelves: &BTreeMap<Shelf, Option<usize>>) -> Option<Shelf> {
         let mut measured = Vec::new();
         let mut total = 0;
-        for (&shelf, &registrants) in shelves {
+        for (&shelf, &count) in shelves {
             if shelf.depth() == self.depth {
                 total += 1;
-                if let Some(registrants) = registrants {
-                    measured.push((registrants, shelf));
+                if let Some(count) = count {
+                    measured.push((count, shelf));
                 }
             }
         }
@@ -209,8 +209,8 @@ impl KControl {
         }
         let middle = (measured.len() - 1) / 2;
         let (_, median, _) = measured.select_nth_unstable(middle);
-        let (registrants, shelf) = *median;
-        self.samples = [self.samples[1], Some(registrants)];
+        let (count, shelf) = *median;
+        self.samples = [self.samples[1], Some(count)];
         Some(shelf)
     }
 
@@ -225,7 +225,7 @@ impl KControl {
             census_cap,
             self.samples,
             parent_sample,
-            REGISTRANT_DENSITY_TARGET,
+            DENSITY_TARGET,
         );
         match decision {
             Decision::Rise(depth) | Decision::Fall(depth) | Decision::CensusFall { depth, .. } => {
@@ -242,7 +242,7 @@ impl KControl {
 mod tests {
     use super::*;
 
-    const D: usize = 16;
+    const D: usize = 64;
 
     fn pair(a: usize, b: usize) -> [Option<usize>; 2] {
         [Some(a), Some(b)]
@@ -264,13 +264,13 @@ mod tests {
         control.record_round(&shelves(control.read_depth(), counts))
     }
 
-    fn sample(control: &mut KControl, registrants: usize) {
-        round(control, &[Some(registrants)]);
+    fn sample(control: &mut KControl, boxes: usize) {
+        round(control, &[Some(boxes)]);
     }
 
     #[test]
     fn rise_needs_two_samples_at_or_above_twice_target() {
-        assert_eq!(REGISTRANT_DENSITY_TARGET, D);
+        assert_eq!(DENSITY_TARGET, D);
         assert_eq!(
             decide(4, 0, None, [None, Some(2 * D)], None, D),
             Decision::Hold
@@ -407,9 +407,9 @@ mod tests {
     #[test]
     fn three_dense_shelves_count_as_one_sample_per_round() {
         let mut control = KControl::new(4, 4);
-        round(&mut control, &[Some(40), Some(40), Some(40)]);
+        round(&mut control, &[Some(2 * D), Some(2 * D), Some(2 * D)]);
         assert_eq!(control.evaluate(None, None), Decision::Hold);
-        round(&mut control, &[Some(40), Some(40), Some(40)]);
+        round(&mut control, &[Some(2 * D), Some(2 * D), Some(2 * D)]);
         assert_eq!(control.evaluate(None, None), Decision::Rise(5));
     }
 

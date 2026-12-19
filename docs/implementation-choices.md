@@ -142,16 +142,24 @@ consecutive finalized results at the same read depth. This replaces the
 old census-pressure event's displayed estimate operands. It does not
 change the census estimate used by core.
 
-Runtime schema 24 stores the device's live read depth, sample window, and
-latest evaluated family boundary.
-Earlier schemas are refused before repair with `unsupported store schema,
-re-provision`. The working density target is 16 registered devices per shelf.
-Two consecutive round medians of at least 32 permit one rise within the
-census ceiling. Medians of at most 8 permit one density fall if a direct
-parent listing measures at most 16. A lower census cap also permits one
-step down per two fresh samples. `AG_K_BAND` carries both depths and the
-verified conversation and author certificate IDs. The CLI prints it as
-`k-band`; it does not block delivery or change local policy.
+Runtime schema 30 stores the device's live read depth, box-count sample
+window, and latest evaluated family boundary. Earlier schemas are refused
+before repair with `unsupported store schema, re-provision`.
+
+The working density target is 64 distinct boxes per read shelf. A read-only
+measurement starts with the held and remembered IDs under the paid prefix
+and adds every ID it verifies in DATA, independent of local capacity or box
+kind. At least one holder must reach the normal end of its read. Strictly more
+than half the shelves must measure for a round; its lower median represents
+it, with shelf key breaking ties. Two consecutive medians of at least 128
+permit one rise within the census ceiling. Medians of at most 32 permit one
+fall if the representative shelf's parent measures at most 64. A lower
+census cap also permits one step down per two fresh samples. Each depth
+change clears the samples. The registrants indicator is separate.
+
+`AG_K_BAND` carries both depths and the verified conversation and author
+certificate IDs. The CLI prints it as `k-band`; it does not block delivery or
+change local policy.
 
 Runtime schema 25 stores dropped box IDs and their original expiry in a
 compact snapshot table grouped by shelf. It records only discretionary

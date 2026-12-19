@@ -203,7 +203,7 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(29);
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(30);
 const SNAPSHOT_FIELDS: usize = 25;
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(5);
 
@@ -2867,7 +2867,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn opening_uses_schema_29_and_refuses_schema_28() {
+    fn opening_uses_schema_30_and_refuses_schema_29() {
         let limit = ByteLimit(4096);
         let empty = Snapshot::default();
         for image in [
@@ -2877,19 +2877,19 @@ mod tests {
             // Include the old encoder's actual bytes in the red-run output.
             assert_eq!(
                 image.version,
-                SchemaVersion(29),
+                SchemaVersion(30),
                 "{:02x?}",
                 image.bytes.as_slice()
             );
             let value = decode_strict(image.bytes.as_slice()).unwrap();
             let rows = tuple(&value, 25).unwrap();
-            assert_eq!(rows[0], Value::Uint(29));
+            assert_eq!(rows[0], Value::Uint(30));
             for row in &rows[22..] {
                 assert_eq!(row, &Value::Array(Vec::new()));
             }
         }
         let mut old = empty.encode(limit).unwrap();
-        old.version = SchemaVersion(28);
+        old.version = SchemaVersion(29);
         assert!(matches!(
             Snapshot::decode(old),
             Err(StepError::UnsupportedStoreSchema)

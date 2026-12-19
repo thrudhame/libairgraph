@@ -231,7 +231,7 @@ async fn crossed_witness_reopens_before_proof_and_after_the_install_image() {
     drop(node);
 
     let store = FileStore::open_exclusive(&path, OpenMode::Existing, limits()).unwrap();
-    assert_eq!(store.recover_current().unwrap().state.schema(), 29);
+    assert_eq!(store.recover_current().unwrap().state.schema(), 30);
     let installed = recover_reference_snapshot(&store, ByteLimit(8 * 1024 * 1024)).unwrap();
     let root = installed.acceptance_candidates[0].root;
     let CandidateRoot::Settled {
@@ -239,7 +239,7 @@ async fn crossed_witness_reopens_before_proof_and_after_the_install_image() {
         witness: Some(witness),
     } = root
     else {
-        panic!("schema-29 witnessed install, found {root:?}");
+        panic!("schema-30 witnessed install, found {root:?}");
     };
     assert!(exact.iter().any(|entry| witness
         == OpeningEntry {
