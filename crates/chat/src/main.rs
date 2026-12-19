@@ -1014,8 +1014,10 @@ impl Chat {
                 Ok(true)
             }
             Err(BlockingError::CommandRejected(rejection)) => {
-                let keep = rejection == CommandRejection::OpeningFailed;
-                if !keep {
+                let keep = should_keep_pending_on_rejection(rejection);
+                if keep {
+                    pending.command = None;
+                } else {
                     self.pending.remove(&self.history_directory, key)?;
                 }
                 publish_rejection(rejection, id, keep).render(out, mode)?;
@@ -1159,19 +1161,21 @@ impl Chat {
                 }
             }
             NodeEvent::PublishFull { conv_id } => {
-                self.publish_failed(command, conv_id, false)?;
+                let retained = self.publish_failed(command, conv_id, true)?;
+                let hint = if retained {
+                    "Text retained locally. Free space and restart chat to retry."
+                } else {
+                    "Free space and retry."
+                };
                 render::command_error(
                     out,
                     mode,
                     "publish-full",
-                    format_args!(
-                        "Message not sent to {}: store full. Free space and retry.",
-                        hex(&conv_id)
-                    ),
+                    format_args!("Message not sent to {}: store full. {hint}", hex(&conv_id)),
                 )?;
             }
             NodeEvent::PublishRejected { conv_id, rejection } => {
-                let keep = rejection == CommandRejection::OpeningFailed;
+                let keep = should_keep_pending_on_rejection(rejection);
                 let matched = self.publish_failed(command, conv_id, keep)?;
                 publish_rejection(rejection, conv_id, keep && matched).render(out, mode)?;
             }
@@ -1355,16 +1359,22 @@ fn accept_rejection(rejection: CommandRejection) -> CommandIssue {
     CommandIssue::new(code, detail)
 }
 
+fn should_keep_pending_on_rejection(rejection: CommandRejection) -> bool {
+    matches!(
+        rejection,
+        CommandRejection::OpeningFailed
+            | CommandRejection::OpeningPending
+            | CommandRejection::MissingAuthor
+            | CommandRejection::MissingKnowledge
+    )
+}
+
 fn publish_rejection(rejection: CommandRejection, id: Id, retained: bool) -> CommandIssue {
     let id = hex(&id);
-    let (code, detail) = match rejection {
+    let (code, mut detail) = match rejection {
         CommandRejection::OpeningPending => (
             "opening-pending",
-            format!("Message not queued for {id}; retry when this conversation can send."),
-        ),
-        CommandRejection::OpeningFailed if retained => (
-            "opening-failed",
-            format!("Message not sent to {id}; opening failed. Text retained locally."),
+            format!("Message not queued for {id}; opening is pending."),
         ),
         CommandRejection::OpeningFailed => (
             "opening-failed",
@@ -1372,9 +1382,18 @@ fn publish_rejection(rejection: CommandRejection, id: Id, retained: bool) -> Com
         ),
         _ => (
             "publish-rejected",
-            format!("Message not sent to {id}: {rejection}. Review the error before retrying."),
+            format!("Message not sent to {id}: {rejection}."),
         ),
     };
+    detail.push_str(if retained {
+        " Text retained locally for retry when chat restarts."
+    } else {
+        match rejection {
+            CommandRejection::OpeningPending => " Retry when this conversation can send.",
+            CommandRejection::OpeningFailed => "",
+            _ => " Review the error before retrying.",
+        }
+    });
     CommandIssue::new(code, detail)
 }
 
@@ -1530,7 +1549,10 @@ fn run_chat(
                     terminal.input_received();
                     match input(&line?) {
                         Ok(Input::Quit) => return Ok(()),
-                        Ok(command) => run_command(command, chat, node, mode, &mut lines)?,
+                        Ok(command) => {
+                            let result = run_command(command, chat, node, mode, &mut lines);
+                            finish_command(result, mode, &mut lines)?;
+                        }
                         Err(detail) => render::error(&mut lines, mode, detail)?,
                     }
                 }
@@ -1551,6 +1573,16 @@ fn run_chat(
         }
     }
     Ok(())
+}
+
+fn finish_command(result: Result<()>, mode: Mode, out: &mut impl Write) -> Result<()> {
+    match result {
+        Err(error) if mode == Mode::Interactive => {
+            render::error(out, mode, format_args!("Command failed: {error}"))?;
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 fn run_command(
@@ -2097,6 +2129,73 @@ mod tests {
         chat.publish_failed(Some(CommandId(8)), id, false).unwrap();
         assert!(!chat.pending.items.contains_key(&first));
         assert!(chat.pending.items.contains_key(&second));
+    }
+
+    #[test]
+    fn recoverable_publish_failures_keep_text_on_disk() {
+        let id = [1; 32];
+        for event in [
+            NodeEvent::PublishFull { conv_id: id },
+            NodeEvent::PublishRejected {
+                conv_id: id,
+                rejection: CommandRejection::OpeningPending,
+            },
+            NodeEvent::PublishRejected {
+                conv_id: id,
+                rejection: CommandRejection::OpeningFailed,
+            },
+            NodeEvent::PublishRejected {
+                conv_id: id,
+                rejection: CommandRejection::MissingAuthor,
+            },
+            NodeEvent::PublishRejected {
+                conv_id: id,
+                rejection: CommandRejection::MissingKnowledge,
+            },
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(FILE_NAME);
+            let mut chat = Chat::new(Vec::new(), path.clone()).unwrap();
+            let key = chat
+                .pending
+                .stage(&chat.history_directory, id, "keep this exact text".into())
+                .unwrap();
+            let command = Some(CommandId(8));
+            chat.pending.items.get_mut(&key).unwrap().command = command;
+            let mut out = Vec::new();
+            chat.event(
+                OwnedEvent { command, event },
+                Instant::now(),
+                Mode::Interactive,
+                &mut out,
+                no_refresh,
+            )
+            .unwrap();
+            assert_eq!(chat.pending.items[&key].command, None);
+            let reopened = Chat::new(Vec::new(), path).unwrap();
+            assert_eq!(reopened.pending.items[&key].text, "keep this exact text");
+            assert!(
+                String::from_utf8(out)
+                    .unwrap()
+                    .contains("Text retained locally")
+            );
+        }
+    }
+
+    #[test]
+    fn interactive_command_error_returns_to_the_prompt() {
+        let failure = || Err(io::Error::other("transient command error").into());
+        let mut lines = Vec::new();
+        finish_command(failure(), Mode::Interactive, &mut lines).unwrap();
+        let mut out = Vec::new();
+        let mut terminal = render::Terminal::new(&mut out, Mode::Interactive);
+        terminal.input_received();
+        terminal.show(&lines, Some("friend")).unwrap();
+        assert_eq!(out, b"Command failed: transient command error\n[friend]> ");
+
+        lines.clear();
+        assert!(finish_command(failure(), Mode::Plain, &mut lines).is_err());
+        assert!(lines.is_empty());
     }
 
     #[test]
