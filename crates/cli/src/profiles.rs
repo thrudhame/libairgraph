@@ -16,6 +16,8 @@ pub struct Recipe {
     pub initial_read_depth: u16,
     epoch_hours: u64,
     tenant_ttl_hours: u64,
+    pub prekey_window_epochs: u64,
+    pub prekey_settle_epochs: u64,
 }
 
 pub fn load_recipe(name: &str) -> Result<Recipe, String> {
@@ -40,12 +42,72 @@ fn parse_recipe(name: &str, text: &str) -> Result<Recipe, String> {
             "profile {name} does not match the clock and depth contract"
         ));
     }
+    for (field, count) in [
+        ("prekey_window_epochs", recipe.prekey_window_epochs),
+        ("prekey_settle_epochs", recipe.prekey_settle_epochs),
+    ] {
+        if count == 0 {
+            return Err(format!("profile {name}: {field} must be nonzero"));
+        }
+    }
+    recipe
+        .prekey_window_epochs
+        .checked_add(recipe.prekey_settle_epochs)
+        .and_then(|epochs| epochs.checked_mul(recipe.epoch_hours))
+        .ok_or_else(|| {
+            format!(
+                "profile {name}: prekey_window_epochs + prekey_settle_epochs overflows in hours"
+            )
+        })?;
     Ok(recipe)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_prekey_windows_are_working_values_inside_the_tenant_ttl() {
+        for name in PROFILE_NAMES {
+            let recipe = load_recipe(name).unwrap();
+            assert_eq!(recipe.prekey_window_epochs, 16);
+            assert_eq!(recipe.prekey_settle_epochs, 4);
+            let hours =
+                (recipe.prekey_window_epochs + recipe.prekey_settle_epochs) * recipe.epoch_hours;
+            assert_eq!(hours, 40);
+            assert!(hours < recipe.tenant_ttl_hours);
+        }
+    }
+
+    #[test]
+    fn invalid_chat_prekey_counts_report_the_profile_and_field() {
+        let text = include_str!("../../../profiles/relaxed.toml");
+        for (value, replacement, field) in [
+            ("prekey_window_epochs = 16", "", "prekey_window_epochs"),
+            ("prekey_settle_epochs = 4", "", "prekey_settle_epochs"),
+            (
+                "prekey_window_epochs = 16",
+                "prekey_window_epochs = 0",
+                "prekey_window_epochs",
+            ),
+            (
+                "prekey_settle_epochs = 4",
+                "prekey_settle_epochs = -1",
+                "prekey_settle_epochs",
+            ),
+            (
+                "prekey_window_epochs = 16",
+                "prekey_window_epochs = 9223372036854775807",
+                "prekey_window_epochs",
+            ),
+        ] {
+            let error = parse_recipe("relaxed", &text.replace(value, replacement)).unwrap_err();
+            assert!(
+                error.contains("relaxed") && error.contains(field),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn recipes_have_distinct_request_flags() {
@@ -62,7 +124,8 @@ mod tests {
         let recipe = |hours, ttl| {
             format!(
                 "name = \"relaxed\"\nversion = 0\nask_while_discovering = true\nwithhold = false\n\
-             k_min = 4\ninitial_read_depth = 4\nepoch_hours = {hours}\ntenant_ttl_hours = {ttl}\n"
+             k_min = 4\ninitial_read_depth = 4\nepoch_hours = {hours}\ntenant_ttl_hours = {ttl}\n\
+             prekey_window_epochs = 16\nprekey_settle_epochs = 4\n"
             )
         };
         for hours in (1..=13).map(|power| 1_u64 << power) {

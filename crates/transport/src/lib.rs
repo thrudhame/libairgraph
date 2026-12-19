@@ -9,7 +9,9 @@ pub mod session;
 pub mod trace;
 pub mod udp;
 
-pub use airgraph_core::events::{ConversationCapability, ConversationState, KnockInfo, Knocks};
+pub use airgraph_core::events::{
+    ContactOriginInfo, ContactRole, ConversationCapability, ConversationState, KnockInfo, Knocks,
+};
 pub use airgraph_core::first_contact::KnockTerms;
 pub use driver::{
     ConversationInfo, DriverError, EmissionPolicy, Node, NodeConfig, NodeEvent, NodeStatus,

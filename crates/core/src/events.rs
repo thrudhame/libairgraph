@@ -70,7 +70,9 @@ use discovery_pace::DiscoveryPace;
 use first_contact_opening::{
     CandidateBody, CandidatePull, CandidateReadCut, CandidateShelf, CandidateWitnesses,
 };
-pub use first_contact_opening::{ConversationCapability, ConversationState};
+pub use first_contact_opening::{
+    ContactOriginInfo, ContactRole, ConversationCapability, ConversationState,
+};
 use pull_schedule::{PullPriority, PullScope, covering_read_shelf};
 
 fn bloom_for_ids<'a>(

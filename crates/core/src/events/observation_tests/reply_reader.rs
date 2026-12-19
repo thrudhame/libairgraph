@@ -89,6 +89,65 @@ fn stored_candidate_with_reply() -> (Node, Sequence, [u8; 32], VerifiedBox) {
 }
 
 #[test]
+fn conversation_query_reports_candidate_provenance_and_installed_author() {
+    let (mut node, mut entropy, conv_id) = stored_candidate();
+    let thread_id = node.state.acceptance_candidates[0].thread_id;
+    let cert = node.state.self_identity.as_ref().unwrap().local().cert;
+    let origin = Value::Array(vec![b(&thread_id), Value::Uint(0)]);
+    let check_metadata = |state: &ConversationState, author: Value| {
+        let encoded = state.value();
+        let fields = encoded.array().unwrap();
+        assert_eq!(fields.get(4), Some(&author), "local author projection");
+        assert_eq!(fields.get(5), Some(&origin), "contact origin projection");
+    };
+    let query = |node: &mut Node, entropy: &mut Sequence| {
+        let command = CommandId(91);
+        let effects = node
+            .step(
+                Command::ListConversationStates.encode(command).unwrap(),
+                node.last_clock,
+                entropy,
+            )
+            .unwrap();
+        effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Emit(event) if event.command == Some(command) => {
+                    match decode_event(event).unwrap() {
+                        NodeEvent::ConversationStates(rows) => Some(rows),
+                        other => panic!("unexpected query reply: {other:?}"),
+                    }
+                }
+                _ => None,
+            })
+            .expect("conversation state reply")
+    };
+    // Hold the candidate pending while the first query executes.
+    node.state.outbound_knocks[0].observe_epoch(1);
+    let rows = query(&mut node, &mut entropy);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].conv_id, conv_id);
+    assert_eq!(rows[0].capability, ConversationCapability::WaitingForRoot);
+    check_metadata(&rows[0], Value::Null);
+
+    let (mut node, mut entropy, _) = stored_candidate();
+    let install = node.install_candidate().unwrap().unwrap();
+    let uncommitted = node.conversation_state(conv_id);
+    assert_eq!(
+        uncommitted.capability,
+        ConversationCapability::WaitingForRoot
+    );
+    check_metadata(&uncommitted, Value::Null);
+    node.step(persistence_receipt(install), node.last_clock, &mut entropy)
+        .unwrap();
+    let rows = query(&mut node, &mut entropy);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].conv_id, conv_id);
+    assert_eq!(rows[0].capability, ConversationCapability::Undesignated);
+    check_metadata(&rows[0], b(&crate::identity::cert_digest(&cert).unwrap()));
+}
+
+#[test]
 fn restores_and_installs_non_crossed_candidate_without_any_local_stream_entry() {
     let (node, mut entropy, conv_id) = stored_candidate();
     let clock = node.last_clock;
