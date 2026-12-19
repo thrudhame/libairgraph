@@ -1,9 +1,31 @@
 use super::*;
+use std::io::{BufRead, BufReader, Read};
+use std::process::ExitStatus;
+use std::sync::mpsc::{Receiver, channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 pub(super) struct LiveParticipant {
     child: std::process::Child,
-    lines: std::sync::mpsc::Receiver<String>,
+    data: std::path::PathBuf,
+    lines: Receiver<String>,
+    stderr: Option<Receiver<String>>,
+    readers: Vec<JoinHandle<()>>,
     transcript: Vec<String>,
+    diagnostics: Vec<String>,
+    cursor: usize,
+}
+
+fn read_lines(stream: impl Read + Send + 'static) -> (Receiver<String>, JoinHandle<()>) {
+    let (tx, lines) = channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stream).lines() {
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    (lines, reader)
 }
 
 impl LiveParticipant {
@@ -12,40 +34,69 @@ impl LiveParticipant {
     }
 
     pub(super) fn with_options(data: &Path, seed: &str, flags: &[&str], stderr: Stdio) -> Self {
-        use std::io::{BufRead, BufReader};
         let port = local_socket().local_addr().unwrap().port();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_airgraph-chat"))
-            .arg("--plain")
-            .arg("--data")
-            .arg(data)
-            .args([
-                "--ip",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--seed",
-                seed,
-            ])
+        Self::spawn(data, Some(seed), Some(port), flags, stderr)
+    }
+
+    pub(super) fn with_remembered_port(data: &Path, seed: Option<&str>) -> Self {
+        Self::spawn(data, seed, None, &[], Stdio::piped())
+    }
+
+    fn spawn(
+        data: &Path,
+        seed: Option<&str>,
+        port: Option<u16>,
+        flags: &[&str],
+        stderr: Stdio,
+    ) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_airgraph-chat"));
+        command.arg("--plain").arg("--data").arg(data);
+        if let Some(port) = port {
+            command.args(["--ip", "127.0.0.1", "--port", &port.to_string()]);
+        }
+        if let Some(seed) = seed {
+            command.args(["--seed", seed]);
+        }
+        let mut child = command
             .args(flags)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(stderr)
             .spawn()
             .unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let (tx, lines) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                if tx.send(line.unwrap()).is_err() {
-                    break;
-                }
-            }
+        let (lines, stdout_reader) = read_lines(child.stdout.take().unwrap());
+        let mut readers = vec![stdout_reader];
+        let stderr = child.stderr.take().map(|stderr| {
+            let (lines, reader) = read_lines(stderr);
+            readers.push(reader);
+            lines
         });
         Self {
             child,
+            data: data.to_path_buf(),
             lines,
+            stderr,
+            readers,
             transcript: Vec::new(),
+            diagnostics: Vec::new(),
+            cursor: 0,
         }
+    }
+
+    fn collect(&mut self) {
+        self.transcript.extend(self.lines.try_iter());
+        if let Some(stderr) = &self.stderr {
+            self.diagnostics.extend(stderr.try_iter());
+        }
+    }
+
+    pub(super) fn mark(&mut self) -> usize {
+        self.collect();
+        self.transcript.len()
+    }
+
+    pub(super) fn transcript(&self) -> &[String] {
+        &self.transcript
     }
 
     pub(super) fn command(&mut self, text: &str) {
@@ -65,32 +116,73 @@ impl LiveParticipant {
     pub(super) fn wait_for_within(
         &mut self,
         seed: &mut airgraph_transport::blocking::BlockingNode,
-        wait: std::time::Duration,
+        wait: Duration,
         matches: impl Fn(&str) -> bool,
     ) -> String {
-        use std::time::{Duration, Instant};
+        let (index, line) = self.wait_since(seed, self.cursor, wait, matches);
+        self.cursor = index + 1;
+        line
+    }
+
+    pub(super) fn wait_since(
+        &mut self,
+        seed: &mut airgraph_transport::blocking::BlockingNode,
+        mut next: usize,
+        wait: Duration,
+        matches: impl Fn(&str) -> bool,
+    ) -> (usize, String) {
         let deadline = Instant::now() + wait;
-        while Instant::now() < deadline {
-            while let Ok(line) = self.lines.try_recv() {
-                self.transcript.push(line.clone());
+        loop {
+            self.collect();
+            while let Some(line) = self.transcript.get(next) {
                 assert!(!line.starts_with("error:"), "chat rejected command: {line}");
-                if matches(&line) {
-                    return line;
+                if matches(line) {
+                    return (next, line.clone());
                 }
+                next += 1;
             }
             assert!(
                 self.child.try_wait().unwrap().is_none(),
-                "{:?}",
-                self.transcript
+                "chat exited while waiting for output"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "expected chat output; hub: {:?}",
+                seed.status()
             );
             seed.poll_event(Duration::from_millis(15)).unwrap();
         }
-        panic!("no matching chat output: {:?}", self.transcript);
+    }
+
+    fn joined_readers(&mut self) {
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
+        self.collect();
+    }
+
+    fn check_exit(&mut self, exit: ExitStatus) {
+        self.joined_readers();
+        assert!(exit.success(), "chat exited with {exit}");
     }
 
     pub(super) fn stop(&mut self) {
         self.command("/quit");
-        assert!(self.child.wait().unwrap().success());
+        let exit = self.child.wait().unwrap();
+        self.check_exit(exit);
+    }
+
+    pub(super) fn stop_polling(&mut self, seed: &mut airgraph_transport::blocking::BlockingNode) {
+        self.command("/quit");
+        let deadline = Instant::now() + DELIVERY_WAIT;
+        loop {
+            if let Some(exit) = self.child.try_wait().unwrap() {
+                self.check_exit(exit);
+                return;
+            }
+            assert!(Instant::now() < deadline, "chat did not stop");
+            seed.poll_event(Duration::from_millis(15)).unwrap();
+        }
     }
 }
 
@@ -99,6 +191,16 @@ impl Drop for LiveParticipant {
         if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+        if std::thread::panicking() {
+            self.joined_readers();
+            eprintln!(
+                "{} stdout:\n{}\n{} stderr:\n{}",
+                self.data.display(),
+                self.transcript.join("\n"),
+                self.data.display(),
+                self.diagnostics.join("\n"),
+            );
         }
     }
 }

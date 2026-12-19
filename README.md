@@ -23,29 +23,36 @@ edits. Changes on disk are read at the next start.
 
 ### Terminal chat
 
-Run `airgraph-chat --data KIT` (on Windows, `airgraph-chat.exe`).
-The kit contains `state/`, `seeds.txt` (one reachable test seed address and
-UDP port per line), and optionally `contacts.toml`. `--ip` overrides the
-interface selected by the seed route.
-Chat lets the OS choose a free local UDP port and reuses the number saved in
-`KIT/port.txt`. If that port is in use, chat reports it and saves a replacement.
-Pass `--port PORT` for hubs and nodes published through the bootstrap dial.
-Chat remembers the explicit port for later starts.
-Use `--shelf-limit <BYTES|disk>` to set shelf capacity and `--no-input` to serve with plain output until interrupted.
-Use `--distribution-centre` to pull, hold, and serve every floor shelf (16 with the shipped profiles).
+Two people can start with fresh single-device identities and a reachable
+distribution-centre seed. Each runs `airgraph-chat --data` with their own
+directory (on Windows, use `airgraph-chat.exe`):
 
-Use `/list` to see names, eight-character IDs, and last message activity in
-this session. Use `/open <nickname or unique hex prefix>`, then type text.
-`/name <hex prefix> <nickname>` changes the name locally; `/quit` stops the
-node. Nicknames can contain spaces, must be unique, and are never sent to peers.
-The TOML file maps full 64-character IDs to strings. For example:
-
-```toml
-"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" = "Test peer"
+```sh
+airgraph-chat --data Alice --seed HUB:PORT
+airgraph-chat --data Bob --seed HUB:PORT
 ```
 
-To make disposable kits, create separate directories, then run the developer
-fixture tool. It writes reciprocal nicknames from the kit directory names:
+Bob runs `/card` and shares the standalone `airgraph1:...` line with Alice.
+Alice runs `/connect <Bob's card> hello`. Bob uses `/knocks` to find the
+inbound knock, then `/accept <knock ID or unique hex prefix>`. Both chats show
+the resulting conversation live. The conversation has its own ID: use `/list`
+and `/open <conversation ID or unique hex prefix>`. Alice can send the first
+message at **Ready for first message**; Bob can reply at **Ready to chat**.
+Use `/name <conversation ID or unique hex prefix> <nickname>` to save an
+optional local name.
+
+After `/quit`, restart with the same `--data` directory. Chat remembers the
+seed and the UDP port in `seeds.txt` and `port.txt`. If a remembered port is
+busy, chat reports it and chooses another. Pass `--port PORT` for hubs and
+nodes published through the bootstrap dial. `/history` shows saved messages.
+See the [terminal chat guide](crates/chat/README.md) for statuses and plain
+output, and the hub options `--distribution-centre`, `--shelf-limit`, and
+`--no-input`.
+
+#### Developer fixture kits
+
+To make disposable pre-paired kits, create separate directories and run the
+developer fixture tool. It writes reciprocal nicknames from the directory names:
 
 ```sh
 mkdir Alice Bob Charlie

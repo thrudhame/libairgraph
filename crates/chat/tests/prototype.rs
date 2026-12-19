@@ -8,6 +8,8 @@ use std::process::{Command, Output, Stdio};
 
 #[path = "support/delivery_wait.rs"]
 mod delivery_wait;
+#[path = "support/first_contact_chat.rs"]
+mod first_contact_chat;
 #[path = "support/knock_udp.rs"]
 mod knock_udp;
 use delivery_wait::DELIVERY_WAIT;
