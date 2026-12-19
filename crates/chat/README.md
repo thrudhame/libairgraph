@@ -1,19 +1,50 @@
 # Terminal chat
 
-Run `airgraph-chat --data KIT` for an established chat kit. If
-`--data` is omitted, the kit is read from the binary's directory. It contains
-`state/`, `seeds.txt`, and optionally `contacts.toml`. `--ip` overrides the
+## Start a conversation
+
+First contact supports fresh single-device identities. Alice and Bob each
+start `airgraph-chat` with a new data directory and the address of a reachable
+distribution-centre seed:
+
+```sh
+# Alice
+airgraph-chat --data Alice --seed HUB:PORT
+# Bob
+airgraph-chat --data Bob --seed HUB:PORT
+```
+
+1. Bob runs `/card` and shares the standalone `airgraph1:...` line with Alice.
+2. Alice runs `/connect <Bob's card> hello`. `Knock queued.` confirms that the
+   invitation was saved locally.
+3. Bob checks the inbound invitation and intro in `/knocks`, then runs
+   `/accept <knock ID or unique hex prefix>`. Accepting the same knock again
+   returns the existing conversation ID, including after restart.
+4. Both terminals announce the new conversation live. Use `/list` to find
+   its ID, which is different from the knock ID, and `/open <conversation ID
+   or unique hex prefix>` to select it. Alice can type the first message when
+   the conversation says **Ready for first message**. Bob can reply when his
+   conversation says **Ready to chat**. An unverified knock fingerprint is
+   never peer proof.
+
+Use `/quit` to close the chat. Reopen with `airgraph-chat --data KIT` and
+the same directory; the initial seed is remembered in `seeds.txt`. Chat also
+stores `state/`, `state.vault/`, and an optional `contacts.toml` there. If
+`--data` is omitted, the binary's directory is used. `--ip` overrides the
 interface selected by the seed route.
 
 If there is no `KIT/port.txt`, the OS chooses a free local UDP port and chat
 saves it there for later starts. If the saved port is in use, chat reports it
 and saves a new port. `--port PORT` binds and remembers an explicit port. Hubs
 and nodes whose address is published through the bootstrap dial should pass
-`--port`.
+`--port`. For a hub, `--distribution-centre` serves every floor shelf (16 with
+the shipped profiles), `--shelf-limit <BYTES|disk>` selects shelf capacity, and
+`--no-input` serves without reading stdin.
+
+## Use the terminal
 
 Chat shows a prompt when both stdin and stdout are terminals. Use `--plain`
-for a line-oriented pipe or `--interactive` to force the prompt. A kit with one
-conversation opens it automatically.
+for a line-oriented pipe or `--interactive` to force the prompt. Chat opens a
+sole installed conversation automatically.
 
 Type text to send to the active conversation. Use `/open <nickname or unique
 ID prefix>` to switch, or `/send <target> <text>` to send without switching.
@@ -25,24 +56,47 @@ quotes and escape embedded `"` and `\` with `\`. For example:
 /send "Friend: A" hello
 ```
 
-Use `/list`, `/history [n]`, `/name <ID prefix> <nickname>`, `/probe [n]`,
-`/help`, and `/quit` in either mode. `/history` shows the last 20 messages by
-default. Interactive chat also shows that history when it opens a conversation.
-Opening a conversation clears its session unread count.
+Use `/name <conversation ID or unique hex prefix> <nickname>` to save a unique
+local name. `/history [n]` shows the last 20 messages by default. Interactive
+chat also shows that history when it opens a conversation. Opening clears its
+session unread count. `/probe [n]`, `/help`, and `/quit` work in either mode.
+
+| Status | Meaning |
+|---|---|
+| Awaiting witness | A reply arrived; the root still needs to settle before you can send. |
+| Ready for first message | The requester can submit a message to start opening. |
+| Opening | The initial controls are being placed. An accepter must wait before sending. |
+| Ready to chat | The local writer can send. Peer proof and peer genesis are shown separately. |
+| Listener | The conversation is read only. |
+| Opening failed | Chat cannot send on this conversation. Text retained locally after a failed opening is not shown as sent. |
+
+The shipped profiles use a provisional 16-epoch prekey validity window and
+4-epoch settlement period (32 h + 8 h with the current 2 h chat epoch).
+This is separate from the 64 h invitation window.
+
+## Plain output
 
 Plain mode writes `ready` when online and `[HH:MM] <target>: <text>` for
 incoming chat. Quoted targets use the same grammar as `/send`. Embedded
 carriage returns and line feeds in messages are displayed as `\r` and `\n`.
-`/list` writes tab-separated nickname, short ID, unread count, and last message.
-Command errors begin with `error:` on stdout; fatal errors and optional
-`--trace` diagnostics go to stderr. Closing stdin stops the node after the
-last input line is handled.
+
+`/list` starts with `conversations<TAB>COUNT`. Each row has the label, short
+ID, unread count, last message snippet, status, peer status, and full ID.
+`/knocks` starts with `knocks<TAB>COUNT`. Rows have `Inbound` or `Outbound`,
+full thread ID, full fingerprint, state, and intro (possibly empty).
+`/open` writes `opened<TAB>ID<TAB>STATUS<TAB>LABEL`; `/accept` writes
+`accepted<TAB>THREAD<TAB>ID` or `already-accepted<TAB>THREAD<TAB>ID`.
+Live notices use `acceptance-candidate` or `conversation-changed` tags.
+`send-submitted` for an opening message confirms submission only. Command
+errors begin with `error:` on stdout; fatal errors and optional `--trace`
+diagnostics go to stderr. Closing stdin stops the node after the last input line.
 
 Chat saves its local history under `KIT/history/`, separate from `KIT/state/`.
 The history includes received text saved before acknowledging it and outgoing
 text paired with its exact local commit. Scheduled sends that have yet to
 commit remain pending when chat closes; chat resumes them with the original
-keys when the kit is reopened.
+keys when the kit is reopened. Opening controls never appear in the chat
+transcript or saved history.
 
 ## Run a bot over plain chat
 
