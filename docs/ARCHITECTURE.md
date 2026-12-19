@@ -494,8 +494,17 @@ A records each authenticated reply by thread and B ephemeral public key
 before signaling `AcceptanceCandidate`. A single posted Network Epoch with
 no observed turn lets A install the conversation provisionally. Both sides
 start at the first family tick of the accept epoch; only aligned family
-rungs up to 64 hours are supported. Other candidates remain pending and
-cannot send. A can verify B's genesis using bounded historical pulls.
+rungs up to 64 hours are supported. For a crossed invitation, A acquires B's
+current and historical stream boxes through the current Network Epoch's
+directory. A tries only the epochs in its durable post record, oldest
+first. Each unresolved pass starts again at the oldest epoch and resumes
+the saved trial cursors. An eligible B-signed genesis PREKEY or CONTENT
+entry proves the root. A writes the selected starting epoch, witness,
+conversation, and recovery batch for the fetched boxes in one transaction.
+Publication is held until the install is durable. The installed reader
+then processes those boxes with their original receipts and historical
+scope, including after restart.
+
 A's first eligible send queues its text durably, places DESIGNATE and
 genesis PREKEY in one controls-only piece, then publishes the text on the
 ordinary stream. B proves A by verifying the bound root DESIGNATE. Genesis
@@ -512,9 +521,9 @@ private key is erased at the signed window's end plus the configured settle
 period. Acceptance cache expiry does not retire a live conversation. The
 handshake records still retain master or reconstructible root material;
 their remaining erase-behind depends on the unresolved `W_ALARM` policy.
-Multi-epoch root selection, forwarding sweeps, succession, estate freeze,
-duplicity evidence, REDIRECT execution, escrow, multi-box acceptances, and
-recurring prekey heartbeats and heals are outside this implementation.
+Forwarding sweeps, succession, estate freeze, duplicity evidence, REDIRECT
+execution, escrow, multi-box acceptances, and recurring prekey heartbeats
+and heals are outside this implementation.
 
 An ENTRIES scan commits each newly verified member in position order without
 waiting for other slots. The matching progress receipt releases its Message.

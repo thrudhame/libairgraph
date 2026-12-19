@@ -23,7 +23,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
+#[path = "accept_reply_journey/crossed.rs"]
+mod crossed;
+
 const CHILD: &str = "AIRGRAPH_ACCEPT_JOURNEY_CHILD";
+const WALL_ORIGIN: &str = "AIRGRAPH_ACCEPT_JOURNEY_WALL_ORIGIN";
 const DEPTH: u16 = 4;
 // The fixed contact-card profile is independent of the nodes' read depth.
 const CARD_DEPTH: u16 = 12;
@@ -83,12 +87,16 @@ struct JourneyClock {
 
 impl JourneyClock {
     fn new(started: u64) -> Self {
+        Self::with_origin(started, JOURNEY_WALL)
+    }
+
+    fn with_origin(started: u64, origin: u64) -> Self {
         let elapsed = SystemTime::UNIX_EPOCH
             .elapsed()
             .unwrap()
             .as_secs()
             .saturating_sub(started);
-        let initial = JOURNEY_WALL + elapsed;
+        let initial = origin + elapsed;
         Self {
             wall: Arc::new(AtomicU64::new(initial)),
             initial,
@@ -106,6 +114,17 @@ impl JourneyClock {
             self.initial + self.opened.elapsed().as_secs(),
             Ordering::Relaxed,
         );
+    }
+
+    fn turn(&mut self, wall: u64) {
+        self.initial = wall;
+        self.opened = Instant::now();
+        self.tick();
+    }
+
+    fn advance(&mut self, seconds: u64) {
+        self.initial += seconds;
+        self.tick();
     }
 }
 
@@ -131,6 +150,11 @@ impl Seed {
         self.clock.tick();
         self.node.poll_event(POLL).unwrap()
     }
+
+    fn turned_to(&mut self, wall: u64) {
+        self.started = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        self.clock.turn(wall);
+    }
 }
 
 fn report_output(output: Output) {
@@ -139,7 +163,10 @@ fn report_output(output: Output) {
     };
     match output {
         Output::Event(row) => match row.event {
-            NodeEvent::LocalReady { id, .. } => println!("ready {}", hex(&id)),
+            NodeEvent::LocalReady { id, epoch, .. } => {
+                println!("ready {}", hex(&id));
+                println!("edition_ready {epoch} {}", hex(&id));
+            }
             NodeEvent::KnockReceived {
                 thread_id,
                 persona_fingerprint,
@@ -265,7 +292,10 @@ fn reply_journey_child() {
         .unwrap()
         .parse()
         .unwrap();
-    let clock = JourneyClock::new(started);
+    let origin = std::env::var(WALL_ORIGIN)
+        .ok()
+        .map_or(JOURNEY_WALL, |origin| origin.parse().unwrap());
+    let mut clock = JourneyClock::with_origin(started, origin);
     let mut node = clock.open(options(Path::new(&path), bind, Some(seed)));
     node.enable_observations().unwrap();
     let (send, commands) = mpsc::channel();
@@ -300,6 +330,8 @@ fn reply_journey_child() {
                         node.start().unwrap();
                         println!("started");
                     }
+                    "turn" => clock.turn(argument.parse().unwrap()),
+                    "advance" => clock.advance(argument.parse().unwrap()),
                     "knock" => {
                         node.send_knock(
                             argument.into(),
@@ -364,12 +396,17 @@ struct Participant {
 
 impl Participant {
     fn open(path: &Path, bind: SocketAddr, seed: SocketAddr, started: u64) -> Self {
+        Self::open_at(path, bind, seed, started, JOURNEY_WALL)
+    }
+
+    fn open_at(path: &Path, bind: SocketAddr, seed: SocketAddr, started: u64, origin: u64) -> Self {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "reply_journey_child", "--nocapture", "--quiet"])
             .env(CHILD, path)
             .env("AIRGRAPH_ACCEPT_JOURNEY_BIND", bind.to_string())
             .env("AIRGRAPH_ACCEPT_JOURNEY_SEED", seed.to_string())
             .env("AIRGRAPH_ACCEPT_JOURNEY_STARTED", started.to_string())
+            .env(WALL_ORIGIN, origin.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -531,12 +568,22 @@ fn exchange(
 }
 
 fn exact_local_stream(store: &FileStore, conv: &Conversation) -> Vec<VerifiedEntry> {
+    exact_local_stream_except(store, conv, None)
+}
+
+fn exact_local_stream_except(
+    store: &FileStore,
+    conv: &Conversation,
+    earlier_genesis: Option<[u8; 32]>,
+) -> Vec<VerifiedEntry> {
     let author = conv.author.as_ref().unwrap();
     let cert = cert_digest(&author.identity.local.cert).unwrap();
     let tip = author.high_water().unwrap();
     let mut entries = BTreeMap::new();
     for file in store.box_files().unwrap().filter(|file| {
-        file.header.role == BoxRole::Own && file.header.conversation == Some(conv.knowledge.conv_id)
+        file.header.role == BoxRole::Own
+            && file.header.conversation == Some(conv.knowledge.conv_id)
+            && Some(file.header.protocol_id) != earlier_genesis
     }) {
         let bytes = store.read_box_body(file.body).unwrap();
         let frame = BoxFrame::decode(&bytes).unwrap();
@@ -562,6 +609,17 @@ fn verify_streams(
     alice_text: [[u8; 32]; 2],
     bob_text: [[u8; 32]; 2],
 ) {
+    verify_streams_with_early_genesis(alice_path, bob_path, conv_id, alice_text, bob_text, None);
+}
+
+fn verify_streams_with_early_genesis(
+    alice_path: &Path,
+    bob_path: &Path,
+    conv_id: [u8; 32],
+    alice_text: [[u8; 32]; 2],
+    bob_text: [[u8; 32]; 2],
+    earlier_genesis: Option<([u8; 32], &VerifiedEntry)>,
+) {
     let alice_store = FileStore::open(alice_path, OpenMode::Existing).unwrap();
     let alice = recovered(&alice_store);
     let alice_conv = &alice.conversations[&conv_id];
@@ -569,12 +627,14 @@ fn verify_streams(
     let bob = recovered(&bob_store);
     let bob_conv = &bob.conversations[&conv_id];
     let a = exact_local_stream(&alice_store, alice_conv);
-    let b = exact_local_stream(&bob_store, bob_conv);
+    let b = exact_local_stream_except(&bob_store, bob_conv, earlier_genesis.map(|(id, _)| id));
     let [fate, a_genesis, alice_first, alice_next] = a.as_slice() else {
         panic!("expected four entries in A's stream, found {}", a.len())
     };
-    let [b_genesis, bob_first, bob_next] = b.as_slice() else {
-        panic!("expected three entries in B's stream, found {}", b.len())
+    let [b_genesis, bob_first, bob_next] = match (earlier_genesis, b.as_slice()) {
+        (Some((_, genesis)), [first, next]) => [genesis, first, next],
+        (None, [genesis, first, next]) => [genesis, first, next],
+        _ => panic!("expected B PREKEY and two messages"),
     };
     let journal = &bob.accepted_knocks[0];
     let EntryBody::Fate(designate) = &fate.body else {
@@ -600,7 +660,9 @@ fn verify_streams(
         assert!(prekey.supersedes.is_none());
         assert!(!prekey.burn);
     }
-    for (stream, receiver) in [(&a, bob_conv), (&b, alice_conv)] {
+    let a_stream = [fate, a_genesis, alice_first, alice_next];
+    let b_stream = [b_genesis, bob_first, bob_next];
+    for (stream, receiver) in [(&a_stream[..], bob_conv), (&b_stream[..], alice_conv)] {
         assert!(stream[0].parents.is_empty());
         for pair in stream.windows(2) {
             assert_eq!(pair[1].parents, [pair[0].entry_id]);
