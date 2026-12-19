@@ -3729,7 +3729,7 @@ impl Node {
         self.pulls.iter().find_map(|(&id, discovery)| {
             (discovery.pull.context == context
                 && discovery.pull.shelf == shelf
-                && !discovery.pull.is_listing_only()
+                && !discovery.pull.is_measurement()
                 && discovery.pull.phase() != crate::pull::PullPhase::Complete)
                 .then_some(id)
         })
@@ -3998,15 +3998,53 @@ impl Node {
     }
 
     fn advance_pulls(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
-        let mut effects = self.resume_waiters(entropy)?;
+        let (ordinary, measurements): (Vec<_>, Vec<_>) = self
+            .pulls
+            .keys()
+            .copied()
+            .partition(|&id| !self.is_measurement_pull(id));
+        let mut effects = self.resume_waiters(false, entropy)?;
         effects.extend(self.refill_directory(entropy)?);
-        let mut ids: Vec<_> = self.pulls.keys().copied().collect();
+        let mut repeat = HashSet::new();
+        self.advance_pull_group(ordinary, entropy, &mut effects, &mut repeat)?;
+        // Even a new ordinary ask gets a turn before a queued measurement.
+        effects.extend(self.resume_waiters(true, entropy)?);
+        self.advance_pull_group(measurements, entropy, &mut effects, &mut repeat)?;
+        // Exact-commit acknowledgements reach this pass through BeforeWrite,
+        // even if they reuse a pull whose gate is already open.
+        // Keep terminal pulls here until their final placement opportunity.
+        let (placement, custody) = self.reconcile_outbox(entropy)?;
+        effects.extend(placement);
+        effects.extend(self.ensure_write_ladder_for_custody(custody, entropy)?);
+        let count = self.pulls.len();
+        self.pulls
+            .retain(|_, discovery| discovery.pull.phase() != crate::pull::PullPhase::Complete);
+        if self.pulls.len() != count {
+            self.prune_reply_pulls();
+            self.prune_directory_owners();
+            effects.extend(self.refill_directory(entropy)?);
+            self.prune_reader_projections();
+        }
+        self.prune_ask_observations();
+        for (key, shelf) in repeat {
+            effects.extend(self.schedule_pulls(key, PullScope::Wake(shelf), entropy)?);
+        }
+        effects.extend(self.schedule_open_entries()?);
+        Ok(effects)
+    }
+
+    fn advance_pull_group(
+        &mut self,
+        mut ids: Vec<PullId>,
+        entropy: &mut dyn Entropy,
+        effects: &mut Effects,
+        repeat: &mut HashSet<(RingKey, Shelf)>,
+    ) -> Result<(), StepError> {
         ids.sort_by_key(|id| id.0);
         if !ids.is_empty() {
             let rotate = (self.next_request as usize) % ids.len();
             ids.rotate_left(rotate);
         }
-        let mut repeat = HashSet::new();
         for id in ids {
             let discovery = &self.pulls[&id];
             let context = discovery.pull.context;
@@ -4050,11 +4088,18 @@ impl Node {
                     .pull
                     .discover_members(&[], false);
             }
-            let read_only_fingerprint = self.read_only_fingerprint(Some(id), target)?;
+            let read_only_fingerprint = if self.pulls[&id].pull.is_measurement() {
+                None
+            } else {
+                self.read_only_fingerprint(Some(id), target)?
+            };
             let now = self.current_wall();
             let mut examined = HashSet::new();
             loop {
                 let asks = self.pulls[&id].pull.resume_pull_with(|| {
+                    if let Some(ids) = self.pulls[&id].pull.measurement_ids() {
+                        return depth_work::measurement_fingerprint(ids);
+                    }
                     if let Some(fingerprint) = read_only_fingerprint {
                         return Ok(fingerprint);
                     }
@@ -4069,7 +4114,7 @@ impl Node {
                 })?;
                 let mut missed = false;
                 for ask in asks {
-                    // Queued intents had their turn in FIFO order above.
+                    // Queued intents in this group already had their FIFO turn.
                     // A retry after a failed route may newly enable GET, but
                     // doesn't revisit candidates already examined this pass.
                     if !examined.insert(ask)
@@ -4080,13 +4125,12 @@ impl Node {
                     {
                         continue;
                     }
-                    missed |= self.schedule_ask(id, ask, entropy, &mut effects)?;
+                    missed |= self.schedule_ask(id, ask, entropy, effects)?;
                 }
                 if !missed {
                     break;
                 }
             }
-            self.depth_work.finish_index(&self.pulls[&id].pull);
             let terminal = self
                 .pulls
                 .get_mut(&id)
@@ -4104,6 +4148,10 @@ impl Node {
                 inventory.progress(id, holders, complete || terminal);
             }
             if terminal {
+                let pull = &self.pulls[&id].pull;
+                if pull.is_measurement() {
+                    self.depth_work.finish_measurement(pull);
+                }
                 if let Some(deadline) = self.pulls[&id].pull.index_pause() {
                     self.deadlines.remove(&deadline.token);
                     effects.push(Effect::CancelDeadline(deadline.token));
@@ -4117,7 +4165,7 @@ impl Node {
                 });
             }
             if terminal
-                && !self.pulls[&id].pull.is_listing_only()
+                && !self.pulls[&id].pull.is_measurement()
                 && self
                     .tenants
                     .get_mut(&target)
@@ -4126,27 +4174,7 @@ impl Node {
                 repeat.insert((key, target));
             }
         }
-        // Exact-commit acknowledgements reach this pass through BeforeWrite,
-        // even if they reuse a pull whose gate is already open.
-        // Keep terminal pulls here until their final placement opportunity.
-        let (placement, custody) = self.reconcile_outbox(entropy)?;
-        effects.extend(placement);
-        effects.extend(self.ensure_write_ladder_for_custody(custody, entropy)?);
-        let count = self.pulls.len();
-        self.pulls
-            .retain(|_, discovery| discovery.pull.phase() != crate::pull::PullPhase::Complete);
-        if self.pulls.len() != count {
-            self.prune_reply_pulls();
-            self.prune_directory_owners();
-            effects.extend(self.refill_directory(entropy)?);
-            self.prune_reader_projections();
-        }
-        self.prune_ask_observations();
-        for (key, shelf) in repeat {
-            effects.extend(self.schedule_pulls(key, PullScope::Wake(shelf), entropy)?);
-        }
-        effects.extend(self.schedule_open_entries()?);
-        Ok(effects)
+        Ok(())
     }
     fn fits_pull_width(&self, id: PullId, ask: Ask) -> bool {
         !matches!(ask.kind, AskKind::Get { .. })
@@ -4154,7 +4182,21 @@ impl Node {
                 .pulls
                 .get(&id)
                 .is_none_or(|work| work.pull.has_holder_slot())
-            || matches!(self.asks.matching_owner(ask), Some((_, false)))
+            || matches!(
+                self.asks
+                    .matching_owner(ask, self.measurement_ask_owner(id, ask)),
+                Some((_, false))
+            )
+    }
+
+    fn is_measurement_pull(&self, id: PullId) -> bool {
+        self.pulls
+            .get(&id)
+            .is_some_and(|work| work.pull.is_measurement())
+    }
+
+    fn measurement_ask_owner(&self, id: PullId, ask: Ask) -> Option<PullId> {
+        (matches!(ask.kind, AskKind::Get { .. }) && self.is_measurement_pull(id)).then_some(id)
     }
 
     /// True when an immediate non-answer opens another slot in this pull's walk.
@@ -4180,7 +4222,8 @@ impl Node {
         };
         // An exact open ask already owns the route. Joining it needs neither
         // another lookup, fresh request identity, nor a device-budget slot.
-        if let Some((token, _)) = self.asks.matching_owner(ask) {
+        let measurement = self.measurement_ask_owner(id, ask);
+        if let Some((token, _)) = self.asks.matching_owner(ask, measurement) {
             let pause = Self::next_index_pause(self.pulls.get(&id), ask, entropy)?;
             if let Some(attempt) = self.attempts.get(&token) {
                 self.observe_ask(
@@ -4189,7 +4232,9 @@ impl Node {
                     AskDecision::Resolved(attempt.metadata.recipient.pointer),
                 );
             }
-            let reservation = self.asks.reserve_remote_ask(id, ask, token);
+            let reservation = self
+                .asks
+                .reserve_scoped_ask_with(id, ask, measurement, || Ok::<_, StepError>(token))?;
             debug_assert_eq!(reservation, Reservation::Shared(token));
             self.observe_ask(id, ask, AskDecision::Shared(token));
             self.mark_ask_issued(id, ask, token, pause, effects)?;
@@ -4253,11 +4298,13 @@ impl Node {
         let mut pause = None;
         let next_request = &mut self.next_request;
         let pulls = &self.pulls;
-        let reservation = self.asks.reserve_remote_ask_with(id, ask, || {
-            let token = Self::token(next_request, ask.context, entropy)?;
-            pause = Self::next_index_pause(pulls.get(&id), ask, entropy)?;
-            Ok::<_, StepError>(token)
-        })?;
+        let reservation = self
+            .asks
+            .reserve_scoped_ask_with(id, ask, measurement, || {
+                let token = Self::token(next_request, ask.context, entropy)?;
+                pause = Self::next_index_pause(pulls.get(&id), ask, entropy)?;
+                Ok::<_, StepError>(token)
+            })?;
         match reservation {
             Reservation::Started(token) => {
                 self.observe_ask(id, ask, AskDecision::Reserved(token));
@@ -4351,7 +4398,11 @@ impl Node {
         } else {
             None
         };
-        let foreground = matches!(self.asks.matching_owner(ask), Some((_, true)));
+        let foreground = matches!(
+            self.asks
+                .matching_owner(ask, self.measurement_ask_owner(id, ask)),
+            Some((_, true))
+        );
         let key = (ask.context, ask.remote);
         if let Some(resolution) = self.contact_resolutions.get_mut(&key) {
             let waiter = ResolutionWaiter::new(id, ask);
@@ -5260,10 +5311,7 @@ impl Node {
 
     fn write_gate(&self, shelf: Shelf) -> Option<PullId> {
         self.pulls.iter().find_map(|(&id, discovery)| {
-            (!discovery.pull.is_listing_only()
-                && discovery.pull.writes_released()
-                && discovery.pull.shelf == shelf)
-                .then_some(id)
+            (discovery.pull.writes_released() && discovery.pull.shelf == shelf).then_some(id)
         })
     }
 
@@ -7016,6 +7064,27 @@ impl Node {
                         Err(_) => all_valid = false,
                     }
                 }
+                if let Some(id) = self.asks.measurement(token) {
+                    self.observe(|| PolicyObservation::DataVerified {
+                        token,
+                        peer: origin,
+                        shelf: ask.shelf,
+                        boxes: verified.iter().map(VerifiedBox::id).collect(),
+                    });
+                    effects.extend(self.finish_measurement_page(
+                        id,
+                        depth_work::MeasurementPage {
+                            attempt,
+                            ask,
+                            snapshot,
+                            nonempty,
+                            all_valid,
+                            verified,
+                        },
+                        entropy,
+                    )?);
+                    return Ok(effects);
+                }
                 let single_copy_checked = !finite_get && all_valid;
                 let real_pull = consumers
                     .iter()
@@ -7691,12 +7760,18 @@ impl Node {
                 .is_some_and(|discovery| discovery.pull.needs_ask(ask))
         }
     }
-    fn resume_waiters(&mut self, entropy: &mut dyn Entropy) -> Result<Effects, StepError> {
+    fn resume_waiters(
+        &mut self,
+        measurements: bool,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
         let mut effects = Vec::new();
-        // Leave blocked waiters in place. A snapshot bounds the work to one
-        // look at each intent, without moving a width-blocked entry to the tail.
+        // Each group keeps FIFO order. Leave blocked waiters in place so one
+        // width-blocked intent does not lose its turn when it becomes eligible.
         for wait in self.asks.waiting_intents() {
-            if !self.asks.has_waiting_intent(wait) {
+            if self.is_measurement_pull(wait.consumer) != measurements
+                || !self.asks.has_waiting_intent(wait)
+            {
                 continue;
             }
             let mut ask = wait.ask;
@@ -7709,6 +7784,8 @@ impl Node {
                 ask.kind = AskKind::Get {
                     fingerprint: if self.copy_consumers.contains_key(&wait.consumer) {
                         empty_fingerprint()?
+                    } else if let Some(ids) = self.pulls[&wait.consumer].pull.measurement_ids() {
+                        depth_work::measurement_fingerprint(ids)?
                     } else {
                         self.fingerprint(ask.context.ring, ask.shelf)?
                     },
@@ -7716,7 +7793,10 @@ impl Node {
             }
             if self.index_paused(wait.consumer, ask)
                 || !self.fits_pull_width(wait.consumer, ask)
-                || (self.asks.matching_owner(ask).is_none()
+                || (self
+                    .asks
+                    .matching_owner(ask, self.measurement_ask_owner(wait.consumer, ask))
+                    .is_none()
                     && (self.asks.remote_owner(ask).is_some()
                         || self.asks.foreground() >= self.asks.foreground_budget()))
             {
@@ -7762,12 +7842,29 @@ impl Node {
             .consumers(token)
             .iter()
             .all(|consumer| self.copy_consumers.contains_key(consumer));
-        let fingerprint = if copy_only {
+        let measurement = self.asks.measurement(token);
+        let fingerprint = if let Some(id) = measurement {
+            depth_work::measurement_fingerprint(
+                self.pulls[&id]
+                    .pull
+                    .measurement_ids()
+                    .expect("measurement owner"),
+            )?
+        } else if copy_only {
             empty_fingerprint()?
         } else {
             self.fingerprint(ask.context.ring, ask.shelf)?
         };
-        let bloom = if copy_only {
+        let bloom = if let Some(id) = measurement {
+            bloom_for_ids(
+                salt,
+                self.pulls[&id]
+                    .pull
+                    .measurement_ids()
+                    .expect("measurement owner")
+                    .iter(),
+            )
+        } else if copy_only {
             Bloom::empty(salt, v0::MIN_BLOOM_BITS)
         } else if let Some(ids) = self
             .candidate_pull_on(ask.context.ring, ask.shelf)
@@ -7793,8 +7890,8 @@ impl Node {
             }
             Err(_) => return Err(StepError::InvalidInput),
         };
-        let copy_may_share =
-            matches!(ask.kind, AskKind::Get { fingerprint } if fingerprint == empty_fingerprint()?);
+        let copy_may_share = measurement.is_none()
+            && matches!(ask.kind, AskKind::Get { fingerprint } if fingerprint == empty_fingerprint()?);
         let Some(attempt) = self.attempts.get_mut(&token) else {
             return Ok(Vec::new());
         };
@@ -17429,7 +17526,7 @@ mod observation_tests {
         // Model semantic replies at the ownership handoff without transport.
         assert!(node.attempts.remove(&index).is_some());
         assert_eq!(node.asks.close(index), vec![id]);
-        let first = node.resume_waiters(&mut entropy).unwrap();
+        let first = node.resume_waiters(false, &mut entropy).unwrap();
         let first = only_send(&first);
         let first_token = first.metadata.request;
         assert!(matches!(
@@ -17442,7 +17539,7 @@ mod observation_tests {
         assert!(pull.observe_data(peer.id, false, false, true, current));
         assert_eq!(pull.holder_membership(peer.id), (false, false, true));
 
-        let second = node.resume_waiters(&mut entropy).unwrap();
+        let second = node.resume_waiters(false, &mut entropy).unwrap();
         if !second.is_empty() {
             let second = only_send(&second).metadata.request;
             assert_ne!(second, first_token);
@@ -17494,7 +17591,7 @@ mod observation_tests {
             .pull
             .observe_data(remote, false, false, true, [0; 16]);
         node.close_failed_reader(index_token);
-        assert!(node.resume_waiters(&mut entropy).unwrap().is_empty());
+        assert!(node.resume_waiters(false, &mut entropy).unwrap().is_empty());
         assert!(!node.asks.owns(id));
         assert!(
             node.pulls
@@ -17572,7 +17669,7 @@ mod observation_tests {
                     .insert((shelf, member.id));
             }
             node.close_failed_reader(only_send(&sends).metadata.request);
-            let resumed = node.resume_waiters(&mut entropy).unwrap();
+            let resumed = node.resume_waiters(false, &mut entropy).unwrap();
             if already_started {
                 assert!(resumed.is_empty());
                 assert!(!node.asks.owns(consumer));
@@ -17814,7 +17911,7 @@ mod observation_tests {
             for owner in owners {
                 release(&mut node, owner);
             }
-            let effects = node.resume_waiters(&mut entropy).unwrap();
+            let effects = node.resume_waiters(false, &mut entropy).unwrap();
             let [Effect::Send(first), Effect::Send(second)] = effects.as_slice() else {
                 panic!("expected only two FIFO GET sends: {effects:?}");
             };
@@ -17891,7 +17988,7 @@ mod observation_tests {
                     ..Draws::default()
                 };
                 assert!(matches!(
-                    node.resume_waiters(&mut entropy),
+                    node.resume_waiters(false, &mut entropy),
                     Err(StepError::Entropy(EntropyError::Unavailable))
                 ));
                 assert_eq!(entropy.lengths, draws);
@@ -17906,7 +18003,7 @@ mod observation_tests {
 
             let serial = node.next_request;
             let mut entropy = Draws::default();
-            let effects = node.resume_waiters(&mut entropy).unwrap();
+            let effects = node.resume_waiters(false, &mut entropy).unwrap();
             let [Effect::Send(send), Effect::ArmDeadline(pause)] = effects.as_slice() else {
                 panic!("INDEX send must precede its pause: {effects:?}");
             };
@@ -17992,7 +18089,7 @@ mod observation_tests {
                 "unchanged wait must not flood"
             );
             node.close_failed_reader(first);
-            let next = node.resume_waiters(&mut entropy).unwrap();
+            let next = node.resume_waiters(false, &mut entropy).unwrap();
             let second = only_send(&next).metadata.request;
             let rows = before
                 .into_iter()
@@ -18218,7 +18315,7 @@ mod observation_tests {
         node: &mut Node,
         sent: NetworkMetadata,
         answer: Response,
-        entropy: &mut Sequence,
+        entropy: &mut dyn Entropy,
     ) -> Effects {
         let bytes = answer.encode().unwrap();
         let len = bytes.len();
@@ -18939,6 +19036,80 @@ mod observation_tests {
             expect_get(only_send(effects), peer, shelf)
         }
 
+        fn reader_with_measurement(
+            ordinary_holder: Peer,
+            measurement_holder: Peer,
+            budget: usize,
+        ) -> (Node, Sequence, PullId, PullId, Shelf) {
+            let (mut node, entropy, ordinary, shelf) = reader(&[ordinary_holder], budget);
+            let context = node.pulls[&ordinary].pull.context;
+            let own = node.peer_for(context.ring).unwrap();
+            let measurement = PullId(1);
+            let mut pull = Pull::new(
+                measurement,
+                context,
+                shelf,
+                0,
+                node.config.levers,
+                vec![measurement_holder.id],
+            )
+            .with_measurement_ids(Default::default());
+            pull.discover_members(&[own.id], true);
+            pull.index_issued(own.id);
+            node.pulls.insert(
+                measurement,
+                Discovery::new(Lookup::new(shelf.key(), vec![]), pull),
+            );
+            for holder in [ordinary_holder, measurement_holder] {
+                wake_contact(&mut node, context.ring, holder);
+            }
+            (node, entropy, ordinary, measurement, shelf)
+        }
+
+        #[test]
+        fn ordinary_read_gets_the_foreground_slot_before_measurement() {
+            let [ordinary_holder, measurement_holder] = [holder_peer(2), holder_peer(3)];
+            let (mut node, mut entropy, ordinary, _, shelf) =
+                reader_with_measurement(ordinary_holder, measurement_holder, 1);
+            // The old unpartitioned rotation starts with the measurement.
+            node.next_request = 1;
+
+            let effects = node.advance_pulls(&mut entropy).unwrap();
+            let sent = sent_get(&effects, ordinary_holder, shelf);
+            assert_eq!(node.asks.consumers(sent.request), vec![ordinary]);
+        }
+
+        #[test]
+        fn ordinary_read_gets_the_holder_slot_before_an_older_measurement_waiter() {
+            let holder = holder_peer(2);
+            for ordinary_waiting in [true, false] {
+                let (mut node, mut entropy, ordinary, measurement, shelf) =
+                    reader_with_measurement(holder, holder, 2);
+                let blocker = schedule(
+                    &mut node,
+                    &mut entropy,
+                    PullId(2),
+                    holder,
+                    AskKind::Index { epoch: 0 },
+                );
+                let ask = AskKind::Get {
+                    fingerprint: empty_fingerprint().unwrap(),
+                };
+                assert!(schedule(&mut node, &mut entropy, measurement, holder, ask).is_empty());
+                assert_eq!(node.asks.waiter_count(measurement), 1);
+                if ordinary_waiting {
+                    assert!(schedule(&mut node, &mut entropy, ordinary, holder, ask).is_empty());
+                    assert_eq!(node.asks.waiter_count(ordinary), 1);
+                }
+                node.close_failed_reader(only_send(&blocker).metadata.request);
+
+                let effects = node.advance_pulls(&mut entropy).unwrap();
+                let sent = sent_get(&effects, holder, shelf);
+                assert_eq!(node.asks.consumers(sent.request), vec![ordinary]);
+                assert_eq!(node.asks.waiter_count(measurement), 1);
+            }
+        }
+
         fn expect_get(send: &NetworkEnvelope, peer: Peer, shelf: Shelf) -> NetworkMetadata {
             assert_eq!(send.metadata.recipient, peer);
             assert!(matches!(
@@ -19253,7 +19424,7 @@ mod observation_tests {
             for token in upstream {
                 node.close_failed_reader(token);
             }
-            let effects = node.resume_waiters(&mut entropy).unwrap();
+            let effects = node.resume_waiters(false, &mut entropy).unwrap();
             assert!(
                 effects.is_empty(),
                 "ready waiter must not start while holder width is full"

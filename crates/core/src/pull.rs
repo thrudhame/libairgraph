@@ -6,7 +6,7 @@ use crate::directory::{Listing, ListingEntry};
 use crate::seats::NodeId;
 use crate::tenant::Shelf;
 use airgraph_wire::recognition::Fingerprint;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -74,6 +74,7 @@ pub enum ReachProgress {
 #[derive(Debug)]
 struct OpenAsk {
     ask: Ask,
+    measurement: Option<PullId>,
     token: RequestToken,
     foreground: bool,
     consumers: HashSet<PullId>,
@@ -127,10 +128,14 @@ impl AskPool {
             .get(&(ask.context.ring, ask.remote))
             .map(|open| open.token)
     }
-    pub(crate) fn matching_owner(&self, ask: Ask) -> Option<(RequestToken, bool)> {
+    pub(crate) fn matching_owner(
+        &self,
+        ask: Ask,
+        measurement: Option<PullId>,
+    ) -> Option<(RequestToken, bool)> {
         self.open
             .get(&(ask.context.ring, ask.remote))
-            .filter(|open| open.ask == ask)
+            .filter(|open| open.ask == ask && open.measurement == measurement)
             .map(|open| (open.token, open.foreground))
     }
     pub(crate) fn trace_owners(&self) -> impl Iterator<Item = (PullId, Ask, RequestToken)> + '_ {
@@ -168,10 +173,22 @@ impl AskPool {
         ask: Ask,
         fresh_token: impl FnOnce() -> Result<RequestToken, E>,
     ) -> Result<Reservation, E> {
+        self.reserve_scoped_ask_with(consumer, ask, None, fresh_token)
+    }
+
+    /// Measurement GETs use their read's recognition for every round.
+    /// They take the usual remote slot but share it with no other read.
+    pub(crate) fn reserve_scoped_ask_with<E>(
+        &mut self,
+        consumer: PullId,
+        ask: Ask,
+        measurement: Option<PullId>,
+        fresh_token: impl FnOnce() -> Result<RequestToken, E>,
+    ) -> Result<Reservation, E> {
         let key = (ask.context.ring, ask.remote);
         let intent = WaitingAsk { consumer, ask };
         if let Some(open) = self.open.get_mut(&key) {
-            if open.ask == ask {
+            if open.ask == ask && open.measurement == measurement {
                 open.consumers.insert(consumer);
                 let token = open.token;
                 self.remove_waiting_intent(intent);
@@ -193,6 +210,7 @@ impl AskPool {
             key,
             OpenAsk {
                 ask,
+                measurement,
                 token,
                 foreground: true,
                 consumers: HashSet::from([consumer]),
@@ -250,6 +268,12 @@ impl AskPool {
             .values()
             .find(|open| open.token == token)
             .map(|open| open.ask)
+    }
+    pub(crate) fn measurement(&self, token: RequestToken) -> Option<PullId> {
+        self.open
+            .values()
+            .find(|open| open.token == token)?
+            .measurement
     }
     pub fn close(&mut self, token: RequestToken) -> Vec<PullId> {
         let Some(key) = self
@@ -332,8 +356,7 @@ pub struct Pull {
     members: Vec<NodeId>,
     issued: HashSet<NodeId>,
     index_results: HashSet<NodeId>,
-    listing_received: bool,
-    index_only: bool,
+    measurement_ids: Option<BTreeSet<NodeId>>,
     index_burst: usize,
     index_pause: Option<Deadline>,
     holders: VecDeque<NodeId>,
@@ -384,8 +407,7 @@ impl Pull {
             members: Vec::new(),
             issued: HashSet::new(),
             index_results: HashSet::new(),
-            listing_received: false,
-            index_only: false,
+            measurement_ids: None,
             index_burst: 0,
             index_pause: None,
             holders,
@@ -415,31 +437,34 @@ impl Pull {
     pub fn listing(&self) -> &[ListingEntry] {
         &self.listing
     }
-    pub(crate) fn listing_only(mut self) -> Self {
-        self.index_only = true;
+    pub(crate) fn with_measurement_ids(mut self, known_ids: BTreeSet<NodeId>) -> Self {
+        self.measurement_ids = Some(known_ids);
         self
     }
 
-    pub(crate) fn is_listing_only(&self) -> bool {
-        self.index_only
+    pub(crate) fn is_measurement(&self) -> bool {
+        self.measurement_ids.is_some()
     }
 
-    /// An exhausted walk with no listing is unmeasured. An actual empty
-    /// listing measures zero; the optional orphan holder is not a registrant.
-    pub(crate) fn finished_listing_count(&self) -> Option<Option<usize>> {
-        self.index_walk_finished().then(|| {
-            self.listing_received.then(|| {
-                self.listing
-                    .iter()
-                    .map(|entry| entry.id)
-                    .collect::<HashSet<_>>()
-                    .len()
-            })
-        })
+    pub(crate) fn measurement_ids(&self) -> Option<&BTreeSet<NodeId>> {
+        self.measurement_ids.as_ref()
+    }
+
+    pub(crate) fn remember_measured(&mut self, ids: impl Iterator<Item = NodeId>) {
+        self.measurement_ids
+            .as_mut()
+            .expect("measurement read")
+            .extend(ids);
+    }
+
+    /// An exhausted walk with no successful holder is unmeasured.
+    pub(crate) fn completed_measurement(&self) -> Option<usize> {
+        let ids = self.measurement_ids()?;
+        (self.phase == PullPhase::Complete && !self.finished.is_empty()).then_some(ids.len())
     }
 
     pub fn writes_released(&self) -> bool {
-        !self.index_only && self.own_writes_released
+        self.own_writes_released
     }
     pub fn discover_members(&mut self, members: &[NodeId], settled: bool) {
         let new = self.new_members(members);
@@ -512,7 +537,6 @@ impl Pull {
         self.update_phase();
     }
     pub fn observe_listing(&mut self, listing: Listing) {
-        self.listing_received = true;
         if let Some(pass) = &mut self.reconnect
             && !pass.sealed
         {
@@ -528,14 +552,10 @@ impl Pull {
             if !self.listing.contains(&entry) {
                 self.listing.push(entry);
             }
-            if !self.index_only {
-                self.listed_holders.insert(entry.id);
-                self.add_holder(entry.id);
-            }
+            self.listed_holders.insert(entry.id);
+            self.add_holder(entry.id);
         }
-        if !self.index_only
-            && let Some(holder) = listing.holder
-        {
+        if let Some(holder) = listing.holder {
             self.listed_holders.insert(holder);
             self.add_holder(holder);
         }
@@ -549,10 +569,6 @@ impl Pull {
         blocked: impl Fn(NodeId) -> bool,
         entropy: &mut dyn Entropy,
     ) -> Result<(), StepError> {
-        if self.index_only {
-            self.observe_listing(listing);
-            return Ok(());
-        }
         let mut unique = HashSet::new();
         let new: Vec<_> = listing
             .entries
@@ -745,7 +761,8 @@ impl Pull {
         false
     }
     pub fn release_own_writes(&mut self, holder_finished: bool, true_terminal: bool) -> bool {
-        if self.own_writes_released || (!holder_finished && !true_terminal) {
+        if self.is_measurement() || self.own_writes_released || (!holder_finished && !true_terminal)
+        {
             return false;
         }
         self.own_writes_released = true;
@@ -797,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn exhausted_index_without_a_listing_does_not_measure_zero() {
+    fn terminal_measurement_distinguishes_a_missing_holder_from_an_empty_shelf() {
         let index = ask(0);
         let mut pull = Pull::new(
             PullId(1),
@@ -810,18 +827,65 @@ mod tests {
             },
             vec![],
         )
-        .listing_only();
+        .with_measurement_ids(BTreeSet::new());
         pull.discover_members(&[index.remote], true);
         pull.index_issued(index.remote);
-        assert_eq!(pull.finished_listing_count(), None);
-        pull.finish_index(index.remote);
-        assert_eq!(pull.finished_listing_count(), Some(None));
+        assert_eq!(pull.completed_measurement(), None);
         pull.observe_listing(Listing {
             entries: vec![],
             holder: Some(index.remote),
         });
-        assert_eq!(pull.finished_listing_count(), Some(Some(0)));
-        assert!(pull.resume_pull([0; 16]).is_empty());
+        pull.finish_index(index.remote);
+        assert_eq!(pull.completed_measurement(), None);
+        let pool = AskPool::new(1);
+        assert!(!pull.finish_if_terminal(&pool));
+        let mut failed = Pull::new(
+            PullId(2),
+            index.context,
+            index.shelf,
+            0,
+            pull.levers,
+            vec![],
+        )
+        .with_measurement_ids(BTreeSet::new());
+        failed.discover_members(&[], true);
+        assert!(failed.finish_if_terminal(&pool));
+        assert_eq!(failed.completed_measurement(), None);
+        pull.holder_issued(index.remote, [0; 16]);
+        assert!(!pull.observe_data(index.remote, false, true, true, [0; 16]));
+        assert!(pull.finish_if_terminal(&pool));
+        assert_eq!(pull.completed_measurement(), Some(0));
+        assert!(!pull.writes_released());
+    }
+
+    #[test]
+    fn a_measurement_get_has_its_own_recognition_owner() {
+        let mut pool = AskPool::new(1);
+        let request = ask(0);
+        let reader = PullId(1);
+        let measurement = PullId(2);
+        let first = token(request, 1);
+        let second = token(request, 2);
+        assert_eq!(
+            pool.reserve_remote_ask(reader, request, first),
+            Reservation::Started(first)
+        );
+        let reserve_measurement = |pool: &mut AskPool| {
+            pool.reserve_scoped_ask_with(measurement, request, Some(measurement), || {
+                Ok::<_, Infallible>(second)
+            })
+            .unwrap()
+        };
+        assert_eq!(reserve_measurement(&mut pool), Reservation::Waiting);
+        assert_eq!(pool.close(first), vec![reader]);
+        assert_eq!(reserve_measurement(&mut pool), Reservation::Started(second));
+        assert_eq!(pool.measurement(second), Some(measurement));
+        assert_eq!(pool.matching_owner(request, None), None);
+        assert_eq!(
+            pool.reserve_remote_ask(reader, request, first),
+            Reservation::Waiting
+        );
+        assert_eq!(pool.close(second), vec![measurement]);
     }
 
     #[test]

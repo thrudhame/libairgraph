@@ -287,7 +287,7 @@ fn crossed_journey(accept_in_n: bool) {
 
     let a_store = FileStore::open(&alice_path, OpenMode::Existing).unwrap();
     let a_saved = recovered(&a_store);
-    assert_eq!(a_store.recover_current().unwrap().state.schema(), 29);
+    assert_eq!(a_store.recover_current().unwrap().state.schema(), 30);
     assert_eq!(
         a_saved.outbound_knocks[0].posted_epochs,
         [JOURNEY_EPOCH, NEXT].into()

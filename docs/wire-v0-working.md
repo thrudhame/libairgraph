@@ -103,11 +103,11 @@ outbound part is pending, so helper-session invalidation is not traffic-driven.
 `CENSUS_GAP_CAP=2` is the reader-only GAP_CAP working slot in SPEC 5.4
 (uncalibrated draft-9 value). It is not a new wire field or a depth controller.
 
-`REGISTRANT_DENSITY_TARGET=16` is the working `D*` for SPEC 2.5, measured in
-distinct registered devices per read shelf. The working census coefficient
-is 1: `k_census = max(k_min, floor(log2(N-hat / D*)))`, or `k_min` when the
-estimate is below `D*`. Core evaluates the exact estimate; these choices
-are local policy and are not serialized or negotiated.
+`DENSITY_TARGET=64` is the working `D*` for SPEC 2.5, measured in distinct
+boxes per read shelf. The census ceiling still uses
+`k_census = max(k_min, floor(log2(N-hat / 16)))`, or `k_min` when the estimate
+is below 16. Core evaluates the exact estimate. These choices are local
+policy and are not serialized or negotiated.
 
 M1 mover request retention uses the SPEC 5.4 working 75-second overall give-up,
 not a reader fast-fail timer. Final delivery releases foreground ownership but
@@ -145,9 +145,9 @@ nonce and tag. Only the inner plaintext is padded.
 The prototype uses a fixed 12-bit card shelf rung and the current Network Epoch
 for both placement and reads. `airgraph-chat` authors a 2-hour conversation
 clock and uses `CONTACT_WINDOW_HOURS` for the knock retry window. Private
-runtime schema 29 records the knock queues, acceptance cache, reply
-candidates, and first-contact opening state. Earlier stores require
-re-provisioning. The fresh single-device generation-1 profile authors B's
+runtime schema 30 records the knock queues, acceptance cache, reply
+candidates, first-contact opening state, and depth samples in box counts.
+Earlier stores require re-provisioning. The fresh single-device generation-1 profile authors B's
 genesis PREKEY after reply placement and A's DESIGNATE and genesis PREKEY
 before its first text. First contact uses aligned family clocks of at most
 64 hours and requires an explicit local prekey policy. Multi-epoch root

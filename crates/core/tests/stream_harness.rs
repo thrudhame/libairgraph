@@ -979,7 +979,7 @@ fn two_pairs_exchange_and_resume_with_verified_author_and_conversation() {
     );
 }
 #[test]
-fn three_node_network_counts_registrants_and_stays_at_the_floor() {
+fn three_node_network_measures_boxes_and_stays_at_the_floor() {
     use airgraph_core::events::DepthObservation;
     use kernel::Kernel;
 
@@ -991,6 +991,10 @@ fn three_node_network_counts_registrants_and_stays_at_the_floor() {
     let (mut node_a, node_b) = established_pair(12, 2, &a, &b, now);
     let (mut second, node_c) = established_pair(32, 2, &a, &c, now);
     node_a.conversations.append(&mut second.conversations);
+    let boxed =
+        airgraph_core::census::make_heartbeat(0, 1, &mut RestartEntropy::default()).unwrap();
+    let shelf = airgraph_core::tenant::Shelf::cut(0, [0; 32]).unwrap();
+    node_a.held.push((shelf, boxed, now));
     let mut kernel = Kernel::new(
         root.path(),
         vec![
@@ -1023,7 +1027,7 @@ fn three_node_network_counts_registrants_and_stays_at_the_floor() {
                         depth: 0,
                         measured: 1,
                         total: 1,
-                        median: Some(1..=3),
+                        median: Some(1),
                     }]
                 ),
                 "{trace:?}"

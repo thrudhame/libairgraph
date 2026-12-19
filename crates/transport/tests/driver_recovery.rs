@@ -485,6 +485,16 @@ fn opening_schema_28_store_is_refused_without_rewriting_the_checkpoint() {
 }
 
 #[test]
+fn opening_schema_29_store_is_refused_without_rewriting_the_checkpoint() {
+    // Exact Snapshot::default() bytes from 322c35d.
+    let fixture = concat!(
+        "9819181d00f48080808080860080f4f680f68084",
+        "f6f68082f6f6f6808080808080f6f68080808080",
+    );
+    assert_rejects_legacy_runtime_snapshot(29, fixture);
+}
+
+#[test]
 fn blocking_accept_reports_an_unknown_invitation_without_claiming_success() {
     use airgraph_core::contract::CommandRejection;
     use airgraph_transport::blocking::{BlockingError, BlockingOptions};

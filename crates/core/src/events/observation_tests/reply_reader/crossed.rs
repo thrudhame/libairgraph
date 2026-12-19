@@ -340,7 +340,7 @@ fn crossed_witness_holds_admission_and_reopens_the_install_image_with_historical
 
     let mut restarted = Node::new(alice.config).unwrap();
     let image = installed.encode(restarted.config.state_limit).unwrap();
-    assert_eq!(image.version, SchemaVersion(29));
+    assert_eq!(image.version, SchemaVersion(30));
     let restored = restarted
         .step(Input::Restore(image), clock, &mut entropy)
         .unwrap();

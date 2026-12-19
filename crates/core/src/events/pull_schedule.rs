@@ -13,8 +13,6 @@ pub(super) enum PullPriority {
 pub(super) enum PullScope {
     Wake(Shelf),
     BeforeWrite(Shelf),
-    DepthSample(Shelf),
-    ParentListing(Shelf),
     RejoinRegistrations,
     RejoinReaders,
     AllHeld,
@@ -77,27 +75,6 @@ impl Node {
                 self.reply_only_pulls.remove(&id);
                 self.attach_reply_owners(id, ring.epoch, shelf)?;
                 self.attach_candidate_owners(id, shelf);
-                self.advance_pulls(entropy)
-            }
-            PullScope::DepthSample(shelf) => {
-                let id = self.ensure_reader_pull(
-                    &ring,
-                    shelf,
-                    true,
-                    false,
-                    PullPriority::Background,
-                    entropy,
-                )?;
-                self.share_candidate_pull(id);
-                // The sampling owner starts every shelf before advancing the round.
-                self.reply_only_pulls.remove(&id);
-                self.attach_reply_owners(id, ring.epoch, shelf)?;
-                self.attach_candidate_owners(id, shelf);
-                self.depth_work.track_sample(shelf, id);
-                Ok(Vec::new())
-            }
-            PullScope::ParentListing(shelf) => {
-                self.begin_parent_listing(ring, shelf)?;
                 self.advance_pulls(entropy)
             }
             PullScope::RejoinReaders => self.begin_reader_pulls(&ring, entropy),
@@ -459,21 +436,8 @@ impl Node {
                 .or_insert_with(|| Tenant::new(shelf, Self::ttl(), self.config.tenant_capacity))
                 .begin_pull();
         }
-        let id = self.allocate_pull_id()?;
-        let mut known = self
-            .known_holders
-            .get(&shelf_ring_key(ring.context.ring, shelf))
-            .cloned()
-            .unwrap_or_default();
-        shuffle(&mut known, entropy)?;
-        let mut pull = Pull::new(
-            id,
-            ring.context,
-            shelf,
-            ring.epoch,
-            self.config.levers,
-            known,
-        );
+        let mut pull = self.new_shelf_pull(ring, shelf, entropy)?;
+        let id = pull.id;
         if reconnect {
             pull.track_reconnect();
             self.reconnect_inventory
@@ -487,27 +451,52 @@ impl Node {
         Ok(id)
     }
 
-    fn begin_parent_listing(
+    fn new_shelf_pull(
         &mut self,
-        ring: ReaderPullRing,
+        ring: &ReaderPullRing,
         shelf: Shelf,
-    ) -> Result<(), StepError> {
+        entropy: &mut dyn Entropy,
+    ) -> Result<Pull, StepError> {
         let id = self.allocate_pull_id()?;
-        let pull = Pull::new(
+        let mut known = self
+            .known_holders
+            .get(&shelf_ring_key(ring.context.ring, shelf))
+            .cloned()
+            .unwrap_or_default();
+        shuffle(&mut known, entropy)?;
+        Ok(Pull::new(
             id,
             ring.context,
             shelf,
             ring.epoch,
             self.config.levers,
-            vec![],
-        )
-        .listing_only();
+            known,
+        ))
+    }
+
+    pub(super) fn start_shelf_measurement(
+        &mut self,
+        ring: &ReaderPullRing,
+        shelf: Shelf,
+        entropy: &mut dyn Entropy,
+    ) -> Result<PullId, StepError> {
+        let now = self.current_wall();
+        let ids = self.reader_membership.read(shelf, false, |projection| {
+            projection
+                .known_ids(shelf, &self.state.dropped_boxes, now)
+                .keys()
+                .copied()
+                .collect()
+        });
+        let pull = self
+            .new_shelf_pull(ring, shelf, entropy)?
+            .with_measurement_ids(ids);
+        let id = pull.id;
         self.pulls.insert(
             id,
-            Discovery::new(Lookup::new(shelf.key(), ring.candidates), pull),
+            Discovery::new(Lookup::new(shelf.key(), ring.candidates.clone()), pull),
         );
-        self.depth_work.track_parent(id);
-        Ok(())
+        Ok(id)
     }
 
     fn begin_registrations(
