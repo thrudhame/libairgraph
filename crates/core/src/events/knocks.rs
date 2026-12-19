@@ -1,8 +1,8 @@
 //! The node's first-contact WAL, placement, and current-edition reader.
 use super::*;
 use crate::first_contact::{
-    InboundKnock, KnockTerms, M1_CARD_DEPTH, OutboundKnock, build_knock_thread, card_shelf,
-    open_knock_drop, seal_knock_drop,
+    InboundKnock, KnockTerms, KnockThread, M1_CARD_DEPTH, OutboundKnock, build_knock_thread,
+    card_shelf, open_knock_drop, seal_knock_drop,
 };
 use crate::identity::{author_fingerprint, decode_shareable_card};
 use airgraph_crypto::CryptoError;
@@ -102,6 +102,21 @@ fn knock_error(error: CryptoError) -> StepError {
     }
 }
 
+fn sealed_knock_drop(
+    sealed_knocks: &mut HashMap<(u64, NodeId), VerifiedBox>,
+    epoch: u64,
+    thread: &KnockThread,
+    entropy: &mut dyn Entropy,
+) -> Result<VerifiedBox, StepError> {
+    let owner = (epoch, thread.keys.thread_id);
+    if let Some(boxed) = sealed_knocks.get(&owner) {
+        return Ok(boxed.clone());
+    }
+    let boxed = seal_knock_drop(thread, epoch, M1_CARD_DEPTH, entropy).map_err(knock_error)?;
+    sealed_knocks.insert(owner, boxed.clone());
+    Ok(boxed)
+}
+
 impl Node {
     pub(super) fn queue_knock(
         &mut self,
@@ -197,20 +212,13 @@ impl Node {
         let mut started = false;
         for index in 0..self.state.outbound_knocks.len() {
             let row = &self.state.outbound_knocks[index];
-            let owner = (ready.context, row.thread.keys.thread_id);
+            let thread = row.thread.keys.thread_id;
             if self.knock_edition_is_live(row, ready.epoch, now)
-                && !self.knock_posts.contains(&owner)
+                && !self.knock_post_pending(ready.context, ready.epoch, thread)
             {
-                let boxed = seal_knock_drop(&row.thread, ready.epoch, M1_CARD_DEPTH, entropy)
-                    .map_err(knock_error)?;
-                self.begin_deposit_work(
-                    ring,
-                    own.id,
-                    ready.epoch,
-                    boxed,
-                    Some(row.thread.keys.thread_id),
-                )?;
-                self.knock_posts.insert(owner);
+                let boxed =
+                    sealed_knock_drop(&mut self.sealed_knocks, ready.epoch, &row.thread, entropy)?;
+                self.begin_deposit_work(ring, own.id, ready.epoch, boxed, Some(thread))?;
                 started = true;
             }
         }

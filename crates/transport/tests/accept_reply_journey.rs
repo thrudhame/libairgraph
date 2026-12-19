@@ -513,13 +513,13 @@ fn assert_holder_route(
     registrations: &[String],
     holder: &str,
     shelf: Shelf,
-    id: [u8; 32],
+    ids: &[[u8; 32]],
     notice: &str,
 ) {
     let shelf = shelf_name(shelf);
     let listing = format!(" {shelf} {holder}");
     let get = format!("get {holder} {shelf} ");
-    let id = hex(&id);
+    let ids: Vec<_> = ids.iter().map(|id| hex(id)).collect();
     let before_notice = transcript.split(|line| line == notice).next().unwrap();
     for (index, line) in before_notice.iter().enumerate() {
         let Some(indexer) = line
@@ -535,8 +535,10 @@ fn assert_holder_route(
         let after_index = &before_notice[index + 1..];
         if let Some((get, data)) = after_index.iter().enumerate().find_map(|(i, line)| {
             let token = line.strip_prefix(&get)?;
-            let data = format!("data {holder} {shelf} {token} {id}");
-            after_index[i + 1..].contains(&data).then_some((line, data))
+            ids.iter().find_map(|id| {
+                let data = format!("data {holder} {shelf} {token} {id}");
+                after_index[i + 1..].contains(&data).then_some((line, data))
+            })
         }) {
             println!("{register}\n{line}\n{get}\n{data}\n{notice}");
             return;
@@ -904,7 +906,14 @@ fn reply_uses_tenant_custody_and_survives_both_process_restarts() {
     std::mem::drop(store);
 
     bob.close();
-    assert_holder_route(&first_alice, &bob.transcript, holder, shelf, id, &expected);
+    assert_holder_route(
+        &first_alice,
+        &bob.transcript,
+        holder,
+        shelf,
+        &[id],
+        &expected,
+    );
     let store = FileStore::open(&bob_path, OpenMode::Existing).unwrap();
     let saved = recovered(&store);
     assert_eq!(saved.accepted_knocks.len(), 1);

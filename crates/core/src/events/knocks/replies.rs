@@ -116,7 +116,10 @@ impl Node {
                     epoch: deposit.epoch,
                     boxes: vec![deposit.boxed.bytes().to_vec()],
                 },
-                Pending::Carry,
+                Pending::KnockDeposit {
+                    context: deposit.context,
+                    thread: deposit.thread,
+                },
                 None,
                 entropy,
             )?);

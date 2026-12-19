@@ -17,7 +17,11 @@ fn reopen_knock_sender(
     (node, key)
 }
 
-fn complete_primary_knock_check(node: &mut Node, key: RingKey, entropy: &mut Sequence) -> Effects {
+fn start_primary_knock_lookup(
+    node: &mut Node,
+    key: RingKey,
+    entropy: &mut Sequence,
+) -> (NetworkMetadata, Shelf) {
     let lookup = node.schedule_knock_posts(key, entropy).unwrap();
     let (_, work) = node.copy_work.iter().next().expect("primary knock work");
     let shelf = work.boxed.placement();
@@ -27,16 +31,34 @@ fn complete_primary_knock_check(node: &mut Node, key: RingKey, entropy: &mut Seq
                 && matches!(verb, Verb::FindNode { target } if *target == shelf.key())
         })
         .expect("primary lookup");
-    let asks = receive_answer(node, find.metadata, Response::Nodes(vec![]), entropy);
+    (find.metadata, shelf)
+}
+
+fn start_primary_knock_check(
+    node: &mut Node,
+    find: NetworkMetadata,
+    shelf: Shelf,
+    entropy: &mut Sequence,
+) -> NetworkMetadata {
+    let asks = receive_answer(node, find, Response::Nodes(vec![]), entropy);
     let (get, _) = wake_requests(&asks)
         .find(|(send, verb)| {
             send.metadata.recipient == holder_peer(61)
                 && matches!(verb, Verb::Get { shelf: asked, .. } if *asked == shelf.placement())
         })
         .expect("primary check GET");
+    get.metadata
+}
+
+fn answer_empty_knock_check(
+    node: &mut Node,
+    get: NetworkMetadata,
+    shelf: Shelf,
+    entropy: &mut Sequence,
+) -> Effects {
     receive_answer(
         node,
-        get.metadata,
+        get,
         Response::Data(Verb::Data {
             shelf: shelf.placement(),
             snapshot: empty_fingerprint().unwrap(),
@@ -46,9 +68,319 @@ fn complete_primary_knock_check(node: &mut Node, key: RingKey, entropy: &mut Seq
     )
 }
 
+fn complete_primary_knock_check(node: &mut Node, key: RingKey, entropy: &mut Sequence) -> Effects {
+    let (find, shelf) = start_primary_knock_lookup(node, key, entropy);
+    let get = start_primary_knock_check(node, find, shelf, entropy);
+    answer_empty_knock_check(node, get, shelf, entropy)
+}
+
 fn has_knock_deposit(effects: &Effects, epoch: u64) -> bool {
     wake_requests(effects)
         .any(|(_, verb)| matches!(verb, Verb::Deposit { epoch: posted, .. } if posted == epoch))
+}
+
+fn queued_knock_sender() -> (Node, RingKey, Sequence) {
+    let (mut node, mut entropy, _, bob, _) = contacts();
+    node.online = false;
+    let clock = node.last_clock;
+    let queued = node
+        .queue_knock(&bob.export_card().unwrap(), terms(), &mut entropy)
+        .unwrap();
+    let (node, key) = reopen_knock_sender(phase2_checkpoint(&queued), clock, &mut entropy);
+    (node, key, entropy)
+}
+
+fn lose_knock_request(
+    node: &mut Node,
+    request: NetworkMetadata,
+    refused: bool,
+    entropy: &mut Sequence,
+) {
+    if refused {
+        receive_answer(node, request, Response::Refused { closer: vec![] }, entropy);
+    } else {
+        b03_complete(node, entropy, request, NetworkOutcome::GaveUp);
+    }
+}
+
+fn assert_knock_retry(
+    node: &mut Node,
+    key: RingKey,
+    previous: NetworkMetadata,
+    entropy: &mut Sequence,
+) {
+    assert!(node.copy_work.is_empty(), "completed copy work survived");
+    assert!(node.copy_consumers.is_empty(), "copy consumer survived");
+    let (retried, _) = start_primary_knock_lookup(node, key, entropy);
+    assert_ne!(retried.request, previous.request);
+    assert_eq!(retried.request.context, previous.request.context);
+}
+
+fn knock_lookup_allows_retry(refused: bool) {
+    let (mut node, key, mut entropy) = queued_knock_sender();
+    let (find, _) = start_primary_knock_lookup(&mut node, key, &mut entropy);
+    lose_knock_request(&mut node, find, refused, &mut entropy);
+    assert_knock_retry(&mut node, key, find, &mut entropy);
+}
+
+#[test]
+fn knock_post_retry_after_lookup_refusal() {
+    knock_lookup_allows_retry(true);
+}
+
+#[test]
+fn knock_post_retry_after_lookup_give_up() {
+    knock_lookup_allows_retry(false);
+}
+
+fn knock_check_allows_retry(refused: bool) {
+    let (mut node, key, mut entropy) = queued_knock_sender();
+    let (find, shelf) = start_primary_knock_lookup(&mut node, key, &mut entropy);
+    let get = start_primary_knock_check(&mut node, find, shelf, &mut entropy);
+    lose_knock_request(&mut node, get, refused, &mut entropy);
+    assert_knock_retry(&mut node, key, find, &mut entropy);
+}
+
+#[test]
+fn knock_post_retry_after_check_refusal() {
+    knock_check_allows_retry(true);
+}
+
+#[test]
+fn knock_post_retry_after_check_give_up() {
+    knock_check_allows_retry(false);
+}
+
+fn release_primary_knock(
+    node: &mut Node,
+    release: Effects,
+    entropy: &mut Sequence,
+) -> NetworkMetadata {
+    let wal = release
+        .into_iter()
+        .filter(|effect| matches!(effect, Effect::Persist(_)))
+        .collect();
+    let sent = node
+        .step(persistence_receipt(wal), node.last_clock, entropy)
+        .unwrap();
+    let (deposit, _) = wake_requests(&sent)
+        .find(|(_, verb)| matches!(verb, Verb::Deposit { .. }))
+        .expect("primary DEPOSIT");
+    deposit.metadata
+}
+
+fn knock_deposit_allows_retry(refused: bool) {
+    let (mut node, key, mut entropy) = queued_knock_sender();
+    let release = complete_primary_knock_check(&mut node, key, &mut entropy);
+    let deposit = release_primary_knock(&mut node, release, &mut entropy);
+    lose_knock_request(&mut node, deposit, refused, &mut entropy);
+    assert_knock_retry(&mut node, key, deposit, &mut entropy);
+}
+
+#[test]
+fn knock_post_retry_after_deposit_refusal() {
+    knock_deposit_allows_retry(true);
+}
+
+#[test]
+fn knock_post_retry_after_deposit_give_up() {
+    knock_deposit_allows_retry(false);
+}
+
+#[test]
+fn knock_post_retry_waits_for_the_active_attempt_then_stops_on_acceptance() {
+    let (mut node, key, mut entropy) = queued_knock_sender();
+    let thread = node.state.outbound_knocks[0].thread.keys.thread_id;
+    let (find, shelf) = start_primary_knock_lookup(&mut node, key, &mut entropy);
+    let owner = (find.request.context, thread);
+    assert!(
+        node.schedule_knock_posts(key, &mut entropy)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(node.copy_work.len(), 1, "a duplicate copy was started");
+    let get = start_primary_knock_check(&mut node, find, shelf, &mut entropy);
+    assert!(
+        node.schedule_knock_posts(key, &mut entropy)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(node.copy_work.len(), 1, "a duplicate check was started");
+
+    let release = answer_empty_knock_check(&mut node, get, shelf, &mut entropy);
+    assert!(node.copy_work.is_empty());
+    assert!(
+        node.schedule_knock_posts(key, &mut entropy)
+            .unwrap()
+            .is_empty()
+    );
+    let deposit = release_primary_knock(&mut node, release, &mut entropy);
+    assert!(
+        node.schedule_knock_posts(key, &mut entropy)
+            .unwrap()
+            .is_empty()
+    );
+    b03_complete(
+        &mut node,
+        &mut entropy,
+        deposit,
+        NetworkOutcome::FinalDelivered,
+    );
+    assert!(
+        node.schedule_knock_posts(key, &mut entropy)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !node.knock_posts.contains(&owner),
+        "no semantic acceptance yet"
+    );
+
+    receive_answer(&mut node, deposit, Response::Accepted, &mut entropy);
+    assert!(
+        node.knock_posts.contains(&owner),
+        "acceptance confirms delivery"
+    );
+    assert!(
+        node.schedule_knock_posts(key, &mut entropy)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn knock_post_retry_stops_when_the_check_finds_the_knock() {
+    let (mut node, key, mut entropy) = queued_knock_sender();
+    let thread = node.state.outbound_knocks[0].thread.keys.thread_id;
+    let (find, shelf) = start_primary_knock_lookup(&mut node, key, &mut entropy);
+    let boxed = &node.copy_work.values().next().unwrap().boxed;
+    let snapshot =
+        fingerprint_from_digest(hash_canonical(&set_fingerprint_preimage([boxed.id()])).unwrap());
+    let boxes = vec![boxed.bytes().to_vec()];
+    let get = start_primary_knock_check(&mut node, find, shelf, &mut entropy);
+    let owner = (find.request.context, thread);
+    assert!(!node.knock_posts.contains(&owner), "check is still pending");
+
+    let checked = receive_answer(
+        &mut node,
+        get,
+        Response::Data(Verb::Data {
+            shelf: shelf.placement(),
+            snapshot,
+            boxes,
+        }),
+        &mut entropy,
+    );
+    assert!(!has_knock_deposit(
+        &checked,
+        Node::network_epoch(node.last_clock)
+    ));
+    assert!(node.copy_work.is_empty());
+    assert!(
+        node.knock_posts.contains(&owner),
+        "the member already held the knock"
+    );
+    assert!(
+        node.schedule_knock_posts(key, &mut entropy)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn retry_reuses_the_same_sealed_knock_box_within_an_epoch() {
+    for refused in [true, false] {
+        let (mut node, key, mut entropy) = queued_knock_sender();
+        let epoch = Node::network_epoch(node.last_clock);
+        let thread = node.state.outbound_knocks[0].thread.keys.thread_id;
+        let (find, shelf) = start_primary_knock_lookup(&mut node, key, &mut entropy);
+        let first = node.copy_work.values().next().unwrap().boxed.clone();
+        let get = start_primary_knock_check(&mut node, find, shelf, &mut entropy);
+        let release = answer_empty_knock_check(&mut node, get, shelf, &mut entropy);
+        let deposit = release_primary_knock(&mut node, release, &mut entropy);
+        if !refused {
+            b03_complete(
+                &mut node,
+                &mut entropy,
+                deposit,
+                NetworkOutcome::FinalDelivered,
+            );
+        }
+        lose_knock_request(&mut node, deposit, refused, &mut entropy);
+
+        let (retry_find, retry_shelf) = start_primary_knock_lookup(&mut node, key, &mut entropy);
+        let retried = &node.copy_work.values().next().unwrap().boxed;
+        assert_eq!(retried.id(), first.id(), "retry changed the knock ID");
+        assert_eq!(
+            retried.bytes(),
+            first.bytes(),
+            "retry changed the knock bytes"
+        );
+        let retry_get = start_primary_knock_check(&mut node, retry_find, retry_shelf, &mut entropy);
+        // The holder can have a larger inventory; the returned box itself
+        // confirms this knock even when the full snapshot differs.
+        let snapshot = fingerprint_from_digest(
+            hash_canonical(&set_fingerprint_preimage([first.id(), [0; 32]])).unwrap(),
+        );
+        let checked = receive_answer(
+            &mut node,
+            retry_get,
+            Response::Data(Verb::Data {
+                shelf: retry_shelf.placement(),
+                snapshot,
+                boxes: vec![first.bytes().to_vec()],
+            }),
+            &mut entropy,
+        );
+        assert!(!has_knock_deposit(&checked, epoch));
+        assert!(node.knock_deposits.is_empty());
+        assert!(
+            node.knock_posts
+                .contains(&(retry_find.request.context, thread))
+        );
+    }
+}
+
+#[test]
+fn sealed_knock_cache_drops_prior_epochs_and_closed_threads() {
+    let (mut node, key, mut entropy) = queued_knock_sender();
+    let before = node.last_clock;
+    let epoch = Node::network_epoch(before);
+    let thread = node.state.outbound_knocks[0].thread.keys.thread_id;
+    start_primary_knock_lookup(&mut node, key, &mut entropy);
+    let first = node.copy_work.values().next().unwrap().boxed.clone();
+    node.sealed_knocks.insert((epoch, thread), first.clone());
+
+    let turn = ClockSample {
+        wall: WallTime(Duration::from_secs(
+            (epoch + 1) * v0::NETWORK_EPOCH_HOURS * 3600,
+        )),
+        ..before
+    };
+    node.last_clock = turn;
+    node.calendar(before.wall, turn, &mut entropy).unwrap();
+    assert!(
+        !node.sealed_knocks.contains_key(&(epoch, thread)),
+        "prior epoch survived"
+    );
+
+    let key = phase2_join_with_peer(&mut node, holder_peer(61));
+    let ring = &mut node.rings.get_mut(&key).unwrap().ring;
+    assert!(ring.registrations_scheduled(ring.context()));
+    start_primary_knock_lookup(&mut node, key, &mut entropy);
+    let next = &node.copy_work.values().next().unwrap().boxed;
+    assert_ne!(first.id(), next.id());
+    assert_eq!(node.sealed_knocks.get(&(epoch + 1, thread)), Some(next));
+
+    let row = &mut node.state.outbound_knocks[0];
+    assert!(row.record_release(epoch + 1, turn.wall));
+    let end = row.post_until().unwrap();
+    node.note_snapshot_expiry(end);
+    let closed = ClockSample { wall: end, ..turn };
+    node.last_clock = closed;
+    node.calendar(turn.wall, closed, &mut entropy).unwrap();
+    assert!(node.state.outbound_knocks[0].window_closed);
+    assert!(node.sealed_knocks.is_empty(), "closed thread survived");
 }
 
 #[test]

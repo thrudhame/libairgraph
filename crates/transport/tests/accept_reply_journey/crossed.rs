@@ -207,8 +207,17 @@ fn crossed_journey(accept_in_n: bool) {
     }
     let holder = wait_on_edition(&mut bob, &mut seed, NEXT);
     let card_shelf = card_shelf(&bob_card, NEXT, CARD_DEPTH).unwrap();
-    let redrop = format!("data {current_seed} {} ", shelf_name(card_shelf));
-    bob.wait_for(&mut seed, |line| line.starts_with(&redrop));
+    let shelf = shelf_name(card_shelf);
+    let seed_redrop = format!("data {current_seed} {shelf} ");
+    // When Bob is already online, the shared loopback seat can select Bob
+    // instead of the seed to hold the new-edition knock.
+    let holder_redrop = early.as_ref().map(|_| format!("data {holder} {shelf} "));
+    bob.wait_for(&mut seed, |line| {
+        line.starts_with(&seed_redrop)
+            || holder_redrop
+                .as_ref()
+                .is_some_and(|prefix| line.starts_with(prefix))
+    });
     if early.is_none() {
         bob.command(&format!("accept {thread}"));
         bob.wait_for(&mut seed, |line| line == "accepted");
@@ -248,12 +257,19 @@ fn crossed_journey(accept_in_n: bool) {
     let b_drop = &journal.drops()[&NEXT];
     assert!(!b_drop.placement_pending);
     let reply_shelf = Shelf::cut(DEPTH, b_drop.boxed.placement().key()).unwrap();
+    let mut reply_ids = vec![b_drop.boxed.id()];
+    if let Some(early) = &early
+        && journal.drops()[&JOURNEY_EPOCH].boxed.placement() == b_drop.boxed.placement()
+    {
+        // Either edition's reply can be fetched when both use the same shelf.
+        reply_ids.push(early.reply);
+    }
     assert_holder_route(
         &alice.transcript,
         &bob.transcript,
         &holder,
         reply_shelf,
-        b_drop.boxed.id(),
+        &reply_ids,
         &candidate,
     );
     let b_conv = &b_saved.conversations[&conv_id];
@@ -263,7 +279,7 @@ fn crossed_journey(accept_in_n: bool) {
         &bob.transcript,
         &holder,
         genesis_shelf,
-        genesis_id,
+        &[genesis_id],
         &installed,
     );
     let bob_cert = cert_digest(&journal.accepted.cert).unwrap();
