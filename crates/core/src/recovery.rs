@@ -18,6 +18,17 @@ use std::time::Duration;
 
 pub type HeldBox = (Shelf, VerifiedBox, WallTime);
 
+pub(crate) fn inbound_knock_prune_at(row: &InboundKnock) -> WallTime {
+    // Keep the deduplication record while the last admitted card epoch
+    // can still deliver the expired knock, including after reopen.
+    let epoch_end = WallTime(Duration::from_secs(
+        row.latest_admitted_epoch
+            .saturating_add(1)
+            .saturating_mul(airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600),
+    ));
+    row.accept_until().max(epoch_end)
+}
+
 /// Local image-authorized evidence for an exact archived commit, not wire
 /// or reader PROCESS state. Indexed by exact body hash only during restore.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2118,6 +2129,31 @@ impl Snapshot {
             .map_or(entry.expires, |turn| entry.expires.min(turn))
     }
 
+    fn accepted_knock_threads(&self) -> BTreeSet<[u8; 32]> {
+        self.accepted_knocks
+            .iter()
+            .map(|row| row.thread_id)
+            .collect()
+    }
+
+    fn next_inbound_knock_prune(&self) -> Option<WallTime> {
+        let accepted = self.accepted_knock_threads();
+        self.inbound_knocks
+            .iter()
+            .filter(|row| !accepted.contains(&row.opened.keys.thread_id))
+            .map(inbound_knock_prune_at)
+            .min()
+    }
+
+    fn prune_unaccepted_inbound_knocks(&mut self, now: WallTime) -> bool {
+        let accepted = self.accepted_knock_threads();
+        let before = self.inbound_knocks.len();
+        self.inbound_knocks.retain(|row| {
+            accepted.contains(&row.opened.keys.thread_id) || now < inbound_knock_prune_at(row)
+        });
+        self.inbound_knocks.len() != before
+    }
+
     /// Derive from typed rows, on restore or after wall compaction only.
     pub(crate) fn next_expiry(&self, now: WallTime, ttl: Duration) -> Option<WallTime> {
         self.held
@@ -2163,6 +2199,7 @@ impl Snapshot {
                     .filter_map(OutboundKnock::post_until),
             )
             .chain(self.dropped_boxes.next_expiry())
+            .chain(self.next_inbound_knock_prune())
             .min()
     }
 
@@ -2230,6 +2267,7 @@ impl Snapshot {
             for thread in &mut self.outbound_knocks {
                 acceptance_changed |= thread.close_window(now);
             }
+            acceptance_changed |= self.prune_unaccepted_inbound_knocks(now);
         }
         let expired_processing = wall_due && self.batch.erase_expired(now, ttl);
         let mut evidence_changed = false;

@@ -207,7 +207,7 @@ pub fn build_knock_thread(
     if sender_card.persona_pub == recipient.persona_pub {
         return Err(CryptoError::InvalidKey);
     }
-    check_terms(&terms)?;
+    check_authored_knock_terms(&terms)?;
     let recipient_public = PersonaPublic::from_ed25519(&recipient.persona_pub)?;
     let key = CheckedEncapsulationKey::parse(recipient_key)?;
     if pq_fingerprint(recipient_key)? != recipient.pq_fp {
@@ -338,6 +338,14 @@ fn check_terms(terms: &KnockTerms) -> Result<(), CryptoError> {
     if FamilyClock::new(terms.epoch_hours, MIN_EPOCH_HOURS, MAX_EPOCH_HOURS).is_none()
         || terms.window_hours == 0
     {
+        return Err(CryptoError::InvalidEncoding);
+    }
+    Ok(())
+}
+
+fn check_authored_knock_terms(terms: &KnockTerms) -> Result<(), CryptoError> {
+    check_terms(terms)?;
+    if terms.epoch_hours > airgraph_wire::v0::NETWORK_EPOCH_HOURS {
         return Err(CryptoError::InvalidEncoding);
     }
     Ok(())
@@ -705,6 +713,70 @@ mod tests {
             assert!(build_knock_thread(&alice, bob_card, &bob_key, bad, &mut entropy).is_err());
         }
         assert!(build_knock_thread(&alice, bob_card, &bob_key, terms(), &mut entropy).is_ok());
+    }
+
+    #[test]
+    fn legacy_epoch_terms_still_decode_in_offers_and_snapshots() {
+        use crate::contract::{ByteLimit, WallTime};
+        use crate::recovery::Snapshot;
+        use std::time::Duration;
+
+        let alice = identity(1);
+        let bob = identity(3);
+        let (card, key) = target(&bob);
+        let mut entropy = TestEntropy(21);
+        let mut thread = build_knock_thread(&alice, card, &key, terms(), &mut entropy).unwrap();
+        // Reconstruct what the previous authoring policy could emit.
+        thread.offer.terms.epoch_hours = 128;
+        let card_hash = hash_canonical(&thread.recipient.value()).unwrap();
+        let persona = PersonaPublic::from_ed25519(&thread.recipient.persona_pub).unwrap();
+        thread.keys = KnockKeys::derive(
+            card_hash,
+            &thread.ct_1,
+            &thread.offer,
+            &thread.ephemeral.agree_persona(&persona).unwrap(),
+            &thread.pq_1,
+        )
+        .unwrap();
+        let boxed = seal_knock_drop(&thread, EPOCH, DEPTH, &mut entropy).unwrap();
+        let opened = open_knock_drop(&bob, EPOCH, DEPTH, &boxed).unwrap();
+        assert_eq!(opened.offer.terms.epoch_hours, 128);
+
+        let received = WallTime(Duration::from_secs(
+            EPOCH * airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600,
+        ));
+        let outbound = Snapshot {
+            self_identity: Some(alice),
+            outbound_knocks: vec![OutboundKnock::queued(received, thread)],
+            ..Snapshot::default()
+        };
+        let inbound = Snapshot {
+            self_identity: Some(bob),
+            inbound_knocks: vec![InboundKnock {
+                received,
+                latest_admitted_epoch: EPOCH,
+                opened,
+            }],
+            ..Snapshot::default()
+        };
+        let reopen =
+            |saved: Snapshot| Snapshot::decode(saved.encode(ByteLimit(1 << 20)).unwrap()).unwrap();
+        assert_eq!(
+            reopen(outbound).outbound_knocks[0]
+                .thread
+                .offer
+                .terms
+                .epoch_hours,
+            128
+        );
+        assert_eq!(
+            reopen(inbound).inbound_knocks[0]
+                .opened
+                .offer
+                .terms
+                .epoch_hours,
+            128
+        );
     }
 
     #[test]
