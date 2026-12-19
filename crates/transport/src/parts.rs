@@ -7,7 +7,7 @@ use crate::{
 use airgraph_wire::mover_frame::{Frame, FrameKind, SelectiveAck};
 use airgraph_wire::schema::Digest;
 use airgraph_wire::v0::*;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,10 +82,17 @@ pub enum Assembly {
 pub struct Reassembler {
     pending: HashMap<MessageKey, Partial>,
     completed: VecDeque<Completed>,
-    finished: HashMap<MessageKey, (usize, ValidatedPath)>,
+    finished: HashMap<MessageKey, FinishedEntry>,
     retained_requests: HashMap<MessageKey, RetainedRequest>,
-    used: HashSet<MessageKey>,
+    used: HashMap<MessageKey, Duration>,
     reserved: usize,
+}
+
+#[derive(Debug)]
+struct FinishedEntry {
+    length: usize,
+    path: ValidatedPath,
+    expires_at: Duration,
 }
 
 #[derive(Debug)]
@@ -147,7 +154,10 @@ impl Reassembler {
         self.pending
             .get(&key)
             .is_some_and(|partial| partial.path == path && partial.lifetime == lifetime)
-            || (self.finished.get(&key).is_some_and(|(_, p)| *p == path)
+            || (self
+                .finished
+                .get(&key)
+                .is_some_and(|entry| entry.path == path)
                 && self
                     .completed
                     .iter()
@@ -286,14 +296,14 @@ impl Reassembler {
                 Err(MoverError::Conflict)
             };
         }
-        if let Some((previous, old_path)) = self.finished.get(&key) {
-            return if *previous == length && *old_path == path {
+        if let Some(entry) = self.finished.get(&key) {
+            return if entry.length == length && entry.path == path {
                 Ok(Admission::AlreadyComplete)
             } else {
                 Err(MoverError::Conflict)
             };
         }
-        if self.used.contains(&key) {
+        if self.used.contains_key(&key) {
             return Err(MoverError::Replay);
         }
         let session_count = self
@@ -323,14 +333,19 @@ impl Reassembler {
                 lifetime,
             },
         );
-        self.used.insert(key);
+        // Keep the admission guard for one more lifetime after a partial
+        // would ordinarily expire, so expiry cannot reopen its buffer.
+        self.used.insert(
+            key,
+            now.saturating_add(Duration::from_secs(2 * REQUEST_LIFETIME_SECS)),
+        );
         self.reserved += length;
         Ok(Admission::New)
     }
     pub fn receive(
         &mut self,
         authenticated: &AuthenticatedFrame,
-        _now: Duration,
+        now: Duration,
     ) -> Result<Assembly, MoverError> {
         let frame = authenticated.frame();
         let reply = match frame.kind {
@@ -344,12 +359,12 @@ impl Reassembler {
             reply,
             round: part_round(frame)?,
         };
-        if let Some((length, path)) = self.finished.get(&key) {
-            if *path != authenticated.path() {
+        if let Some(entry) = self.finished.get(&key) {
+            if entry.path != authenticated.path() {
                 return Err(MoverError::WrongPeer);
             }
-            check_part(frame, *length)?;
-            let count = length.div_ceil(PART_PAYLOAD_BYTES);
+            check_part(frame, entry.length)?;
+            let count = entry.length.div_ceil(PART_PAYLOAD_BYTES);
             return Ok(Assembly::Duplicate(complete_ack(frame.part_index, count)));
         }
         let partial = self.pending.get_mut(&key).ok_or(MoverError::Unvalidated)?;
@@ -374,7 +389,17 @@ impl Reassembler {
         let partial = self.pending.remove(&key).ok_or(MoverError::InvalidState)?;
         self.reserved -= partial.length;
         let bytes = reassemble_message(partial.chunks, partial.length)?;
-        self.finished.insert(key, (bytes.len(), partial.path));
+        let expires_at = now.saturating_add(Duration::from_secs(REQUEST_LIFETIME_SECS));
+        self.finished.insert(
+            key,
+            FinishedEntry {
+                length: bytes.len(),
+                path: partial.path,
+                expires_at,
+            },
+        );
+        let used_until = self.used.entry(key).or_insert(expires_at);
+        *used_until = (*used_until).max(expires_at);
         Ok(Assembly::Complete { bytes, ack })
     }
     pub fn expire(&mut self, now: Duration) -> Vec<MessageKey> {
@@ -390,11 +415,29 @@ impl Reassembler {
                 true
             }
         });
+        self.prune_replay_guards(now);
         expired
     }
+    fn prune_replay_guards(&mut self, now: Duration) {
+        let pending = &self.pending;
+        let completed = &self.completed;
+        let retained = &self.retained_requests;
+        let referenced = |key: &MessageKey| {
+            pending.contains_key(key)
+                || retained.contains_key(key)
+                || completed.iter().any(|item| &item.key == key)
+        };
+        self.finished
+            .retain(|key, entry| now < entry.expires_at || referenced(key));
+        let finished = &self.finished;
+        self.used.retain(|key, expires_at| {
+            now < *expires_at || finished.contains_key(key) || referenced(key)
+        });
+        self.release_replay_excess_capacity();
+    }
     pub(crate) fn retire_replies_to(&mut self, request: MessageKey) -> Vec<MessageKey> {
-        // Keep used keys until session retirement; cancellation cannot reopen
-        // a discarded prefix even if another route later matches the OPEN.
+        // Cancellation does not bypass the replay guard even if another
+        // route later matches the OPEN.
         let lifetime = AssemblyLifetime::ReplyTo(request);
         let mut retired = self.reclaim_partial(|_, p| p.lifetime == lifetime);
         retired.extend(self.reclaim_completed(|p| p.lifetime == lifetime));
@@ -412,7 +455,10 @@ impl Reassembler {
         self.reclaim_completed(|p| p.key.session == session);
         self.finished.retain(|k, _| k.session != session);
         self.retained_requests.retain(|k, _| k.session != session);
-        self.used.retain(|k| k.session != session);
+        self.used.retain(|k, _| k.session != session);
+        self.release_replay_excess_capacity();
+    }
+    fn release_replay_excess_capacity(&mut self) {
         shrink_excess_capacity(self.finished.len(), self.finished.capacity(), |target| {
             self.finished.shrink_to(target);
         });
@@ -685,6 +731,193 @@ impl SendWindow {
             });
         }
         Ok(ready)
+    }
+}
+
+#[cfg(test)]
+mod reassembly_tests {
+    use super::*;
+    use crate::session::Session;
+
+    const LIFETIME: Duration = Duration::from_secs(REQUEST_LIFETIME_SECS);
+
+    fn fixture() -> Session {
+        Session::slot_fixture([1; 16], "127.0.0.1:1700".parse().unwrap(), Duration::ZERO)
+    }
+
+    fn key(serial: u64, reply: bool) -> MessageKey {
+        let mut token = [0; 32];
+        token[..8].copy_from_slice(&serial.to_be_bytes());
+        MessageKey {
+            session: [1; 16],
+            token,
+            reply,
+            round: 0,
+        }
+    }
+
+    fn finish(
+        assembly: &mut Reassembler,
+        peer: &mut Session,
+        key: MessageKey,
+        now: Duration,
+    ) -> Vec<u8> {
+        let mut payload = key.round.to_be_bytes().to_vec();
+        payload.push(42);
+        let frame = peer
+            .sign_frame(
+                Frame {
+                    kind: if key.reply {
+                        FrameKind::ReplyPart
+                    } else {
+                        FrameKind::RequestPart
+                    },
+                    session: key.session,
+                    sequence: 0,
+                    token: key.token,
+                    part_index: 0,
+                    part_count: 1,
+                    payload,
+                    mac: None,
+                },
+                now,
+            )
+            .unwrap();
+        let checked = peer.authenticate(peer.peer(), &frame, now).unwrap();
+        match assembly.receive(&checked, now).unwrap() {
+            Assembly::Complete { bytes, .. } => bytes,
+            result => panic!("expected a complete transfer, got {result:?}"),
+        }
+    }
+
+    #[test]
+    fn replay_guard_survives_partial_expiry_then_releases_key() {
+        let mut assembly = Reassembler::default();
+        let path = fixture().path(Duration::ZERO).unwrap();
+        let request = key(1, false);
+        let two_lifetimes = LIFETIME * 2;
+        assert_eq!(
+            assembly
+                .admit(request, 1, path, Duration::ZERO, Duration::ZERO)
+                .unwrap(),
+            Admission::New
+        );
+
+        assert_eq!(assembly.expire(LIFETIME), [request]);
+        assert_eq!(assembly.reserved_bytes(), 0);
+        assert_eq!(assembly.next_deadline(), None);
+        for now in [LIFETIME, two_lifetimes - Duration::from_millis(1)] {
+            assert!(matches!(
+                assembly.admit(request, 1, path, now, Duration::ZERO),
+                Err(MoverError::Replay)
+            ));
+        }
+
+        assert!(assembly.expire(two_lifetimes).is_empty());
+        assert_eq!(
+            assembly
+                .admit(request, 1, path, two_lifetimes, Duration::ZERO)
+                .unwrap(),
+            Admission::New
+        );
+    }
+
+    #[test]
+    fn replay_guard_expires_finished_records_and_shrinks_burst_capacity() {
+        let mut assembly = Reassembler::default();
+        let mut peer = fixture();
+        let path = peer.path(Duration::ZERO).unwrap();
+        let completed_at = Duration::from_secs(10);
+        for serial in 0..1_100 {
+            let request = key(serial, false);
+            assembly
+                .admit(request, 1, path, Duration::ZERO, Duration::ZERO)
+                .unwrap();
+            assert_eq!(
+                finish(&mut assembly, &mut peer, request, completed_at),
+                [42]
+            );
+        }
+        let (finished, used) = assembly.replay_capacities();
+        assert!(finished > 1_024 && used > 1_024);
+
+        let expiry = completed_at + LIFETIME;
+        let before = expiry - Duration::from_millis(1);
+        assert!(assembly.expire(before).is_empty());
+        assert_eq!(
+            assembly
+                .admit(key(0, false), 1, path, before, Duration::ZERO)
+                .unwrap(),
+            Admission::AlreadyComplete
+        );
+        assert!(assembly.expire(expiry).is_empty());
+        assert!(matches!(
+            assembly.admit(key(0, false), 1, path, expiry, Duration::ZERO),
+            Err(MoverError::Replay)
+        ));
+        assert!(assembly.expire(LIFETIME * 2).is_empty());
+        let (finished, used) = assembly.replay_capacities();
+        assert!(finished <= 256 && used <= 256);
+    }
+
+    #[test]
+    fn replay_guard_keeps_pending_completed_and_retained_owners_until_release() {
+        let mut assembly = Reassembler::default();
+        let mut peer = fixture();
+        let path = peer.path(Duration::ZERO).unwrap();
+        let pending = key(1, true);
+        let completed = key(2, true);
+        let retained = key(3, false);
+        let owner = key(4, false);
+        for reply in [pending, completed] {
+            assembly
+                .admit_reply(reply, 1, path, Duration::ZERO, owner)
+                .unwrap();
+        }
+        let bytes = finish(&mut assembly, &mut peer, completed, Duration::ZERO);
+        assembly.defer_completed(completed, bytes, Some(owner), Duration::ZERO);
+        assembly
+            .admit(retained, 1, path, Duration::ZERO, Duration::ZERO)
+            .unwrap();
+        assert_eq!(
+            finish(&mut assembly, &mut peer, retained, Duration::ZERO),
+            [42]
+        );
+        assembly.retain_for_queued_reply(retained);
+
+        let cut = LIFETIME * 2;
+        assert!(assembly.expire(cut).is_empty());
+        assert_eq!(
+            assembly.admit_reply(pending, 1, path, cut, owner).unwrap(),
+            Admission::Existing
+        );
+        assert_eq!(
+            assembly
+                .admit_reply(completed, 1, path, cut, owner)
+                .unwrap(),
+            Admission::AlreadyComplete
+        );
+        assert_eq!(
+            assembly
+                .admit(retained, 1, path, cut, Duration::ZERO)
+                .unwrap(),
+            Admission::AlreadyComplete
+        );
+        assembly.retire_replies_to(owner);
+        assembly.release_request(retained);
+        assert!(assembly.expire(cut).is_empty());
+        for reply in [pending, completed] {
+            assert_eq!(
+                assembly.admit_reply(reply, 1, path, cut, owner).unwrap(),
+                Admission::New
+            );
+        }
+        assert_eq!(
+            assembly
+                .admit(retained, 1, path, cut, Duration::ZERO)
+                .unwrap(),
+            Admission::New
+        );
     }
 }
 
