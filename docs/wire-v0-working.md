@@ -104,10 +104,11 @@ outbound part is pending, so helper-session invalidation is not traffic-driven.
 (uncalibrated draft-9 value). It is not a new wire field or a depth controller.
 
 `DENSITY_TARGET=64` is the working `D*` for SPEC 2.5, measured in distinct
-boxes per read shelf. The census ceiling still uses
-`k_census = max(k_min, floor(log2(N-hat / 16)))`, or `k_min` when the estimate
-is below 16. Core evaluates the exact estimate. These choices are local
-policy and are not serialized or negotiated.
+boxes per read shelf. The working census ceiling uses
+`k_census = max(k_min, floor(log2(N-hat)))`, or `k_min` when the exact latest
+finalized estimate is below 1. The SPEC's census coefficient and `M` have no
+assigned values and are not applied. These choices are local policy and are
+not serialized or negotiated.
 
 M1 mover request retention uses the SPEC 5.4 working 75-second overall give-up,
 not a reader fast-fail timer. Final delivery releases foreground ownership but

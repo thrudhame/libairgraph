@@ -153,9 +153,13 @@ kind. At least one holder must reach the normal end of its read. Strictly more
 than half the shelves must measure for a round; its lower median represents
 it, with shelf key breaking ties. Two consecutive medians of at least 128
 permit one rise within the census ceiling. Medians of at most 32 permit one
-fall if the representative shelf's parent measures at most 64. A lower
-census cap also permits one step down per two fresh samples. Each depth
-change clears the samples. The registrants indicator is separate.
+fall if the representative shelf's parent measures at most 64. The working
+census ceiling is `max(k_min, floor(log2(N-hat)))` using the exact latest
+finalized estimate, or `k_min` when that estimate is less than 1. There is
+no ceiling before the first finalization. A lower ceiling clamps the live
+depth at once, observed only in opt-in depth tracing. A higher ceiling can
+allow a density rise but cannot cause one. Each depth change clears the
+samples. The registrants indicator is separate.
 
 `AG_K_BAND` carries both depths and the verified conversation and author
 certificate IDs. The CLI prints it as `k-band`; it does not block delivery or

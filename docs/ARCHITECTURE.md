@@ -711,9 +711,12 @@ round's distinct shelves must measure. The lower median is one device sample;
 a density fall measures the median shelf's parent using the same read.
 Shelf key breaks median ties. Directory listing counts remain informational.
 
-Each step changes depth by one rung after two fresh samples. The latest
-finalized census estimate supplies a rise ceiling and can pace descent
-without a parent probe. An open estimate keeps its original read depth;
+Each density step changes depth by one rung after two fresh samples. The
+latest finalized census estimate supplies a rise ceiling. Finalization,
+start/restore, and controller evaluation immediately clamp a higher depth
+to that ceiling in one change, without a parent read or density samples.
+Without a finalized estimate there is no ceiling. A census estimate never
+raises depth. An open estimate keeps its original read depth;
 the next cohort samples at the then-current depth. The depth checkpoint
 saves the current depth, the two-sample hysteresis window, and the latest
 evaluated round's boundary. Rolling the wall clock back cannot sample the

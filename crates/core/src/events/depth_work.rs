@@ -3,7 +3,7 @@
 use super::*;
 use crate::kcontrol::{Decision, census_cap_from_estimate};
 
-/// Opt-in local diagnostics for sampling and one-rung transitions.
+/// Opt-in local diagnostics for sampling and depth transitions.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DepthObservation {
     Round {
@@ -30,6 +30,7 @@ enum Reading {
 pub(super) struct DepthWork {
     rounds: BTreeMap<WallTime, BTreeMap<Shelf, Reading>>,
     parent: Option<Reading>,
+    pub(super) refresh_after_checkpoint: bool,
 }
 
 pub(super) struct MeasurementPage {
@@ -197,10 +198,19 @@ impl Node {
         Ok(())
     }
 
-    fn census_depth_cap(&self) -> Option<usize> {
+    pub(super) fn census_depth_cap(&self) -> Option<usize> {
         self.state.census.latest().map(|estimate| {
             census_cap_from_estimate(estimate.estimate(), self.kcontrol.minimum_depth())
         })
+    }
+
+    pub(super) fn clamp_census_depth(&mut self, cap: Option<usize>) -> bool {
+        let from = self.kcontrol.read_depth();
+        let Some(decision) = self.kcontrol.clamp_to_census(cap) else {
+            return false;
+        };
+        self.record_depth_change(from, decision);
+        true
     }
 
     pub(super) fn advance_depth_work(
@@ -209,11 +219,10 @@ impl Node {
     ) -> Result<Effects, StepError> {
         let previous = self.kcontrol.read_depth();
         let cap = self.census_depth_cap();
-        if cap.is_some_and(|cap| usize::from(previous) > cap) {
-            let decision = self.kcontrol.evaluate(cap, None);
-            if matches!(decision, Decision::CensusFall { .. }) {
-                return self.apply_depth_change(previous, decision, entropy);
-            }
+        if self.clamp_census_depth(cap)
+            || std::mem::take(&mut self.depth_work.refresh_after_checkpoint)
+        {
+            return self.refresh_depth_after_change(entropy);
         }
         match self.depth_work.parent {
             Some(Reading::Done(count)) => {
@@ -319,18 +328,34 @@ impl Node {
         decision: Decision,
         entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
-        let to = self.kcontrol.read_depth();
-        self.retire_inactive_reply_reads()?;
+        self.record_depth_change(from, decision);
+        self.refresh_depth_after_change(entropy)
+    }
+
+    fn record_depth_change(&mut self, from: u16, decision: Decision) {
         self.depth_work = DepthWork::default();
+        let measurements = self
+            .pulls
+            .iter()
+            .filter_map(|(&id, work)| work.pull.is_measurement().then_some(id))
+            .collect();
+        self.retire_reader_pulls(measurements);
         self.observe_depth(DepthObservation::Changed {
             from,
-            to,
+            to: self.kcontrol.read_depth(),
             census_cap: if let Decision::CensusFall { cap, .. } = decision {
                 Some(cap)
             } else {
                 None
             },
         });
+    }
+
+    fn refresh_depth_after_change(
+        &mut self,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        self.retire_inactive_reply_reads()?;
         let mut keys: Vec<_> = self.rings.keys().copied().collect();
         keys.sort_by_key(|key| (key.connection.0, key.family == AddressFamily::Ipv6));
         let mut effects = Vec::new();
@@ -1017,46 +1042,185 @@ mod tests {
     }
 
     #[test]
-    fn finalized_census_caps_rise_and_paces_descent() {
+    fn finalized_census_caps_rise_and_clamps_at_once() {
         let (mut node, mut entropy, ring) = wake_node(1);
-        node.kcontrol = KControl::new(2, 0);
-        node.state = Snapshot::with_conversation(private_receive_fixture(), None);
+        node.kcontrol = KControl::new(6, 0);
         node.enable_depth_observations();
-        let context = node.context_for(ring).unwrap();
-        let (shelf, heartbeat) = loop {
-            let heartbeat = make_heartbeat(1, 6, &mut entropy).unwrap();
-            let key = heartbeat.placement().key();
-            let shelf = Shelf::cut(4, key).unwrap();
-            if shelf.key() == key {
-                break (shelf, heartbeat);
-            }
-        };
+        let heartbeat = make_heartbeat(1, 2, &mut entropy).unwrap();
+        let shelf = heartbeat.placement();
         assert!(node.state.census.observe_data(2, shelf, 2, &[heartbeat]));
-        assert!(node.state.census.finalize(3).is_some());
+        let close = ClockSample {
+            wall: WallTime(Duration::from_secs(3 * v0::NETWORK_EPOCH_HOURS * 3600)),
+            ..node.last_clock
+        };
+        let effects = node
+            .step(Input::ClockAdvanced, close, &mut entropy)
+            .unwrap();
+        assert_eq!(node.kcontrol.read_depth(), 2);
         assert_eq!(node.census_depth_cap(), Some(2));
-        for epoch in 1..=2 {
-            complete_round(&mut node, context, epoch, 128);
-            node.advance_depth_work(&mut entropy).unwrap();
-            assert_eq!(node.kcontrol.read_depth(), 2);
-        }
-        node.kcontrol = KControl::new(4, 0);
-        for (epoch, expected) in [(3, 4), (4, 3), (5, 3), (6, 2)] {
-            complete_round(&mut node, context, epoch, 128);
-            node.advance_depth_work(&mut entropy).unwrap();
-            assert_eq!(node.kcontrol.read_depth(), expected);
+        let receipt = assert_depth_checkpoint(&node, &effects);
+        let effects = node.step(receipt, close, &mut entropy).unwrap();
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Emit(event) if matches!(decode_event(event), Ok(NodeEvent::CensusPressure { .. }))
+        )));
+        assert_eq!(node.rings[&ring].ring.epoch(), 3);
+        for _ in 0..2 {
+            node.kcontrol
+                .record_round(&BTreeMap::from([(shelf, Some(128))]));
         }
         assert_eq!(
-            node.take_depth_observations()
-                .into_iter()
-                .filter(|entry| matches!(
-                    entry,
-                    DepthObservation::Changed {
-                        census_cap: Some(2),
-                        ..
-                    }
-                ))
-                .count(),
-            2
+            node.kcontrol.evaluate(node.census_depth_cap(), None),
+            Decision::Hold
+        );
+        assert_eq!(
+            node.take_depth_observations(),
+            vec![DepthObservation::Changed {
+                from: 6,
+                to: 2,
+                census_cap: Some(2)
+            }]
+        );
+    }
+
+    fn assert_depth_checkpoint(node: &Node, effects: &Effects) -> Input {
+        use crate::recovery::{PersistOperation, decode_persist};
+
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Send(_)))
+        );
+        let mut writes = effects.iter().filter_map(|effect| match effect {
+            Effect::Persist(write) => Some(write),
+            _ => None,
+        });
+        let write = writes.next().expect("expected one checkpoint");
+        assert!(writes.next().is_none(), "expected only one checkpoint");
+        let (PersistOperation::Erase { state, .. } | PersistOperation::Replace { state }) =
+            decode_persist(write).unwrap()
+        else {
+            panic!("expected a full checkpoint");
+        };
+        assert_eq!(
+            Snapshot::decode(state).unwrap().depth_checkpoint,
+            Some(node.kcontrol.checkpoint())
+        );
+        Input::Durable(write.transaction)
+    }
+
+    fn empty_census(state: &mut Snapshot) {
+        let shelf = Shelf::cut(2, [0; 32]).unwrap();
+        assert!(state.census.observe_read(2, shelf, 2));
+        assert_eq!(state.census.finalize(3).unwrap().estimate(), (&[0][..], 1));
+    }
+
+    #[test]
+    fn restored_depth_above_the_census_ceiling_is_clamped_on_start() {
+        let (mut node, mut entropy, _) = wake_node(1);
+        let mut snapshot = Snapshot::default();
+        empty_census(&mut snapshot);
+        snapshot.depth_checkpoint = Some(KControl::new(6, 2).checkpoint());
+        node.online = false;
+        node.kcontrol = KControl::new(4, 2);
+        node.enable_depth_observations();
+        let saved = snapshot.encode(node.config.state_limit).unwrap();
+        let clock = node.last_clock;
+        let restored = node
+            .step(Input::Restore(saved), clock, &mut entropy)
+            .unwrap();
+        assert_eq!(node.kcontrol.read_depth(), 2);
+        let receipt = assert_depth_checkpoint(&node, &restored);
+        node.step(receipt, clock, &mut entropy).unwrap();
+
+        let start = Command::Start.encode(CommandId(1)).unwrap();
+        let starting = node.step(start, clock, &mut entropy).unwrap();
+        let receipt = assert_depth_checkpoint(&node, &starting);
+        node.step(receipt, clock, &mut entropy).unwrap();
+        assert_eq!(node.kcontrol.read_depth(), 2);
+        assert_eq!(
+            node.take_depth_observations(),
+            vec![DepthObservation::Changed {
+                from: 6,
+                to: 2,
+                census_cap: Some(2)
+            }]
+        );
+    }
+
+    #[test]
+    fn no_finalized_census_means_no_ceiling() {
+        let (mut node, mut entropy, _) = wake_node(1);
+        node.online = false;
+        node.kcontrol = KControl::new(6, 2);
+        let clock = node.last_clock;
+        let start = || Command::Start.encode(CommandId(1)).unwrap();
+        let shelf = Shelf::cut(2, [0; 32]).unwrap();
+        assert!(node.state.census.observe_read(2, shelf, 2));
+        assert_eq!(node.census_depth_cap(), None);
+        let before = node.step(start(), clock, &mut entropy).unwrap();
+        assert_eq!(node.kcontrol.read_depth(), 6);
+        let receipt = assert_depth_checkpoint(&node, &before);
+        node.step(receipt, clock, &mut entropy).unwrap();
+        let stop = Command::Stop.encode(CommandId(2)).unwrap();
+        let stopping = node.step(stop, clock, &mut entropy).unwrap();
+        let receipt = assert_depth_checkpoint(&node, &stopping);
+        node.step(receipt, clock, &mut entropy).unwrap();
+
+        assert!(node.state.census.finalize(3).is_some());
+        assert_eq!(node.census_depth_cap(), Some(2));
+        let after = node.step(start(), clock, &mut entropy).unwrap();
+        assert_eq!(node.kcontrol.read_depth(), 2);
+        assert_depth_checkpoint(&node, &after);
+    }
+
+    #[test]
+    fn census_evaluation_clamps_before_pending_parent_measurement() {
+        let (mut node, mut entropy, ring, _) = measurement_fixture(6);
+        empty_census(&mut node.state);
+        let shelf = Shelf::cut(5, [0; 32]).unwrap();
+        node.tenants
+            .insert(shelf, Tenant::new(shelf, Node::ttl(), 1024));
+        node.schedule_pulls(ring, PullScope::Wake(shelf), &mut entropy)
+            .unwrap();
+        let reader_ring = node.reader_pull_ring(ring).unwrap();
+        let ordinary = node.active_reader_pull(reader_ring.context, shelf).unwrap();
+        let parent = node
+            .start_shelf_measurement(&reader_ring, shelf, &mut entropy)
+            .unwrap();
+        node.depth_work.track_parent(parent);
+
+        let clock = node.last_clock;
+        let effects = node
+            .step(Input::ClockAdvanced, clock, &mut entropy)
+            .unwrap();
+        assert_eq!(node.kcontrol.read_depth(), 0);
+        assert!(node.depth_work.parent.is_none());
+        assert!(!node.pulls.contains_key(&parent));
+        let receipt = assert_depth_checkpoint(&node, &effects);
+        node.step(receipt, clock, &mut entropy).unwrap();
+        assert!(node.pulls.contains_key(&ordinary));
+        assert!(
+            !node
+                .tenants
+                .get_mut(&shelf)
+                .unwrap()
+                .offer_wake(shelf, [1; 16])
+        );
+        assert!(
+            node.pulls
+                .values()
+                .any(|work| { !work.pull.is_measurement() && work.pull.shelf.depth() == 0 })
+        );
+        assert!(
+            node.registration_lookups
+                .keys()
+                .any(|&(_, (_, rung))| rung == 1)
+                || node
+                    .registrations
+                    .jobs()
+                    .iter()
+                    .any(|job| job.write_depth == 1)
         );
     }
 }
