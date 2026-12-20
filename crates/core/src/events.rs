@@ -7068,6 +7068,12 @@ impl Node {
                         Err(_) => all_valid = false,
                     }
                 }
+                // A measurement owns a shelf pull too. An ask serving only a
+                // copy consumer has no shelf walk to contribute to the census.
+                let real_pull = consumers
+                    .iter()
+                    .any(|consumer| self.pulls.contains_key(consumer));
+                let census_changed = real_pull && self.observe_shelf_census(ask.shelf, &verified);
                 if let Some(id) = self.asks.measurement(token) {
                     self.observe(|| PolicyObservation::DataVerified {
                         token,
@@ -7087,12 +7093,13 @@ impl Node {
                         },
                         entropy,
                     )?);
-                    return Ok(effects);
+                    return if census_changed {
+                        self.persist(AfterDurable::Effects(effects))
+                    } else {
+                        Ok(effects)
+                    };
                 }
                 let single_copy_checked = !finite_get && all_valid;
-                let real_pull = consumers
-                    .iter()
-                    .any(|consumer| self.pulls.contains_key(consumer));
                 let process = consumers.iter().any(|consumer| {
                     self.pulls.contains_key(consumer)
                         && self
@@ -7187,27 +7194,12 @@ impl Node {
                         entropy,
                         read,
                     )?;
-                    return if knock_changed {
+                    return if census_changed || knock_changed {
                         self.persist(AfterDurable::Effects(effects))
                     } else {
                         Ok(effects)
                     };
                 }
-                // Census trials belong to fetched envelopes, irrespective of
-                // later admission or stream processing, not to retained holdings.
-                let network_epoch = Self::network_epoch(self.last_clock);
-                let census_changed = ask.shelf.depth()
-                    == self
-                        .state
-                        .census
-                        .read_depth(network_epoch)
-                        .unwrap_or(self.kcontrol.read_depth())
-                    && self.state.census.observe_data(
-                        network_epoch,
-                        ask.shelf,
-                        v0::CENSUS_GAP_CAP,
-                        &verified,
-                    );
                 let now = self.current_wall();
                 // Tag every exact verified answer, including read-only DATA,
                 // recognition continuations and already-held protocol IDs.
@@ -7323,6 +7315,22 @@ impl Node {
         }
         effects.extend(self.advance_copies(key, entropy)?);
         Ok(effects)
+    }
+
+    fn observe_shelf_census(&mut self, shelf: Shelf, verified: &[VerifiedBox]) -> bool {
+        // Census trials use fetched envelopes before stream processing or
+        // admission. A cohort keeps its original depth once it has a sample.
+        let epoch = Self::network_epoch(self.last_clock);
+        let sample_depth = self
+            .state
+            .census
+            .read_depth(epoch)
+            .unwrap_or(self.kcontrol.read_depth());
+        shelf.depth() == sample_depth
+            && self
+                .state
+                .census
+                .observe_data(epoch, shelf, v0::CENSUS_GAP_CAP, verified)
     }
 
     fn offer_verified_data(
@@ -14520,6 +14528,19 @@ mod observation_tests {
         assert_eq!(node.last_clock, last_clock);
     }
 
+    pub(super) struct BoxEntropy(pub(super) u64);
+
+    impl Entropy for BoxEntropy {
+        fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+            for chunk in bytes.chunks_mut(32) {
+                self.0 += 1;
+                let hash = airgraph_crypto::digest::hash_raw(&self.0.to_be_bytes());
+                chunk.copy_from_slice(&hash[..chunk.len()]);
+            }
+            Ok(())
+        }
+    }
+
     pub(super) struct Sequence(u8);
 
     impl Entropy for Sequence {
@@ -18372,28 +18393,7 @@ mod observation_tests {
             }
 
             fn on_shelf(shelf: Shelf) -> Self {
-                let (mut node, mut entropy, _, _) = pull_input();
-                node.kcontrol = KControl::new(1, 1);
-                node.config.tenant_capacity = 1024 * 1024;
-                node.last_clock.wall = WallTime(Duration::from_secs(
-                    (COHORT + 1) * v0::NETWORK_EPOCH_HOURS * 3600 + 1,
-                ));
-                node.rings.clear();
-                node.initialize_rings(node.last_clock, &mut entropy)
-                    .unwrap();
-                node.pulls.clear();
-                node.online = true;
-                node.new_archive_boxes = Some(Vec::new());
-                node.enable_observations();
-                let ring = &mut node.rings.values_mut().next().unwrap().ring;
-                assert!(ring.joined(ring.context()));
-                assert!(ring.registrations_scheduled(ring.context()));
-                let mut fixture = Self {
-                    node,
-                    entropy,
-                    shelf,
-                    bodies: BTreeMap::new(),
-                };
+                let mut fixture = Self::empty(shelf);
                 for _ in 0..2 {
                     let held = fixture.heartbeat(COHORT);
                     fixture.node.hold_box((
@@ -18415,6 +18415,31 @@ mod observation_tests {
                 fixture
             }
 
+            fn empty(shelf: Shelf) -> Self {
+                let (mut node, mut entropy, _, _) = pull_input();
+                node.kcontrol = KControl::new(1, 1);
+                node.config.tenant_capacity = 1024 * 1024;
+                node.last_clock.wall = WallTime(Duration::from_secs(
+                    (COHORT + 1) * v0::NETWORK_EPOCH_HOURS * 3600 + 1,
+                ));
+                node.rings.clear();
+                node.initialize_rings(node.last_clock, &mut entropy)
+                    .unwrap();
+                node.pulls.clear();
+                node.online = true;
+                node.new_archive_boxes = Some(Vec::new());
+                node.enable_observations();
+                let ring = &mut node.rings.values_mut().next().unwrap().ring;
+                assert!(ring.joined(ring.context()));
+                assert!(ring.registrations_scheduled(ring.context()));
+                Self {
+                    node,
+                    entropy,
+                    shelf,
+                    bodies: BTreeMap::new(),
+                }
+            }
+
             fn heartbeat(&mut self, cohort: u64) -> VerifiedBox {
                 // At write depth 2 the exact-key opening at our read depth 1
                 // is possible when the extra bit is zero.
@@ -18425,6 +18450,14 @@ mod observation_tests {
             }
 
             fn first_get(&mut self, shelf: Shelf) -> NetworkMetadata {
+                self.first_get_with_owner(shelf, |_, _| {})
+            }
+
+            fn first_get_with_owner(
+                &mut self,
+                shelf: Shelf,
+                install_owner: impl FnOnce(&mut Node, PullId),
+            ) -> NetworkMetadata {
                 let node = &mut self.node;
                 let key = node.config.rings[0].key;
                 let context = node.context_for(key).unwrap();
@@ -18451,6 +18484,7 @@ mod observation_tests {
                 lookup.observe_reply(holder.id, &[]);
                 assert!(lookup.advance_lookup(1).is_empty() && lookup.settled());
                 node.pulls.insert(id, Discovery::new(lookup, pull));
+                install_owner(node, id);
                 let issued = node.advance_pulls(&mut self.entropy).unwrap();
                 let index = only_send(&issued);
                 assert_eq!(index.metadata.recipient, holder);
@@ -18562,6 +18596,163 @@ mod observation_tests {
                 assert!(self.node.pending.is_none());
                 saved
             }
+        }
+
+        fn own_card_reader(depth: u16) -> Reader {
+            let mut reader = Reader::empty(Shelf::cut(depth, [0; 32]).unwrap());
+            let node = &mut reader.node;
+            node.kcontrol = KControl::new(depth, 0);
+            node.state.self_identity = Some(
+                crate::identity::provision_fresh_identity(
+                    &airgraph_crypto::Secret::new([1; 32]),
+                    airgraph_crypto::Secret::new([2; 32]),
+                )
+                .unwrap(),
+            );
+            assert!(node.state.conversations.is_empty());
+            reader.shelf = node.prepare_card_read(COHORT + 1).unwrap().unwrap();
+            assert!(node.read_only_card(reader.shelf).is_some());
+            reader
+        }
+
+        #[test]
+        fn card_read_at_the_estimates_depth_counts_toward_the_census() {
+            let mut reader = own_card_reader(M1_CARD_DEPTH);
+            let mut entropy = BoxEntropy(0);
+            let heartbeat = std::iter::from_fn(|| {
+                Some(make_heartbeat(COHORT, M1_CARD_DEPTH, &mut entropy).unwrap())
+            })
+            .find(|boxed| boxed.placement() == reader.shelf)
+            .unwrap();
+            let id = heartbeat.id();
+            reader.data(reader.shelf, &[heartbeat]);
+            assert!(reader.node.card_read.as_ref().unwrap().seen.contains(&id));
+            assert!(reader.node.tenants.is_empty());
+            let census = &mut reader.node.state.census;
+            let result = census.finalize(COHORT + 2).expect("card shelf sample");
+            assert_eq!(result.read_depth, M1_CARD_DEPTH);
+            assert_eq!(result.estimate(), (&[0x10, 0][..], 1));
+            assert_eq!(census.pressure().unwrap().observed_heartbeats, 1);
+        }
+
+        #[test]
+        fn card_read_at_another_depth_is_not_combined() {
+            let mut reader = own_card_reader(M1_CARD_DEPTH);
+            let pinned = Shelf::cut(M1_CARD_DEPTH - 1, reader.shelf.key()).unwrap();
+            assert!(reader.node.state.census.observe_read(COHORT + 1, pinned, 0));
+            let before = reader.node.state.census.value();
+            let (effects, _) = reader.data(reader.shelf, &[]);
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Persist(_)))
+            );
+            assert_eq!(reader.node.state.census.value(), before);
+        }
+
+        fn heartbeat_page(shelf: Shelf, heartbeat: &VerifiedBox) -> Response {
+            let snapshot = fingerprint_from_digest(
+                hash_canonical(&set_fingerprint_preimage([heartbeat.id()])).unwrap(),
+            );
+            Response::Data(Verb::Data {
+                shelf: shelf.placement(),
+                snapshot,
+                boxes: vec![heartbeat.bytes().to_vec()],
+            })
+        }
+
+        #[test]
+        fn read_only_candidate_read_counts_under_the_same_gate() {
+            let shelf = Shelf::cut(1, [0; 32]).unwrap();
+            for eligible in [false, true] {
+                let mut reader = Reader::empty(shelf);
+                if !eligible {
+                    reader.node.kcontrol = KControl::new(2, 1);
+                }
+                let heartbeat = reader.heartbeat(COHORT);
+                let get = reader.first_get_with_owner(shelf, |node, id| {
+                    node.candidate_pulls.insert(
+                        id,
+                        first_contact_opening::CandidatePull {
+                            owners: BTreeMap::new(),
+                            exclusive: true,
+                            seen: Some(BTreeSet::new()),
+                        },
+                    );
+                });
+                receive_answer(
+                    &mut reader.node,
+                    get,
+                    heartbeat_page(shelf, &heartbeat),
+                    &mut reader.entropy,
+                );
+                assert!(reader.node.tenants.is_empty());
+                let census = &mut reader.node.state.census;
+                assert_eq!(census.finalize(COHORT + 2).is_some(), eligible);
+                if eligible {
+                    let pressure = census.pressure().unwrap();
+                    assert_eq!(
+                        (pressure.observed_heartbeats, pressure.observed_shelves),
+                        (1, 1)
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn copy_single_check_stays_outside_the_census() {
+            let shelf = Shelf::cut(1, [0; 32]).unwrap();
+            let mut reader = Reader::empty(shelf);
+            let heartbeat = reader.heartbeat(COHORT);
+            let node = &mut reader.node;
+            let key = node.config.rings[0].key;
+            let context = node.context_for(key).unwrap();
+            let holder = holder_peer(9);
+            wake_contact(node, key, holder);
+            let id = node.allocate_pull_id().unwrap();
+            node.copy_consumers.insert(
+                id,
+                CopyKey {
+                    ring: key,
+                    blob: heartbeat.id(),
+                },
+            );
+            let ask = Ask {
+                context,
+                remote: holder.id,
+                shelf,
+                kind: AskKind::Get {
+                    fingerprint: empty_fingerprint().unwrap(),
+                },
+            };
+            let mut issued = Vec::new();
+            node.schedule_ask(id, ask, &mut reader.entropy, &mut issued)
+                .unwrap();
+            let sent = only_send(&issued).metadata;
+            let effects = receive_answer(
+                node,
+                sent,
+                heartbeat_page(shelf, &heartbeat),
+                &mut reader.entropy,
+            );
+            assert!(node.asks.ask(sent.request).is_none());
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Persist(_)))
+            );
+            assert!(node.state.census.finalize(COHORT + 2).is_none());
+        }
+
+        #[test]
+        fn census_change_on_a_read_only_read_is_persisted() {
+            let mut reader = own_card_reader(M1_CARD_DEPTH);
+            let (effects, _) = reader.data(reader.shelf, &[]);
+            let mut saved = reader.acknowledge_checkpoint(effects);
+            assert!(saved.inbound_knocks.is_empty());
+            let result = saved.census.finalize(COHORT + 2).unwrap();
+            assert_eq!(result.read_depth, M1_CARD_DEPTH);
+            assert_eq!(result.estimate(), (&[0][..], 1));
         }
 
         #[test]

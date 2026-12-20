@@ -135,6 +135,14 @@ flight, including during delivery and serial carrier changes. A slot returns
 when the directory flight ends; mover delivery alone leaves the reply pending.
 Waiting for this window does not change lookup membership or per-walk width.
 
+Every shelf walk offers its verified DATA to the census, including read-only
+card, acceptance-candidate and measurement reads. An open estimate accepts
+only its pinned read depth (the live read depth before the first sample).
+The fixed card rung therefore contributes only at that rung, and a parent
+measurement is outside a sample at the live child depth. Changes from
+read-only walks are checkpointed. A mailbox single-copy check is outside
+the census because it does not walk a shelf.
+
 The working v0 C ABI reports census pressure as observed heartbeat and shelf
 counts plus the read depth. Its optional expectation uses a big-endian
 numerator in the event payload and a separate denominator, and only compares
