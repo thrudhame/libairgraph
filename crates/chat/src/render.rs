@@ -378,7 +378,28 @@ impl<W: Write> Terminal<W> {
         self.prompt_visible = false;
     }
 
+    pub fn commit_input(&mut self) -> io::Result<()> {
+        self.out.write_all(b"\n")?;
+        self.out.flush()?;
+        self.input_received();
+        Ok(())
+    }
+
     pub fn show(&mut self, lines: &[u8], active: Option<&str>) -> io::Result<()> {
+        self.show_with_edit(lines, active, None)
+    }
+
+    pub fn redraw_prompt(&mut self, active: Option<&str>, edit: (&str, usize)) -> io::Result<()> {
+        self.clear_prompt()?;
+        self.show_with_edit(b"", active, Some(edit))
+    }
+
+    pub fn show_with_edit(
+        &mut self,
+        lines: &[u8],
+        active: Option<&str>,
+        edit: Option<(&str, usize)>,
+    ) -> io::Result<()> {
         if self.mode == Mode::Plain {
             if !lines.is_empty() {
                 self.out.write_all(lines)?;
@@ -387,19 +408,31 @@ impl<W: Write> Terminal<W> {
             return Ok(());
         }
         if !lines.is_empty() {
-            if self.prompt_visible {
-                self.out.write_all(b"\r\x1b[2K")?;
-            }
+            self.clear_prompt()?;
             self.out.write_all(lines)?;
-            self.prompt_visible = false;
         }
         if !self.prompt_visible {
             match active {
                 Some(label) => write!(self.out, "[{label}]> ")?,
                 None => self.out.write_all(b"> ")?,
             }
+            if let Some((buffer, cursor)) = edit {
+                self.out.write_all(buffer.as_bytes())?;
+                let remaining = buffer[cursor..].chars().count();
+                if remaining != 0 {
+                    write!(self.out, "\x1b[{remaining}D")?;
+                }
+            }
             self.out.flush()?;
             self.prompt_visible = true;
+        }
+        Ok(())
+    }
+
+    fn clear_prompt(&mut self) -> io::Result<()> {
+        if self.prompt_visible {
+            self.out.write_all(b"\r\x1b[2K")?;
+            self.prompt_visible = false;
         }
         Ok(())
     }
@@ -479,6 +512,23 @@ mod tests {
         assert_eq!(
             terminal.out,
             b"Connecting...\n[ark]> \r\x1b[2K[12:00] [new in bob] bob: hi\n[ark]> "
+        );
+    }
+
+    #[test]
+    fn interactive_message_reprints_the_draft_at_its_cursor() {
+        let mut terminal = Terminal::new(Vec::new(), Mode::Interactive);
+        terminal.show(b"", Some("ark")).unwrap();
+        terminal.redraw_prompt(Some("ark"), ("hélo", 3)).unwrap();
+        let mut lines = Vec::new();
+        message(&mut lines, Mode::Interactive, "12:00", "bob", true, "hi").unwrap();
+        terminal
+            .show_with_edit(&lines, Some("ark"), Some(("hélo", 3)))
+            .unwrap();
+        terminal.commit_input().unwrap();
+        assert_eq!(
+            terminal.out,
+            "[ark]> \r\x1b[2K[ark]> hélo\x1b[2D\r\x1b[2K[12:00] [new in bob] bob: hi\n[ark]> hélo\x1b[2D\n".as_bytes()
         );
     }
 

@@ -17,11 +17,14 @@ use airgraph_transport::{
 use clap::Parser;
 use history::{Direction, Log, PendingSends, Record};
 use mode::Mode;
+#[cfg(test)]
+use prompt::Key;
+use prompt::{EditAction, InputEvent, PromptEditor};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
@@ -41,6 +44,7 @@ mod mode;
 mod probe;
 #[path = "../../cli/src/profiles.rs"]
 mod profiles;
+mod prompt;
 mod render;
 
 const POLL: Duration = Duration::from_millis(25);
@@ -1475,24 +1479,48 @@ fn apply_output(
     })
 }
 
-fn console() -> io::Result<Receiver<io::Result<String>>> {
+type ReadKeys<'a> = dyn FnMut() -> io::Result<Option<InputEvent>> + 'a;
+
+enum Console<'a> {
+    Lines(Receiver<io::Result<InputEvent>>),
+    Keys(Box<ReadKeys<'a>>),
+}
+
+impl Console<'_> {
+    fn next(&mut self) -> io::Result<Option<InputEvent>> {
+        match self {
+            Self::Lines(lines) => match lines.try_recv() {
+                Ok(line) => line.map(Some),
+                Err(TryRecvError::Disconnected) => Ok(Some(InputEvent::Eof)),
+                Err(TryRecvError::Empty) => Ok(None),
+            },
+            Self::Keys(read) => read(),
+        }
+    }
+}
+
+fn console(raw_input: bool) -> io::Result<Console<'static>> {
+    if raw_input {
+        let mut input = prompt::TerminalInput::open()?;
+        return Ok(Console::Keys(Box::new(move || input.next())));
+    }
     let (tx, rx) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("chat-input".into())
         .spawn(move || {
             for line in io::stdin().lock().lines() {
-                if tx.send(line).is_err() {
+                if tx.send(line.map(InputEvent::Line)).is_err() {
                     break;
                 }
             }
         })?;
-    Ok(rx)
+    Ok(Console::Lines(rx))
 }
 
-fn install_stop_handlers(_no_input: bool) -> Result<()> {
+fn install_stop_handlers(_handle_termination: bool) -> Result<()> {
     ctrlc::set_handler(|| STOP_REQUESTED.store(true, Ordering::Relaxed))?;
     #[cfg(unix)]
-    if _no_input {
+    if _handle_termination {
         install_termination_handler()?;
     }
     Ok(())
@@ -1522,12 +1550,13 @@ fn install_termination_handler() -> io::Result<()> {
 fn run_chat(
     node: &mut BlockingNode,
     chat: &mut Chat,
-    keys: Option<Receiver<io::Result<String>>>,
+    mut keys: Option<Console<'_>>,
     stop: &AtomicBool,
     mode: Mode,
     trace: bool,
     out: impl Write,
 ) -> Result<()> {
+    let mut editor = matches!(keys, Some(Console::Keys(_))).then(PromptEditor::default);
     let mut terminal = render::Terminal::new(out, mode);
     let mut lines = Vec::new();
     chat.resume_pending(node, mode, &mut lines)?;
@@ -1543,29 +1572,56 @@ fn run_chat(
     terminal.show(&lines, chat.active_label())?;
     lines.clear();
     while !stop.load(Ordering::Relaxed) {
-        if let Some(keys) = &keys {
-            match keys.try_recv() {
-                Ok(line) => {
-                    terminal.input_received();
-                    match input(&line?) {
-                        Ok(Input::Quit) => return Ok(()),
-                        Ok(command) => {
-                            let result = run_command(command, chat, node, mode, &mut lines);
-                            finish_command(result, mode, &mut lines)?;
-                        }
-                        Err(detail) => render::error(&mut lines, mode, detail)?,
+        let event = keys.as_mut().map(Console::next).transpose()?.flatten();
+        // Drain queued keystrokes without spending the network wait on each key.
+        let wait = if matches!(event, Some(InputEvent::Key(_))) {
+            Duration::ZERO
+        } else {
+            POLL
+        };
+        let line = match event {
+            Some(InputEvent::Line(line)) => {
+                terminal.input_received();
+                Some(line)
+            }
+            Some(InputEvent::Key(key)) => {
+                let editor = editor.as_mut().expect("key input has an editor");
+                match editor.apply(key) {
+                    EditAction::Redraw => {
+                        terminal.redraw_prompt(chat.active_label(), editor.edit())?;
+                        None
                     }
+                    EditAction::Submit(line) => {
+                        terminal.commit_input()?;
+                        Some(line)
+                    }
+                    EditAction::Interrupt | EditAction::Eof => {
+                        terminal.commit_input()?;
+                        return Ok(());
+                    }
+                    EditAction::Noop => None,
                 }
-                Err(TryRecvError::Disconnected) => return Ok(()),
-                Err(TryRecvError::Empty) => {}
+            }
+            Some(InputEvent::Eof) => return Ok(()),
+            None => None,
+        };
+        if let Some(line) = line {
+            match input(&line) {
+                Ok(Input::Quit) => return Ok(()),
+                Ok(command) => {
+                    let result = run_command(command, chat, node, mode, &mut lines);
+                    finish_command(result, mode, &mut lines)?;
+                }
+                Err(detail) => render::error(&mut lines, mode, detail)?,
             }
         }
         chat.advance_probes(node, mode, &mut lines)?;
-        terminal.show(&lines, chat.active_label())?;
+        let edit = editor.as_ref().map(PromptEditor::edit);
+        terminal.show_with_edit(&lines, chat.active_label(), edit)?;
         lines.clear();
-        if let Some(row) = node.poll_output(POLL)? {
+        if let Some(row) = node.poll_output(wait)? {
             let entry = apply_output(row, chat, node, mode, trace, &mut lines)?;
-            terminal.show(&lines, chat.active_label())?;
+            terminal.show_with_edit(&lines, chat.active_label(), edit)?;
             lines.clear();
             if let Some(entry) = entry {
                 node.acknowledge(entry)?;
@@ -1760,6 +1816,8 @@ fn run(args: Args) -> Result<()> {
     } else {
         Mode::detect(args.plain, args.interactive)
     };
+    let raw_input =
+        mode == Mode::Interactive && io::stdin().is_terminal() && io::stdout().is_terminal();
     let data = match &args.data {
         Some(data) => data.clone(),
         None => std::env::current_exe()?
@@ -1771,7 +1829,7 @@ fn run(args: Args) -> Result<()> {
     let ip = node_ip(args.ip, &seeds)?;
     let recipe = profiles::load_recipe(&args.profile)?;
     ensure_state(&data).map_err(|error| format!("{}: {error}", data.display()))?;
-    install_stop_handlers(args.no_input)?;
+    install_stop_handlers(args.no_input || raw_input)?;
     let mut node = start_chat_node(&args, &data, ip, seeds, &recipe)
         .map_err(|error| format!("{}: {error}", data.join("state").display()))?;
     if args.distribution_centre {
@@ -1787,7 +1845,7 @@ fn run(args: Args) -> Result<()> {
         run_chat(
             &mut node,
             &mut chat,
-            (!args.no_input).then(console).transpose()?,
+            (!args.no_input).then(|| console(raw_input)).transpose()?,
             &STOP_REQUESTED,
             mode,
             args.trace,
@@ -1848,6 +1906,71 @@ mod tests {
             assert_eq!(policy.window_epochs, 16);
             assert_eq!(policy.settle_epochs, 4);
         }
+    }
+
+    #[test]
+    fn run_chat_recalls_commands_and_preserves_a_draft_during_live_output() {
+        use std::cell::RefCell;
+
+        struct Transcript<'a>(&'a RefCell<Vec<u8>>);
+
+        impl Write for Transcript<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("chat");
+        ensure_state(&data).unwrap();
+        let addr = node_address("127.0.0.1".parse().unwrap(), None).unwrap();
+        let args =
+            Args::try_parse_from(["airgraph-chat", "--port", &addr.port().to_string()]).unwrap();
+        let recipe = profiles::load_recipe(&args.profile).unwrap();
+        let mut node = start_chat_node(&args, &data, addr.ip(), vec![addr], &recipe).unwrap();
+        let mut chat = Chat::new(Vec::new(), data.join(FILE_NAME)).unwrap();
+
+        let transcript = RefCell::new(Vec::new());
+        let mut first = Some(Key::Char('x'));
+        let mut tail = [Key::CtrlU]
+            .into_iter()
+            .chain("/help".chars().map(Key::Char))
+            .chain([Key::Enter, Key::Char('d'), Key::Up, Key::Down, Key::CtrlC]);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let keys = Console::Keys(Box::new(|| {
+            if let Some(key) = first.take() {
+                return Ok(Some(InputEvent::Key(key)));
+            }
+            assert!(Instant::now() < deadline, "no Ready event");
+            let ready = transcript
+                .borrow()
+                .windows(7)
+                .any(|bytes| bytes == b"Ready.\n");
+            Ok(ready.then(|| tail.next()).flatten().map(InputEvent::Key))
+        }));
+        run_chat(
+            &mut node,
+            &mut chat,
+            Some(keys),
+            &AtomicBool::new(false),
+            Mode::Interactive,
+            false,
+            Transcript(&transcript),
+        )
+        .unwrap();
+        node.stop().unwrap();
+
+        let output = String::from_utf8(transcript.into_inner()).unwrap();
+        assert!(output.contains("> x\r\x1b[2KReady.\n> x"), "{output:?}");
+        assert!(output.contains("> /help\n"), "{output:?}");
+        assert!(
+            output.contains("> d\r\x1b[2K> /help\r\x1b[2K> d"),
+            "{output:?}"
+        );
     }
 
     #[test]
