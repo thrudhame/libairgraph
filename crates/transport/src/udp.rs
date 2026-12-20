@@ -700,6 +700,7 @@ struct Outbound {
     relay: Option<RelayReturn>,
     endpoint_paths: Vec<ValidatedPath>,
     born: Duration,
+    phase_started: Duration,
     redialed: bool,
 }
 
@@ -1276,6 +1277,23 @@ impl UdpMover {
     }
     pub fn active_context(&self) -> Option<GenerationContext> {
         self.owner.map(|(context, _)| context)
+    }
+    pub(crate) fn observed_local_for_context(&self, now: Duration) -> Option<SocketAddr> {
+        self.active_context()?;
+        self.peers
+            .iter()
+            .filter_map(|(&peer, &id)| {
+                let session = self.sessions.get(&id)?;
+                if !session.is_current(now) || self.stale_request_paths.contains(&(id, peer)) {
+                    return None;
+                }
+                let pointer = session.observed_local()?;
+                Some((session.expires_at(), id, pointer))
+            })
+            // Expiry orders sessions by challenge acceptance, when the
+            // observed address was learned. Traffic does not renew it.
+            .max_by_key(|(expiry, id, _)| (*expiry, *id))
+            .map(|(_, _, pointer)| pointer)
     }
     /// Inspect occupancy without ticking the mover or touching its queues.
     pub(crate) fn outbound_transfers(&self) -> usize {
@@ -3037,10 +3055,11 @@ impl UdpMover {
                 let Some(send) = &mut outgoing.send else {
                     return Ok(output);
                 };
-                if !std::mem::replace(&mut send.admitted, true)
-                    && let Some(events) = &mut self.observations
-                {
-                    events.push(outgoing.observe(key, "remote_admitted", "message_admitted"));
+                if !std::mem::replace(&mut send.admitted, true) {
+                    outgoing.phase_started = now;
+                    if let Some(events) = &mut self.observations {
+                        events.push(outgoing.observe(key, "remote_admitted", "message_admitted"));
+                    }
                 }
                 *send_progress = IngressSend::Progress;
                 Ok(output)
@@ -3066,9 +3085,12 @@ impl UdpMover {
                 let Some(send) = &mut outgoing.send else {
                     return Ok(output);
                 };
-                let sample = send
+                let (progressed, sample) = send
                     .window
-                    .acknowledge_at(SelectiveAck::decode(&frame.payload[9..])?, now)?;
+                    .acknowledge_progress_at(SelectiveAck::decode(&frame.payload[9..])?, now)?;
+                if progressed {
+                    outgoing.phase_started = now;
+                }
                 if let Some(sample) = sample {
                     self.sessions
                         .get_mut(&frame.session)
@@ -4218,8 +4240,7 @@ impl UdpMover {
         };
         // An opener may have reserved receiver state. Only this unsent body
         // moves; the peer's assembly and replay record remain its own.
-        self.stale_request_paths
-            .insert((key.session, outgoing.target));
+        self.mark_session_route_stale(key.session, outgoing.target);
         self.queued_bytes += body.len();
         self.queued.push_back(Queued {
             metadata: outgoing.metadata,
@@ -4245,6 +4266,27 @@ impl UdpMover {
             retry_born: Some(outgoing.born),
         });
         true
+    }
+
+    fn mark_session_route_stale(&mut self, session: [u8; 16], peer: SocketAddr) {
+        // Keep the session installed for transfers and exact reply paths that
+        // already own it; only fresh request selection excludes this route.
+        self.stale_request_paths.insert((session, peer));
+    }
+
+    fn mark_silent_send_route_stale(&mut self, key: MessageKey, now: Duration) {
+        let outgoing = &self.outgoing[&key];
+        if outgoing.reply || outgoing.send.is_none() {
+            return;
+        }
+        if let Some(session) = self.sessions.get(&key.session)
+            && session.is_current(now)
+            && session
+                .last_inbound()
+                .is_none_or(|at| at <= outgoing.phase_started)
+        {
+            self.mark_session_route_stale(key.session, session.peer());
+        }
     }
 
     /// Explicit maintenance, after a driver drain or by a standalone caller.
@@ -4603,6 +4645,7 @@ impl UdpMover {
                     relay: queued.relay,
                     endpoint_paths: Vec::new(),
                     born,
+                    phase_started: now,
                     redialed: queued.retry_born.is_some(),
                 },
             );
@@ -4610,13 +4653,7 @@ impl UdpMover {
         self.queued = wait;
         let mut open_exhausted = Vec::new();
         let mut retired = Vec::new();
-        let mut retire_reasons = self.observations.as_ref().map(|_| Vec::new());
-        let mut retire = |key, reason, outcome| {
-            retired.push((key, outcome));
-            if let Some(reasons) = &mut retire_reasons {
-                reasons.push(reason);
-            }
-        };
+        let mut retire = |key, reason, outcome| retired.push((key, reason, outcome));
         for (key, outgoing) in &mut self.outgoing {
             if request_expired(outgoing.born, now) {
                 retire(*key, "request_lifetime", NetworkOutcome::GaveUp);
@@ -4736,14 +4773,19 @@ impl UdpMover {
                 }
             }
         }
-        for (index, (key, outcome)) in retired.into_iter().enumerate() {
-            let reason = retire_reasons.as_ref().map(|reasons| reasons[index]);
+        for (key, reason, outcome) in retired {
+            if matches!(
+                reason,
+                "part_retries" | "delivery_retries" | "request_lifetime"
+            ) {
+                self.mark_silent_send_route_stale(key, now);
+            }
             if outcome == NetworkOutcome::RelayHopHandedOff {
                 self.finish_acknowledged(key, "relay_hop_handed_off", outcome, &mut output);
             } else if outcome == NetworkOutcome::DirectUnreachable {
-                self.retire_failed_send(key, reason, now, &mut output);
+                self.retire_failed_send(key, Some(reason), now, &mut output);
             } else {
-                self.retire_send(key, reason, outcome, &mut output);
+                self.retire_send(key, Some(reason), outcome, &mut output);
             }
         }
         // Fresh work can wait longer than an active request lives. Keep its

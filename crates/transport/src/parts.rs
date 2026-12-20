@@ -659,6 +659,9 @@ impl SendWindow {
             .min()
     }
     pub fn acknowledge(&mut self, ack: SelectiveAck) -> Result<(), MoverError> {
+        self.acknowledge_parts(ack).map(|_| ())
+    }
+    fn acknowledge_parts(&mut self, ack: SelectiveAck) -> Result<bool, MoverError> {
         let base = usize::from(ack.base);
         if !base.is_multiple_of(MOVER_WINDOW) || base >= self.parts.len() {
             return Err(MoverError::Conflict);
@@ -672,12 +675,13 @@ impl SendWindow {
                 }
             }
         }
+        let mut progressed = false;
         for offset in 0..MOVER_WINDOW {
             if ack.bits & (1u64 << offset) != 0 {
-                self.parts[base + offset].acknowledged = true;
+                progressed |= !std::mem::replace(&mut self.parts[base + offset].acknowledged, true);
             }
         }
-        Ok(())
+        Ok(progressed)
     }
     /// Karn-style sampling: never infer RTT from a retransmitted part or from
     /// an ACK bit already accounted for. No peer-provided clock is consumed.
@@ -686,16 +690,24 @@ impl SendWindow {
         ack: SelectiveAck,
         now: Duration,
     ) -> Result<Option<Duration>, MoverError> {
+        self.acknowledge_progress_at(ack, now)
+            .map(|(_, sample)| sample)
+    }
+    pub(crate) fn acknowledge_progress_at(
+        &mut self,
+        ack: SelectiveAck,
+        now: Duration,
+    ) -> Result<(bool, Option<Duration>), MoverError> {
         let sample = self.parts.iter().enumerate().find_map(|(index, part)| {
             (!part.acknowledged && part.attempts == 1 && ack.acknowledges(index as u16))
                 .then(|| part.last_sent.and_then(|sent| now.checked_sub(sent)))
                 .flatten()
         });
-        self.acknowledge(ack)?;
+        let progressed = self.acknowledge_parts(ack)?;
         if let Some(sample) = sample {
             self.rto = retransmission_timeout(sample);
         }
-        Ok(sample)
+        Ok((progressed, sample))
     }
     pub fn poll(&mut self, now: Duration) -> Result<Vec<OutboundPart>, MoverError> {
         let Some(base) = self.parts.iter().position(|p| !p.acknowledged) else {

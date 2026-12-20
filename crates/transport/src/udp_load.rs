@@ -640,6 +640,203 @@ async fn request_reresolves_after_peer_restart() {
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemapFailure {
+    Parts,
+    Delivery,
+    Lifetime,
+}
+
+fn remap_frame(output: MoverOutput, kind: FrameKind) -> Datagram {
+    output
+        .datagrams
+        .into_iter()
+        .find(|datagram| decode_frame(&datagram.bytes).unwrap().kind == kind)
+        .unwrap_or_else(|| panic!("missing {kind:?}"))
+}
+
+fn cgnat_transfer_remap(failure: RemapFailure, session_still_live: bool) {
+    let mut chat = Chat::new();
+    let old_source = "127.0.0.1:41001".parse().unwrap();
+    let new_source = "127.0.0.2:41002".parse().unwrap();
+    chat.peers[0].pointer = old_source;
+    chat.get(1).unwrap();
+    chat.scripted_pump(VecDeque::new(), &mut vec![], |_, _, _| false);
+    let hub = chat.peers[1].pointer;
+    let old_session = chat.movers[0].peers[&hub];
+    chat.movers[0].enable_observations();
+
+    let birth = chat.now + Duration::from_secs(1);
+    chat.now = birth;
+    chat.get(1).unwrap();
+    let [client, server, ..] = &mut chat.movers;
+    let open = remap_frame(client.tick(birth).unwrap(), FrameKind::RequestOpen);
+    let failed_token = decode_frame(&open.bytes).unwrap().token;
+    let admitted = remap_frame(
+        server.ingest(&open.bytes, old_source, 300, birth).unwrap(),
+        FrameKind::MessageAdmitted,
+    );
+    chat.now += Duration::from_millis(10);
+    let part = remap_frame(
+        client.ingest(&admitted.bytes, hub, 300, chat.now).unwrap(),
+        FrameKind::RequestPart,
+    );
+    if failure == RemapFailure::Delivery {
+        let mut output = server
+            .ingest(&part.bytes, old_source, 300, chat.now)
+            .unwrap();
+        let request = output.events.pop().unwrap();
+        let MoverEvent::Network(request) = request else {
+            panic!("the server must receive the request before its delivery receipt is lost");
+        };
+        let ack = remap_frame(output, FrameKind::SelectiveAck);
+        remap_frame(
+            server
+                .finish_request(request.metadata, true, chat.now)
+                .unwrap(),
+            FrameKind::FinalDelivered,
+        );
+        chat.now += Duration::from_millis(10);
+        client.ingest(&ack.bytes, hub, 300, chat.now).unwrap();
+    } else if !session_still_live {
+        assert!(matches!(
+            server.ingest(&part.bytes, new_source, 300, chat.now),
+            Err(MoverError::WrongPeer)
+        ));
+    }
+
+    if session_still_live {
+        chat.now += Duration::from_millis(10);
+        chat.get_from(1, 0).unwrap();
+        let [client, server, ..] = &mut chat.movers;
+        let concurrent = remap_frame(server.tick(chat.now).unwrap(), FrameKind::RequestOpen);
+        assert_eq!(
+            decode_frame(&concurrent.bytes).unwrap().session,
+            old_session
+        );
+        // This exact session still receives unrelated authenticated traffic.
+        client
+            .ingest(&concurrent.bytes, hub, 300, chat.now)
+            .unwrap();
+    }
+    let [client, server, ..] = &mut chat.movers;
+    if failure == RemapFailure::Lifetime {
+        chat.now = birth + Duration::from_secs(REQUEST_LIFETIME_SECS);
+    }
+    let mut terminal = Vec::new();
+    for _ in 0..usize::from(MOVER_RETRIES) + 3 {
+        let output = client.tick(chat.now).unwrap();
+        terminal.extend(output.events.into_iter().filter_map(|event| match event {
+            MoverEvent::Completion(done) if done.metadata.request.id.0 == failed_token => {
+                Some(done)
+            }
+            _ => None,
+        }));
+        if !session_still_live {
+            for packet in output.datagrams {
+                assert!(matches!(
+                    server.ingest(&packet.bytes, new_source, 300, chat.now),
+                    Err(MoverError::WrongPeer)
+                ));
+            }
+        }
+        if !terminal.is_empty() {
+            break;
+        }
+        chat.now = client.next_deadline(chat.now).unwrap();
+    }
+    assert_eq!(terminal.len(), 1);
+    let reason = match failure {
+        RemapFailure::Parts => "part_retries",
+        RemapFailure::Delivery => "delivery_retries",
+        RemapFailure::Lifetime => "request_lifetime",
+    };
+    assert!(
+        client
+            .take_observations()
+            .iter()
+            .any(|event| { event.reason == reason && event.token == Some(failed_token) })
+    );
+
+    if session_still_live {
+        chat.get(1).unwrap();
+        let fresh = remap_frame(
+            chat.movers[0].tick(chat.now).unwrap(),
+            FrameKind::RequestOpen,
+        );
+        assert_eq!(decode_frame(&fresh.bytes).unwrap().session, old_session);
+        return;
+    }
+    chat.peers[0].pointer = new_source;
+    chat.get(1).unwrap();
+    let [client, server, ..] = &mut chat.movers;
+    let first = client.tick(chat.now).unwrap();
+    let [hello] = first.datagrams.as_slice() else {
+        panic!("fresh work should begin with a single HELLO after {reason}");
+    };
+    assert_eq!(
+        decode_frame(&hello.bytes).unwrap().kind,
+        FrameKind::Hello,
+        "{reason}"
+    );
+    let challenge = remap_frame(
+        server
+            .ingest(&hello.bytes, new_source, 300, chat.now)
+            .unwrap(),
+        FrameKind::Challenge,
+    );
+    assert_eq!(challenge.to, new_source);
+    let confirm = remap_frame(
+        client.ingest(&challenge.bytes, hub, 300, chat.now).unwrap(),
+        FrameKind::Confirm,
+    );
+    let ready = remap_frame(
+        server
+            .ingest(&confirm.bytes, new_source, 300, chat.now)
+            .unwrap(),
+        FrameKind::Ready,
+    );
+    let output = client.ingest(&ready.bytes, hub, 300, chat.now).unwrap();
+    assert!(output.events.iter().any(|event| matches!(
+        event, MoverEvent::ObservedPointer { context, pointer }
+            if *context == chat.context && *pointer == new_source
+    )));
+    let open = remap_frame(output, FrameKind::RequestOpen);
+    let frame = decode_frame(&open.bytes).unwrap();
+    assert_ne!(frame.session, old_session);
+    assert_ne!(frame.token, failed_token);
+    let received = chat.scripted_pump(VecDeque::from([(0, open)]), &mut vec![], |_, _, _| false);
+    assert!(received.iter().any(|(i, metadata, body)| {
+        *i == 1
+            && metadata.request.id.0 == frame.token
+            && metadata.origin.pointer == new_source
+            && body == &chat.bodies[0]
+    }));
+    assert!(received.iter().any(|(i, metadata, body)| {
+        *i == 0 && metadata.request.id.0 == frame.token && body == &chat.bodies[1]
+    }));
+}
+
+#[tokio::test]
+async fn cgnat_remap_during_request_parts_redials_next_request() {
+    cgnat_transfer_remap(RemapFailure::Parts, false);
+}
+
+#[tokio::test]
+async fn cgnat_remap_during_final_delivery_wait_redials_next_request() {
+    cgnat_transfer_remap(RemapFailure::Delivery, false);
+}
+
+#[tokio::test]
+async fn cgnat_remap_at_request_lifetime_redials_next_request() {
+    cgnat_transfer_remap(RemapFailure::Lifetime, false);
+}
+
+#[tokio::test]
+async fn cgnat_authenticated_concurrent_traffic_keeps_the_route() {
+    cgnat_transfer_remap(RemapFailure::Parts, true);
+}
+
 fn strict_reply_pair() -> (Chat, NetworkMetadata, MessageKey, [u8; 16]) {
     let mut chat = Chat::new();
     chat.get(1).unwrap();
