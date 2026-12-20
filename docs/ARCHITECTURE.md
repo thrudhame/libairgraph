@@ -584,6 +584,11 @@ does not sample a shelf. Census changes checkpoint even on read-only walks.
 At its calendar close the sample becomes
 a numeric summary; only the latest two summaries survive, with each estimate
 represented exactly as its weighted sum over its distinct shelf-key count.
+At finalization a nonempty heartbeat set also yields a `CensusSpacing` signal
+with the cohort, distinct heartbeat count and largest content ID. Those
+operands are captured before the ID set is dropped and travel through the
+same post-checkpoint event path as census pressure. They are not retained in
+the summary and cannot influence the estimate, depth control or join.
 Core selects holdings by metadata and the driver lends one body read at a time;
 GET selection borrows visible tenant and request-ring mailbox descriptors and
 shuffles IDs, not bodies. A finite continuation looks up its selected IDs in

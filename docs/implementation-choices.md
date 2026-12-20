@@ -150,6 +150,12 @@ consecutive finalized results at the same read depth. This replaces the
 old census-pressure event's displayed estimate operands. It does not
 change the census estimate used by core.
 
+When a finalized cohort counted at least one heartbeat, `AG_CENSUS_SPACING`
+reports `cohort`, `observed_heartbeats` and the largest counted content ID in
+`blob_id`. The CLI prints a `census-spacing` row with that ID as 64 hex digits
+in `largest_id`. These are operands for an application diagnostic; core
+computes no ratio or verdict and uses neither operand to make decisions.
+
 Runtime schema 30 stores the device's live read depth, box-count sample
 window, and latest evaluated family boundary. Earlier schemas are refused
 before repair with `unsupported store schema, re-provision`.

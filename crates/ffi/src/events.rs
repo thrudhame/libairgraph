@@ -47,6 +47,10 @@ pub const AG_CONVERSATION_FORGOTTEN: u32 = 32;
 pub const AG_EMISSION_BLOCKED: u32 = 33;
 pub const AG_K_BAND: u32 = 34;
 
+/// Census epoch in cohort, distinct heartbeat count in observed_heartbeats,
+/// and largest content ID in blob_id. Informational, no command ID or payload.
+pub const AG_CENSUS_SPACING: u32 = 35;
+
 pub const AG_REQUEST_CONTEXT: u64 = 1;
 pub const AG_REQUEST_TOKEN: u64 = 2;
 pub const AG_REQUEST_ASK: u64 = 4;
@@ -268,6 +272,16 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> Result<(AgEvent, Vec<u8>)
                 view.expected_denominator = denominator;
                 data = numerator;
             }
+        }
+        NodeEvent::CensusSpacing {
+            cohort,
+            observed_heartbeats,
+            largest_id,
+        } => {
+            view.kind = AG_CENSUS_SPACING;
+            view.cohort = cohort;
+            view.observed_heartbeats = observed_heartbeats;
+            view.blob_id = largest_id;
         }
         NodeEvent::RegistrantsPerShelf {
             ring,
@@ -782,6 +796,36 @@ mod tests {
         assert_eq!(view.conv_id, [1; 32]);
         assert_eq!(view.author_cert, [2; 32]);
         assert_eq!(view.command_id, u64::MAX);
+        assert!(view.payload.data.is_null());
+        assert_eq!(view.payload.len, 0);
+        unsafe { ag_event_free(raw) };
+    }
+
+    #[test]
+    fn census_spacing_c_event_has_exact_operands_and_no_command_or_payload() {
+        let mut largest_id = [0xab; 32];
+        largest_id[0] = 0;
+        largest_id[31] = 0xff;
+        let raw = own_event(
+            OwnedEvent {
+                command: None,
+                event: NodeEvent::CensusSpacing {
+                    cohort: 42,
+                    observed_heartbeats: u64::MAX,
+                    largest_id,
+                },
+            },
+            4,
+        )
+        .unwrap();
+        let view = unsafe { &*raw };
+        assert_eq!(view.kind, 35);
+        assert_eq!(view.kind, AG_CENSUS_SPACING);
+        assert_eq!(view.cohort, 42);
+        assert_eq!(view.observed_heartbeats, u64::MAX);
+        assert_eq!(view.blob_id, largest_id);
+        assert_eq!(view.command_id, u64::MAX);
+        assert_eq!(view.ring_family, 0);
         assert!(view.payload.data.is_null());
         assert_eq!(view.payload.len, 0);
         unsafe { ag_event_free(raw) };

@@ -151,6 +151,13 @@ impl Census {
         self.weight.add_power(exponent);
         true
     }
+
+    fn heartbeat_spacing(&self) -> Option<(u64, NodeId)> {
+        self.seen
+            .last()
+            .map(|&largest_id| (self.seen.len() as u64, largest_id))
+    }
+
     fn finish(self) -> CensusResult {
         CensusResult {
             cohort: self.cohort,
@@ -365,13 +372,22 @@ impl CensusState {
     }
 
     pub fn finalize(&mut self, network_epoch: u64) -> Option<&CensusResult> {
+        self.finalize_with_spacing(network_epoch)
+            .map(|(result, _)| result)
+    }
+
+    pub(crate) fn finalize_with_spacing(
+        &mut self,
+        network_epoch: u64,
+    ) -> Option<(&CensusResult, Option<(u64, NodeId)>)> {
         let end = self.open.as_ref()?.cohort.checked_add(2)?;
         if network_epoch < end {
             return None;
         }
-        let result = self.open.take()?.finish();
-        self.previous = self.latest.replace(result);
-        self.latest()
+        let sample = self.open.take()?;
+        let spacing = sample.heartbeat_spacing();
+        self.previous = self.latest.replace(sample.finish());
+        self.latest().map(|result| (result, spacing))
     }
 
     pub fn observe_read(&mut self, network_epoch: u64, read: Shelf, gap_cap: u16) -> bool {
@@ -816,6 +832,24 @@ fn open_heartbeat_with_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn census_spacing_reports_distinct_count_and_largest_content_id() {
+        let key = [0; 32];
+        let low = [0x7f; 32];
+        let mut largest = [0; 32];
+        largest[0] = 0x80;
+        let mut sample = Census::new(3, 1, 2);
+        assert_eq!(sample.heartbeat_spacing(), None);
+        assert!(sample.observe_shelf(key));
+        assert!(sample.count(key, low, 1));
+        assert_eq!(sample.heartbeat_spacing(), Some((1, low)));
+        assert!(sample.count(key, largest, 1));
+        assert!(sample.count(key, [0x07; 32], 1));
+        assert!(!sample.count(key, largest, 1));
+        assert_eq!(sample.heartbeat_spacing(), Some((3, largest)));
+    }
+
     #[test]
     fn pressure_summary_keeps_exact_unweighted_count() {
         let mut census = CensusState::default();

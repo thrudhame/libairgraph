@@ -133,6 +133,12 @@
 
 #define AG_K_BAND 34
 
+/*
+ Census epoch in cohort, distinct heartbeat count in observed_heartbeats,
+ and largest content ID in blob_id. Informational, no command ID or payload.
+ */
+#define AG_CENSUS_SPACING 35
+
 #define AG_REQUEST_CONTEXT 1
 
 #define AG_REQUEST_TOKEN 2
