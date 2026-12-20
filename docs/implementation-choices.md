@@ -124,6 +124,13 @@ profile name. Current-only directory/orphan epochs never replace
 conversation current/previous reads. Tenant-blind admission and both owned
 SPEC 2.1 risks remain unchanged.
 
+User decision 36: rotate the ring ID on a validated public IP address
+change after the first observation, or at a Network Epoch turn. Peers
+behind per-destination NAT can report different ports for the same IP.
+Adopt each changed port within the current generation, without redrawing
+the ID. Peers replace an unreachable old pointer through the existing
+ping-on-conflict rule (SPEC lines 433-436).
+
 The withholding lever releases the prior contribution on a full reader sweep
 (cadence, ready rejoin, import or depth change). A scoped before-write pull
 does not release withholding across the ring.

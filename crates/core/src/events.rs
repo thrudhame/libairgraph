@@ -14735,8 +14735,7 @@ mod observation_tests {
 
         confirm_current_pointer(&mut node, context, &mut entropy);
         assert_eq!(node.peer_for(context.ring), Some(peer));
-        let mut moved = peer.pointer;
-        moved.set_port(moved.port() + 1);
+        let moved = holder_peer(6).pointer;
         let effects = observe_own_pointer(&mut node, context, moved, &mut entropy);
         assert!(matches!(
             checkpoint(&effects),
@@ -14837,8 +14836,7 @@ mod observation_tests {
         assert_eq!(reopened.peer_for(key), Some(adopted));
         assert_eq!(reopened.context_for(key), Some(context));
 
-        let mut changed = observed;
-        changed.set_port(changed.port() + 1);
+        let changed = holder_peer(8).pointer;
         let effects = observe_own_pointer(&mut node, context, changed, &mut entropy);
         assert!(matches!(
             checkpoint(&effects),
@@ -14856,8 +14854,7 @@ mod observation_tests {
         let (mut config, clock, saved) = identity_fixture();
         let context = saved.context;
         let previous = saved.peer;
-        let mut moved = previous.pointer;
-        moved.set_port(moved.port() + 1);
+        let moved = holder_peer(8).pointer;
         config.rings[0].pointer = moved;
         let mut entropy = Sequence(0);
         let (mut node, _) = start_identity_ring(
@@ -14977,8 +14974,7 @@ mod observation_tests {
     fn cadence_owner_survives_durable_ring_rejoin_and_is_canceled_offline() {
         let config = pull_input().0.config;
         let ring = config.rings[0].key;
-        let mut changed = config.rings[0].pointer;
-        changed.set_port(1701);
+        let changed = holder_peer(3).pointer;
         let mut node = Node::new(config).unwrap();
         let now = ClockSample {
             wall: WallTime(Duration::from_secs(72000)),
@@ -16750,8 +16746,7 @@ mod observation_tests {
                 assert!(node.tenants.contains_key(&shelf));
             } else {
                 confirm_current_pointer(&mut node, query.request.context, &mut entropy);
-                let mut pointer = query.origin.pointer;
-                pointer.set_port(9001);
+                let pointer = holder_peer(8).pointer;
                 let changed = observed_pointer_input(query.request.context, pointer).unwrap();
                 let effects = node.step(changed, node.last_clock, &mut entropy).unwrap();
                 assert!(matches!(effects.as_slice(), [Effect::Persist(_)]));
@@ -17544,8 +17539,7 @@ mod observation_tests {
             } else {
                 let context = node.context_for(key).unwrap();
                 confirm_current_pointer(&mut node, context, &mut WakeEntropy);
-                let mut pointer = node.peer_for(key).unwrap().pointer;
-                pointer.set_port(9001);
+                let pointer = holder_peer(11).pointer;
                 let effects = node
                     .step(
                         observed_pointer_input(context, pointer).unwrap(),
@@ -23265,6 +23259,144 @@ mod observation_tests {
         assert!(!node.attempts.contains_key(&query.request));
         assert!(node.contact_resolutions.is_empty());
         request_end_ownership::assert_closed(&mut node, &mut entropy);
+    }
+
+    #[test]
+    fn alternating_peer_port_observations_keep_ring_and_pull_live_until_ip_changes() {
+        let target = holder_peer(9);
+        let (mut node, mut entropy, pull, first_reporter, query) = listed_holder(target);
+        let context = query.request.context;
+        let key = context.ring;
+        let own = query.origin;
+        let second_reporter = holder_peer(3);
+        wake_contact(&mut node, key, second_reporter);
+        let ring = &mut node.rings.get_mut(&key).unwrap().ring;
+        assert!(ring.joined(context));
+        assert!(ring.registrations_scheduled(context));
+        let contacts = ring.book().contacts();
+        confirm_current_pointer(&mut node, context, &mut entropy);
+        let entropy_before = entropy.0;
+        let [first_port, second_port] =
+            [41001, 41002].map(|port| SocketAddr::new(own.pointer.ip(), port));
+
+        // Core receives the mover's validated observation without the
+        // reporting peer's identity.
+        for pointer in [first_port, second_port, first_port, second_port] {
+            let effects = observe_own_pointer(&mut node, context, pointer, &mut entropy);
+            let PersistOperation::Replace { state } = checkpoint(&effects) else {
+                panic!("a same-IP port report must not retire the ring");
+            };
+            let saved = Snapshot::decode(state).unwrap();
+            let adopted = Peer { pointer, ..own };
+            assert_eq!(saved.rings[0].context, context);
+            assert_eq!(saved.rings[0].peer, adopted);
+            let durable = node
+                .step(persistence_receipt(effects), node.last_clock, &mut entropy)
+                .unwrap();
+            assert!(durable.is_empty());
+            assert_eq!(node.context_for(key), Some(context));
+            assert_eq!(node.peer_for(key), Some(adopted));
+            assert_eq!(node.rings[&key].ring.book().contacts(), contacts);
+            assert_eq!(node.rings[&key].ring.phase(), RingPhase::Ready);
+            assert!(node.pulls.contains_key(&pull));
+            assert!(node.attempts.contains_key(&query.request));
+        }
+        assert_eq!(entropy.0, entropy_before, "port reports drew fresh entropy");
+        let effects = receive_answer(&mut node, query, b03_nodes(target), &mut entropy);
+        let get = wake_requests(&effects)
+            .find_map(|(send, verb)| matches!(verb, Verb::Get { .. }).then_some(send))
+            .expect("the original pull must issue GET after resolution");
+        assert_eq!(get.metadata.request.context, context);
+        assert_eq!(
+            get.metadata.origin,
+            Peer {
+                pointer: second_port,
+                ..own
+            }
+        );
+        assert_eq!(get.metadata.recipient, target);
+        let get_token = get.metadata.request;
+
+        let changed_ip = SocketAddr::new(holder_peer(55).pointer.ip(), second_port.port());
+        let effects = observe_own_pointer(&mut node, context, changed_ip, &mut entropy);
+        assert!(matches!(
+            checkpoint(&effects),
+            PersistOperation::Erase { .. }
+        ));
+        let renewed = node.context_for(key).unwrap();
+        let replacement = node.peer_for(key).unwrap();
+        assert_eq!(renewed.generation, Generation(context.generation.0 + 1));
+        assert_ne!(replacement.id, own.id);
+        assert_eq!(replacement.pointer, changed_ip);
+        assert!(!node.pulls.contains_key(&pull));
+        assert!(!node.attempts.contains_key(&get_token));
+        assert_eq!(node.rings[&key].ring.phase(), RingPhase::Joining);
+        let effects = node
+            .step(persistence_receipt(effects), node.last_clock, &mut entropy)
+            .unwrap();
+        let join = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::ArmDeadline(deadline)
+                    if matches!(node.deadlines[&deadline.token], Task::Join(_)) =>
+                {
+                    Some(deadline)
+                }
+                _ => None,
+            })
+            .expect("IP change must schedule a new join");
+        let DeadlineAt::Calendar(at) = join.at else {
+            panic!("expected a calendar join deadline");
+        };
+        let clock = ClockSample {
+            wall: at,
+            ..node.last_clock
+        };
+        let mut pending = VecDeque::from(
+            node.step(Input::Deadline(join.token), clock, &mut entropy)
+                .unwrap(),
+        );
+        let peers = [first_reporter, second_reporter, target];
+        loop {
+            match pending
+                .pop_front()
+                .expect("rejoin did not signal LocalReady")
+            {
+                Effect::Send(send)
+                    if matches!(
+                        airgraph_wire::decode_verb(send.body.as_slice()),
+                        Ok(Verb::FindNode { target }) if target == replacement.id
+                    ) =>
+                {
+                    let peer = peers
+                        .iter()
+                        .find(|peer| peer.pointer == send.metadata.recipient.pointer)
+                        .expect("rejoin must use a retained contact");
+                    assert_eq!(send.metadata.request.context, renewed);
+                    let sent = NetworkMetadata {
+                        recipient: *peer,
+                        ..send.metadata
+                    };
+                    pending.extend(receive_answer(
+                        &mut node,
+                        sent,
+                        Response::Nodes(vec![]),
+                        &mut entropy,
+                    ));
+                }
+                Effect::Emit(event)
+                    if matches!(
+                        decode_event(&event),
+                        Ok(NodeEvent::LocalReady { ring, id, .. }) if ring == key && id == replacement.id
+                    ) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(node.rings[&key].ring.phase(), RingPhase::Ready);
+        assert_eq!(node.context_for(key), Some(renewed));
     }
 
     #[test]

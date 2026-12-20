@@ -7,7 +7,7 @@ use std::time::Duration;
 use support::*;
 
 #[test]
-fn port_change_and_epoch_retire_authority_but_keep_pointer_seeds() {
+fn ip_change_and_epoch_retire_authority_while_port_change_adopts() {
     let mut entropy = FixedEntropy(1);
     let key = context().ring;
     let pointer = peer(1).pointer;
@@ -25,14 +25,33 @@ fn port_change_and_epoch_retire_authority_but_keep_pointer_seeds() {
     );
     assert!(ring.joined(old));
     assert!(ring.registrations_scheduled(old));
-    ring.apply_validated_path(pointer, 0, &mut entropy).unwrap();
-    let mut changed = pointer;
-    changed.set_port(1701);
     assert_eq!(
-        ring.apply_validated_path(changed, 0, &mut entropy).unwrap(),
+        ring.apply_validated_path(pointer, 0, &mut entropy).unwrap(),
+        PathObservation::Unchanged
+    );
+    let contacts = ring.book().contacts();
+    let mut port_change = pointer;
+    port_change.set_port(1701);
+    assert_eq!(
+        ring.apply_validated_path(port_change, 0, &mut entropy)
+            .unwrap(),
+        PathObservation::Adopted
+    );
+    assert_eq!(ring.context(), old);
+    assert_eq!(ring.peer().id, [1; 32]);
+    assert_eq!(ring.peer().pointer, port_change);
+    assert_eq!(ring.book().contacts(), contacts);
+    assert_eq!(ring.phase(), RingPhase::Ready);
+
+    let ip_change = std::net::SocketAddr::new(peer(3).pointer.ip(), port_change.port());
+    assert_eq!(
+        ring.apply_validated_path(ip_change, 0, &mut entropy)
+            .unwrap(),
         PathObservation::Retired
     );
     assert!(!ring.accepts(old));
+    assert_eq!(ring.peer().id, [2; 32]);
+    assert_eq!(ring.peer().pointer, ip_change);
     assert!(ring.book().contacts().is_empty());
     assert!(ring.seeds().contains(&peer(2).pointer));
     assert_eq!(ring.phase(), RingPhase::Joining);
@@ -41,8 +60,13 @@ fn port_change_and_epoch_retire_authority_but_keep_pointer_seeds() {
     assert!(ring.joined(new));
     assert!(ring.registrations_scheduled(new));
     assert_eq!(ring.phase(), RingPhase::Ready); // scheduling, not acceptance barrier
-    ring.apply_validated_path(changed, 1, &mut entropy).unwrap();
+    assert_eq!(
+        ring.apply_validated_path(ip_change, 1, &mut entropy)
+            .unwrap(),
+        PathObservation::Retired
+    );
     assert!(!ring.accepts(new));
+    assert_eq!(ring.peer().id, [3; 32]);
 }
 
 #[test]

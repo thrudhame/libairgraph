@@ -822,8 +822,7 @@ fn pointer_adapter_and_wrong_durable_results_cannot_bypass_fences() {
         .unwrap()
         .is_empty()
     );
-    let mut changed = peer(1).pointer;
-    changed.set_port(1701);
+    let changed = peer(3).pointer;
     let effects = node
         .step(
             observed_pointer_input(original, changed).unwrap(),

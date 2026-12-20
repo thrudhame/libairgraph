@@ -510,7 +510,7 @@ impl Ring {
                 self.pointer_observed = true;
                 return Ok(PathObservation::Unchanged);
             }
-            if !self.pointer_observed {
+            if !pointer_requires_rejoin(self.pointer, pointer, self.pointer_observed) {
                 self.pointer = pointer;
                 self.pointer_observed = true;
                 return Ok(PathObservation::Adopted);
@@ -538,5 +538,34 @@ impl Ring {
     }
     pub fn suspend(&mut self) {
         self.phase = RingPhase::Offline;
+    }
+}
+
+fn pointer_requires_rejoin(
+    current: SocketAddr,
+    observed: SocketAddr,
+    pointer_observed: bool,
+) -> bool {
+    pointer_observed && current.ip() != observed.ip()
+}
+
+#[cfg(test)]
+#[test]
+fn pointer_requires_rejoin_only_after_observed_ip_changes() {
+    for (current, same_ip, new_ip) in [
+        ("192.0.2.1:1700", "192.0.2.1:1701", "192.0.2.2:1700"),
+        (
+            "[2001:db8::1]:1700",
+            "[2001:db8::1]:1701",
+            "[2001:db8::2]:1700",
+        ),
+    ] {
+        let current = current.parse().unwrap();
+        let same_ip = same_ip.parse().unwrap();
+        let new_ip = new_ip.parse().unwrap();
+        assert!(!pointer_requires_rejoin(current, new_ip, false));
+        assert!(!pointer_requires_rejoin(current, current, true));
+        assert!(!pointer_requires_rejoin(current, same_ip, true));
+        assert!(pointer_requires_rejoin(current, new_ip, true));
     }
 }

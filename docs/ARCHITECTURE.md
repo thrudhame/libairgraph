@@ -184,6 +184,14 @@ skips and counts operations on those retired owners, not arbitrary missing
 handles. Releasing the last work reference erases the record. This keeps
 neither a live reply path nor any deadline, credit, body, or durable state.
 
+A Network Epoch turn or a change to an already observed public IP address
+retires the ring generation and draws a new ring ID. Within an epoch the
+first validated observation and subsequent same-IP port updates adopt the
+new pointer. Adoption checkpoints it and updates the directory, helper,
+and local registration member while retaining the ring's identity and
+in-flight work. Re-observing a surviving mover session under a new
+generation follows the same rule.
+
 Node-owned calendar deadlines remain active while offline and through ring
 retirement. `ClockAdvanced` permits explicit calendar processing without
 network progress. Neither sleep, airplane mode, a processing backlog nor

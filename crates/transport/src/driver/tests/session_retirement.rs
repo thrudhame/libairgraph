@@ -483,7 +483,7 @@ fn ready_for_observed_source(
     )
 }
 
-async fn observed_pointer_survives_epoch_turn(deferred: bool) {
+async fn observed_pointer_survives_epoch_turn(deferred: bool, same_ip: bool) {
     let root = tempfile::tempdir().unwrap();
     let pointer = std::net::UdpSocket::bind("127.0.0.1:0")
         .unwrap()
@@ -508,7 +508,14 @@ async fn observed_pointer_survives_epoch_turn(deferred: bool) {
     node.start().await.unwrap();
     let original = node.core.context_for(ring).unwrap();
     let bound = node.movers[&ring].local_addr().unwrap();
-    let old_source = "127.0.0.2:41001".parse().unwrap();
+    let old_source = if same_ip {
+        std::net::SocketAddr::new(
+            bound.ip(),
+            if bound.port() == 41001 { 41002 } else { 41001 },
+        )
+    } else {
+        "127.0.0.2:41001".parse().unwrap()
+    };
     let first_ready = ready_for_observed_source(&mut node, &mut old_hub, first_peer, old_source);
     let (release, wait) = std::sync::mpsc::channel();
     let parked = deferred.then(|| node.worker.submit(false, move |_| wait.recv()));
@@ -554,9 +561,10 @@ async fn observed_pointer_survives_epoch_turn(deferred: bool) {
         saved.rings[0].peer.pointer, bound,
         "the checked READY was lost at the epoch turn"
     );
-    // The epoch retires the old generation, then the changed, previously
-    // observed pointer retires the epoch's first generation a second time.
-    assert_eq!(current.generation.0, original.generation.0 + 2);
+    // The epoch always rotates. The replayed observation only rotates the
+    // new generation if it reports an IP change as well.
+    let expected_turns = if same_ip { 1 } else { 2 };
+    assert_eq!(current.generation.0, original.generation.0 + expected_turns);
     assert_eq!(node.core.peer_for(ring), Some(saved.rings[0].peer));
 
     hub.activate(current, seed.id).unwrap();
@@ -684,12 +692,17 @@ async fn pull_box_after_epoch_turn(
 
 #[tokio::test(flavor = "current_thread")]
 async fn cgnat_ready_ingress_replays_pointer_for_new_epoch() {
-    observed_pointer_survives_epoch_turn(false).await;
+    observed_pointer_survives_epoch_turn(false, false).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn cgnat_ready_deferred_behind_real_receipt_replays_pointer_for_new_epoch() {
-    observed_pointer_survives_epoch_turn(true).await;
+    observed_pointer_survives_epoch_turn(true, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cgnat_ready_replay_of_same_ip_port_does_not_rotate_again() {
+    observed_pointer_survives_epoch_turn(true, true).await;
 }
 
 fn receive_reach_request(
