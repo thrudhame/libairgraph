@@ -1137,6 +1137,95 @@ mod tests {
         );
     }
 
+    #[test]
+    fn census_spacing_is_emitted_once_per_finalized_cohort_and_feeds_nothing() {
+        fn spacing(effects: &Effects) -> Vec<Value> {
+            effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::Emit(event) => {
+                        let value = decode_strict(event.body.bytes.as_slice()).unwrap();
+                        (value.array().unwrap()[0] == Value::Uint(25)).then_some(value)
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        let mut outcomes = Vec::new();
+        for consumer in [false, true] {
+            let (mut node, mut entropy, _) = wake_node(1);
+            node.rings.clear();
+            node.kcontrol = KControl::new(6, 0);
+            let mut boxes = BoxEntropy(0);
+            let first = make_heartbeat(1, 2, &mut boxes).unwrap();
+            let shelf = first.placement();
+            let second = std::iter::from_fn(|| Some(make_heartbeat(1, 2, &mut boxes).unwrap()))
+                .find(|boxed| boxed.placement() == shelf)
+                .unwrap();
+            let largest_id = first.id().max(second.id());
+            assert!(
+                node.state
+                    .census
+                    .observe_data(2, shelf, 2, &[first.clone(), second, first])
+            );
+            let close = ClockSample {
+                wall: WallTime(Duration::from_secs(3 * v0::NETWORK_EPOCH_HOURS * 3600)),
+                ..node.last_clock
+            };
+            let effects = node
+                .step(Input::ClockAdvanced, close, &mut entropy)
+                .unwrap();
+            assert!(spacing(&effects).is_empty());
+            let receipt = assert_depth_checkpoint(&node, &effects);
+            let effects = node.step(receipt, close, &mut entropy).unwrap();
+            if consumer {
+                assert_eq!(
+                    spacing(&effects),
+                    [Value::Array(vec![
+                        Value::Uint(25),
+                        Value::Uint(1),
+                        Value::Uint(2),
+                        b(&largest_id)
+                    ])]
+                );
+            }
+            let repeat = node
+                .step(Input::ClockAdvanced, close, &mut entropy)
+                .unwrap();
+            assert!(spacing(&repeat).is_empty());
+            let (num, den) = node.state.census.latest().unwrap().estimate();
+            outcomes.push((
+                num.to_vec(),
+                den,
+                node.census_depth_cap(),
+                node.kcontrol.read_depth(),
+            ));
+
+            assert!(node.state.census.observe_read(3, shelf, 2));
+            let empty_close = ClockSample {
+                wall: WallTime(Duration::from_secs(4 * v0::NETWORK_EPOCH_HOURS * 3600)),
+                ..close
+            };
+            let effects = node
+                .step(Input::ClockAdvanced, empty_close, &mut entropy)
+                .unwrap();
+            let receipt = assert_depth_checkpoint(&node, &effects);
+            let effects = node.step(receipt, empty_close, &mut entropy).unwrap();
+            assert!(spacing(&effects).is_empty());
+            assert!(effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Emit(event) if matches!(decode_event(event), Ok(NodeEvent::CensusPressure {
+                    cohort: 2, observed_heartbeats: 0, ..
+                }))
+            )));
+        }
+        assert_eq!(
+            outcomes,
+            [(vec![8], 1, Some(3), 3), (vec![8], 1, Some(3), 3)]
+        );
+    }
+
     fn assert_depth_checkpoint(node: &Node, effects: &Effects) -> Input {
         use crate::recovery::{PersistOperation, decode_persist};
 

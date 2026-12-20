@@ -106,6 +106,9 @@ Each shelf walk offers its outer-verified DATA to the local census. Its
 single-depth sample excludes reads at any other rung, including fixed card
 shelves when the sample depth differs. A mailbox check of one named copy
 does not sample a shelf. Both use the existing GET and DATA formats.
+The optional spacing readout is a local event emitted at finalization if any
+heartbeats counted. It exposes the cohort, count and largest counted content
+ID. It adds no wire field, store field or controller input.
 
 `DENSITY_TARGET=64` is the working `D*` for SPEC 2.5, measured in distinct
 boxes per read shelf. The working census ceiling uses

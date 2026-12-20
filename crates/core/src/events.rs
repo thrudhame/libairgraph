@@ -466,6 +466,12 @@ pub enum NodeEvent {
         expected_numerator: Option<Vec<u8>>,
         expected_denominator: Option<u64>,
     },
+    /// Informational content-address spacing operands from a closed cohort.
+    CensusSpacing {
+        cohort: u64,
+        observed_heartbeats: u64,
+        largest_id: [u8; 32],
+    },
     /// Tenant registrations observed by the current pull, not a global census.
     RegistrantsPerShelf {
         ring: RingKey,
@@ -716,6 +722,16 @@ fn event_value(event: &NodeEvent) -> Value {
             expected_numerator.as_ref().map_or(Value::Null, |n| b(n)),
             expected_denominator.map_or(Value::Null, Value::Uint),
         ]),
+        NodeEvent::CensusSpacing {
+            cohort,
+            observed_heartbeats,
+            largest_id,
+        } => Value::Array(vec![
+            Value::Uint(25),
+            Value::Uint(*cohort),
+            Value::Uint(*observed_heartbeats),
+            b(largest_id),
+        ]),
         NodeEvent::RegistrantsPerShelf {
             ring,
             epoch,
@@ -931,6 +947,11 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
                 .map(ConversationState::parse)
                 .collect::<Result<_, _>>()?,
         )),
+        (25, 4) => Ok(NodeEvent::CensusSpacing {
+            cohort: fields[1].uint().map_err(bad)?,
+            observed_heartbeats: fields[2].uint().map_err(bad)?,
+            largest_id: fields[3].fixed().map_err(bad)?,
+        }),
         _ => Err(StepError::InvalidInput),
     }
 }
@@ -9466,7 +9487,8 @@ impl Node {
         });
         self.acceptance_refused
             .retain(|&(_, edition)| edition == epoch);
-        if self.state.census.finalize(epoch).is_some() {
+        if let Some((result, spacing)) = self.state.census.finalize_with_spacing(epoch) {
+            let cohort = result.cohort;
             if self.clamp_census_depth(self.census_depth_cap()) {
                 // The calendar checkpoint already owns the new depth. Ready
                 // rings refresh after that receipt; a rejoin opens its own reads.
@@ -9482,6 +9504,13 @@ impl Node {
                     observed_shelves: pressure.observed_shelves,
                     expected_numerator,
                     expected_denominator,
+                });
+            }
+            if let Some((observed_heartbeats, largest_id)) = spacing {
+                self.calendar_events.push(NodeEvent::CensusSpacing {
+                    cohort,
+                    observed_heartbeats,
+                    largest_id,
                 });
             }
         }
@@ -18872,6 +18901,16 @@ mod observation_tests {
                 }
                 node.calendar(node.last_clock.wall, census_clock(epoch + 1), &mut entropy)
                     .unwrap();
+                let Effect::Emit(event) = Node::emit(node.calendar_events.pop().unwrap(), None)
+                else {
+                    unreachable!();
+                };
+                assert!(matches!(
+                    decode_event(&event).unwrap(),
+                    NodeEvent::CensusSpacing {
+                        cohort, observed_heartbeats: 1, largest_id
+                    } if cohort == epoch - 1 && largest_id == heartbeat.id()
+                ));
                 let Effect::Emit(event) = Node::emit(node.calendar_events.pop().unwrap(), None)
                 else {
                     unreachable!();

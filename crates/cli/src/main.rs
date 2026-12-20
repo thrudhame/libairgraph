@@ -521,6 +521,10 @@ fn event_row(v: &AgEvent, data: &[u8]) -> io::Result<Option<Value>> {
                 "observed_heartbeats":v.observed_heartbeats, "observed_shelves":v.observed_shelves,
                 "expected":expected})
         }
+        AG_CENSUS_SPACING => json!({
+            "event":"census-spacing", "cohort":v.cohort, "observed_heartbeats":v.observed_heartbeats,
+            "largest_id":hex(&v.blob_id),
+        }),
         AG_REGISTRANTS_PER_SHELF => json!({
             "event":"registrants_per_shelf", "connection_id":v.connection_id,
             "ring_family":v.ring_family, "edition":v.network_epoch,
@@ -887,6 +891,25 @@ mod tests {
         assert_eq!(
             event_row(&view, &[1, 0]).unwrap().unwrap()["expected"],
             json!({"numerator":"0100", "denominator":3})
+        );
+    }
+
+    #[test]
+    fn census_spacing_json_preserves_exact_operands() {
+        let mut largest_id = [0x80; 32];
+        largest_id[0] = 0;
+        largest_id[31] = 0xfe;
+        let view = AgEvent {
+            kind: AG_CENSUS_SPACING,
+            cohort: 42,
+            observed_heartbeats: u64::MAX,
+            blob_id: largest_id,
+            ..AgEvent::default()
+        };
+        assert_eq!(
+            event_row(&view, &[]).unwrap(),
+            Some(json!({"event":"census-spacing", "cohort":42,
+                "observed_heartbeats":u64::MAX, "largest_id":format!("00{}fe", "80".repeat(30))}))
         );
     }
 
