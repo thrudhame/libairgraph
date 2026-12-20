@@ -18,7 +18,10 @@ fn options(path: PathBuf, create: bool) -> OpenOptions {
                 key: context(0).ring,
                 // The persisted pointer must have a nonzero port even when
                 // this airplane-mode fixture will never bind a socket.
-                pointer: "127.0.0.1:43071".parse().unwrap(),
+                pointer: std::net::UdpSocket::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap(),
                 seeds: vec![],
             }],
             levers: ReaderLevers {
