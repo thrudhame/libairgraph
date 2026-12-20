@@ -574,8 +574,14 @@ reclaimable, a removal stays eligible as the archive advances. Applying a
 proof a second time leaves already-retired ordinals unchanged.
 Census posting keeps the greatest committed Network Epoch, suppressing posts
 at or below that epoch even after a clock rollback. This does not govern body
-custody, admission or expiry. Counting keeps exact shelf keys and content IDs
-only in the open single-depth sample. At its calendar close the sample becomes
+custody, admission or expiry. Every shelf pull offers its outer-verified DATA
+to the census before admission or stream processing. This includes read-only
+card, acceptance-candidate and measurement walks. Only the sample's pinned
+read depth, or the live read depth before the first sample, contributes shelf
+keys and heartbeat IDs. A card shelf uses its fixed rung and contributes only
+to a sample at that rung. A copy-only mailbox check asks about one copy and
+does not sample a shelf. Census changes checkpoint even on read-only walks.
+At its calendar close the sample becomes
 a numeric summary; only the latest two summaries survive, with each estimate
 represented exactly as its weighted sum over its distinct shelf-key count.
 Core selects holdings by metadata and the driver lends one body read at a time;
@@ -702,8 +708,9 @@ read-only shelf measurement. The measurement uses the usual holder discovery
 and GET/DATA walk. Its recognition and count share one set: IDs already
 held or remembered under the paid prefix, plus all IDs verified in the walk.
 It neither admits boxes nor creates tenancy, custody, registration, write
-duties, stream processing, or census samples. Ordinary pulls have the first
-turn for available holder slots and the shared foreground budget.
+duties or stream processing. Its fetched DATA is subject to the same census
+depth gate as every other shelf pull. Ordinary pulls have the first turn for
+available holder slots and the shared foreground budget.
 
 The set is counted at the walk's end only if at least one holder completed
 successfully. A successful empty read can measure zero. More than half of a

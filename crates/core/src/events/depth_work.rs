@@ -369,20 +369,9 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::observation_tests::{private_receive_fixture, receive_answer, wake_node};
-
-    struct BoxEntropy(u64);
-
-    impl Entropy for BoxEntropy {
-        fn fill(&mut self, bytes: &mut [u8]) -> Result<(), EntropyError> {
-            for chunk in bytes.chunks_mut(32) {
-                self.0 += 1;
-                let hash = airgraph_crypto::digest::hash_raw(&self.0.to_be_bytes());
-                chunk.copy_from_slice(&hash[..chunk.len()]);
-            }
-            Ok(())
-        }
-    }
+    use crate::events::observation_tests::{
+        BoxEntropy, private_receive_fixture, receive_answer, wake_node,
+    };
 
     fn inventory(shelf: Shelf, count: usize, entropy: &mut BoxEntropy) -> Vec<VerifiedBox> {
         std::iter::from_fn(|| Some(make_heartbeat(0, shelf.depth() + 1, entropy).unwrap()))
@@ -599,6 +588,71 @@ mod tests {
                 .is_none()
         );
         assert_eq!(node.kcontrol.read_depth(), 0);
+    }
+
+    #[test]
+    fn measurement_read_of_an_own_shelf_counts_and_parent_read_does_not() {
+        let (mut node, mut entropy, key, peer) = measurement_fixture(1);
+        let family_clock = node
+            .state
+            .conversations
+            .values()
+            .next()
+            .unwrap()
+            .knowledge
+            .clock;
+        let network_start = WallTime(Duration::from_secs(v0::NETWORK_EPOCH_HOURS * 3600));
+        let family_epoch = family_clock.epoch(network_start) + 1;
+        node.last_clock.wall = family_clock.boundary(family_epoch - 1).unwrap();
+        node.rings.clear();
+        node.initialize_rings(node.last_clock, &mut entropy)
+            .unwrap();
+        let ring = &mut node.rings.get_mut(&key).unwrap().ring;
+        assert!(ring.joined(ring.context()));
+        assert!(ring.registrations_scheduled(ring.context()));
+        ring.observe_contact(
+            ring.context(),
+            Contact {
+                peer,
+                namer: None,
+                first_hand: true,
+            },
+        );
+        let mut heartbeat_entropy = BoxEntropy(0);
+        let mut reads = Vec::new();
+        let mut answer = |_: &Node, shelf: Shelf, _| {
+            let heartbeat =
+                std::iter::from_fn(|| Some(make_heartbeat(0, 1, &mut heartbeat_entropy).unwrap()))
+                    .find(|boxed| boxed.placement().key() == shelf.key())
+                    .unwrap();
+            reads.push(shelf);
+            data_page(
+                shelf,
+                inventory_fingerprint(&BTreeSet::from([heartbeat.id()])),
+                [heartbeat],
+            )
+        };
+        let initial = start_child_sample(&mut node, family_epoch, &mut entropy);
+        assert_eq!(Node::network_epoch(node.last_clock), 1);
+        answer_measurement(&mut node, &mut entropy, peer, initial, 0, &mut answer);
+        let parent = Shelf::cut(0, [0; 32]).unwrap();
+        let ring = node.reader_pull_ring(key).unwrap();
+        let id = node
+            .start_shelf_measurement(&ring, parent, &mut entropy)
+            .unwrap();
+        node.depth_work.track_parent(id);
+        let initial = node.advance_pulls(&mut entropy).unwrap();
+        answer_measurement(&mut node, &mut entropy, peer, initial, 0, answer);
+        assert!(reads.iter().any(|shelf| shelf.depth() == 1));
+        assert!(reads.contains(&parent));
+        let result = node.state.census.finalize(2).expect("own shelf sample");
+        assert_eq!(result.read_depth, 1);
+        assert_eq!(result.estimate(), (&[2][..], 1));
+        let pressure = node.state.census.pressure().unwrap();
+        assert_eq!(
+            (pressure.observed_heartbeats, pressure.observed_shelves),
+            (1, 1)
+        );
     }
 
     #[test]
