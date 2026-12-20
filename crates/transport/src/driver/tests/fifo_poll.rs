@@ -99,7 +99,10 @@ fn options(path: PathBuf, create: bool) -> OpenOptions {
         core: NodeConfig {
             rings: vec![RingConfig {
                 key: context(0).ring,
-                pointer: "127.0.0.1:43071".parse().unwrap(),
+                pointer: std::net::UdpSocket::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap(),
                 seeds: vec![],
             }],
             levers: ReaderLevers {
