@@ -2014,6 +2014,7 @@ pub struct StoreStatus {
 
 enum DeferredInput {
     Input(Box<Input>, CoreInput),
+    ReobservePointer(GenerationContext),
     ServedGet(Box<NetworkMetadata>),
 }
 
@@ -3117,6 +3118,7 @@ impl Node {
             };
             match input {
                 DeferredInput::Input(input, origin) => self.input_adapter(*input, origin)?,
+                DeferredInput::ReobservePointer(context) => self.reobserve_pointer(context)?,
                 DeferredInput::ServedGet(metadata) => {
                     self.step_sequence = self.step_sequence.saturating_add(1);
                     let effects = self
@@ -3129,6 +3131,39 @@ impl Node {
                     })?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn input_observed_pointer(
+        &mut self,
+        context: GenerationContext,
+        pointer: std::net::SocketAddr,
+    ) -> Result<(), DriverError> {
+        self.input_adapter(
+            observed_pointer_input(context, pointer)?,
+            CoreInput::ObservedPointer(context, pointer),
+        )
+    }
+
+    fn reobserve_pointer(&mut self, context: GenerationContext) -> Result<(), DriverError> {
+        if self.core.context_for(context.ring) != Some(context) {
+            return Ok(());
+        }
+        // Resolve the observation again after the receipt. A newer preferred
+        // session can supersede the one that queued this work.
+        let pointer = self
+            .movers
+            .get(&context.ring)
+            .filter(|mover| mover.active_context() == Some(context))
+            .and_then(|mover| mover.observed_local_for_context(self.clock.monotonic().0));
+        if let Some(pointer) = pointer
+            && self
+                .core
+                .peer_for(context.ring)
+                .is_some_and(|peer| peer.pointer != pointer)
+        {
+            self.input_observed_pointer(context, pointer)?;
         }
         Ok(())
     }
@@ -3294,6 +3329,7 @@ impl Node {
     }
     fn sync_network(&mut self) -> Result<(), DriverError> {
         let permitted = self.network_permitted();
+        let now = self.clock.monotonic().0;
         let mut facts = Vec::new();
         for (ring, mover) in &mut self.movers {
             let context = self.core.context_for(*ring);
@@ -3313,7 +3349,18 @@ impl Node {
                 if mover.local_addr().is_none() {
                     mover.start()?;
                 }
+                let previous = mover.active_context();
                 mover.activate(context, peer.id)?;
+                if previous != Some(context)
+                    && mover
+                        .observed_local_for_context(now)
+                        .is_some_and(|pointer| pointer != peer.pointer)
+                {
+                    // The session outlives its old READY event. Reobserve it
+                    // under the new owner once its generation is durable.
+                    self.deferred
+                        .push_back(DeferredInput::ReobservePointer(context));
+                }
             }
             facts.extend(mover.take_session_events());
             if self.observe {
@@ -3779,10 +3826,7 @@ impl Node {
                     MoverEvent::ObservedPointer { context, pointer } => {
                         // Preserve the event's ORIGINAL generation; core alone
                         // decides whether it is current and orders the rejoin.
-                        self.input_adapter(
-                            observed_pointer_input(context, pointer)?,
-                            CoreInput::ObservedPointer(context, pointer),
-                        )?;
+                        self.input_observed_pointer(context, pointer)?;
                     }
                     MoverEvent::Completion(completion) => {
                         if self.skip_retired_request(completion.metadata, "network completion") {
@@ -4616,7 +4660,11 @@ mod tests {
     }
 
     fn network_node(path: PathBuf, ring: RingConfig) -> Node {
-        Node::open(OpenOptions {
+        Node::open(network_options(path, ring)).unwrap()
+    }
+
+    fn network_options(path: PathBuf, ring: RingConfig) -> OpenOptions {
+        OpenOptions {
             path,
             create: true,
             core: NodeConfig {
@@ -4637,8 +4685,7 @@ mod tests {
                 prekey_policy: None,
             },
             store_limits: limits(),
-        })
-        .unwrap()
+        }
     }
 
     fn make_join_due(node: &mut Node, ring: RingKey) {

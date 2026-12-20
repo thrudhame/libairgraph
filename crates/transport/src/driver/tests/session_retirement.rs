@@ -12,6 +12,7 @@ use airgraph_wire::{
     schema::{NodeInfo, Response, Verb},
     v0::{MOVER_RETRIES, REQUEST_LIFETIME_SECS, SESSION_LIFETIME_SECS},
 };
+use std::net::SocketAddr;
 
 const EXPIRY: Duration = Duration::from_secs(SESSION_LIFETIME_SECS);
 
@@ -446,6 +447,249 @@ fn reach_peer(context: GenerationContext, id: u8) -> (UdpMover, Peer) {
     };
     mover.activate(context, peer.id).unwrap();
     (mover, peer)
+}
+
+fn ready_for_observed_source(
+    node: &mut Node,
+    hub: &mut UdpMover,
+    remote: Peer,
+    mapped_source: SocketAddr,
+) -> Datagram {
+    let ring = context(0).ring;
+    let current = node.core.context_for(ring).unwrap();
+    let local = node.core.peer_for(ring).unwrap();
+    let clock = node.clock.sample().unwrap();
+    let now = clock.monotonic.0;
+    let wall = clock.wall.0.as_secs();
+    let mover = node.movers.get_mut(&ring).unwrap();
+    let mut probe = ping(current, local, remote);
+    probe.metadata.request.id = RequestId(remote.id);
+    mover.queue(probe, now).unwrap();
+    let hello = take_frame(mover.tick(now).unwrap(), FrameKind::Hello);
+    let challenge = take_frame(
+        hub.ingest(&hello.bytes, mapped_source, wall, now).unwrap(),
+        FrameKind::Challenge,
+    );
+    let confirm = take_frame(
+        mover
+            .ingest(&challenge.bytes, remote.pointer, wall, now)
+            .unwrap(),
+        FrameKind::Confirm,
+    );
+    take_frame(
+        hub.ingest(&confirm.bytes, mapped_source, wall, now)
+            .unwrap(),
+        FrameKind::Ready,
+    )
+}
+
+async fn observed_pointer_survives_epoch_turn(deferred: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let pointer = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let (mut old_hub, first_peer) = reach_peer(context(0), 42);
+    let (mut hub, seed) = reach_peer(context(0), 43);
+    let ring = context(0).ring;
+    let mut options = network_options(
+        root.path().join("node"),
+        RingConfig {
+            key: ring,
+            pointer,
+            seeds: vec![seed.pointer],
+        },
+    );
+    options.core.distribution_centre = true;
+    let mut node = Node::open(options).unwrap();
+    let epoch_cut = airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600;
+    let wall = Arc::new(AtomicU64::new(epoch_cut - 1));
+    node.clock.wall_override = Some(Arc::clone(&wall));
+    node.start().await.unwrap();
+    let original = node.core.context_for(ring).unwrap();
+    let bound = node.movers[&ring].local_addr().unwrap();
+    let old_source = "127.0.0.2:41001".parse().unwrap();
+    let first_ready = ready_for_observed_source(&mut node, &mut old_hub, first_peer, old_source);
+    let (release, wait) = std::sync::mpsc::channel();
+    let parked = deferred.then(|| node.worker.submit(false, move |_| wait.recv()));
+    node.ingest_received(
+        ring,
+        Ok(DatagramRead::Received(
+            first_ready.bytes,
+            first_peer.pointer,
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(node.core.peer_for(ring).unwrap().pointer, old_source);
+    if !deferred {
+        node.wait_foreground().await.unwrap();
+    }
+
+    let replacement = ready_for_observed_source(&mut node, &mut hub, seed, bound);
+    let replacement_id = decode_frame(&replacement.bytes).unwrap().session;
+    wall.store(epoch_cut, Ordering::Relaxed);
+    node.ingest_received(
+        ring,
+        Ok(DatagramRead::Received(replacement.bytes, seed.pointer)),
+    )
+    .await
+    .unwrap();
+    if let Some(parked) = parked {
+        assert!(node.store_busy() && !node.deferred.is_empty());
+        assert_eq!(node.core.context_for(ring), Some(original));
+        release.send(()).unwrap();
+        parked.await.unwrap().unwrap();
+    }
+    node.wait_foreground().await.unwrap();
+    let current = node.core.context_for(ring).unwrap();
+    assert_eq!(node.movers[&ring].active_context(), Some(current));
+    assert_eq!(node.movers[&ring].local_addr(), Some(bound));
+    let saved = node.store_fixture(|durable| {
+        recover_reference_snapshot(&durable.store, ByteLimit(1024 * 1024)).unwrap()
+    });
+    assert_eq!(saved.rings[0].context, current);
+    assert_eq!(saved.rings[0].epoch, 1);
+    assert_eq!(
+        saved.rings[0].peer.pointer, bound,
+        "the checked READY was lost at the epoch turn"
+    );
+    // The epoch retires the old generation, then the changed, previously
+    // observed pointer retires the epoch's first generation a second time.
+    assert_eq!(current.generation.0, original.generation.0 + 2);
+    assert_eq!(node.core.peer_for(ring), Some(saved.rings[0].peer));
+
+    hub.activate(current, seed.id).unwrap();
+    make_join_due(&mut node, ring);
+    node.advance_calendar().unwrap();
+    let clock = node.clock.sample().unwrap();
+    let mover = node.movers.get_mut(&ring).unwrap();
+    let open = take_frame(
+        mover.tick(clock.monotonic.0).unwrap(),
+        FrameKind::RequestOpen,
+    );
+    assert_eq!(decode_frame(&open.bytes).unwrap().session, replacement_id);
+    let request = admit_direct_request(mover, &mut hub, open, clock);
+    assert_eq!(request.metadata.request.context, current);
+    assert!(matches!(
+        airgraph_wire::decode_verb(request.body.as_slice()),
+        Ok(Verb::FindNode { .. })
+    ));
+    hub.finish_request(request.metadata, true, clock.monotonic.0)
+        .unwrap();
+    return_reach_reply(
+        &mut node,
+        &mut hub,
+        request.metadata,
+        Response::Nodes(vec![]),
+    )
+    .await;
+    pull_box_after_epoch_turn(&mut node, &mut hub, seed, current).await;
+    node.wait_foreground().await.unwrap();
+    assert!(node.events.iter().any(|output| matches!(
+        output, Output::Event(OwnedEvent {
+            event: NodeEvent::LocalReady { id, epoch: 1, .. }, ..
+        }) if *id == saved.rings[0].peer.id
+    )));
+}
+
+async fn pull_box_after_epoch_turn(
+    node: &mut Node,
+    hub: &mut UdpMover,
+    seed: Peer,
+    context: GenerationContext,
+) {
+    use airgraph_crypto::digest::hash_canonical;
+    use airgraph_wire::recognition::{fingerprint_from_digest, set_fingerprint_preimage};
+
+    let boxed = airgraph_core::census::make_heartbeat(1, 4, &mut OsEntropy).unwrap();
+    let paid = boxed.placement().placement();
+    let snapshot =
+        fingerprint_from_digest(hash_canonical(&set_fingerprint_preimage([boxed.id()])).unwrap());
+    let id = boxed.id();
+    for _ in 0..64 {
+        node.flush_movers().await.unwrap();
+        let mut received = false;
+        while let Some(DatagramRead::Received(bytes, observed)) = hub.try_datagram().unwrap() {
+            received = true;
+            let clock = node.clock.sample().unwrap();
+            let now = clock.monotonic.0;
+            let mut output = hub
+                .ingest(&bytes, observed, clock.wall.0.as_secs(), now)
+                .unwrap();
+            for event in std::mem::take(&mut output.events) {
+                let MoverEvent::Network(request) = event else {
+                    continue;
+                };
+                assert_eq!(request.metadata.request.context, context);
+                let verb = airgraph_wire::decode_verb(request.body.as_slice()).unwrap();
+                let reply = match verb {
+                    Verb::FindNode { .. } => Response::Nodes(vec![]),
+                    Verb::Register { .. } => Response::Accepted,
+                    Verb::Index { shelf, .. } => Response::Listing {
+                        entries: vec![],
+                        holder: (shelf == paid).then_some(seed.id),
+                    },
+                    Verb::Get { shelf, .. } => Response::Data(Verb::Data {
+                        shelf,
+                        snapshot,
+                        boxes: if shelf == paid {
+                            vec![boxed.bytes().to_vec()]
+                        } else {
+                            vec![]
+                        },
+                    }),
+                    other => panic!("unexpected request while driving the reader: {other:?}"),
+                };
+                output.datagrams.extend(
+                    hub.finish_request(request.metadata, true, now)
+                        .unwrap()
+                        .datagrams,
+                );
+                let body = reply.encode().unwrap();
+                let limit = ByteLimit(body.len());
+                hub.queue(
+                    NetworkEnvelope {
+                        metadata: request.metadata,
+                        body: BoundedBytes::new(body, limit).unwrap(),
+                    },
+                    now,
+                )
+                .unwrap();
+            }
+            output.datagrams.extend(hub.tick(now).unwrap().datagrams);
+            for packet in output.datagrams {
+                node.ingest_received(
+                    context.ring,
+                    Ok(DatagramRead::Received(packet.bytes, seed.pointer)),
+                )
+                .await
+                .unwrap();
+            }
+            node.wait_foreground().await.unwrap();
+        }
+        if node.store_fixture(move |durable| {
+            durable
+                .store
+                .box_files()
+                .unwrap()
+                .any(|file| file.header.role == BoxRole::Tenant && file.header.protocol_id == id)
+        }) {
+            return;
+        }
+        assert!(received, "rejoin stopped before the reader fetched the box");
+    }
+    panic!("the reader never committed the box");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cgnat_ready_ingress_replays_pointer_for_new_epoch() {
+    observed_pointer_survives_epoch_turn(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cgnat_ready_deferred_behind_real_receipt_replays_pointer_for_new_epoch() {
+    observed_pointer_survives_epoch_turn(true).await;
 }
 
 fn receive_reach_request(

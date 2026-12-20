@@ -301,6 +301,7 @@ pub struct Session {
     replay: ReplayWindow,
     born: Duration,
     activity: Duration,
+    last_inbound: Option<Duration>,
     cookie_epoch: Option<u64>,
     confirmed: bool,
     superseded: Option<Duration>,
@@ -320,6 +321,7 @@ impl Session {
             replay: ReplayWindow::default(),
             born: now,
             activity: now,
+            last_inbound: None,
             cookie_epoch: None,
             confirmed: false,
             superseded: None,
@@ -347,6 +349,9 @@ impl Session {
     }
     pub(crate) fn activity(&self) -> Duration {
         self.activity
+    }
+    pub(crate) fn last_inbound(&self) -> Option<Duration> {
+        self.last_inbound
     }
     pub(crate) fn expires_at(&self) -> Duration {
         self.born
@@ -394,10 +399,12 @@ impl Session {
             mac,
         )?;
         self.replay.accept(frame.sequence)?;
+        let path = self.path(now)?;
         self.activity = now;
+        self.last_inbound = Some(now);
         Ok(AuthenticatedFrame {
             frame: frame.clone(),
-            path: self.path(now)?,
+            path,
         })
     }
     pub fn sign_frame(&mut self, mut frame: Frame, now: Duration) -> Result<Frame, MoverError> {
@@ -636,6 +643,7 @@ impl Initiator {
             replay: ReplayWindow::default(),
             born: now,
             activity: now,
+            last_inbound: None,
             cookie_epoch: None,
             confirmed: false,
             superseded: None,
@@ -696,6 +704,7 @@ pub fn accept_confirm(
         replay: ReplayWindow::default(),
         born: now,
         activity: now,
+        last_inbound: None,
         cookie_epoch: Some(challenge.epoch),
         confirmed: false,
         superseded: None,
