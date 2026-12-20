@@ -1065,6 +1065,7 @@ fn parse_ring(value: &Value) -> Result<RingKey, StepError> {
 struct RingWork {
     ring: Ring,
     join: Option<OwnIdWalk>,
+    recovery_bootstrap: bool,
     book_maintenance: Option<Deadline>,
     directory: Directory,
     histories: RingHistories,
@@ -2593,6 +2594,9 @@ impl Node {
         }
         let inner_limit = ByteLimit(state.bytes.len());
         let persist = encode_persist(transaction, state, &action, self.config.state_limit)?;
+        if matches!(after, AfterDurable::Start) {
+            self.rejoin_pending = false;
+        }
         let mut archive_prepared = true;
         if self.reference_fact_mode {
             let receipt = match after {
@@ -3513,6 +3517,7 @@ impl Node {
                 config.key,
                 RingWork {
                     join: None,
+                    recovery_bootstrap: false,
                     book_maintenance: None,
                     ring,
                     directory,
@@ -3628,6 +3633,33 @@ impl Node {
         self.advance_join(key, entropy)
     }
 
+    fn has_remote_contacts(&self, key: RingKey) -> bool {
+        let ring = &self.rings[&key].ring;
+        ring.book()
+            .contacts()
+            .iter()
+            .any(|contact| contact.peer.pointer != ring.peer().pointer)
+    }
+
+    fn recover_empty_book_bootstrap(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let work = self.rings.get(&key).ok_or(StepError::InvalidInput)?;
+        if work.ring.phase() != RingPhase::Ready
+            || work.join.is_some()
+            || work.ring.seeds().is_empty()
+            || self.has_remote_contacts(key)
+        {
+            return Ok(Vec::new());
+        }
+        let work = self.rings.get_mut(&key).expect("ring");
+        work.recovery_bootstrap = true;
+        work.join = Some(OwnIdWalk::bootstrap(work.ring.peer(), work.ring.seeds()));
+        self.advance_join(key, entropy)
+    }
+
     fn advance_join(
         &mut self,
         key: RingKey,
@@ -3683,10 +3715,27 @@ impl Node {
     ) -> Result<Effects, StepError> {
         let work = self.rings.get_mut(&key).ok_or(StepError::InvalidInput)?;
         let context = work.ring.context();
-        if !work.ring.joined(context) {
-            return Ok(Vec::new());
+        if work.ring.joined(context) {
+            return self.schedule_pulls(key, PullScope::RejoinRegistrations, entropy);
         }
-        self.schedule_pulls(key, PullScope::RejoinRegistrations, entropy)
+        if std::mem::take(&mut work.recovery_bootstrap)
+            && work.ring.phase() == RingPhase::Ready
+            && self.has_remote_contacts(key)
+        {
+            return self.service_ring_pulls(key, entropy);
+        }
+        Ok(Vec::new())
+    }
+
+    fn service_ring_pulls(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let mut effects = self.send_registration_jobs(key, None, entropy)?;
+        effects.extend(self.schedule_pulls(key, PullScope::AllHeld, entropy)?);
+        effects.extend(self.schedule_knock_posts(key, entropy)?);
+        Ok(effects)
     }
 
     fn finish_registration_schedule(
@@ -9251,10 +9300,11 @@ impl Node {
         self.directory_flights
             .retain(|(ctx, _, _), _| *ctx != context);
         self.discovery_pace.retire(context);
-        if let Some(work) = self.rings.get_mut(&context.ring)
-            && let Some(deadline) = work.book_maintenance.take()
-        {
-            self.deadlines.remove(&deadline.token);
+        if let Some(work) = self.rings.get_mut(&context.ring) {
+            work.recovery_bootstrap = false;
+            if let Some(deadline) = work.book_maintenance.take() {
+                self.deadlines.remove(&deadline.token);
+            }
         }
         for writer in self.restored_writers.values_mut() {
             if let Some(pass) = writer.rings.get_mut(&context.ring)
@@ -10524,10 +10574,10 @@ impl Node {
             matches!(after, AfterDurable::BatchMarker) || self.marker_wipe.is_some();
         let data = matches!(&after, AfterDurable::ReaderData(_));
         let effects = match after {
-            AfterDurable::Start => {
-                self.rejoin_pending = false;
-                self.start_after_durable(clock, entropy, read)?
-            }
+            // An epoch turn after image preparation still needs its own Start
+            // checkpoint. Let the durable tail persist it before arming Join.
+            AfterDurable::Start if self.rejoin_pending => Vec::new(),
+            AfterDurable::Start => self.start_after_durable(clock, entropy, read)?,
             AfterDurable::Offline { .. } => {
                 let mut effects = self.schedule_open_entries()?;
                 effects.push(Self::emit(
@@ -11563,15 +11613,20 @@ impl Node {
             Task::ReaderIndex(id) => self.resume_index_burst(id, token, entropy),
             Task::BookMaintenance(key) => self.maintain_book(key, token, entropy),
             Task::Refresh(key) => {
-                let work = self.rings.get_mut(&key).ok_or(StepError::InvalidInput)?;
+                let work = self.rings.get(&key).ok_or(StepError::InvalidInput)?;
                 let context = work.ring.context();
                 let mut effects = Vec::new();
                 if work.ring.phase() == RingPhase::Ready && work.join.is_none() {
-                    let own = work.ring.peer();
-                    let mut contacts = work.ring.book().contacts();
-                    contacts.retain(|contact| contact.peer.pointer != own.pointer);
-                    work.join = Some(OwnIdWalk::refresh(own, contacts));
-                    effects.extend(self.advance_join(key, entropy)?);
+                    if self.has_remote_contacts(key) {
+                        let work = self.rings.get_mut(&key).expect("ring");
+                        let own = work.ring.peer();
+                        let mut contacts = work.ring.book().contacts();
+                        contacts.retain(|contact| contact.peer.pointer != own.pointer);
+                        work.join = Some(OwnIdWalk::refresh(own, contacts));
+                        effects.extend(self.advance_join(key, entropy)?);
+                    } else {
+                        effects.extend(self.recover_empty_book_bootstrap(key, entropy)?);
+                    }
                 }
                 effects.push(
                     self.arm(
@@ -11590,9 +11645,8 @@ impl Node {
                 let mut effects = Vec::new();
                 let keys: Vec<_> = self.rings.keys().copied().collect();
                 for key in keys {
-                    effects.extend(self.send_registration_jobs(key, None, entropy)?);
-                    effects.extend(self.schedule_pulls(key, PullScope::AllHeld, entropy)?);
-                    effects.extend(self.schedule_knock_posts(key, entropy)?);
+                    effects.extend(self.recover_empty_book_bootstrap(key, entropy)?);
+                    effects.extend(self.service_ring_pulls(key, entropy)?);
                 }
                 effects.push(self.arm_pull_cadence(Duration::from_secs(v0::PULL_SECS))?);
                 Ok(effects)
