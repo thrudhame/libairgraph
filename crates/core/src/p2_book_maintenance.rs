@@ -357,6 +357,47 @@ fn local_give_up_is_not_non_answer_but_delivered_ping_can_expire() {
 }
 
 #[test]
+fn cgnat_periodic_tasks_recover_after_maintenance_evicts_last_contact() {
+    for refresh in [false, true] {
+        let seed = peer(42);
+        let (mut h, joined) = Harness::new(Some(seed));
+        let own_lookup = Verb::FindNode { target: h.own().id };
+        let [first]: [NetworkMetadata; 1] = requests(&joined, own_lookup.clone()).try_into().unwrap();
+        h.answer(first, seed, Response::Nodes(vec![]));
+        assert_eq!(h.node.rings[&h.key].ring.phase(), RingPhase::Ready);
+        assert!(h.contact(seed).is_some());
+
+        for elapsed in (PROBE_SECS..=GOOD_SECS).step_by(PROBE_SECS as usize) {
+            let due = h.advance(30 + elapsed);
+            for lookup in requests(&due, own_lookup.clone()) {
+                h.complete(lookup, NetworkOutcome::GaveUp);
+            }
+            let ping = ping_to(&due, seed);
+            h.complete(ping, NetworkOutcome::DirectUnreachable);
+        }
+        assert!(h.contact(seed).is_none());
+        assert_eq!(h.node.rings[&h.key].ring.phase(), RingPhase::Ready);
+        assert!(h.node.rings[&h.key].join.is_none());
+
+        let (&token, &wall) = h.deadlines.iter().find(|(token, _)| match h.node.deadlines.get(token) {
+            Some(Task::Refresh(_)) => refresh,
+            Some(Task::Pulls) => !refresh,
+            _ => false,
+        }).unwrap();
+        let recovered = h.step_at(Input::Deadline(token), ClockSample {
+            wall: wall.max(h.node.current_wall()),
+            ..h.node.last_clock
+        });
+        let [retry]: [NetworkMetadata; 1] = requests(&recovered, own_lookup).try_into()
+            .expect("maintenance eviction must lead to a fresh seed lookup");
+        assert_eq!(retry.recipient, Peer { id: [0; 32], pointer: seed.pointer });
+        assert_ne!(retry.request, first.request);
+        h.answer(retry, seed, Response::Nodes(vec![]));
+        assert!(h.contact(seed).is_some());
+    }
+}
+
+#[test]
 fn retired_probe_and_calendar_cannot_populate_pointer_only_rejoin() {
     let (mut h, _) = Harness::new(None);
     let remote = peer(42);

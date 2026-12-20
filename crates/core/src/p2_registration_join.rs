@@ -336,6 +336,144 @@ fn b14_named_join_hop_can_use_exact_namer() {
     assert_eq!(forwarded[0].request, hop.request);
 }
 
+fn failed_pointer_rejoin_recovers(outcome: NetworkOutcome, refresh: bool) {
+    let seed = remote(3, 3);
+    let (fixture, mut entropy, _, _) = pull_input();
+    let mut config = fixture.config;
+    config.rings[0].seeds = vec![seed.pointer];
+    let key = config.rings[0].key;
+    let mut node = Node::new(config).unwrap();
+    let clock = node.last_clock;
+    let start = Command::Start.encode(CommandId(1)).unwrap();
+    let started = node.step(start, clock, &mut entropy).unwrap();
+    let armed = node
+        .step(persistence_receipt(started), clock, &mut entropy)
+        .unwrap();
+    let [cadence]: [Deadline; 1] = node_deadlines(&armed).try_into().unwrap();
+    let old = node.context_for(key).unwrap();
+    confirm_current_pointer(&mut node, old, &mut entropy);
+    let changed = observe_own_pointer(&mut node, old, remote(9, 9).pointer, &mut entropy);
+    let armed = node
+        .step(persistence_receipt(changed), clock, &mut entropy)
+        .unwrap();
+    let join = armed.iter().find_map(|effect| match effect {
+        Effect::ArmDeadline(deadline) if matches!(node.deadlines[&deadline.token], Task::Join(_)) => {
+            Some(*deadline)
+        }
+        _ => None,
+    }).unwrap();
+    let due = |deadline: Deadline| match deadline.at {
+        DeadlineAt::Calendar(wall) => ClockSample { wall, ..clock },
+        _ => panic!("expected calendar deadline"),
+    };
+    let joined = node.step(Input::Deadline(join.token), due(join), &mut entropy).unwrap();
+    let own = node.peer_for(key).unwrap();
+    let [first]: [NetworkMetadata; 1] = find(&joined, own.id).try_into().unwrap();
+    assert_ne!(first.request.context, old);
+    let ready_effects = b03_complete(&mut node, &mut entropy, first, outcome);
+    assert!(ready_effects.iter().any(ready));
+    assert_eq!(node.rings[&key].ring.phase(), RingPhase::Ready);
+    assert!(node.rings[&key].join.is_none());
+    assert!(node.rings[&key].ring.book().contacts().is_empty());
+    assert!(node.deadlines.contains_key(&cadence.token));
+
+    let knowledge = private_receive_fixture();
+    node.state.conversations.insert(
+        knowledge.conv_id,
+        crate::recovery::Conversation::new(knowledge, None),
+    );
+    let trigger = if refresh {
+        ready_effects.iter().find_map(|effect| match effect {
+            Effect::ArmDeadline(deadline)
+                if matches!(node.deadlines[&deadline.token], Task::Refresh(_)) => Some(*deadline),
+            _ => None,
+        }).unwrap()
+    } else {
+        cadence
+    };
+    let trigger_clock = due(trigger);
+    let clock = ClockSample {
+        wall: trigger_clock.wall.max(node.current_wall()),
+        ..trigger_clock
+    };
+    let retry = node.step(Input::Deadline(trigger.token), clock, &mut entropy).unwrap();
+    let [request]: [NetworkMetadata; 1] = find(&retry, own.id).try_into()
+        .expect("the periodic task must retry bootstrap on the empty Ready ring");
+    assert_ne!(request.request, first.request);
+    assert_eq!(request.recipient, Peer { pointer: seed.pointer, id: [0; 32] });
+    let effects = answer(&mut node, &mut entropy, request, seed, Response::Nodes(vec![]));
+    assert!(!effects.iter().any(ready));
+    assert!(node.rings[&key].ring.book().contacts().iter().any(|contact| contact.peer == seed));
+    assert!(sends(&effects, |verb| matches!(verb, Verb::FindNode { target } if *target != own.id))
+        .iter().any(|metadata| {
+            metadata.recipient == seed && matches!(
+                &node.attempts[&metadata.request].purpose,
+                Pending::Directory(flight) if flight.active.iter().any(|subscriber|
+                    matches!(subscriber.consumer, DirectoryConsumer::Reader(_)))
+            )
+        }), "a recovered route must immediately be used for reader discovery");
+}
+
+#[test]
+fn cgnat_pulls_bootstrap_after_failed_pointer_rejoin() {
+    failed_pointer_rejoin_recovers(NetworkOutcome::DirectUnreachable, false);
+    failed_pointer_rejoin_recovers(NetworkOutcome::GaveUp, false);
+}
+
+#[test]
+fn cgnat_refresh_bootstraps_after_failed_pointer_rejoin() {
+    failed_pointer_rejoin_recovers(NetworkOutcome::DirectUnreachable, true);
+    failed_pointer_rejoin_recovers(NetworkOutcome::GaveUp, true);
+}
+
+fn fence_start_receipt_across_epoch(advance_first: bool) {
+    let (fixture, mut entropy, _, _) = pull_input();
+    let mut node = Node::new(fixture.config).unwrap();
+    let ring = node.config.rings[0].key;
+    let epoch_cut = Duration::from_secs(v0::NETWORK_EPOCH_HOURS * 3600);
+    let before = ClockSample {
+        wall: WallTime(epoch_cut - Duration::from_secs(1)),
+        monotonic: MonotonicTime(Duration::ZERO),
+    };
+    let after = ClockSample { wall: WallTime(epoch_cut), ..before };
+    let start = node.step(Command::Start.encode(CommandId(1)).unwrap(), before, &mut entropy).unwrap();
+    node.step(persistence_receipt(start), before, &mut entropy).unwrap();
+    let context = node.context_for(ring).unwrap();
+    confirm_current_pointer(&mut node, context, &mut entropy);
+    let changed = observe_own_pointer(&mut node, context, remote(9, 9).pointer, &mut entropy);
+    let (first, receipt) = c16_checkpoint(&changed);
+    let previous = &first.rings[0];
+    assert_eq!(previous.context, node.context_for(ring).unwrap());
+    assert_eq!(previous.epoch, Node::network_epoch(before));
+    if advance_first {
+        assert!(node.step(Input::ClockAdvanced, after, &mut entropy).unwrap().is_empty());
+    }
+    let next = node.step(receipt, after, &mut entropy).unwrap();
+    let has_join = |effects: &Effects, node: &Node| effects.iter().any(|effect| {
+        matches!(effect, Effect::ArmDeadline(deadline)
+            if matches!(node.deadlines.get(&deadline.token), Some(Task::Join(_))))
+    });
+    assert!(!has_join(&next, &node), "an old Start receipt armed a new generation's Join");
+    let (second, receipt) = c16_checkpoint(&next);
+    let current = &second.rings[0];
+    assert_eq!(current.context, node.context_for(ring).unwrap());
+    assert_eq!(current.context.generation.0, previous.context.generation.0 + 1);
+    assert_eq!(current.epoch, Node::network_epoch(after));
+    assert_ne!(second.transaction, first.transaction);
+    let armed = node.step(receipt, after, &mut entropy).unwrap();
+    assert!(has_join(&armed, &node));
+}
+
+#[test]
+fn cgnat_start_receipt_at_epoch_turn_waits_for_current_image() {
+    fence_start_receipt_across_epoch(false);
+}
+
+#[test]
+fn cgnat_start_receipt_after_epoch_turn_waits_for_current_image() {
+    fence_start_receipt_across_epoch(true);
+}
+
 #[test]
 fn b13_first_ready_waits_for_local_schedule_not_register_acceptance() {
     let (mut node, mut entropy, _, _) = pull_input();
