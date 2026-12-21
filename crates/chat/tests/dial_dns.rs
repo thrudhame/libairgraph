@@ -888,6 +888,56 @@ fn opening_in_airplane_mode_never_queries_an_explicit_domain() {
 }
 
 #[test]
+fn failed_first_sticker_does_not_hide_a_later_answering_sticker() {
+    let temp = tempfile::tempdir().unwrap();
+    let live = loopback().local_addr().unwrap();
+    let mut hub = open_test_node(&temp.path().join("hub"), live, true);
+    hub.enable_observations().unwrap();
+    hub.start().unwrap();
+    let dns = MockDns::start(move |query| {
+        if *query == Query::new("later.example", TXT) {
+            Reply::answer(vec![Record::txt(&[&format!("airgraph1 {live}")])])
+        } else {
+            Reply {
+                discard: true,
+                ..Reply::default()
+            }
+        }
+    });
+    let mut client = DialClient::start(
+        &temp.path().join("client"),
+        dns.addr,
+        &[
+            "--ip",
+            "127.0.0.1",
+            "--domain",
+            "failed.example",
+            "--domain",
+            "later.example",
+        ],
+    );
+    assert_join(&mut client, &mut hub);
+    let queries = dns.queries();
+    assert_eq!(queries.first(), Some(&Query::new("failed.example", TXT)));
+    assert_eq!(queries.last(), Some(&Query::new("later.example", TXT)));
+    let mut scan = scan(
+        dns.addr,
+        current_seconds(),
+        &["later.example", "invalid domain!"],
+        None,
+    );
+    assert_eq!(scan.next().unwrap().unwrap().addresses, [live]);
+    assert!(
+        scan.next()
+            .unwrap_err()
+            .to_string()
+            .contains("invalid domain!")
+    );
+    assert!(scan.next().unwrap().is_none());
+    hub.stop().unwrap();
+}
+
+#[test]
 fn dial_info_prints_two_periods_and_optional_psl_namespace_without_creating_state() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("unopened");

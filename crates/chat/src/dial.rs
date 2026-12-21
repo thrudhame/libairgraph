@@ -151,6 +151,7 @@ pub(super) struct DialScan {
     bind_ip: Option<IpAddr>,
     cancelled: Arc<AtomicBool>,
     tried: BTreeSet<String>,
+    domain_errors: Vec<String>,
     source: Names,
 }
 
@@ -178,6 +179,7 @@ impl DialScan {
             bind_ip,
             cancelled,
             tried: BTreeSet::new(),
+            domain_errors: Vec::new(),
             source,
         })
     }
@@ -188,23 +190,35 @@ impl DialScan {
             let found = match &mut self.source {
                 Names::Explicit(domains) => {
                     let Some(domain) = domains.next() else {
-                        return Ok(None);
+                        let errors = std::mem::take(&mut self.domain_errors);
+                        return if errors.is_empty() {
+                            Ok(None)
+                        } else {
+                            Err(io::Error::other(errors.join("; ")))
+                        };
                     };
-                    let name = registrable_domain(&domain).ok_or_else(|| {
-                        invalid_input(format!("invalid registrable domain {domain:?}"))
-                    })?;
+                    let Some(name) = registrable_domain(&domain) else {
+                        self.domain_errors
+                            .push(format!("invalid registrable domain {domain:?}"));
+                        continue;
+                    };
                     if self.tried.contains(&name) {
                         continue;
                     }
-                    let addresses = probe_domain(
+                    match probe_domain(
                         &self.resolver,
                         &name,
                         self.unix_seconds,
                         self.bind_ip,
                         false,
                         cancelled,
-                    )?;
-                    Some(Candidate { name, addresses })
+                    ) {
+                        Ok(addresses) => Some(Candidate { name, addresses }),
+                        Err(error) => {
+                            self.domain_errors.push(format!("{name}: {error}"));
+                            continue;
+                        }
+                    }
                 }
                 Names::Automatic(menu) => menu.next(
                     &self.resolver,
