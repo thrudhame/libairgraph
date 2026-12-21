@@ -1,5 +1,7 @@
 use super::*;
 
+mod deadline_publication;
+
 fn settle_receive_effects(
     node: &mut Node,
     entropy: &mut Sequence,

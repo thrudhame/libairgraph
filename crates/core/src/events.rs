@@ -1675,6 +1675,10 @@ enum Task {
 }
 
 impl Task {
+    fn is_receive_deadline(&self) -> bool {
+        matches!(self, Self::OpenEntries | Self::RetryReceipt(_))
+    }
+
     fn is_open_entries(&self) -> bool {
         matches!(self, Self::OpenEntries | Self::ReportOpenFailure(_))
     }
@@ -1686,6 +1690,12 @@ impl Task {
         }
     }
 }
+struct ReceiveDeadlineCheckpoint {
+    first_new: u64,
+    pending: Option<TransactionId>,
+    deferred: HashSet<DeadlineToken>,
+}
+
 #[derive(Debug)]
 enum AfterDurable {
     Start,
@@ -8765,11 +8775,6 @@ impl Node {
         imported: Option<[u8; 32]>,
         read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
-        let effects = if include_replay {
-            self.stage_receipt_retries()?
-        } else {
-            Vec::new()
-        };
         let needs_body = |boxed: &VerifiedBox| {
             let id = boxed.id();
             let hash = boxed.body_hash();
@@ -8872,7 +8877,13 @@ impl Node {
                 self.next_batch.entry(id).or_insert(body);
             }
         }
-        Ok(effects)
+        // A failed materialization must not strand the retry task's arming
+        // effect. Gather every body before filling and scheduling that lane.
+        if include_replay {
+            self.stage_receipt_retries()
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     fn reconnect_inventory_ready(&self) -> bool {
@@ -11917,7 +11928,14 @@ impl Node {
         entropy: &mut dyn Entropy,
         read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
-        let effects = self.step_owned(input, round, clock, entropy, read, false)?;
+        let checkpoint = self.receive_deadline_checkpoint();
+        let effects = match self.step_owned(input, round, clock, entropy, read, false) {
+            Ok(effects) => effects,
+            Err(error) => {
+                self.rollback_receive_deadlines(checkpoint);
+                return Err(error);
+            }
+        };
         if self.pending.is_none() {
             self.capture_committed_serving();
         }
@@ -11931,6 +11949,53 @@ impl Node {
             .map(Effect::CancelDeadline)
             .chain(current)
             .collect())
+    }
+
+    fn receive_deadline_checkpoint(&self) -> ReceiveDeadlineCheckpoint {
+        let effects: &[Effect] = match &self.pending {
+            Some((
+                _,
+                AfterDurable::Effects(effects)
+                | AfterDurable::BatchSealed(effects)
+                | AfterDurable::Scrub(effects)
+                | AfterDurable::Forgotten { effects, .. },
+            )) => effects,
+            Some((_, AfterDurable::DiskDeposit(deposit))) => &deposit.effects,
+            Some((_, AfterDurable::ReaderData(page))) => &page.knock_events,
+            _ => &[],
+        };
+        ReceiveDeadlineCheckpoint {
+            first_new: self.next_deadline,
+            pending: self.pending.as_ref().map(|(transaction, _)| *transaction),
+            deferred: effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::ArmDeadline(deadline)
+                        if self
+                            .deadlines
+                            .get(&deadline.token)
+                            .is_some_and(Task::is_receive_deadline) =>
+                    {
+                        Some(deadline.token)
+                    }
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    fn rollback_receive_deadlines(&mut self, checkpoint: ReceiveDeadlineCheckpoint) {
+        let still_pending = checkpoint.pending.is_some()
+            && self.pending.as_ref().map(|(transaction, _)| *transaction) == checkpoint.pending;
+        // An error returns no effects, even when it follows queued recursion.
+        // Retire new arms and arms released by a consumed durable owner; keep
+        // published tokens and effects still held by their original write.
+        // Never rewind the allocation counter or alter another task kind.
+        self.deadlines.retain(|token, task| {
+            !task.is_receive_deadline()
+                || token.id.0 < checkpoint.first_new
+                    && (!checkpoint.deferred.contains(token) || still_pending)
+        });
     }
 
     /// Exact older transport handle, available only while admitting this send.
