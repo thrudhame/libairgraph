@@ -27,6 +27,7 @@ default-members = [
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.95"
+license = "LGPL-3.0-or-later"
 publish = false
 
 # Compatibility series here; exact versions belong in the guest-generated lockfile.
