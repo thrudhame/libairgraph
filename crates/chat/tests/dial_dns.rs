@@ -1088,6 +1088,72 @@ fn fresh_sticker_without_ip_joins_an_ipv6_only_hook() {
 }
 
 #[test]
+fn saved_pointer_precedes_sticker_until_the_saved_hub_stops_answering() {
+    let temp = tempfile::tempdir().unwrap();
+    let saved_port = loopback();
+    let saved = saved_port.local_addr().unwrap();
+    drop(saved_port);
+    let mut saved_hub = open_test_node(&temp.path().join("saved-hub"), saved, true);
+    saved_hub.enable_observations().unwrap();
+    saved_hub.start().unwrap();
+
+    let data = temp.path().join("client");
+    let initial_dns =
+        MockDns::start(move |_| Reply::answer(vec![Record::txt(&[&format!("airgraph1 {saved}")])]));
+    let sticker = ["--ip", "127.0.0.1", "--domain", DOMAIN];
+    let mut first = DialClient::start(&data, initial_dns.addr, &sticker);
+    assert_join(&mut first, &mut saved_hub);
+    assert!(!data.join("seeds.txt").exists());
+
+    let replacement_port = loopback();
+    let replacement = replacement_port.local_addr().unwrap();
+    drop(replacement_port);
+    let mut replacement_hub =
+        open_test_node(&temp.path().join("replacement-hub"), replacement, true);
+    replacement_hub.enable_observations().unwrap();
+    replacement_hub.start().unwrap();
+    let dns = MockDns::start(move |_| {
+        Reply::answer(vec![Record::txt(&[&format!("airgraph1 {replacement}")])])
+    });
+
+    let mut reopened = DialClient::start(&data, dns.addr, &sticker);
+    assert_join(&mut reopened, &mut saved_hub);
+    assert!(
+        dns.queries().is_empty(),
+        "the sticker was queried while the saved pointer still answered"
+    );
+
+    saved_hub.stop().unwrap();
+    drop(saved_hub);
+    let _silent_saved = UdpSocket::bind(saved).unwrap();
+    let mut reopened = DialClient::start(&data, dns.addr, &sticker);
+    reopened.wait_for("network\tsearching", Some(&mut replacement_hub));
+    assert_join(&mut reopened, &mut replacement_hub);
+    assert_eq!(dns.queries(), [Query::new(DOMAIN, TXT)]);
+    assert!(!data.join("seeds.txt").exists());
+    replacement_hub.stop().unwrap();
+}
+
+#[test]
+fn seed_file_precedes_sticker_without_refreshing_the_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("client");
+    fs::create_dir(&data).unwrap();
+    let live = loopback().local_addr().unwrap();
+    let mut hub = open_test_node(&temp.path().join("file-hub"), live, true);
+    hub.enable_observations().unwrap();
+    hub.start().unwrap();
+    let seeds = format!("{live}\n");
+    fs::write(data.join("seeds.txt"), &seeds).unwrap();
+    let dns = MockDns::start(|_| Reply::missing());
+    let mut client = DialClient::start(&data, dns.addr, &["--ip", "127.0.0.1", "--domain", DOMAIN]);
+    assert_join(&mut client, &mut hub);
+    assert!(dns.queries().is_empty());
+    assert_eq!(fs::read_to_string(data.join("seeds.txt")).unwrap(), seeds);
+    hub.stop().unwrap();
+}
+
+#[test]
 fn dial_info_prints_two_periods_and_optional_psl_namespace_without_creating_state() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("unopened");

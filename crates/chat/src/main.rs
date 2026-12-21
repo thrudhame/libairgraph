@@ -366,7 +366,6 @@ fn chat_node_options(data: &Path, recipe: &profiles::Recipe) -> BlockingOptions 
 struct StartPointers {
     file: PathBuf,
     explicit: Vec<String>,
-    sticker: bool,
     ip: Option<IpAddr>,
     dns: Option<SocketAddr>,
     domains: Vec<String>,
@@ -379,9 +378,6 @@ impl StartPointers {
         }
         if !self.explicit.is_empty() {
             return seed_addrs(self.explicit.iter().map(String::as_str), self.ip);
-        }
-        if self.sticker {
-            return Ok(Vec::new());
         }
         match fs::read_to_string(&self.file) {
             Ok(text) => seed_addrs(
@@ -427,7 +423,7 @@ impl StartPointers {
         } else {
             recovered.saved_ipv6_seeds
         };
-        let has_pointers = !seeds.is_empty() || (!self.sticker && has_saved);
+        let has_pointers = !seeds.is_empty() || has_saved;
         let network = ChatNetwork {
             bind,
             airplane: recovered.airplane,
@@ -458,7 +454,6 @@ fn start_chat_node(
     let pointers = StartPointers {
         file: data.join("seeds.txt"),
         explicit: args.seed.clone(),
-        sticker: args.seed.is_empty() && !args.domain.is_empty(),
         ip: args.ip,
         dns: args.dns,
         domains: sticker_domains(args),
@@ -2776,7 +2771,6 @@ mod tests {
         let mut start = StartPointers {
             file: dir.path().join("seeds.txt"),
             explicit: vec!["invalid seed hostname".into()],
-            sticker: false,
             ip: None,
             dns: None,
             domains: Vec::new(),
