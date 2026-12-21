@@ -38,7 +38,7 @@ use crate::ring::{Lookup, NamedLookup, OwnIdWalk, PathObservation, Ring, RingPha
 use crate::seats::{NodeId, class_of, seat_members, stripe_member};
 use crate::stream::{Position, erase_value, stream_shelf};
 use crate::stream_scan::{
-    OpenKey, StreamKey, TrialCursors, next_receipt_retry, next_stream, next_trial,
+    OpenKey, StreamKey, TrialCursors, after_scan_turn, next_receipt_retry, next_stream, next_trial,
 };
 use crate::tenant::{
     DroppedBoxes, MergeResult, ReadBoxBody, ReaderMembership, ReaderProjection, Shelf, Tenant,
@@ -1698,6 +1698,7 @@ enum AfterDurable {
         conv_id: [u8; 32],
         command: CommandId,
         positions: Vec<EntryPosition>,
+        effects: Effects,
     },
     Intent(Publication),
     Commit(Publication),
@@ -3597,10 +3598,11 @@ impl Node {
             self.reconnect_inventory = Some(ReconnectInventory::new(self.rings.keys().copied()));
             self.stage_own_retained(read);
         }
+        let mut effects = Vec::new();
         if initial_phase.is_some() || !self.online && self.state.batch.remaining.is_some() {
-            self.stage_retained_entries(initial_phase.is_some(), None, read)?;
+            effects.extend(self.stage_retained_entries(initial_phase.is_some(), None, read)?);
         }
-        let mut effects = self.schedule_open_entries()?;
+        effects.extend(self.schedule_open_entries()?);
         effects.extend(self.schedule_receipt_retry()?);
         effects.extend(
             std::mem::take(&mut self.calendar_events)
@@ -8647,7 +8649,7 @@ impl Node {
             .iter()
             .map(|&hash| (hash, self.receipt_retry_positions(hash).min()));
         let Some(hash) = next_receipt_retry(candidates) else {
-            return Ok(Vec::new());
+            return self.schedule_open_entries();
         };
         self.receipt_retries.remove(&hash);
         self.receipt_retry_ran_in_wave = true;
@@ -8736,7 +8738,7 @@ impl Node {
         Ok(effects)
     }
 
-    fn stage_receipt_retries(&mut self) {
+    fn stage_receipt_retries(&mut self) -> Result<Effects, StepError> {
         let now = self.current_wall();
         let retries: BTreeSet<_> = self
             .state
@@ -8754,16 +8756,20 @@ impl Node {
             .filter(|&hash| self.receipt_retry_positions(hash).next().is_some())
             .collect();
         self.receipt_retries.extend(retries);
+        // The owner that fills this lane also owns its runnable task.
+        self.schedule_receipt_retry()
     }
     fn stage_retained_entries(
         &mut self,
         include_replay: bool,
         imported: Option<[u8; 32]>,
         read: &mut ReadBoxBody<'_>,
-    ) -> Result<(), StepError> {
-        if include_replay {
-            self.stage_receipt_retries();
-        }
+    ) -> Result<Effects, StepError> {
+        let effects = if include_replay {
+            self.stage_receipt_retries()?
+        } else {
+            Vec::new()
+        };
         let needs_body = |boxed: &VerifiedBox| {
             let id = boxed.id();
             let hash = boxed.body_hash();
@@ -8866,7 +8872,7 @@ impl Node {
                 self.next_batch.entry(id).or_insert(body);
             }
         }
-        Ok(())
+        Ok(effects)
     }
 
     fn reconnect_inventory_ready(&self) -> bool {
@@ -9208,6 +9214,7 @@ impl Node {
             .flat_map(|&hash| self.receipt_retry_positions(hash).map(|(stream, _)| stream))
             .collect();
         let mut streams = BTreeMap::<_, Vec<_>>::new();
+        let mut excluded = false;
         for (&key, work) in &self.pending_open {
             let stream = StreamKey {
                 conversation: key.conversation,
@@ -9215,11 +9222,11 @@ impl Node {
             };
             if !retrying.contains(&stream) {
                 streams.entry(stream).or_default().push(key);
+            } else {
+                excluded = true;
             }
         }
-        if streams.is_empty() {
-            return Ok(effects);
-        }
+        let had_eligible_stream = !streams.is_empty();
         while budget != 0 && !streams.is_empty() {
             // Finish an interrupted stream slice before rotating again.
             let (key, slice) = match self.open_slice.take() {
@@ -9248,7 +9255,22 @@ impl Node {
                 break;
             }
         }
-        effects.extend(self.schedule_open_entries()?);
+        // All successful scan turns share this handoff. Keep R2 without
+        // spinning OpenEntries ahead of the retry token it is waiting for.
+        let continuation = after_scan_turn(
+            self.state.batch.remaining.is_some(),
+            excluded,
+            had_eligible_stream,
+            self.deadlines
+                .values()
+                .any(|task| task.receipt_retry_at().is_some()),
+        );
+        if continuation.retry {
+            effects.extend(self.schedule_receipt_retry()?);
+        }
+        if continuation.scan {
+            effects.extend(self.schedule_open_entries()?);
+        }
         if changed {
             // The existing image contains each verified member's
             // reader/conflict and PROCESS progress. Only its receipt releases
@@ -9922,11 +9944,12 @@ impl Node {
             self.complete_body_when_idle(body);
         }
         self.receipt_retries.clear();
-        self.stage_receipt_retries();
+        let effects = self.stage_receipt_retries()?;
         self.persist(AfterDurable::Forgotten {
             conv_id,
             command,
             positions: reader.fact_positions().collect(),
+            effects,
         })
     }
 
@@ -10789,8 +10812,8 @@ impl Node {
                 self.pending_open.retain(|key, work| {
                     key.conversation != conv_id || work.generation == generation
                 });
-                self.stage_retained_entries(true, Some(conv_id), read)?;
                 let mut effects = vec![Self::emit(NodeEvent::Imported { conv_id }, None)];
+                effects.extend(self.stage_retained_entries(true, Some(conv_id), read)?);
                 effects.extend(
                     std::mem::take(&mut self.calendar_events)
                         .into_iter()
@@ -10936,12 +10959,15 @@ impl Node {
                 self.release_knock_deposits(deposits, entropy)?
             }
             AfterDurable::Forgotten {
-                conv_id, command, ..
+                conv_id,
+                command,
+                mut effects,
+                ..
             } => {
-                let mut effects = vec![Self::emit(
+                effects.push(Self::emit(
                     NodeEvent::ConversationForgotten { conv_id },
                     Some(command),
-                )];
+                ));
                 effects.extend(self.schedule_open_entries()?);
                 effects.extend(self.schedule_receipt_retry()?);
                 effects
@@ -12274,6 +12300,7 @@ mod observation_tests {
     mod p3_directory_discovery_reuse;
     mod p3_seal_candidates;
     mod pull_scoping;
+    mod receive_stall;
     mod reply_reader;
     mod request_end_ownership;
 
@@ -12409,7 +12436,7 @@ mod observation_tests {
         // position. It must not restart PROCESS or re-verify checked bytes.
         let hash = a.boxed.body_hash();
         let expected = vec![(a.conv_id, a.entry_id, a.position, r1_payload(10, 0))];
-        node.stage_receipt_retries();
+        node.stage_receipt_retries().unwrap();
         assert!(node.receipt_retries.contains(&hash));
         node.receipt_retries.retain(|&entry| entry == hash);
         let retry = node
@@ -13858,7 +13885,7 @@ mod observation_tests {
         restarted.last_clock = now;
         restarted.config.max_counter_trials = 8;
         restarted.install_restored(saved);
-        restarted.stage_receipt_retries();
+        restarted.stage_receipt_retries().unwrap();
         restarted.queue_received_box(&entries[2].boxed, &[], [0; 32]);
         r1_stage_scanners(&mut restarted, &mut entropy);
         restarted.schedule_receipt_retry().unwrap();
@@ -13970,13 +13997,18 @@ mod observation_tests {
             .unwrap();
 
         let old = [&a[0], &a[1]];
-        node.stage_receipt_retries();
+        node.stage_receipt_retries().unwrap();
         assert_eq!(
             node.receipt_retries,
             old.iter().map(|entry| entry.boxed.body_hash()).collect()
         );
         if retry_first {
             node.schedule_receipt_retry().unwrap();
+        } else {
+            // Staging now owns its task. Preserve this fixture's explicit
+            // scanner-first dispatch order by rearming retry after the scan.
+            node.deadlines
+                .retain(|_, task| !matches!(task, Task::RetryReceipt(_)));
         }
         let mut fresh = [&a[2], &b[1], &b[2], &b[3]].to_vec();
         for entry in &fresh {

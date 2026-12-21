@@ -7,6 +7,9 @@ use knock_udp::LiveParticipant;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+#[path = "first_contact_chat/receive_stall.rs"]
+mod receive_stall;
+
 struct Hub(BlockingNode);
 
 impl Drop for Hub {
