@@ -535,7 +535,7 @@ fn unissued_b26_replacement_does_not_leave_an_ownerless_slot() {
     };
     flight.waiting.push(DirectorySubscriber {
         consumer: DirectoryConsumer::Registration((shelf, 18)),
-        namer: None,
+        route: Route::direct(peer),
     });
 
     let result = node.continue_directory_attempt(attempt, *flight, &mut NoEntropy);

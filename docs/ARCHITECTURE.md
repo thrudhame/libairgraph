@@ -268,13 +268,17 @@ introduced by this seam.
 
 `DirectUnreachable` is a verdict on the exact undelivered outbound path:
 the direct recipient, or the attempted carrier when metadata identifies one.
-Established mover retry exhaustion can provide that verdict after any viable
-unadmitted reconnect; local slot refusal and ordinary expiry cannot. Core
-retires matching ring-local route evidence, tries the existing independent
-namer once for that route, or resolves a different pointer with ordinary
-same-ring `FIND_NODE`. An owning reader or WAKE keeps its request token across
-that recovery; the mover keeps the original concrete promotion deadline even
-while no transfer is sending. Non-answers do not restart that deadline.
+An OPEN that is never admitted reports this verdict after its existing
+retries and any eligible reconnect. Local slot refusal and ordinary expiry
+remain terminal. Core updates a stored pointer and its namer together. A
+failed direct leg leaves the pointer's naming evidence intact. A carried
+answer records its helper; only a direct exchange proves a first-hand
+contact. An active lookup keeps its own exact referral for dependent work.
+Core tries the namer once for the route, or resolves again with ordinary
+same-ring `FIND_NODE`. Discovery queries,
+reader requests, deposits and WAKE keep their owning token and original
+promotion deadline across recovery. A copy or invitation deposit starts on
+the route that answered its check, under the new deposit's own token.
 Both mover refusal paths retain the refusing peer's provenance for core:
 `CarrierRefused` can recover the failed reach, `Refused` from the final
 recipient closes it once. Standalone mover ingress still reports `Refused`.
@@ -305,7 +309,13 @@ valid session. Its original give-up still applies; the retained owner cannot
 send or report delivery progress.
 An admitted incoming request has its own fixed 75-second assembly lifetime
 from the first authenticated OPEN for that transfer. Carried requests do not
-reserve assembly bytes until origin validation succeeds. Duplicate OPENs and
+reserve assembly bytes until origin validation succeeds; unavailable validation
+capacity sends the existing refusal to the authenticated carrier. A helper
+holds incoming ownership until its outgoing leg settles. If its admitted
+direct transfer exhausts retries, it may carry once through its own scoped
+namer using the same reduced helper count. WAKE releases helper custody on a
+successful hop handoff and uses the same path failure and fallback as other
+verbs. Duplicate OPENs and
 part progress do not renew the deadline. Completion or session or generation
 cancellation releases the reservation early; the sender's original give-up
 is independent. Readable parts are applied to retained state before expiry

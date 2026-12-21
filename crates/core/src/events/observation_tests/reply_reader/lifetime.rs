@@ -96,6 +96,204 @@ fn queued_knock_sender_and_recipient() -> (Node, RingKey, Sequence, crate::ident
     (node, key, entropy, bob)
 }
 
+fn carried_copy_check(primary: bool, place: bool) {
+    let (mut sender, key, mut entropy) = queued_knock_sender();
+    let (mut member, mut member_entropy, _) = wake_node(130);
+    let holder = member.peer_for(key).unwrap();
+    let member_epoch = member.rings[&key].ring.epoch();
+    let deposit_capacity = airgraph_wire::schema::derive_box_geometry()
+        .unwrap()
+        .box_bytes;
+    member.rings.get_mut(&key).unwrap().directory = Directory::new(
+        member_epoch,
+        holder,
+        v0::N_IDX,
+        member.config.registration_capacity,
+        deposit_capacity,
+    );
+    let helper = holder_peer(61);
+    let (first, shelf, box_id) = if primary {
+        let (first, shelf) = start_primary_knock_lookup(&mut sender, key, &mut entropy);
+        let id = sender.copy_work.values().next().unwrap().boxed.id();
+        (first, shelf, id)
+    } else {
+        sender.kcontrol = KControl::new(4, 4);
+        let epoch = sender.rings[&key].ring.epoch();
+        let boxed = make_heartbeat(epoch, 5, &mut entropy).unwrap();
+        let shelf = Shelf::cut(4, boxed.placement().key()).unwrap();
+        let id = boxed.id();
+        sender
+            .begin_ancestor_copies(key, holder.id, boxed.placement(), epoch, boxed)
+            .unwrap();
+        let first = sender.advance_copies(key, &mut entropy).unwrap();
+        (
+            fixture_directory_query(&first, shelf, helper).metadata,
+            shelf,
+            id,
+        )
+    };
+    let next = receive_answer(&mut sender, first, b03_nodes(holder), &mut entropy);
+    let direct = fixture_directory_query(&next, shelf, holder).metadata;
+    let carry = |sender: &mut Node, entropy: &mut Sequence, direct, expected: &Verb| {
+        let effects = b03_complete(sender, entropy, direct, NetworkOutcome::DirectUnreachable);
+        assert!(wake_requests(&effects).any(|(send, verb)| {
+            send.metadata.request == direct.request
+                && send.metadata.recipient == helper
+                && matches!(verb, Verb::Forward { to, message, .. }
+                    if to == holder.pointer && message.as_ref() == expected)
+        }));
+        NetworkMetadata {
+            path: NetworkPath::Carried { carrier: helper },
+            ..direct
+        }
+    };
+    let finder = if place {
+        // Establish the copy check independently of the discovery regression.
+        direct
+    } else {
+        carry(
+            &mut sender,
+            &mut entropy,
+            direct,
+            &Verb::FindNode {
+                target: shelf.key(),
+            },
+        )
+    };
+    let checks = receive_answer(&mut sender, finder, Response::Nodes(vec![]), &mut entropy);
+    let (check, get) = wake_requests(&checks)
+        .find(|(send, verb)| {
+            send.metadata.recipient == holder
+                && matches!(verb, Verb::Get { shelf: asked, .. } if *asked == shelf.placement())
+        })
+        .expect("the discovered member receives a copy check");
+    if !place {
+        return;
+    }
+    // The member answers the GET only on the route through its namer.
+    // This fixture exercises the deposit even on the parent, where the
+    // copy discovery path can lose the namer before constructing the GET.
+    sender
+        .attempts
+        .get_mut(&check.metadata.request)
+        .unwrap()
+        .route
+        .namer = Some(helper);
+    let check = carry(&mut sender, &mut entropy, check.metadata, &get);
+    let deposited = answer_empty_knock_check(&mut sender, check, shelf, &mut entropy);
+    let released = if primary {
+        let wal = deposited
+            .into_iter()
+            .filter(|effect| matches!(effect, Effect::Persist(_)))
+            .collect();
+        let clock = sender.last_clock;
+        sender
+            .step(persistence_receipt(wal), clock, &mut entropy)
+            .unwrap()
+    } else {
+        deposited
+    };
+    let (send, deposit) = wake_requests(&released)
+        .find_map(|(send, verb)| {
+            let Verb::Forward { to, message, .. } = verb else {
+                return None;
+            };
+            (send.metadata.recipient == helper
+                && to == holder.pointer
+                && matches!(message.as_ref(), Verb::Deposit { shelf: placed, .. }
+                    if *placed == shelf.placement()))
+            .then_some((send, *message))
+        })
+        .expect("a new deposit starts on the carrier used by the check");
+    assert_ne!(send.metadata.request, check.request);
+    let bytes = deposit.encode().unwrap();
+    let len = bytes.len();
+    let network = NetworkEnvelope {
+        metadata: NetworkMetadata {
+            recipient: holder,
+            path: NetworkPath::Carried { carrier: helper },
+            ..send.metadata
+        },
+        body: BoundedBytes::new(bytes, ByteLimit(len)).unwrap(),
+    };
+    let admitted = wake_deliver(&mut member, &mut member_entropy, &network);
+    let clock = member.last_clock;
+    member
+        .step(persistence_receipt(admitted), clock, &mut member_entropy)
+        .unwrap();
+    assert!(
+        member.rings[&key]
+            .directory
+            .held_deposits(shelf)
+            .iter()
+            .any(|boxed| boxed.id() == box_id)
+    );
+}
+
+#[test]
+fn ancestor_copy_seat_discovery_carries_through_its_namer() {
+    carried_copy_check(false, false);
+}
+
+#[test]
+fn primary_knock_seat_discovery_carries_through_its_namer() {
+    carried_copy_check(true, false);
+}
+
+#[test]
+fn a2_copy_check_carries_through_the_replacement_pointers_namer() {
+    let (mut sender, key, mut entropy) = queued_knock_sender();
+    let (stale, shelf) = start_primary_knock_lookup(&mut sender, key, &mut entropy);
+    let namer = holder_peer(62);
+    let replacement = Peer {
+        pointer: holder_peer(63).pointer,
+        ..stale.recipient
+    };
+    wake_contact(&mut sender, key, namer);
+    let resolution = b03_complete(
+        &mut sender,
+        &mut entropy,
+        stale,
+        NetworkOutcome::DirectUnreachable,
+    );
+    let query = holder_query(&resolution, namer, replacement);
+    let retried = receive_answer(&mut sender, query, b03_nodes(replacement), &mut entropy);
+    let find = fixture_directory_query(&retried, shelf, replacement).metadata;
+    assert_eq!(find.request, stale.request);
+    let checks = receive_answer(&mut sender, find, Response::Nodes(vec![]), &mut entropy);
+    let (check, get) = wake_requests(&checks)
+        .find(|(send, verb)| {
+            send.metadata.recipient == replacement
+                && matches!(verb, Verb::Get { shelf: asked, .. } if *asked == shelf.placement())
+        })
+        .expect("replacement member receives the copy GET");
+    let carried = b03_complete(
+        &mut sender,
+        &mut entropy,
+        check.metadata,
+        NetworkOutcome::DirectUnreachable,
+    );
+    assert!(
+        wake_requests(&carried).any(|(send, verb)| {
+            send.metadata.request == check.metadata.request
+                && send.metadata.recipient == namer
+                && matches!(verb, Verb::Forward { to, message, .. }
+                if to == replacement.pointer && *message == get)
+        }),
+        "copy GET must carry through the replacement pointer's namer"
+    );
+}
+
+#[test]
+fn ancestor_deposit_reuses_the_carried_check_route() {
+    carried_copy_check(false, true);
+}
+
+#[test]
+fn primary_deposit_reuses_the_carried_check_route() {
+    carried_copy_check(true, true);
+}
+
 fn lose_knock_request(
     node: &mut Node,
     request: NetworkMetadata,

@@ -4,6 +4,7 @@ use airgraph_wire::recognition::{Bloom, Recognition};
 type Seen = (
     [Vec<NetworkEnvelope>; 4],
     Vec<(usize, usize, CarriedResultProof)>,
+    Vec<(usize, NetworkCompletion)>,
 );
 
 fn fixture_mover(id: u8) -> (UdpMover, Peer) {
@@ -37,13 +38,26 @@ fn envelope(metadata: NetworkMetadata, bytes: Vec<u8>) -> NetworkEnvelope {
 
 // Only outputs made by the four real movers cross their loopback paths.
 fn service(nodes: &mut [UdpMover; 4], source: usize, first: MoverOutput, now: Duration) -> Seen {
+    service_filter(nodes, source, first, now, |_, _, _| true)
+}
+
+fn service_filter(
+    nodes: &mut [UdpMover; 4],
+    source: usize,
+    first: MoverOutput,
+    now: Duration,
+    keep: impl Fn(usize, usize, FrameKind) -> bool,
+) -> Seen {
     let mut work = VecDeque::from([(source, first)]);
     let mut arrivals: [Vec<NetworkEnvelope>; 4] = std::array::from_fn(|_| Vec::new());
     let mut proofs = Vec::new();
+    let mut completions = Vec::new();
     while let Some((from, output)) = work.pop_front() {
         for event in output.events {
-            if let MoverEvent::Network(envelope) = event {
-                arrivals[from].push(envelope);
+            match event {
+                MoverEvent::Network(envelope) => arrivals[from].push(envelope),
+                MoverEvent::Completion(done) => completions.push((from, done)),
+                _ => {}
             }
         }
         for packet in output.datagrams {
@@ -53,6 +67,9 @@ fn service(nodes: &mut [UdpMover; 4], source: usize, first: MoverOutput, now: Du
                 .unwrap();
             let observed = nodes[from].local_addr().unwrap();
             let frame = decode_frame(&packet.bytes).unwrap();
+            if !keep(from, to, frame.kind) {
+                continue;
+            }
             if frame.kind == FrameKind::ReplyOpen
                 && let (_, Some(proof)) = MessageOpen::decode_reply(&frame.payload).unwrap()
             {
@@ -64,7 +81,7 @@ fn service(nodes: &mut [UdpMover; 4], source: usize, first: MoverOutput, now: Du
             work.push_back((to, next));
         }
     }
-    (arrivals, proofs)
+    (arrivals, proofs, completions)
 }
 
 fn withhold_ordinary_dial(mover: &mut UdpMover, ask: NetworkMetadata, at: Duration) {
@@ -85,6 +102,32 @@ fn withhold_ordinary_dial(mover: &mut UdpMover, ask: NetworkMetadata, at: Durati
     assert!(
         matches!(&verdict[..], [NetworkCompletion {metadata, outcome: NetworkOutcome::DirectUnreachable}] if *metadata == ask)
     );
+}
+
+fn withhold_transfer(
+    nodes: &mut [UdpMover; 4],
+    sender: usize,
+    ask: NetworkMetadata,
+    withheld: FrameKind,
+    start: Duration,
+) -> Duration {
+    let rto = retransmission_timeout(Duration::ZERO);
+    let mut now = start;
+    for _ in 0..3 * (usize::from(MOVER_RETRIES) + 3) {
+        let out = nodes[sender].tick(now).unwrap();
+        if let Some(done) = out.events.iter().find_map(|event| match event {
+            MoverEvent::Completion(done) if done.metadata == ask => Some(done),
+            _ => None,
+        }) {
+            assert_eq!(done.outcome, NetworkOutcome::DirectUnreachable);
+            return now;
+        }
+        service_filter(nodes, sender, out, now, |from, to, kind| {
+            from != sender || to != 3 || kind != withheld
+        });
+        now += rto;
+    }
+    panic!("the request never received an exact route verdict");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -112,6 +155,31 @@ async fn p2_helper_scope_retirement_releases_one_exact_relay_ingress() {
     routed_chain(ChainCut::Retirement);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn fresh_deposit_on_a_carrier_completes_the_original_token() {
+    routed_chain(ChainCut::FreshDeposit);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn admitted_direct_relay_retries_exhaust_then_fallback_carries_get() {
+    routed_chain(ChainCut::AdmittedRelayLoss);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn requester_carries_and_gets_data_after_two_unadmitted_open_sequences() {
+    routed_chain(ChainCut::RequesterOpenLoss);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn wake_hands_off_to_a_second_helper_when_the_first_dial_fails() {
+    routed_chain(ChainCut::WakeFallback);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn carried_register_is_refused_when_origin_validation_has_no_slot() {
+    routed_chain(ChainCut::FullOriginValidation);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainCut {
     Result,
@@ -119,6 +187,11 @@ enum ChainCut {
     FallbackExpiry,
     SuccessorExpiry,
     Retirement,
+    FreshDeposit,
+    AdmittedRelayLoss,
+    RequesterOpenLoss,
+    WakeFallback,
+    FullOriginValidation,
 }
 
 fn use_legacy_result_domain(
@@ -151,6 +224,86 @@ fn use_legacy_result_domain(
     );
 }
 
+fn assert_validation_capacity_refuses_registration(
+    nodes: &mut [UdpMover; 4],
+    input: &NetworkEnvelope,
+    final_peer: Peer,
+    now: Duration,
+) {
+    let carrier = Peer {
+        id: nodes[2].owner.unwrap().1,
+        pointer: nodes[2].local_addr().unwrap(),
+    };
+    let origin = input.metadata.origin;
+    let target = &mut nodes[3];
+    let context = target.active_context().unwrap();
+    for slot in 0..MAX_SESSION_MESSAGES {
+        let mut token = [0; 32];
+        token[..8].copy_from_slice(&(slot as u64).to_be_bytes());
+        let key = MessageKey {
+            session: [0; 16],
+            token,
+            reply: false,
+            round: 0,
+        };
+        let request = RequestToken {
+            context,
+            id: RequestId(token),
+        };
+        target.pending_origins.insert(
+            key,
+            PendingOrigin {
+                open: MessageOpen {
+                    sender_id: origin.id,
+                    recipient_id: final_peer.id,
+                    forwarded_for: Some(origin.pointer),
+                    carrier_id: Some(carrier.id),
+                    body_bytes: 1,
+                    round: 0,
+                },
+                opened_at: now,
+                key,
+                metadata: NetworkMetadata {
+                    request,
+                    origin,
+                    recipient: final_peer,
+                    path: NetworkPath::Carried { carrier },
+                    ..input.metadata
+                },
+                probe: OriginProbe::begin(request, origin, carrier, 0, now).unwrap(),
+                last: None,
+                attempts: 0,
+            },
+        );
+    }
+    let out = nodes[2].tick(now).unwrap();
+    let hello = out
+        .datagrams
+        .into_iter()
+        .find(|p| p.to == final_peer.pointer)
+        .unwrap();
+    let mut packets = VecDeque::from([(2, hello)]);
+    let mut refused = false;
+    while let Some((from, packet)) = packets.pop_front() {
+        let to = if from == 2 { 3 } else { 2 };
+        let observed = nodes[from].local_addr().unwrap();
+        let out = nodes[to].ingest(&packet.bytes, observed, 300, now).unwrap();
+        for event in out.events {
+            assert!(!matches!(event, MoverEvent::Network(_)));
+            refused |= to == 2
+                && matches!(event, MoverEvent::Completion(c)
+                if c.metadata.request == input.metadata.request && c.outcome == NetworkOutcome::Refused);
+        }
+        packets.extend(out.datagrams.into_iter().map(|packet| (to, packet)));
+    }
+    assert!(
+        refused,
+        "exhausted origin validation must refuse the sender"
+    );
+    assert_eq!(nodes[3].pending_origins.len(), MAX_SESSION_MESSAGES);
+    assert_eq!(nodes[3].reassembly_bytes(), 0);
+}
+
 fn routed_chain(cut: ChainCut) {
     let (r, requester) = fixture_mover(1);
     let (a, first) = fixture_mover(2);
@@ -171,26 +324,78 @@ fn routed_chain(cut: ChainCut) {
     let shelf = Placement::new([0; 32], 4).unwrap();
     let fingerprint = [8; 16];
     let salt = [7; 16];
-    let find = if cut == ChainCut::SuccessorExpiry {
-        Verb::Get {
-            shelf,
-            recognition: Recognition::Fingerprint(fingerprint),
+    let find = match cut {
+        ChainCut::SuccessorExpiry | ChainCut::AdmittedRelayLoss | ChainCut::RequesterOpenLoss => {
+            Verb::Get {
+                shelf,
+                recognition: Recognition::Fingerprint(fingerprint),
+            }
         }
-    } else {
-        Verb::FindNode { target: [8; 32] }
+        ChainCut::FreshDeposit => Verb::Deposit {
+            shelf,
+            snapshot: fingerprint,
+            epoch: 0,
+            boxes: vec![vec![
+                1;
+                airgraph_wire::schema::derive_box_geometry()
+                    .unwrap()
+                    .box_bytes
+            ]],
+        },
+        ChainCut::WakeFallback => Verb::Wake { shelf, fingerprint },
+        ChainCut::FullOriginValidation => Verb::Register {
+            shelf,
+            write_depth: 5,
+            epoch: 0,
+        },
+        _ => Verb::FindNode { target: [8; 32] },
     };
     let wrap = |hop| Verb::Forward {
         to: final_peer.pointer,
         hops_left: hop,
         message: Box::new(find.clone()),
     };
+    let mut first_at = Duration::from_secs(3);
+    if cut == ChainCut::RequesterOpenLoss {
+        let warm = NetworkMetadata {
+            request: RequestToken {
+                id: RequestId([24; 32]),
+                ..ask.request
+            },
+            ..ask
+        };
+        nodes[0]
+            .queue(envelope(warm, Verb::Ping.encode().unwrap()), Duration::ZERO)
+            .unwrap();
+        let out = nodes[0].tick(Duration::ZERO).unwrap();
+        let ping = service(&mut nodes, 0, out, Duration::ZERO).0[3]
+            .pop()
+            .unwrap();
+        nodes[3]
+            .queue(
+                envelope(ping.metadata, Response::Pong.encode().unwrap()),
+                Duration::ZERO,
+            )
+            .unwrap();
+        let out = nodes[3].tick(Duration::ZERO).unwrap();
+        let pong = service(&mut nodes, 3, out, Duration::ZERO).0[0]
+            .pop()
+            .unwrap();
+        nodes[0]
+            .finish_request(pong.metadata, true, Duration::ZERO)
+            .unwrap();
+        nodes[0]
+            .queue(envelope(ask, find.encode().unwrap()), Duration::ZERO)
+            .unwrap();
+        first_at = withhold_transfer(&mut nodes, 0, ask, FrameKind::RequestOpen, Duration::ZERO);
+    } else if cut != ChainCut::FreshDeposit {
+        nodes[0]
+            .queue(envelope(ask, find.encode().unwrap()), Duration::ZERO)
+            .unwrap();
+        withhold_ordinary_dial(&mut nodes[0], ask, Duration::ZERO);
+    }
     nodes[0]
-        .queue(envelope(ask, find.encode().unwrap()), Duration::ZERO)
-        .unwrap();
-    withhold_ordinary_dial(&mut nodes[0], ask, Duration::ZERO);
-    let first_at = Duration::from_secs(3);
-    nodes[0]
-        .queue(
+        .queue_owned_effect(
             envelope(
                 NetworkMetadata {
                     recipient: first,
@@ -199,7 +404,11 @@ fn routed_chain(cut: ChainCut) {
                 wrap(6).encode().unwrap(),
             ),
             first_at,
+            Producer::MoverApi,
+            None,
+            (cut == ChainCut::FreshDeposit).then_some(final_peer),
         )
+        .map(|admission| assert!(matches!(admission, QueueAdmission::Queued)))
         .unwrap();
     let out = nodes[0].tick(first_at).unwrap();
     let a_input = service(&mut nodes, 0, out, first_at).0[1].pop().unwrap();
@@ -215,8 +424,12 @@ fn routed_chain(cut: ChainCut) {
     nodes[1]
         .queue(envelope(downstream, find.encode().unwrap()), first_at)
         .unwrap();
-    withhold_ordinary_dial(&mut nodes[1], downstream, first_at);
-    let now = first_at + Duration::from_secs(3);
+    let now = if cut == ChainCut::AdmittedRelayLoss {
+        withhold_transfer(&mut nodes, 1, downstream, FrameKind::RequestPart, first_at)
+    } else {
+        withhold_ordinary_dial(&mut nodes[1], downstream, first_at);
+        first_at + Duration::from_secs(3)
+    };
     assert!(matches!(
         nodes[1]
             .queue_owned_effect(
@@ -246,7 +459,9 @@ fn routed_chain(cut: ChainCut) {
     let out = nodes[2]
         .finish_request(b_input.metadata, true, now)
         .unwrap();
-    service(&mut nodes, 2, out, now);
+    if cut != ChainCut::WakeFallback {
+        service(&mut nodes, 2, out, now);
+    }
     nodes[2]
         .queue(
             envelope(
@@ -260,6 +475,29 @@ fn routed_chain(cut: ChainCut) {
             now,
         )
         .unwrap();
+    if cut == ChainCut::FullOriginValidation {
+        assert_validation_capacity_refuses_registration(&mut nodes, &b_input, final_peer, now);
+        // Move the existing refusal on each authenticated upstream leg.
+        for (helper, input) in [(2, &b_input), (1, &a_input)] {
+            nodes[helper]
+                .queue(
+                    envelope(
+                        input.metadata,
+                        Response::Refused { closer: vec![] }.encode().unwrap(),
+                    ),
+                    now,
+                )
+                .unwrap();
+            let out = nodes[helper].tick(now).unwrap();
+            let (_, _, done) = service(&mut nodes, helper, out, now);
+            assert!(done.iter().any(|(at, done)| {
+                *at == helper - 1
+                    && done.metadata.request.id == ask.request.id
+                    && done.outcome == NetworkOutcome::Refused
+            }));
+        }
+        return;
+    }
     let out = nodes[2].tick(now).unwrap();
     let f_input = service(&mut nodes, 2, out, now).0[3].pop().unwrap();
     if cut == ChainCut::Retirement {
@@ -299,6 +537,12 @@ fn routed_chain(cut: ChainCut) {
         .finish_request(f_input.metadata, true, now)
         .unwrap();
     service(&mut nodes, 3, receipt, now);
+    if cut == ChainCut::WakeFallback {
+        assert_eq!(decode_verb(f_input.body.as_slice()).unwrap(), find);
+        assert!(!nodes[1].relay_ingress_present(a_input.metadata));
+        assert!(!nodes[2].relay_ingress_present(b_input.metadata));
+        return;
+    }
     if cut == ChainCut::FallbackExpiry {
         let cut = first_at + Duration::from_secs(REQUEST_LIFETIME_SECS);
         assert!(
@@ -318,10 +562,15 @@ fn routed_chain(cut: ChainCut) {
         assert!(nodes[1].tick(cut).unwrap().events.is_empty());
         return;
     }
-    let result = if cut == ChainCut::SuccessorExpiry {
-        Response::RecognitionChallenge { salt }
-    } else {
-        Response::Nodes(vec![])
+    let result = match cut {
+        ChainCut::SuccessorExpiry => Response::RecognitionChallenge { salt },
+        ChainCut::FreshDeposit => Response::Accepted,
+        ChainCut::AdmittedRelayLoss | ChainCut::RequesterOpenLoss => Response::Data(Verb::Data {
+            shelf,
+            snapshot: fingerprint,
+            boxes: vec![],
+        }),
+        _ => Response::Nodes(vec![]),
     };
     let bytes = result.encode().unwrap();
     nodes[3]
@@ -331,7 +580,7 @@ fn routed_chain(cut: ChainCut) {
         use_legacy_result_domain(&mut nodes[3], f_input.metadata, &bytes, now);
     }
     let out = nodes[3].tick(now).unwrap();
-    let (mut arrivals, proof) = service(&mut nodes, 3, out, now);
+    let (mut arrivals, proof, _) = service(&mut nodes, 3, out, now);
     let b_reply = arrivals[2].pop().unwrap();
     assert_eq!(b_reply.metadata.origin, final_peer);
     nodes[2]
@@ -354,7 +603,7 @@ fn routed_chain(cut: ChainCut) {
         .finish_request(b_reply.metadata, true, now)
         .unwrap();
     let out = nodes[2].tick(now).unwrap();
-    let (mut arrivals, second_proof) = service(&mut nodes, 2, out, now);
+    let (mut arrivals, second_proof, _) = service(&mut nodes, 2, out, now);
     let a_reply = arrivals[1].pop().unwrap();
     assert_eq!(a_reply.metadata.origin, final_peer);
     let owner = nodes[1]
@@ -388,7 +637,7 @@ fn routed_chain(cut: ChainCut) {
         .find(|(_, owner)| owner.metadata.request == ask.request)
         .map(|(key, owner)| (*key, owner.born));
     let out = nodes[1].tick(now).unwrap();
-    let (mut arrivals, first_proof) = service(&mut nodes, 1, out, now);
+    let (mut arrivals, first_proof, _) = service(&mut nodes, 1, out, now);
     if cut == ChainCut::LegacyResult {
         assert_eq!(proof.len(), 1);
         assert_eq!(second_proof.as_slice(), &[(2, 1, proof[0].2)]);

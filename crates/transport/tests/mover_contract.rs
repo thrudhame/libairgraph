@@ -606,6 +606,7 @@ async fn exhaust_reach_parts(
     target: &mut UdpMover,
     ask: NetworkMetadata,
     verb: &Verb,
+    parts: usize,
 ) -> Duration {
     let born = Duration::ZERO;
     let remote = ask.recipient;
@@ -622,23 +623,27 @@ async fn exhaust_reach_parts(
     let ack = exchange(requester, target, opener, born).await;
     let first = exchange(target, requester, ack, born).await;
     assert!(first.events.is_empty());
-    assert_eq!(first.datagrams.len(), 1);
-    assert_eq!(first.datagrams[0].to, remote.pointer);
-    assert_eq!(
-        decode_frame(&first.datagrams[0].bytes).unwrap().kind,
-        FrameKind::RequestPart
-    );
+    assert_eq!(first.datagrams.len(), parts);
+    for datagram in first.datagrams {
+        assert_eq!(datagram.to, remote.pointer);
+        assert_eq!(
+            decode_frame(&datagram.bytes).unwrap().kind,
+            FrameKind::RequestPart
+        );
+    }
     // No packets are manufactured. Do not dispatch these ordinary parts.
     let rto = retransmission_timeout(Duration::ZERO);
     for step in 1..=MOVER_RETRIES {
         let retry = requester.tick(rto * u32::from(step)).unwrap();
         assert!(retry.events.is_empty());
-        assert_eq!(retry.datagrams.len(), 1);
-        assert_eq!(retry.datagrams[0].to, remote.pointer);
-        assert_eq!(
-            decode_frame(&retry.datagrams[0].bytes).unwrap().kind,
-            FrameKind::RequestPart
-        );
+        assert_eq!(retry.datagrams.len(), parts);
+        for datagram in retry.datagrams {
+            assert_eq!(datagram.to, remote.pointer);
+            assert_eq!(
+                decode_frame(&datagram.bytes).unwrap().kind,
+                FrameKind::RequestPart
+            );
+        }
     }
     let exhausted_at = rto * (u32::from(MOVER_RETRIES) + 1);
     let exhausted = requester.tick(exhausted_at).unwrap();
@@ -723,7 +728,7 @@ async fn p2_reach_established_part_failure_can_use_a_live_namer() {
         shelf: Placement::new([0; 32], 4).unwrap(),
         epoch: 0,
     };
-    let exhausted_at = exhaust_reach_parts(&mut requester, &mut target, ask, &verb).await;
+    let exhausted_at = exhaust_reach_parts(&mut requester, &mut target, ask, &verb, 1).await;
 
     // As on the core seam, carry the same ask, not a new semantic request.
     let forward = Verb::Forward {
@@ -780,6 +785,75 @@ async fn p2_reach_established_part_failure_can_use_a_live_namer() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn recovered_find_node_and_deposit_keep_the_original_cut() {
+    let shelf = Placement::new([0; 32], 4).unwrap();
+    for verb in [
+        Verb::FindNode { target: [8; 32] },
+        Verb::Deposit {
+            shelf,
+            snapshot: [0; 16],
+            epoch: 0,
+            boxes: vec![vec![1; derive_box_geometry().unwrap().box_bytes]],
+        },
+    ] {
+        let (mut requester, mut target, local, remote) = movers().await;
+        establish_reach(
+            &mut requester,
+            &mut target,
+            metadata(local, remote, 60),
+            Duration::ZERO,
+        )
+        .await;
+        let ask = metadata(local, remote, 63);
+        let parts = verb
+            .encode()
+            .unwrap()
+            .len()
+            .div_ceil(PART_PAYLOAD_BYTES)
+            .min(MOVER_WINDOW);
+        let failed = exhaust_reach_parts(&mut requester, &mut target, ask, &verb, parts).await;
+        let cut = Duration::from_secs(REQUEST_LIFETIME_SECS);
+        assert_eq!(requester.next_deadline(failed), Some(cut));
+
+        let mut alternate = UdpMover::offline(address(0)).unwrap();
+        let recipient = Peer {
+            pointer: alternate.start().unwrap(),
+            ..remote
+        };
+        alternate.activate(context(), recipient.id).unwrap();
+        let next = NetworkMetadata { recipient, ..ask };
+        let before_cut = cut - Duration::from_millis(1);
+        requester
+            .queue(envelope(next, verb.encode().unwrap()), before_cut)
+            .unwrap();
+        let first = requester.tick(before_cut).unwrap();
+        let arrivals = drive_pair(&mut requester, &mut alternate, first, before_cut).await;
+        let delivered = arrivals
+            .into_iter()
+            .find_map(|(at_requester, event)| match event {
+                MoverEvent::Network(request) if !at_requester => Some(request),
+                _ => None,
+            })
+            .expect("the replacement target receives the live request");
+        assert_eq!(delivered.metadata.request, ask.request);
+        let finish = alternate
+            .finish_request(delivered.metadata, true, before_cut)
+            .unwrap();
+        let events = drive_pair(&mut alternate, &mut requester, finish, before_cut).await;
+        assert!(events.iter().any(|(at_alternate, event)| {
+            !at_alternate
+                && matches!(event, MoverEvent::Completion(c)
+                if c.metadata == next && c.outcome == NetworkOutcome::FinalDelivered)
+        }));
+        let expired = requester.tick(cut).unwrap();
+        assert!(
+            matches!(expired.events.as_slice(), [MoverEvent::Completion(c)]
+            if c.metadata == next && c.outcome == NetworkOutcome::GaveUp)
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn p2_reach_get_keeps_its_original_cut_while_resolving_or_redialing() {
     for mode in [None, Some(false), Some(true)] {
         let (mut requester, mut target, local, remote) = movers().await;
@@ -796,7 +870,7 @@ async fn p2_reach_get_keeps_its_original_cut_while_resolving_or_redialing() {
             recognition: airgraph_wire::recognition::Recognition::Fingerprint([0; 16]),
         };
         let cut = Duration::from_secs(REQUEST_LIFETIME_SECS);
-        let failed = exhaust_reach_parts(&mut requester, &mut target, ask, &get).await;
+        let failed = exhaust_reach_parts(&mut requester, &mut target, ask, &get, 1).await;
         assert_eq!(requester.next_deadline(failed), Some(cut));
         let current = if let Some(semantic_refusal) = mode {
             let mut carrier = UdpMover::offline(address(0)).unwrap();
