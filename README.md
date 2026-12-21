@@ -7,6 +7,12 @@ C API, a terminal chat client, and a low-level node CLI.
 formats, a working C API, and evolving storage formats. Package version
 `0.0.0` is unpublished development metadata, not a stable release.
 
+## Install a test build
+
+Prebuilt chat binaries are available for Linux x86-64, macOS Apple Silicon
+and Windows x86-64. See [installation instructions](INSTALL.md) for downloads,
+checksum verification and first launch. No Rust installation is needed.
+
 ## Build
 
 Install [Rust via rustup](https://rustup.rs/) and your platform's native
