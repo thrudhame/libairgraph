@@ -1,11 +1,12 @@
-use crate::dial::{Candidate, DialScan};
+use crate::dial::{DialItem, DialScan};
 use crate::dns::Resolver;
 use crate::{Mode, render};
 use airgraph_transport::NodeEvent;
 use airgraph_transport::blocking::BlockingNode;
 use airgraph_transport::driver::SystemClock;
+use std::collections::BTreeSet;
 use std::io::{self, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -87,12 +88,13 @@ impl Discovery {
 struct ScanOptions {
     dns: Option<SocketAddr>,
     domains: Vec<String>,
+    bind_ip: Option<IpAddr>,
 }
 
 struct ScanWorker {
     cancelled: Arc<AtomicBool>,
     requests: Sender<()>,
-    results: Receiver<io::Result<Option<Candidate>>>,
+    results: Receiver<io::Result<Option<DialItem>>>,
     pending: bool,
 }
 
@@ -114,7 +116,7 @@ impl ScanWorker {
                     DialScan::new(
                         dns,
                         now.wall.0.as_secs(),
-                        None,
+                        options.bind_ip,
                         options.domains,
                         scan_cancelled.clone(),
                     )
@@ -146,7 +148,7 @@ impl ScanWorker {
         Ok(())
     }
 
-    fn poll(&mut self) -> Option<io::Result<Option<Candidate>>> {
+    fn poll(&mut self) -> Option<io::Result<Option<DialItem>>> {
         if !self.pending {
             return None;
         }
@@ -171,6 +173,7 @@ pub(super) struct StartupDiscovery {
     options: ScanOptions,
     ipv4: bool,
     worker: Option<ScanWorker>,
+    unusable_names: BTreeSet<String>,
     displayed: Option<render::NetworkStatus>,
 }
 
@@ -178,9 +181,18 @@ impl StartupDiscovery {
     pub(super) fn new(dns: Option<SocketAddr>, domains: Vec<String>, ipv4: bool) -> Self {
         Self {
             state: Discovery::Idle,
-            options: ScanOptions { dns, domains },
+            options: ScanOptions {
+                dns,
+                domains,
+                bind_ip: Some(if ipv4 {
+                    Ipv4Addr::UNSPECIFIED.into()
+                } else {
+                    Ipv6Addr::UNSPECIFIED.into()
+                }),
+            },
             ipv4,
             worker: None,
+            unusable_names: BTreeSet::new(),
             displayed: None,
         }
     }
@@ -221,17 +233,16 @@ impl StartupDiscovery {
             return Ok(());
         };
         match result {
-            Ok(Some(mut candidate)) => {
-                candidate
-                    .addresses
-                    .retain(|address| address.is_ipv4() == self.ipv4);
-                if candidate.addresses.is_empty() {
-                    render::unusable_candidate(out, mode, &candidate.name, self.ipv4)?;
-                    return Ok(self.request_scan(false, mode, out)?);
-                }
+            Ok(Some(DialItem::Candidate(candidate))) => {
                 if self.handle(Input::Candidate, mode, out)? == Action::TryCandidate {
                     node.add_seeds(candidate.addresses)?;
                 }
+            }
+            Ok(Some(DialItem::OtherFamily(name))) => {
+                if self.unusable_names.insert(name.clone()) {
+                    render::unusable_candidate(out, mode, &name, self.ipv4)?;
+                }
+                self.request_scan(false, mode, out)?;
             }
             Ok(None) => {
                 self.handle(Input::Exhausted, mode, out)?;

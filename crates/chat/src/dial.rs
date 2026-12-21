@@ -24,7 +24,8 @@ fn probe_domain(
     bind_ip: Option<IpAddr>,
     skip_missing_apex: bool,
     cancelled: impl Fn() -> bool,
-) -> io::Result<Vec<SocketAddr>> {
+) -> io::Result<Probe> {
+    let mut probe = Probe::default();
     let mut observed_reply = false;
     let mut last_error = None;
     let mut lookup = |name: &str, kind| {
@@ -41,9 +42,8 @@ fn probe_domain(
     };
     let apex = lookup(domain, Kind::Txt);
     let missing = apex.name_missing;
-    let found = usable_seeds(apex.answers, bind_ip);
-    if !found.is_empty() || (skip_missing_apex && missing) {
-        return Ok(found);
+    if probe.select(apex.answers, bind_ip) || (skip_missing_apex && missing) {
+        return Ok(probe);
     }
 
     let current = dial_period(unix_seconds);
@@ -58,22 +58,20 @@ fn probe_domain(
         }
         let mut addresses = [(Kind::A, a), (Kind::Aaaa, lookup(&derived, Kind::Aaaa))];
         discard_wildcard_addresses(domain, &mut addresses, &mut lookup)?;
-        let found = usable_seeds(
+        if probe.select(
             addresses.into_iter().flat_map(|(_, reply)| reply.answers),
             bind_ip,
-        );
-        if !found.is_empty() {
-            return Ok(found);
+        ) {
+            return Ok(probe);
         }
-        let found = usable_seeds(lookup(&derived, Kind::Txt).answers, bind_ip);
-        if !found.is_empty() {
-            return Ok(found);
+        if probe.select(lookup(&derived, Kind::Txt).answers, bind_ip) {
+            return Ok(probe);
         }
     }
     if !observed_reply && let Some(error) = last_error {
         return Err(error);
     }
-    Ok(Vec::new())
+    Ok(probe)
 }
 
 fn discard_wildcard_addresses(
@@ -112,6 +110,7 @@ fn has_addresses(reply: &Reply) -> bool {
 fn usable_seeds(
     answers: impl IntoIterator<Item = Answer>,
     bind_ip: Option<IpAddr>,
+    other_family: &mut bool,
 ) -> Vec<SocketAddr> {
     let mut seeds = BTreeSet::new();
     for answer in answers {
@@ -133,16 +132,57 @@ fn usable_seeds(
     }
     seeds
         .into_iter()
+        .filter(|seed| !seed.ip().is_unspecified())
         .filter(|seed| {
-            !seed.ip().is_unspecified() && bind_ip.is_none_or(|ip| ip.is_ipv4() == seed.is_ipv4())
+            let usable = family_matches(*seed, bind_ip);
+            *other_family |= !usable;
+            usable
         })
         .collect()
+}
+
+fn family_matches(seed: SocketAddr, bind_ip: Option<IpAddr>) -> bool {
+    bind_ip.is_none_or(|ip| ip.is_ipv4() == seed.is_ipv4())
+}
+
+#[derive(Default)]
+struct Probe {
+    addresses: Vec<SocketAddr>,
+    other_family: bool,
+}
+
+impl Probe {
+    fn select(
+        &mut self,
+        answers: impl IntoIterator<Item = Answer>,
+        bind_ip: Option<IpAddr>,
+    ) -> bool {
+        self.addresses = usable_seeds(answers, bind_ip, &mut self.other_family);
+        !self.addresses.is_empty()
+    }
+
+    fn into_item(self, name: String) -> Option<DialItem> {
+        if !self.addresses.is_empty() {
+            Some(DialItem::Candidate(Candidate {
+                name,
+                addresses: self.addresses,
+            }))
+        } else {
+            self.other_family.then_some(DialItem::OtherFamily(name))
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Candidate {
     pub(super) name: String,
     pub(super) addresses: Vec<SocketAddr>,
+}
+
+#[derive(Debug)]
+pub(super) enum DialItem {
+    Candidate(Candidate),
+    OtherFamily(String),
 }
 
 pub(super) struct DialScan {
@@ -184,7 +224,7 @@ impl DialScan {
         })
     }
 
-    pub(super) fn next(&mut self) -> io::Result<Option<Candidate>> {
+    pub(super) fn next(&mut self) -> io::Result<Option<DialItem>> {
         let cancelled = || self.cancelled.load(Ordering::Relaxed);
         while !cancelled() {
             let found = match &mut self.source {
@@ -213,7 +253,10 @@ impl DialScan {
                         false,
                         cancelled,
                     ) {
-                        Ok(addresses) => Some(Candidate { name, addresses }),
+                        Ok(probe) => match probe.into_item(name) {
+                            Some(item) => Some(item),
+                            None => continue,
+                        },
                         Err(error) => {
                             self.domain_errors.push(format!("{name}: {error}"));
                             continue;
@@ -230,10 +273,20 @@ impl DialScan {
             let Some(found) = found else {
                 return Ok(None);
             };
-            if !cancelled()
-                && let Some(candidate) = next_candidate(found, &mut self.tried)
-            {
-                return Ok(Some(candidate));
+            if cancelled() {
+                break;
+            }
+            match found {
+                DialItem::Candidate(candidate) => {
+                    if let Some(candidate) = next_candidate(candidate, &mut self.tried) {
+                        return Ok(Some(DialItem::Candidate(candidate)));
+                    }
+                }
+                DialItem::OtherFamily(name) => {
+                    if self.tried.insert(name.clone()) {
+                        return Ok(Some(DialItem::OtherFamily(name)));
+                    }
+                }
             }
         }
         Ok(None)
@@ -278,7 +331,7 @@ impl Menu {
         unix_seconds: u64,
         bind_ip: Option<IpAddr>,
         cancelled: &AtomicBool,
-    ) -> io::Result<Option<Candidate>> {
+    ) -> io::Result<Option<DialItem>> {
         while self.rung < 4 && !cancelled.load(Ordering::Relaxed) {
             let band = if self.rung.is_multiple_of(2) {
                 &self.public
@@ -323,7 +376,7 @@ impl Menu {
 #[derive(Default)]
 struct RungScan {
     next: usize,
-    found: VecDeque<Candidate>,
+    found: VecDeque<DialItem>,
     saw_reply: bool,
 }
 
@@ -336,7 +389,7 @@ impl RungScan {
         cancelled: &AtomicBool,
         count: usize,
         name_at: impl Fn(usize) -> String + Sync,
-    ) -> io::Result<Option<Candidate>> {
+    ) -> io::Result<Option<DialItem>> {
         if let Some(candidate) = self.found.pop_front() {
             return Ok(Some(candidate));
         }
@@ -360,13 +413,10 @@ impl RungScan {
                         }
                         match probe_domain(resolver, &name, unix_seconds, bind_ip, true, cancelled)
                         {
-                            Ok(addresses) => {
+                            Ok(probe) => {
                                 saw_reply.store(true, Ordering::Relaxed);
-                                if !addresses.is_empty() {
-                                    found
-                                        .lock()
-                                        .unwrap()
-                                        .push_back(Candidate { name, addresses });
+                                if let Some(item) = probe.into_item(name) {
+                                    found.lock().unwrap().push_back(item);
                                     pause.store(true, Ordering::Relaxed);
                                 }
                             }

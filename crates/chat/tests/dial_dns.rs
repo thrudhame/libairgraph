@@ -383,15 +383,31 @@ fn is_sibling_canary(query: &Query, domain: &str) -> bool {
     })
 }
 
-fn scan(dns: SocketAddr, now: u64, domains: &[&str], ip: Option<IpAddr>) -> dial::DialScan {
-    dial::DialScan::new(
-        dns::Resolver::new(Some(dns)).unwrap(),
-        now,
-        ip,
-        domains.iter().map(|&domain| domain.to_owned()).collect(),
-        Arc::new(AtomicBool::new(false)),
+struct TestScan(dial::DialScan);
+
+impl TestScan {
+    fn next(&mut self) -> std::io::Result<Option<dial::Candidate>> {
+        loop {
+            match self.0.next()? {
+                Some(dial::DialItem::Candidate(candidate)) => return Ok(Some(candidate)),
+                Some(dial::DialItem::OtherFamily(_)) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+}
+
+fn scan(dns: SocketAddr, now: u64, domains: &[&str], ip: Option<IpAddr>) -> TestScan {
+    TestScan(
+        dial::DialScan::new(
+            dns::Resolver::new(Some(dns)).unwrap(),
+            now,
+            ip,
+            domains.iter().map(|&domain| domain.to_owned()).collect(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap(),
     )
-    .unwrap()
 }
 
 fn domain_addresses(dns: SocketAddr, now: u64) -> Vec<SocketAddr> {
@@ -934,6 +950,55 @@ fn failed_first_sticker_does_not_hide_a_later_answering_sticker() {
             .contains("invalid domain!")
     );
     assert!(scan.next().unwrap().is_none());
+    hub.stop().unwrap();
+}
+
+#[test]
+fn wrong_family_apex_does_not_hide_the_same_names_derived_pointer() {
+    let temp = tempfile::tempdir().unwrap();
+    let live = loopback().local_addr().unwrap();
+    let mut hub = open_test_node(&temp.path().join("hub"), live, true);
+    hub.enable_observations().unwrap();
+    hub.start().unwrap();
+    let derived = dial_subdomain(current_period(), DOMAIN).unwrap();
+    let expected = derived.clone();
+    let dns = MockDns::start(move |query| {
+        if *query == Query::new(DOMAIN, TXT) || *query == Query::new("wrong.example", TXT) {
+            Reply::answer(vec![Record::txt(&["airgraph1 [::1]:1702"])])
+        } else if *query == Query::new(&derived, TXT) {
+            Reply::answer(vec![Record::txt(&[&format!("airgraph1 {live}")])])
+        } else {
+            Reply::default()
+        }
+    });
+    let mut client = DialClient::start(
+        &temp.path().join("client"),
+        dns.addr,
+        &[
+            "--ip",
+            "127.0.0.1",
+            "--domain",
+            "wrong.example",
+            "--domain",
+            DOMAIN,
+        ],
+    );
+    assert_join(&mut client, &mut hub);
+    let queries = dns.queries();
+    let apex = queries
+        .iter()
+        .position(|query| *query == Query::new(DOMAIN, TXT));
+    let derived = queries
+        .iter()
+        .position(|query| *query == Query::new(&expected, TXT));
+    assert!(apex.unwrap() < derived.unwrap());
+    let notices: Vec<_> = client
+        .seen
+        .iter()
+        .map(String::as_str)
+        .filter(|line| line.starts_with("network\tunusable\t"))
+        .collect();
+    assert_eq!(notices, ["network\tunusable\twrong.example\tIPv4"]);
     hub.stop().unwrap();
 }
 
