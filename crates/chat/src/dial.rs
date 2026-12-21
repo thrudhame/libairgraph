@@ -8,6 +8,7 @@ use airgraph_core::dial::{
     in_previous_period_grace, normalize_dial_namespace, parse_dial_txt_record, registrable_domain,
 };
 use airgraph_transport::driver::OsEntropy;
+use airgraph_transport::udp::destination_in_bind_scope;
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write;
 use std::io;
@@ -24,15 +25,10 @@ fn probe_domain(
     bind_ip: Option<IpAddr>,
     skip_missing_apex: bool,
     cancelled: impl Fn() -> bool,
-    resume: ProbeSlot,
+    mut probe: Probe,
 ) -> io::Result<Probe> {
-    // A resumed probe already received a well-formed reply in another family.
-    let mut observed_reply = resume != ProbeSlot::Apex;
-    let mut probe = Probe {
-        addresses: Vec::new(),
-        other_family: observed_reply,
-        next_slot: resume,
-    };
+    // A resumed probe already received a well-formed reply we cannot use.
+    let mut observed_reply = probe.next_slot != ProbeSlot::Apex;
     let mut last_error = None;
     let mut lookup = |name: &str, kind| {
         if !cancelled() {
@@ -170,13 +166,17 @@ fn usable_seeds(
     }
     seeds
         .into_iter()
-        .filter(|seed| !seed.ip().is_unspecified())
-        .filter(|seed| {
-            let usable = family_matches(*seed, bind_ip);
-            *other_family |= !usable;
-            usable
-        })
+        .filter(|&seed| address_fits_bind(seed, bind_ip, other_family))
         .collect()
+}
+
+fn address_fits_bind(seed: SocketAddr, bind_ip: Option<IpAddr>, other_family: &mut bool) -> bool {
+    if !destination_in_bind_scope(None, seed) {
+        return false;
+    }
+    let same_family = family_matches(seed, bind_ip);
+    *other_family |= !same_family;
+    same_family && destination_in_bind_scope(bind_ip, seed)
 }
 
 fn family_matches(seed: SocketAddr, bind_ip: Option<IpAddr>) -> bool {
@@ -190,6 +190,14 @@ struct Probe {
 }
 
 impl Probe {
+    fn start() -> Self {
+        Self {
+            addresses: Vec::new(),
+            other_family: false,
+            next_slot: ProbeSlot::Apex,
+        }
+    }
+
     fn select(
         &mut self,
         answers: impl IntoIterator<Item = Answer>,
@@ -318,7 +326,7 @@ impl DialScan {
                         self.bind_ip,
                         false,
                         cancelled,
-                        ProbeSlot::Apex,
+                        Probe::start(),
                     ) {
                         Ok(probe) => match probe.into_item(name) {
                             Some(item) => Some(item),
@@ -454,11 +462,11 @@ impl RungScan {
         count: usize,
         name_at: impl Fn(usize) -> String + Sync,
     ) -> io::Result<Option<DialItem>> {
-        if let Some((name, mut probe)) = self.found.pop_front() {
+        while let Some((name, mut probe)) = self.found.pop_front() {
             let had_addresses = !probe.addresses.is_empty();
             probe
                 .addresses
-                .retain(|&address| family_matches(address, bind_ip));
+                .retain(|&address| address_fits_bind(address, bind_ip, &mut probe.other_family));
             if had_addresses && probe.addresses.is_empty() {
                 // This result was queued before the ring chose its family.
                 // Resume after the slot that yielded it, without querying it again.
@@ -469,10 +477,12 @@ impl RungScan {
                     bind_ip,
                     true,
                     cancelled,
-                    probe.next_slot,
+                    probe,
                 )?;
             }
-            return Ok(probe.into_item(name));
+            if let Some(item) = probe.into_item(name) {
+                return Ok(Some(item));
+            }
         }
         let next = AtomicUsize::new(self.next);
         let found = Mutex::new(VecDeque::new());
@@ -498,7 +508,7 @@ impl RungScan {
                             bind_ip,
                             true,
                             cancelled,
-                            ProbeSlot::Apex,
+                            Probe::start(),
                         ) {
                             Ok(probe) => {
                                 saw_reply.store(true, Ordering::Relaxed);

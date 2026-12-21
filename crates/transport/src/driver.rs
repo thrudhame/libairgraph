@@ -86,7 +86,8 @@ impl Default for ShelfLimit {
 }
 
 type AvailableBytes = dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync;
-type RecoveredRingProvider = dyn FnOnce(&Snapshot) -> std::io::Result<Vec<RingConfig>>;
+type RecoveredRingProvider =
+    dyn FnOnce(&Snapshot) -> std::io::Result<Option<(RingConfig, std::net::SocketAddr)>>;
 type PreparedCore = (CoreNode, HashMap<RingKey, UdpMover>);
 
 struct DiskSpace {
@@ -2161,7 +2162,8 @@ impl Node {
     pub(super) fn open_with_ring_provider(
         options: OpenOptions,
         shelf_limit: ShelfLimit,
-        provider: impl FnOnce(&Snapshot) -> std::io::Result<Vec<RingConfig>> + 'static,
+        provider: impl FnOnce(&Snapshot) -> std::io::Result<Option<(RingConfig, std::net::SocketAddr)>>
+        + 'static,
     ) -> Result<Self, DriverError> {
         Self::open_with_recovery(
             options,
@@ -2173,11 +2175,19 @@ impl Node {
         )
     }
 
-    fn prepare_core(config: NodeConfig) -> Result<PreparedCore, DriverError> {
+    fn prepare_core(
+        config: NodeConfig,
+        provided_bind: Option<std::net::SocketAddr>,
+    ) -> Result<PreparedCore, DriverError> {
         let movers = config
             .rings
             .iter()
-            .map(|ring| Ok((ring.key, UdpMover::offline(ring.pointer)?)))
+            .map(|ring| {
+                Ok((
+                    ring.key,
+                    UdpMover::offline(provided_bind.unwrap_or(ring.pointer))?,
+                ))
+            })
             .collect::<Result<HashMap<_, _>, MoverError>>()?;
         Ok((CoreNode::new(config)?, movers))
     }
@@ -2194,7 +2204,7 @@ impl Node {
         let limit = options.core.state_limit;
         let (configured, deferred) = match provider {
             Some(provider) => (None, Some((options.core, provider))),
-            None => (Some(Self::prepare_core(options.core)?), None),
+            None => (Some(Self::prepare_core(options.core, None)?), None),
         };
         let mode = if options.create {
             OpenMode::CreateWithOrdinalProof(to_store(
@@ -2316,8 +2326,12 @@ impl Node {
         let (snapshot, cut, last_store, recognition_verified, recognition, measuring_line) = boot;
         let (mut core, movers) = match deferred {
             Some((mut config, provider)) => {
-                config.rings = provider(&snapshot)?;
-                Self::prepare_core(config)?
+                config.rings.clear();
+                let bind = provider(&snapshot)?.map(|(ring, bind)| {
+                    config.rings.push(ring);
+                    bind
+                });
+                Self::prepare_core(config, bind)?
             }
             None => configured.expect("fixed ring configuration was prepared"),
         };

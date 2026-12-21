@@ -227,12 +227,15 @@ impl BlockingNode {
     }
 
     /// Configure the ring once from recovered state, while the node still owns
-    /// the same exclusive store and before Start can bind or send.
+    /// the same exclusive store and before Start can bind or send. The provider
+    /// returns the socket configuration and the concrete initial peer pointer.
     pub fn open_with_ring_provider(
         mut options: BlockingOptions,
         shelf_limit: ShelfLimit,
         distribution_centre: bool,
-        provider: impl FnOnce(RecoveredNetwork) -> io::Result<Option<BlockingRing>> + Send + 'static,
+        provider: impl FnOnce(RecoveredNetwork) -> io::Result<Option<(BlockingRing, SocketAddr)>>
+        + Send
+        + 'static,
     ) -> Result<Self, BlockingError> {
         options.ring = None;
         let mut options = node_options(options)?;
@@ -246,10 +249,10 @@ impl BlockingNode {
                                 connection: ConnectionId(1),
                                 family,
                             }
-                            && ring
-                                .seeds
-                                .iter()
-                                .any(|pointer| *pointer != ring.peer.pointer)
+                            && ring.seeds.iter().any(|pointer| {
+                                *pointer != ring.peer.pointer
+                                    && !pointer.ip().to_canonical().is_unspecified()
+                            })
                     })
                 };
                 let state = RecoveredNetwork {
@@ -257,7 +260,23 @@ impl BlockingNode {
                     saved_ipv4_seeds: has_seeds(AddressFamily::Ipv4),
                     saved_ipv6_seeds: has_seeds(AddressFamily::Ipv6),
                 };
-                ring_config(provider(state)?).map_err(io::Error::other)
+                let Some((socket, pointer)) = provider(state)? else {
+                    return Ok(None);
+                };
+                let bind = socket.bind;
+                if pointer.ip().to_canonical().is_unspecified()
+                    || pointer.is_ipv4() != bind.is_ipv4()
+                    || pointer.port() != bind.port()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "initial pointer must be concrete and match the socket family and port",
+                    ));
+                }
+                let mut rings = ring_config(Some(socket)).map_err(io::Error::other)?;
+                let mut ring = rings.pop().expect("one provided ring");
+                ring.pointer = pointer;
+                Ok(Some((ring, bind)))
             })
         })
     }
@@ -539,10 +558,13 @@ mod tests {
                     }
                 );
                 drop(std::net::UdpSocket::bind(bind)?);
-                Ok(Some(BlockingRing {
+                Ok(Some((
+                    BlockingRing {
+                        bind,
+                        seeds: vec![],
+                    },
                     bind,
-                    seeds: vec![],
-                }))
+                )))
             },
         )
         .unwrap();

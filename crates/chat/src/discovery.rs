@@ -7,7 +7,7 @@ use airgraph_transport::blocking::BlockingNode;
 use airgraph_transport::driver::SystemClock;
 use std::collections::BTreeSet;
 use std::io::{self, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -117,6 +117,12 @@ pub(super) struct InitialScan {
     scan: DialScan,
 }
 
+impl InitialScan {
+    pub(super) fn bind_to(&mut self, ip: IpAddr) {
+        self.scan.bind_to(ip);
+    }
+}
+
 pub(super) fn first_candidate(
     dns: Option<SocketAddr>,
     domains: Vec<String>,
@@ -133,7 +139,6 @@ pub(super) fn first_candidate(
     };
     let ip = candidate.addresses[0].ip();
     candidate.select_family(ip);
-    scan.bind_to(ip);
     Ok(Some(InitialScan { candidate, scan }))
 }
 
@@ -220,19 +225,15 @@ pub(super) struct StartupDiscovery {
 }
 
 impl StartupDiscovery {
-    pub(super) fn new(dns: Option<SocketAddr>, domains: Vec<String>, ipv4: bool) -> Self {
+    pub(super) fn new(dns: Option<SocketAddr>, domains: Vec<String>, bind: IpAddr) -> Self {
         Self {
             state: Discovery::Idle,
             options: ScanOptions {
                 dns,
                 domains,
-                bind_ip: Some(if ipv4 {
-                    Ipv4Addr::UNSPECIFIED.into()
-                } else {
-                    Ipv6Addr::UNSPECIFIED.into()
-                }),
+                bind_ip: Some(bind),
             },
-            ipv4,
+            ipv4: bind.is_ipv4(),
             initial_scan: None,
             worker: None,
             unusable_names: BTreeSet::new(),
@@ -530,6 +531,75 @@ mod tests {
         true
     }
 
+    fn start_without_ip(data: &std::path::Path, dns: SocketAddr) -> BlockingNode {
+        use clap::Parser;
+
+        let args = crate::Args::parse_from([
+            "airgraph-chat",
+            "--dns",
+            &dns.to_string(),
+            "--domain",
+            "example.org",
+        ]);
+        let recipe = crate::profiles::load_recipe("relaxed").unwrap();
+        crate::start_chat_node(&args, data, &recipe).unwrap().0
+    }
+
+    #[test]
+    fn first_dial_candidate_gives_chat_a_concrete_own_pointer() {
+        let root = tempfile::tempdir().unwrap();
+        crate::ensure_state(root.path()).unwrap();
+        let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+        dns.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let seed = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pointer = seed.local_addr().unwrap();
+        let mut node = std::thread::scope(|scope| {
+            let server = scope.spawn(|| assert!(answer_apex_query(&dns, pointer)));
+            let node = start_without_ip(root.path(), dns.local_addr().unwrap());
+            server.join().unwrap();
+            node
+        });
+        let status = node.status().unwrap();
+        assert_eq!(status.bound[0].1.ip(), pointer.ip());
+        assert_eq!(status.peers[0].1.pointer, status.bound[0].1);
+        node.stop().unwrap();
+    }
+
+    #[test]
+    fn startup_without_a_hook_replaces_a_saved_wildcard_own_pointer() {
+        let root = tempfile::tempdir().unwrap();
+        crate::ensure_state(root.path()).unwrap();
+        let recipe = crate::profiles::load_recipe("relaxed").unwrap();
+        let mut options = crate::chat_node_options(root.path(), &recipe);
+        let old_bind = UdpSocket::bind("0.0.0.0:0").unwrap();
+        options.ring = Some(BlockingRing {
+            bind: old_bind.local_addr().unwrap(),
+            seeds: Vec::new(),
+        });
+        drop(old_bind);
+        let mut old = BlockingNode::open(options).unwrap();
+        old.start().unwrap();
+        assert!(
+            old.status().unwrap().peers[0]
+                .1
+                .pointer
+                .ip()
+                .is_unspecified()
+        );
+        old.stop().unwrap();
+        drop(old);
+
+        let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dns_address = dns.local_addr().unwrap();
+        drop(dns);
+        let mut node = start_without_ip(root.path(), dns_address);
+        let status = node.status().unwrap();
+        let own = status.peers[0].1.pointer;
+        assert!(!own.ip().is_unspecified(), "own pointer is {own}");
+        assert_eq!(own.port(), status.bound[0].1.port());
+        node.stop().unwrap();
+    }
+
     fn service_discovery(
         node: &mut BlockingNode,
         discovery: &mut StartupDiscovery,
@@ -570,7 +640,7 @@ mod tests {
         let mut discovery = StartupDiscovery::new(
             Some(dns.local_addr().unwrap()),
             vec!["example.org".into()],
-            true,
+            bind.ip(),
         );
         let mut output = Vec::new();
         discovery

@@ -233,6 +233,13 @@ pub(crate) struct OwnIdWalk {
     seed_pending: HashSet<SocketAddr>,
 }
 
+fn usable_seed_pointer(own: SocketAddr, pointer: SocketAddr) -> bool {
+    pointer != own
+        && pointer.is_ipv4() == own.is_ipv4()
+        && !pointer.ip().to_canonical().is_unspecified()
+        && pointer.port() != 0
+}
+
 impl OwnIdWalk {
     pub(crate) fn bootstrap(own: Peer, seeds: &[SocketAddr]) -> Self {
         let mut walk = Self::refresh(own, Vec::new());
@@ -250,12 +257,9 @@ impl OwnIdWalk {
     }
 
     pub(crate) fn add_seeds(&mut self, own: SocketAddr, seeds: &[SocketAddr]) {
-        self.seeds.extend(
-            seeds
-                .iter()
-                .copied()
-                .filter(|pointer| *pointer != own && self.seed_seen.insert(*pointer)),
-        );
+        self.seeds.extend(seeds.iter().copied().filter(|&pointer| {
+            usable_seed_pointer(own, pointer) && self.seed_seen.insert(pointer)
+        }));
     }
 
     pub(crate) fn advance(
@@ -400,10 +404,8 @@ impl Ring {
         let eligible: Vec<_> = pointers
             .iter()
             .copied()
-            .filter(|pointer| {
-                pointer.is_ipv4() == self.pointer.is_ipv4()
-                    && *pointer != self.pointer
-                    && distinct.insert(*pointer)
+            .filter(|&pointer| {
+                usable_seed_pointer(self.pointer, pointer) && distinct.insert(pointer)
             })
             .collect();
         for &pointer in &eligible {

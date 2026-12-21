@@ -1007,6 +1007,32 @@ fn wrong_family_apex_does_not_hide_the_same_names_derived_pointer() {
 }
 
 #[test]
+fn loopback_scan_uses_the_derived_pointer_instead_of_an_off_host_apex() {
+    let now = current_seconds();
+    let derived = dial_subdomain(dial_period(now), DOMAIN).unwrap();
+    let dns = MockDns::start(move |query| {
+        if *query == Query::new(DOMAIN, TXT) {
+            Reply::answer(vec![
+                Record::txt(&["airgraph1 0.0.0.0:1702"]),
+                Record::txt(&["airgraph1 192.0.2.1:1702"]),
+            ])
+        } else if *query == Query::new(&derived, TXT) {
+            Reply::answer(vec![Record::txt(&["airgraph1 127.0.0.1:1702"])])
+        } else {
+            Reply::default()
+        }
+    });
+    let candidate = scan(dns.addr, now, &[DOMAIN], Some(Ipv4Addr::LOCALHOST.into()))
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        candidate.addresses,
+        ["127.0.0.1:1702".parse::<SocketAddr>().unwrap()]
+    );
+}
+
+#[test]
 fn fresh_sticker_without_ip_joins_an_ipv6_only_hook() {
     use std::io::ErrorKind;
 

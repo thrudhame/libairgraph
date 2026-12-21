@@ -3448,26 +3448,21 @@ impl Node {
                 }
             }
             let ring = if let Some(saved) = saved.filter(|saved| saved.epoch == epoch) {
+                let mut peer = saved.peer;
+                if peer.pointer.ip().to_canonical().is_unspecified() {
+                    peer.pointer = config.pointer;
+                }
                 // A warm resume still has the observation state. On a
-                // process restart the configured address is the bind address.
+                // process restart the configured pointer is the initial address.
                 let observed = self
                     .rings
                     .get(&config.key)
-                    .filter(|work| {
-                        work.ring.context() == saved.context && work.ring.peer() == saved.peer
-                    })
+                    .filter(|work| work.ring.context() == saved.context && work.ring.peer() == peer)
                     .map_or_else(
-                        || saved.peer.pointer != config.pointer,
+                        || peer.pointer != config.pointer,
                         |work| work.ring.pointer_observed(),
                     );
-                Ring::restore(
-                    saved.context,
-                    saved.peer,
-                    epoch,
-                    seeds,
-                    v0::K_REPLY,
-                    observed,
-                )
+                Ring::restore(saved.context, peer, epoch, seeds, v0::K_REPLY, observed)
             } else {
                 let mut ring = Ring::own_id_join(
                     config.key,

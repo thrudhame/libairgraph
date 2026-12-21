@@ -8,7 +8,7 @@ use airgraph_transport::blocking::{
 };
 use airgraph_transport::driver::{DriverError, Output, OwnedEvent, SystemClock};
 use airgraph_transport::provision::provision_fresh_kit;
-use airgraph_transport::udp::{SocketError, SocketOperation};
+use airgraph_transport::udp::{SocketError, SocketOperation, destination_in_bind_scope};
 #[cfg(test)]
 use airgraph_transport::{ContactOriginInfo, KnockInfo};
 use airgraph_transport::{
@@ -344,6 +344,45 @@ fn node_address(ip: IpAddr, port: Option<NonZeroU16>) -> io::Result<SocketAddr> 
     }
 }
 
+fn startup_addresses(
+    ip: Option<IpAddr>,
+    seeds: &[SocketAddr],
+    saved_ipv6_only: bool,
+    dns_selected: bool,
+    port: Option<NonZeroU16>,
+) -> io::Result<(SocketAddr, SocketAddr)> {
+    let ipv6 = ip
+        .or_else(|| seeds.first().map(SocketAddr::ip))
+        .map_or(saved_ipv6_only, |ip| ip.is_ipv6());
+    let (wildcard, loopback): (IpAddr, IpAddr) = if ipv6 {
+        (Ipv6Addr::UNSPECIFIED.into(), Ipv6Addr::LOCALHOST.into())
+    } else {
+        (Ipv4Addr::UNSPECIFIED.into(), Ipv4Addr::LOCALHOST.into())
+    };
+    let configured = ip.unwrap_or(wildcard);
+    let routed = if configured.is_unspecified() && !seeds.is_empty() {
+        match node_ip(None, seeds) {
+            Ok(routed) => routed,
+            Err(_) if dns_selected || ip.is_some() => wildcard,
+            Err(error) => return Err(error),
+        }
+    } else {
+        configured
+    };
+    let bind = node_address(ip.unwrap_or(routed), port)?;
+    // An unconfigured listener can accept any local interface. Until a peer
+    // reports its observed source address, the ring still needs a real pointer.
+    let pointer = SocketAddr::new(
+        if routed.is_unspecified() {
+            loopback
+        } else {
+            routed
+        },
+        bind.port(),
+    );
+    Ok((bind, pointer))
+}
+
 fn chat_node_options(data: &Path, recipe: &profiles::Recipe) -> BlockingOptions {
     BlockingOptions {
         path: data.join("state"),
@@ -403,20 +442,16 @@ impl StartPointers {
             && seeds.is_empty()
             && !recovered.saved_ipv4_seeds
             && !recovered.saved_ipv6_seeds;
-        let initial =
+        let mut initial =
             select_from_dns.then(|| discovery::first_candidate(self.dns, self.domains.clone()));
-        let candidate = match &initial {
-            Some(Ok(Some(initial))) => Some(&initial.candidate),
-            _ => None,
-        };
-        let ip = self.ip.or_else(|| {
-            (seeds.is_empty()
-                && (saved_v6_only || candidate.is_some_and(|found| found.addresses[0].is_ipv6())))
-            .then_some(Ipv6Addr::UNSPECIFIED.into())
-        });
-        let bind = node_address(node_ip(ip, &seeds)?, port)?;
-        if let Some(candidate) = candidate {
-            seeds.extend_from_slice(&candidate.addresses);
+        if let Some(Ok(Some(initial))) = &initial {
+            seeds.extend_from_slice(&initial.candidate.addresses);
+        }
+        let (bind, pointer) =
+            startup_addresses(self.ip, &seeds, saved_v6_only, select_from_dns, port)?;
+        seeds.retain(|&seed| destination_in_bind_scope(Some(bind.ip()), seed));
+        if let Some(Ok(Some(initial))) = &mut initial {
+            initial.bind_to(bind.ip());
         }
         let has_saved = if bind.is_ipv4() {
             recovered.saved_ipv4_seeds
@@ -426,6 +461,7 @@ impl StartPointers {
         let has_pointers = !seeds.is_empty() || has_saved;
         let network = ChatNetwork {
             bind,
+            pointer,
             airplane: recovered.airplane,
             has_pointers,
             initial,
@@ -436,6 +472,7 @@ impl StartPointers {
 
 struct ChatNetwork {
     bind: SocketAddr,
+    pointer: SocketAddr,
     airplane: bool,
     has_pointers: bool,
     initial: Option<io::Result<Option<discovery::InitialScan>>>,
@@ -454,7 +491,7 @@ fn start_chat_node(
     let pointers = StartPointers {
         file: data.join("seeds.txt"),
         explicit: args.seed.clone(),
-        ip: args.ip,
+        ip: args.ip.map(|ip| ip.to_canonical()),
         dns: args.dns,
         domains: sticker_domains(args),
     };
@@ -469,8 +506,9 @@ fn start_chat_node(
             args.distribution_centre,
             move |recovered| {
                 let (ring, network) = pointers.ring(recovered, port)?;
+                let pointer = network.pointer;
                 chosen.send(network).map_err(io::Error::other)?;
-                Ok(Some(ring))
+                Ok(Some((ring, pointer)))
             },
         )?;
         let network = network.recv().map_err(|_| BlockingError::WorkerStopped)?;
@@ -1914,7 +1952,7 @@ fn run(args: Args) -> Result<()> {
         save_supplied_seeds(&data, &args.seed)?;
     }
     let domains = sticker_domains(&args);
-    let discovery = discovery::StartupDiscovery::new(args.dns, domains, network.bind.is_ipv4());
+    let discovery = discovery::StartupDiscovery::new(args.dns, domains, network.bind.ip());
     let mut chat = Chat::new(node.list_conversation_states()?, data.join(FILE_NAME))?;
     let result = (|| {
         run_chat(
