@@ -37,6 +37,16 @@ fn envelope(metadata: NetworkMetadata, bytes: Vec<u8>) -> NetworkEnvelope {
 
 // Only outputs made by the four real movers cross their loopback paths.
 fn service(nodes: &mut [UdpMover; 4], source: usize, first: MoverOutput, now: Duration) -> Seen {
+    service_filter(nodes, source, first, now, |_, _, _| true)
+}
+
+fn service_filter(
+    nodes: &mut [UdpMover; 4],
+    source: usize,
+    first: MoverOutput,
+    now: Duration,
+    keep: impl Fn(usize, usize, FrameKind) -> bool,
+) -> Seen {
     let mut work = VecDeque::from([(source, first)]);
     let mut arrivals: [Vec<NetworkEnvelope>; 4] = std::array::from_fn(|_| Vec::new());
     let mut proofs = Vec::new();
@@ -53,6 +63,9 @@ fn service(nodes: &mut [UdpMover; 4], source: usize, first: MoverOutput, now: Du
                 .unwrap();
             let observed = nodes[from].local_addr().unwrap();
             let frame = decode_frame(&packet.bytes).unwrap();
+            if !keep(from, to, frame.kind) {
+                continue;
+            }
             if frame.kind == FrameKind::ReplyOpen
                 && let (_, Some(proof)) = MessageOpen::decode_reply(&frame.payload).unwrap()
             {
@@ -87,6 +100,32 @@ fn withhold_ordinary_dial(mover: &mut UdpMover, ask: NetworkMetadata, at: Durati
     );
 }
 
+fn withhold_transfer(
+    nodes: &mut [UdpMover; 4],
+    sender: usize,
+    ask: NetworkMetadata,
+    withheld: FrameKind,
+    start: Duration,
+) -> Duration {
+    let rto = retransmission_timeout(Duration::ZERO);
+    let mut now = start;
+    for _ in 0..3 * (usize::from(MOVER_RETRIES) + 3) {
+        let out = nodes[sender].tick(now).unwrap();
+        if let Some(done) = out.events.iter().find_map(|event| match event {
+            MoverEvent::Completion(done) if done.metadata == ask => Some(done),
+            _ => None,
+        }) {
+            assert_eq!(done.outcome, NetworkOutcome::DirectUnreachable);
+            return now;
+        }
+        service_filter(nodes, sender, out, now, |from, to, kind| {
+            from != sender || to != 3 || kind != withheld
+        });
+        now += rto;
+    }
+    panic!("the request never received an exact route verdict");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn p2_helper_scope_two_hop_result_and_fallback_share_the_exact_route() {
     routed_chain(ChainCut::Result);
@@ -117,6 +156,16 @@ async fn fresh_deposit_on_a_carrier_completes_the_original_token() {
     routed_chain(ChainCut::FreshDeposit);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn admitted_direct_relay_retries_exhaust_then_fallback_carries_get() {
+    routed_chain(ChainCut::AdmittedRelayLoss);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn requester_carries_and_gets_data_after_two_unadmitted_open_sequences() {
+    routed_chain(ChainCut::RequesterOpenLoss);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainCut {
     Result,
@@ -125,6 +174,8 @@ enum ChainCut {
     SuccessorExpiry,
     Retirement,
     FreshDeposit,
+    AdmittedRelayLoss,
+    RequesterOpenLoss,
 }
 
 fn use_legacy_result_domain(
@@ -178,10 +229,12 @@ fn routed_chain(cut: ChainCut) {
     let fingerprint = [8; 16];
     let salt = [7; 16];
     let find = match cut {
-        ChainCut::SuccessorExpiry => Verb::Get {
-            shelf,
-            recognition: Recognition::Fingerprint(fingerprint),
-        },
+        ChainCut::SuccessorExpiry | ChainCut::AdmittedRelayLoss | ChainCut::RequesterOpenLoss => {
+            Verb::Get {
+                shelf,
+                recognition: Recognition::Fingerprint(fingerprint),
+            }
+        }
         ChainCut::FreshDeposit => Verb::Deposit {
             shelf,
             snapshot: fingerprint,
@@ -200,8 +253,40 @@ fn routed_chain(cut: ChainCut) {
         hops_left: hop,
         message: Box::new(find.clone()),
     };
-    let first_at = Duration::from_secs(3);
-    if cut != ChainCut::FreshDeposit {
+    let mut first_at = Duration::from_secs(3);
+    if cut == ChainCut::RequesterOpenLoss {
+        let warm = NetworkMetadata {
+            request: RequestToken {
+                id: RequestId([24; 32]),
+                ..ask.request
+            },
+            ..ask
+        };
+        nodes[0]
+            .queue(envelope(warm, Verb::Ping.encode().unwrap()), Duration::ZERO)
+            .unwrap();
+        let out = nodes[0].tick(Duration::ZERO).unwrap();
+        let ping = service(&mut nodes, 0, out, Duration::ZERO).0[3]
+            .pop()
+            .unwrap();
+        nodes[3]
+            .queue(
+                envelope(ping.metadata, Response::Pong.encode().unwrap()),
+                Duration::ZERO,
+            )
+            .unwrap();
+        let out = nodes[3].tick(Duration::ZERO).unwrap();
+        let pong = service(&mut nodes, 3, out, Duration::ZERO).0[0]
+            .pop()
+            .unwrap();
+        nodes[0]
+            .finish_request(pong.metadata, true, Duration::ZERO)
+            .unwrap();
+        nodes[0]
+            .queue(envelope(ask, find.encode().unwrap()), Duration::ZERO)
+            .unwrap();
+        first_at = withhold_transfer(&mut nodes, 0, ask, FrameKind::RequestOpen, Duration::ZERO);
+    } else if cut != ChainCut::FreshDeposit {
         nodes[0]
             .queue(envelope(ask, find.encode().unwrap()), Duration::ZERO)
             .unwrap();
@@ -237,8 +322,12 @@ fn routed_chain(cut: ChainCut) {
     nodes[1]
         .queue(envelope(downstream, find.encode().unwrap()), first_at)
         .unwrap();
-    withhold_ordinary_dial(&mut nodes[1], downstream, first_at);
-    let now = first_at + Duration::from_secs(3);
+    let now = if cut == ChainCut::AdmittedRelayLoss {
+        withhold_transfer(&mut nodes, 1, downstream, FrameKind::RequestPart, first_at)
+    } else {
+        withhold_ordinary_dial(&mut nodes[1], downstream, first_at);
+        first_at + Duration::from_secs(3)
+    };
     assert!(matches!(
         nodes[1]
             .queue_owned_effect(
@@ -343,6 +432,11 @@ fn routed_chain(cut: ChainCut) {
     let result = match cut {
         ChainCut::SuccessorExpiry => Response::RecognitionChallenge { salt },
         ChainCut::FreshDeposit => Response::Accepted,
+        ChainCut::AdmittedRelayLoss | ChainCut::RequesterOpenLoss => Response::Data(Verb::Data {
+            shelf,
+            snapshot: fingerprint,
+            boxes: vec![],
+        }),
         _ => Response::Nodes(vec![]),
     };
     let bytes = result.encode().unwrap();

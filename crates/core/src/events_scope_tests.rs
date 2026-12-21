@@ -47,6 +47,46 @@ fn select(
 }
 
 #[test]
+fn relay_fallback_uses_only_the_remaining_helper_count() {
+    for hops_left in [1, 2] {
+        let (mut relay, mut entropy, ring) = wake_node(2);
+        let context = relay.context_for(ring).unwrap();
+        let [requester, target, namer] = [90, 33, 44].map(holder_peer);
+        relay.observe_book_contact(context, Contact {
+            peer: target,
+            namer: Some(namer),
+            first_hand: false,
+        }, false);
+        select(&mut relay, &mut entropy, ring, requester, Some([9; 16]));
+        ingress(&mut relay, &mut entropy, ring, requester, 1, Verb::FindNode { target: target.id });
+        let message = Verb::Get {
+            shelf: Shelf::cut(4, [0; 32]).unwrap().placement(),
+            recognition: Recognition::Fingerprint([0; 16]),
+        };
+        let sent = ingress(&mut relay, &mut entropy, ring, requester, 2, Verb::Forward {
+            to: target.pointer,
+            hops_left,
+            message: Box::new(message.clone()),
+        });
+        let direct = only_send(&sent).metadata;
+        assert_eq!(direct.recipient, target);
+        let effects = b03_complete(&mut relay, &mut entropy, direct, NetworkOutcome::DirectUnreachable);
+        let result = only_send(&effects);
+        if hops_left == 1 {
+            assert_eq!(result.metadata.recipient, requester);
+            assert_eq!(Response::decode(result.body.as_slice()).unwrap(), Response::Refused { closer: vec![] });
+        } else {
+            assert_eq!(result.metadata.recipient, namer);
+            assert_eq!(airgraph_wire::decode_verb(result.body.as_slice()).unwrap(), Verb::Forward {
+                to: target.pointer,
+                hops_left: 1,
+                message: Box::new(message),
+            });
+        }
+    }
+}
+
+#[test]
 fn p2_helper_scope_b16_busy_probes_the_incumbent_and_settles_only_a_queued_reply() {
     let (mut relay, mut entropy, ring) = wake_node(2);
     let context = relay.context_for(ring).unwrap();

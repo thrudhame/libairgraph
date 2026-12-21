@@ -89,6 +89,59 @@ fn unusable_get_reply_releases_the_foreground_ask() {
 }
 
 #[test]
+fn unreachable_get_with_no_namer_resolves_then_ends_as_a_nonanswer() {
+    let (mut node, mut entropy, _, _, index, _) = index_with_namer(holder_peer(8));
+    let (_, effects) = split_index_indicator(receive_answer(
+        &mut node,
+        index,
+        Response::Listing {
+            entries: vec![],
+            holder: Some(index.recipient.id),
+        },
+        &mut entropy,
+    ));
+    let get = wake_requests(&effects)
+        .find(|(_, verb)| matches!(verb, Verb::Get { .. }))
+        .unwrap()
+        .0
+        .metadata;
+    for (lookup, _) in
+        wake_requests(&effects).filter(|(_, verb)| matches!(verb, Verb::FindNode { .. }))
+    {
+        receive_answer(
+            &mut node,
+            lookup.metadata,
+            Response::Nodes(vec![]),
+            &mut entropy,
+        );
+    }
+    let seed = holder_peer(7);
+    wake_contact(&mut node, get.request.context.ring, seed);
+    let recovery = b03_complete(
+        &mut node,
+        &mut entropy,
+        get,
+        NetworkOutcome::DirectUnreachable,
+    );
+    let lookup = wake_requests(&recovery)
+        .find(|(send, verb)| {
+            send.metadata.recipient == seed
+                && *verb
+                    == Verb::FindNode {
+                        target: get.recipient.id,
+                    }
+        })
+        .expect("the failed pointer was dropped and point resolution began")
+        .0
+        .metadata;
+    assert!(wake_requests(&recovery).all(|(_, verb)| !matches!(verb, Verb::Forward { .. })));
+    assert!(node.attempts[&get.request].resolving);
+    receive_answer(&mut node, lookup, Response::Nodes(vec![]), &mut entropy);
+    assert!(!node.attempts.contains_key(&get.request));
+    assert!(node.asks.ask(get.request).is_none());
+}
+
+#[test]
 fn unusable_index_reply_releases_the_foreground_ask() {
     assert_unusable_reader_replies("INDEX");
 }

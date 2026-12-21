@@ -469,7 +469,7 @@ async fn field_delivery_wrong_peer_refuses_on_the_existing_session() {
 }
 
 #[tokio::test]
-async fn field_delivery_unadmitted_open_redials_only_once() {
+async fn field_delivery_unadmitted_open_redials_only_once_then_reports_unreachable() {
     let mut chat = Chat::new();
     chat.get(1).unwrap();
     chat.scripted_pump(VecDeque::new(), &mut vec![], |_, _, _| false);
@@ -522,9 +522,9 @@ async fn field_delivery_unadmitted_open_redials_only_once() {
     }
     assert_eq!(hellos, 1, "OPEN exhaustion must trigger only one redial");
     let [done] = completed.as_slice() else {
-        panic!("expected exactly one terminal completion: {completed:?}; OPENs {opens:?}");
+        panic!("expected exactly one path verdict: {completed:?}; OPENs {opens:?}");
     };
-    assert_eq!(done.outcome, NetworkOutcome::GaveUp);
+    assert_eq!(done.outcome, NetworkOutcome::DirectUnreachable);
     let second_session = a.peers[&responder.pointer];
     assert_ne!(first_session, second_session);
     assert_eq!(opens.len(), 2 * (usize::from(MOVER_RETRIES) + 1));

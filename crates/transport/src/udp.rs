@@ -489,6 +489,14 @@ fn abandoned_send(metadata: NetworkMetadata, reply: bool) -> Option<NetworkCompl
     })
 }
 
+fn delivery_verdict(route_can_recover: bool, lifetime_left: bool) -> NetworkOutcome {
+    if route_can_recover && lifetime_left {
+        NetworkOutcome::DirectUnreachable
+    } else {
+        NetworkOutcome::GaveUp
+    }
+}
+
 impl MoverOutput {
     fn packet(&mut self, to: SocketAddr, frame: Frame) -> Result<(), MoverError> {
         self.datagrams.push(Datagram {
@@ -4503,11 +4511,9 @@ impl UdpMover {
                         || self
                             .queued_key(&queued, now)
                             .is_some_and(|key| self.has_session_budget(key.session)));
-                if target == peer
-                    && queued.reply_path.is_none()
-                    && !defer_retry_to_promotion
-                    && !self.queued_lifetime_expired(&queued, now)
-                {
+                let lifetime_left = !self.queued_lifetime_expired(&queued, now);
+                let request_route = queued.reply_path.is_none();
+                if target == peer && request_route && !defer_retry_to_promotion && lifetime_left {
                     self.queued_bytes -= queued.body.len();
                     if let Some(events) = &mut self.observations {
                         events.push(queued.observe("mover_retired", "handshake_expired", session));
@@ -4517,7 +4523,7 @@ impl UdpMover {
                         .events
                         .push(MoverEvent::Completion(NetworkCompletion {
                             metadata: queued.metadata,
-                            outcome: NetworkOutcome::DirectUnreachable,
+                            outcome: delivery_verdict(request_route, lifetime_left),
                         }));
                 } else {
                     keep.push_back(queued);
@@ -4699,7 +4705,7 @@ impl UdpMover {
         let mut retire = |key, reason, outcome| retired.push((key, reason, outcome));
         for (key, outgoing) in &mut self.outgoing {
             if request_expired(outgoing.born, now) {
-                retire(*key, "request_lifetime", NetworkOutcome::GaveUp);
+                retire(*key, "request_lifetime", delivery_verdict(false, false));
                 continue;
             }
             if let Some((reason, outcome)) = outgoing.ack_retirement() {
@@ -4798,23 +4804,7 @@ impl UdpMover {
             }
         }
         for key in open_exhausted {
-            if let Some(mut outgoing) = self.remove_outgoing(key) {
-                let moved = self.requeue_unadmitted(key, &mut outgoing);
-                if let Some(events) = &mut self.observations {
-                    let stage = if moved {
-                        "mover_reresolved"
-                    } else {
-                        "mover_retired"
-                    };
-                    events.push(outgoing.observe(key, stage, "open_retries"));
-                }
-                if !moved {
-                    output.events.extend(
-                        abandoned_send(outgoing.metadata, outgoing.reply)
-                            .map(MoverEvent::Completion),
-                    );
-                }
-            }
+            self.retire_unadmitted_send(key, now, &mut output);
         }
         for (key, reason, outcome) in retired {
             if matches!(
@@ -4978,21 +4968,60 @@ impl UdpMover {
         }
         let original = &self.outgoing[&key];
         let metadata = original.metadata;
-        let outcome = if !original.reply
-            && original.outcome.is_none()
-            && !self.has_live_reply(key, now, |reply| reply.session == key.session)
-            && self.latest_round(metadata.request, key.round)
+        let outcome = self.exhausted_send_verdict(key, now);
+        if outcome == NetworkOutcome::DirectUnreachable {
+            self.record_failed_reach(metadata, key.round, Some(original.born));
+        }
+        self.retire_send(key, reason, outcome, output);
+    }
+
+    fn exhausted_send_verdict(&self, key: MessageKey, now: Duration) -> NetworkOutcome {
+        let outgoing = &self.outgoing[&key];
+        let metadata = outgoing.metadata;
+        let local_owner = self.latest_round(metadata.request, key.round)
             && self
                 .attempt_owners
                 .get(&metadata.request)
-                .is_some_and(|owner| owner.owns_route(metadata))
-        {
-            self.record_failed_reach(metadata, key.round, Some(original.born));
-            NetworkOutcome::DirectUnreachable
-        } else {
-            NetworkOutcome::GaveUp
+                .is_some_and(|owner| owner.owns_route(metadata));
+        let relay_owner = outgoing.relay.is_some_and(|relay| {
+            self.is_live_path(relay.upstream, now)
+                && self
+                    .incoming
+                    .get(&relay.ingress)
+                    .is_some_and(|incoming| !incoming.relay_closed)
+        });
+        let can_recover = !outgoing.reply
+            && outgoing.outcome.is_none()
+            && !self.has_live_reply(key, now, |reply| reply.session == key.session)
+            && (local_owner || relay_owner);
+        delivery_verdict(can_recover, !request_expired(outgoing.born, now))
+    }
+
+    fn retire_unadmitted_send(&mut self, key: MessageKey, now: Duration, output: &mut MoverOutput) {
+        let outcome = self.exhausted_send_verdict(key, now);
+        let Some(mut outgoing) = self.remove_outgoing(key) else {
+            return;
         };
-        self.retire_send(key, reason, outcome, output);
+        let moved = self.requeue_unadmitted(key, &mut outgoing);
+        if let Some(events) = &mut self.observations {
+            let stage = if moved {
+                "mover_reresolved"
+            } else {
+                "mover_retired"
+            };
+            events.push(outgoing.observe(key, stage, "open_retries"));
+        }
+        if !moved && !outgoing.reply {
+            if outcome == NetworkOutcome::DirectUnreachable {
+                self.record_failed_reach(outgoing.metadata, key.round, Some(outgoing.born));
+            }
+            output
+                .events
+                .push(MoverEvent::Completion(NetworkCompletion {
+                    metadata: outgoing.metadata,
+                    outcome,
+                }));
+        }
     }
     fn release_outgoing_body(&mut self, key: MessageKey) {
         if let Some(outgoing) = self.outgoing.get_mut(&key)
@@ -5169,6 +5198,16 @@ pub(crate) mod tests {
     mod session_capacity;
 
     const NOW: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn delivery_verdict_requires_a_live_undelivered_route() {
+        assert_eq!(
+            delivery_verdict(true, true),
+            NetworkOutcome::DirectUnreachable
+        );
+        assert_eq!(delivery_verdict(false, true), NetworkOutcome::GaveUp);
+        assert_eq!(delivery_verdict(true, false), NetworkOutcome::GaveUp);
+    }
 
     fn transfer_pair() -> (UdpMover, NetworkMetadata, [u8; 16]) {
         let mut mover = UdpMover::offline("127.0.0.1:0".parse().unwrap()).unwrap();
