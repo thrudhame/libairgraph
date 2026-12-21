@@ -1,4 +1,4 @@
-use crate::dial::{DialItem, DialScan};
+use crate::dial::{Candidate, DialItem, DialScan};
 use crate::dns::Resolver;
 use crate::{Mode, render};
 use airgraph_transport::NodeEvent;
@@ -91,6 +91,45 @@ struct ScanOptions {
     bind_ip: Option<IpAddr>,
 }
 
+impl ScanOptions {
+    fn open(&self, cancelled: Arc<AtomicBool>) -> io::Result<DialScan> {
+        let resolver = Resolver::new(self.dns)?;
+        let now = SystemClock::default().sample().map_err(io::Error::other)?;
+        DialScan::new(
+            resolver,
+            now.wall.0.as_secs(),
+            self.bind_ip,
+            self.domains.clone(),
+            cancelled,
+        )
+    }
+}
+
+pub(super) struct InitialScan {
+    pub(super) candidate: Candidate,
+    scan: DialScan,
+}
+
+pub(super) fn first_candidate(
+    dns: Option<SocketAddr>,
+    domains: Vec<String>,
+) -> io::Result<Option<InitialScan>> {
+    let options = ScanOptions {
+        dns,
+        domains,
+        bind_ip: None,
+    };
+    let mut scan = options.open(Arc::new(AtomicBool::new(false)))?;
+    scan.watch_stop(&crate::STOP_REQUESTED);
+    let Some(DialItem::Candidate(mut candidate)) = scan.next()? else {
+        return Ok(None);
+    };
+    let ip = candidate.addresses[0].ip();
+    candidate.select_family(ip);
+    scan.bind_to(ip);
+    Ok(Some(InitialScan { candidate, scan }))
+}
+
 struct ScanWorker {
     cancelled: Arc<AtomicBool>,
     requests: Sender<()>,
@@ -99,8 +138,10 @@ struct ScanWorker {
 }
 
 impl ScanWorker {
-    fn spawn(options: ScanOptions) -> io::Result<Self> {
-        let cancelled = Arc::new(AtomicBool::new(false));
+    fn spawn(options: ScanOptions, initial: Option<DialScan>) -> io::Result<Self> {
+        let cancelled = initial
+            .as_ref()
+            .map_or_else(|| Arc::new(AtomicBool::new(false)), DialScan::cancellation);
         let scan_cancelled = cancelled.clone();
         let (requests, request) = mpsc::channel();
         let (result, results) = mpsc::channel();
@@ -110,17 +151,7 @@ impl ScanWorker {
                 if request.recv().is_err() || scan_cancelled.load(Ordering::Relaxed) {
                     return;
                 }
-                let scan = (|| {
-                    let dns = Resolver::new(options.dns)?;
-                    let now = SystemClock::default().sample().map_err(io::Error::other)?;
-                    DialScan::new(
-                        dns,
-                        now.wall.0.as_secs(),
-                        options.bind_ip,
-                        options.domains,
-                        scan_cancelled.clone(),
-                    )
-                })();
+                let scan = initial.map_or_else(|| options.open(scan_cancelled.clone()), Ok);
                 let mut scan = match scan {
                     Ok(scan) => scan,
                     Err(error) => {
@@ -172,6 +203,7 @@ pub(super) struct StartupDiscovery {
     state: Discovery,
     options: ScanOptions,
     ipv4: bool,
+    initial_scan: Option<DialScan>,
     worker: Option<ScanWorker>,
     unusable_names: BTreeSet<String>,
     displayed: Option<render::NetworkStatus>,
@@ -191,6 +223,7 @@ impl StartupDiscovery {
                 }),
             },
             ipv4,
+            initial_scan: None,
             worker: None,
             unusable_names: BTreeSet::new(),
             displayed: None,
@@ -200,10 +233,32 @@ impl StartupDiscovery {
     pub(super) fn start(
         &mut self,
         has_pointers: bool,
+        initial: Option<io::Result<Option<InitialScan>>>,
         mode: Mode,
         out: &mut impl Write,
     ) -> io::Result<()> {
-        self.handle(Input::Started { has_pointers }, mode, out)?;
+        match initial {
+            Some(Ok(Some(InitialScan { candidate, scan }))) => {
+                debug_assert!(has_pointers && !candidate.addresses.is_empty());
+                self.initial_scan = Some(scan);
+                self.handle(Input::Started { has_pointers }, mode, out)?;
+            }
+            Some(result) => {
+                // The provider already completed this initial scan.
+                self.state.handle(Input::Started {
+                    has_pointers: false,
+                });
+                match result {
+                    Err(error) => self.report_scan_error(error, mode, out)?,
+                    Ok(_) => {
+                        self.handle(Input::Exhausted, mode, out)?;
+                    }
+                }
+            }
+            None => {
+                self.handle(Input::Started { has_pointers }, mode, out)?;
+            }
+        }
         Ok(())
     }
 
@@ -268,10 +323,14 @@ impl StartupDiscovery {
     fn request_scan(&mut self, fresh: bool, mode: Mode, out: &mut impl Write) -> io::Result<()> {
         if fresh {
             self.worker = None;
+            self.initial_scan = None;
         }
         let request = (|| {
             if self.worker.is_none() {
-                self.worker = Some(ScanWorker::spawn(self.options.clone())?);
+                self.worker = Some(ScanWorker::spawn(
+                    self.options.clone(),
+                    self.initial_scan.take(),
+                )?);
             }
             self.worker.as_mut().expect("scan worker").request_next()
         })();
@@ -301,6 +360,7 @@ impl StartupDiscovery {
             }
             Action::Stop => {
                 self.worker = None;
+                self.initial_scan = None;
                 self.show(Offline, mode, out)?;
             }
             _ => {}
@@ -474,7 +534,9 @@ mod tests {
             true,
         );
         let mut output = Vec::new();
-        discovery.start(false, Mode::Plain, &mut output).unwrap();
+        discovery
+            .start(false, None, Mode::Plain, &mut output)
+            .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(250);
         let mut queries = 0;

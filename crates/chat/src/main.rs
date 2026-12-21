@@ -368,6 +368,8 @@ struct StartPointers {
     explicit: Vec<String>,
     sticker: bool,
     ip: Option<IpAddr>,
+    dns: Option<SocketAddr>,
+    domains: Vec<String>,
 }
 
 impl StartPointers {
@@ -396,14 +398,30 @@ impl StartPointers {
         recovered: RecoveredNetwork,
         port: Option<NonZeroU16>,
     ) -> io::Result<(BlockingRing, ChatNetwork)> {
-        let seeds = self
+        let mut seeds = self
             .resolve(recovered.airplane)
             .map_err(|error| io::Error::other(error.to_string()))?;
         let saved_v6_only = recovered.saved_ipv6_seeds && !recovered.saved_ipv4_seeds;
+        let select_from_dns = !recovered.airplane
+            && self.ip.is_none()
+            && seeds.is_empty()
+            && !recovered.saved_ipv4_seeds
+            && !recovered.saved_ipv6_seeds;
+        let initial =
+            select_from_dns.then(|| discovery::first_candidate(self.dns, self.domains.clone()));
+        let candidate = match &initial {
+            Some(Ok(Some(initial))) => Some(&initial.candidate),
+            _ => None,
+        };
         let ip = self.ip.or_else(|| {
-            (seeds.is_empty() && saved_v6_only).then_some(Ipv6Addr::UNSPECIFIED.into())
+            (seeds.is_empty()
+                && (saved_v6_only || candidate.is_some_and(|found| found.addresses[0].is_ipv6())))
+            .then_some(Ipv6Addr::UNSPECIFIED.into())
         });
         let bind = node_address(node_ip(ip, &seeds)?, port)?;
+        if let Some(candidate) = candidate {
+            seeds.extend_from_slice(&candidate.addresses);
+        }
         let has_saved = if bind.is_ipv4() {
             recovered.saved_ipv4_seeds
         } else {
@@ -414,6 +432,7 @@ impl StartPointers {
             bind,
             airplane: recovered.airplane,
             has_pointers,
+            initial,
         };
         Ok((BlockingRing { bind, seeds }, network))
     }
@@ -423,6 +442,7 @@ struct ChatNetwork {
     bind: SocketAddr,
     airplane: bool,
     has_pointers: bool,
+    initial: Option<io::Result<Option<discovery::InitialScan>>>,
 }
 
 fn start_chat_node(
@@ -440,6 +460,8 @@ fn start_chat_node(
         explicit: args.seed.clone(),
         sticker: args.seed.is_empty() && !args.domain.is_empty(),
         ip: args.ip,
+        dns: args.dns,
+        domains: sticker_domains(args),
     };
     let start = |port| {
         let options = chat_node_options(data, recipe);
@@ -487,6 +509,14 @@ fn start_chat_node(
         save_port(data, network.bind.port())?;
     }
     Ok((node, network))
+}
+
+fn sticker_domains(args: &Args) -> Vec<String> {
+    if args.seed.is_empty() {
+        args.domain.clone()
+    } else {
+        Vec::new()
+    }
 }
 
 fn printable(payload: &[u8]) -> Option<&str> {
@@ -1599,7 +1629,7 @@ fn run_chat(
     let mut discovery = discovery
         .map(|(mut discovery, network)| {
             if !network.airplane {
-                discovery.start(network.has_pointers, mode, &mut lines)?;
+                discovery.start(network.has_pointers, network.initial, mode, &mut lines)?;
             }
             Ok::<_, io::Error>(discovery)
         })
@@ -1888,11 +1918,7 @@ fn run(args: Args) -> Result<()> {
     if fresh {
         save_supplied_seeds(&data, &args.seed)?;
     }
-    let domains = if args.seed.is_empty() {
-        args.domain
-    } else {
-        Vec::new()
-    };
+    let domains = sticker_domains(&args);
     let discovery = discovery::StartupDiscovery::new(args.dns, domains, network.bind.is_ipv4());
     let mut chat = Chat::new(node.list_conversation_states()?, data.join(FILE_NAME))?;
     let result = (|| {
@@ -2752,6 +2778,8 @@ mod tests {
             explicit: vec!["invalid seed hostname".into()],
             sticker: false,
             ip: None,
+            dns: None,
+            domains: Vec::new(),
         };
         let port = NonZeroU16::new(1700);
         let mut saved = RecoveredNetwork {

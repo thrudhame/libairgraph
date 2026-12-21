@@ -271,6 +271,10 @@ struct DialClient {
 impl DialClient {
     fn start(data: &Path, dns: SocketAddr, extra: &[&str]) -> Self {
         let pointer = loopback().local_addr().unwrap();
+        Self::start_at(data, dns, extra, pointer)
+    }
+
+    fn start_at(data: &Path, dns: SocketAddr, extra: &[&str], pointer: SocketAddr) -> Self {
         let mut child = chat(data)
             .args([
                 "--plain",
@@ -999,6 +1003,87 @@ fn wrong_family_apex_does_not_hide_the_same_names_derived_pointer() {
         .filter(|line| line.starts_with("network\tunusable\t"))
         .collect();
     assert_eq!(notices, ["network\tunusable\twrong.example\tIPv4"]);
+    hub.stop().unwrap();
+}
+
+#[test]
+fn fresh_sticker_without_ip_joins_an_ipv6_only_hook() {
+    use std::io::ErrorKind;
+
+    let probe = match UdpSocket::bind("[::1]:0") {
+        Ok(socket) => socket,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::AddrNotAvailable | ErrorKind::Unsupported
+            ) =>
+        {
+            eprintln!("skipping IPv6 sticker test: guest has no IPv6 loopback ({error})");
+            return;
+        }
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
+            eprintln!("skipping IPv6 sticker test: guest has no IPv6 loopback ({error})");
+            return;
+        }
+        Err(error) => panic!("could not prepare IPv6 loopback: {error}"),
+    };
+    let pointer = UdpSocket::bind("[::1]:0").unwrap().local_addr().unwrap();
+    let silent = UdpSocket::bind("[::1]:0").unwrap();
+    let dead = silent.local_addr().unwrap();
+    let wrong_family = loopback();
+    let wrong = wrong_family.local_addr().unwrap();
+    let live = probe.local_addr().unwrap();
+    drop(probe);
+    let temp = tempfile::tempdir().unwrap();
+    let mut hub = open_test_node(&temp.path().join("hub6"), live, true);
+    hub.enable_observations().unwrap();
+    hub.start().unwrap();
+    let dns = MockDns::start(move |query| {
+        if *query == Query::new("dead.example", TXT) {
+            Reply::answer(vec![Record::txt(&[&format!("airgraph1 {dead}")])])
+        } else if *query == Query::new("wrong.example", TXT) {
+            Reply::answer(vec![Record::txt(&[&format!("airgraph1 {wrong}")])])
+        } else if *query == Query::new(DOMAIN, TXT) {
+            Reply::answer(vec![Record::txt(&[&format!("airgraph1 {live}")])])
+        } else {
+            Reply::missing()
+        }
+    });
+    let mut client = DialClient::start_at(
+        &temp.path().join("client"),
+        dns.addr,
+        &[
+            "--domain",
+            "dead.example",
+            "--domain",
+            "wrong.example",
+            "--domain",
+            DOMAIN,
+        ],
+        pointer,
+    );
+    client.wait_for("network\tsearching", Some(&mut hub));
+    assert_join(&mut client, &mut hub);
+    let queries = dns.queries();
+    assert_eq!(queries.first(), Some(&Query::new("dead.example", TXT)));
+    assert_eq!(queries.last(), Some(&Query::new(DOMAIN, TXT)));
+    assert_eq!(
+        queries
+            .iter()
+            .filter(|query| query.name == "dead.example")
+            .count(),
+        1
+    );
+    assert_eq!(
+        client
+            .seen
+            .iter()
+            .filter(|line| line.starts_with("network\tunusable\t"))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["network\tunusable\twrong.example\tIPv6"],
+    );
     hub.stop().unwrap();
 }
 

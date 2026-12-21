@@ -24,9 +24,15 @@ fn probe_domain(
     bind_ip: Option<IpAddr>,
     skip_missing_apex: bool,
     cancelled: impl Fn() -> bool,
+    resume: ProbeSlot,
 ) -> io::Result<Probe> {
-    let mut probe = Probe::default();
-    let mut observed_reply = false;
+    // A resumed probe already received a well-formed reply in another family.
+    let mut observed_reply = resume != ProbeSlot::Apex;
+    let mut probe = Probe {
+        addresses: Vec::new(),
+        other_family: observed_reply,
+        next_slot: resume,
+    };
     let mut last_error = None;
     let mut lookup = |name: &str, kind| {
         if !cancelled() {
@@ -40,38 +46,70 @@ fn probe_domain(
         }
         Reply::default()
     };
-    let apex = lookup(domain, Kind::Txt);
-    let missing = apex.name_missing;
-    if probe.select(apex.answers, bind_ip) || (skip_missing_apex && missing) {
-        return Ok(probe);
-    }
-
     let current = dial_period(unix_seconds);
     let previous = in_previous_period_grace(unix_seconds).then(|| current - 1);
-    for period in std::iter::once(current).chain(previous) {
-        let Some(derived) = dial_subdomain(period, domain) else {
-            continue;
-        };
-        let a = lookup(&derived, Kind::A);
-        if skip_missing_apex && a.name_missing {
-            continue;
-        }
-        let mut addresses = [(Kind::A, a), (Kind::Aaaa, lookup(&derived, Kind::Aaaa))];
-        discard_wildcard_addresses(domain, &mut addresses, &mut lookup)?;
-        if probe.select(
-            addresses.into_iter().flat_map(|(_, reply)| reply.answers),
-            bind_ip,
-        ) {
-            return Ok(probe);
-        }
-        if probe.select(lookup(&derived, Kind::Txt).answers, bind_ip) {
-            return Ok(probe);
+    while probe.next_slot != ProbeSlot::Done {
+        match probe.next_slot {
+            ProbeSlot::Apex => {
+                let apex = lookup(domain, Kind::Txt);
+                if skip_missing_apex && apex.name_missing {
+                    break;
+                }
+                probe.next_slot = ProbeSlot::Addresses(current);
+                if probe.select(apex.answers, bind_ip) {
+                    break;
+                }
+            }
+            ProbeSlot::Addresses(period) => {
+                let Some(derived) = dial_subdomain(period, domain) else {
+                    probe.next_slot = next_period_slot(period, previous);
+                    continue;
+                };
+                let a = lookup(&derived, Kind::A);
+                if skip_missing_apex && a.name_missing {
+                    probe.next_slot = next_period_slot(period, previous);
+                    continue;
+                }
+                let mut addresses = [(Kind::A, a), (Kind::Aaaa, lookup(&derived, Kind::Aaaa))];
+                discard_wildcard_addresses(domain, &mut addresses, &mut lookup)?;
+                probe.next_slot = ProbeSlot::Txt(period);
+                if probe.select(
+                    addresses.into_iter().flat_map(|(_, reply)| reply.answers),
+                    bind_ip,
+                ) {
+                    break;
+                }
+            }
+            ProbeSlot::Txt(period) => {
+                let derived =
+                    dial_subdomain(period, domain).expect("derived address slot was queried");
+                probe.next_slot = next_period_slot(period, previous);
+                if probe.select(lookup(&derived, Kind::Txt).answers, bind_ip) {
+                    break;
+                }
+            }
+            ProbeSlot::Done => break,
         }
     }
     if !observed_reply && let Some(error) = last_error {
         return Err(error);
     }
     Ok(probe)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeSlot {
+    Apex,
+    Addresses(u64),
+    Txt(u64),
+    Done,
+}
+
+fn next_period_slot(period: u64, previous: Option<u64>) -> ProbeSlot {
+    match previous {
+        Some(previous) if previous < period => ProbeSlot::Addresses(previous),
+        _ => ProbeSlot::Done,
+    }
 }
 
 fn discard_wildcard_addresses(
@@ -145,10 +183,10 @@ fn family_matches(seed: SocketAddr, bind_ip: Option<IpAddr>) -> bool {
     bind_ip.is_none_or(|ip| ip.is_ipv4() == seed.is_ipv4())
 }
 
-#[derive(Default)]
 struct Probe {
     addresses: Vec<SocketAddr>,
     other_family: bool,
+    next_slot: ProbeSlot,
 }
 
 impl Probe {
@@ -179,6 +217,13 @@ pub(super) struct Candidate {
     pub(super) addresses: Vec<SocketAddr>,
 }
 
+impl Candidate {
+    pub(super) fn select_family(&mut self, ip: IpAddr) {
+        self.addresses
+            .retain(|address| family_matches(*address, Some(ip)));
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum DialItem {
     Candidate(Candidate),
@@ -190,6 +235,7 @@ pub(super) struct DialScan {
     unix_seconds: u64,
     bind_ip: Option<IpAddr>,
     cancelled: Arc<AtomicBool>,
+    stop: Option<&'static AtomicBool>,
     tried: BTreeSet<String>,
     domain_errors: Vec<String>,
     source: Names,
@@ -218,14 +264,30 @@ impl DialScan {
             unix_seconds,
             bind_ip,
             cancelled,
+            stop: None,
             tried: BTreeSet::new(),
             domain_errors: Vec::new(),
             source,
         })
     }
 
+    pub(super) fn bind_to(&mut self, ip: IpAddr) {
+        self.bind_ip = Some(ip);
+    }
+
+    pub(super) fn watch_stop(&mut self, stop: &'static AtomicBool) {
+        self.stop = Some(stop);
+    }
+
+    pub(super) fn cancellation(&self) -> Arc<AtomicBool> {
+        self.cancelled.clone()
+    }
+
     pub(super) fn next(&mut self) -> io::Result<Option<DialItem>> {
-        let cancelled = || self.cancelled.load(Ordering::Relaxed);
+        let cancelled = || {
+            self.cancelled.load(Ordering::Relaxed)
+                || self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
+        };
         while !cancelled() {
             let found = match &mut self.source {
                 Names::Explicit(domains) => {
@@ -252,6 +314,7 @@ impl DialScan {
                         self.bind_ip,
                         false,
                         cancelled,
+                        ProbeSlot::Apex,
                     ) {
                         Ok(probe) => match probe.into_item(name) {
                             Some(item) => Some(item),
@@ -263,12 +326,9 @@ impl DialScan {
                         }
                     }
                 }
-                Names::Automatic(menu) => menu.next(
-                    &self.resolver,
-                    self.unix_seconds,
-                    self.bind_ip,
-                    &self.cancelled,
-                )?,
+                Names::Automatic(menu) => {
+                    menu.next(&self.resolver, self.unix_seconds, self.bind_ip, cancelled)?
+                }
             };
             let Some(found) = found else {
                 return Ok(None);
@@ -330,9 +390,9 @@ impl Menu {
         resolver: &Resolver,
         unix_seconds: u64,
         bind_ip: Option<IpAddr>,
-        cancelled: &AtomicBool,
+        cancelled: impl Fn() -> bool + Copy + Sync,
     ) -> io::Result<Option<DialItem>> {
-        while self.rung < 4 && !cancelled.load(Ordering::Relaxed) {
+        while self.rung < 4 && !cancelled() {
             let band = if self.rung.is_multiple_of(2) {
                 &self.public
             } else {
@@ -376,7 +436,7 @@ impl Menu {
 #[derive(Default)]
 struct RungScan {
     next: usize,
-    found: VecDeque<DialItem>,
+    found: VecDeque<(String, Probe)>,
     saw_reply: bool,
 }
 
@@ -386,19 +446,35 @@ impl RungScan {
         resolver: &Resolver,
         unix_seconds: u64,
         bind_ip: Option<IpAddr>,
-        cancelled: &AtomicBool,
+        cancelled: impl Fn() -> bool + Copy + Sync,
         count: usize,
         name_at: impl Fn(usize) -> String + Sync,
     ) -> io::Result<Option<DialItem>> {
-        if let Some(candidate) = self.found.pop_front() {
-            return Ok(Some(candidate));
+        if let Some((name, mut probe)) = self.found.pop_front() {
+            let had_addresses = !probe.addresses.is_empty();
+            probe
+                .addresses
+                .retain(|&address| family_matches(address, bind_ip));
+            if had_addresses && probe.addresses.is_empty() {
+                // This result was queued before the ring chose its family.
+                // Resume after the slot that yielded it, without querying it again.
+                probe = probe_domain(
+                    resolver,
+                    &name,
+                    unix_seconds,
+                    bind_ip,
+                    true,
+                    cancelled,
+                    probe.next_slot,
+                )?;
+            }
+            return Ok(probe.into_item(name));
         }
         let next = AtomicUsize::new(self.next);
         let found = Mutex::new(VecDeque::new());
         let pause = AtomicBool::new(false);
         let saw_reply = AtomicBool::new(self.saw_reply);
         let first_error = OnceLock::new();
-        let cancelled = || cancelled.load(Ordering::Relaxed);
         std::thread::scope(|scope| {
             for _ in 0..(count - self.next).min(SCAN_WORKERS) {
                 scope.spawn(|| {
@@ -411,12 +487,19 @@ impl RungScan {
                         if registrable_domain(&name).as_deref() != Some(name.as_str()) {
                             continue;
                         }
-                        match probe_domain(resolver, &name, unix_seconds, bind_ip, true, cancelled)
-                        {
+                        match probe_domain(
+                            resolver,
+                            &name,
+                            unix_seconds,
+                            bind_ip,
+                            true,
+                            cancelled,
+                            ProbeSlot::Apex,
+                        ) {
                             Ok(probe) => {
                                 saw_reply.store(true, Ordering::Relaxed);
-                                if let Some(item) = probe.into_item(name) {
-                                    found.lock().unwrap().push_back(item);
+                                if !probe.addresses.is_empty() || probe.other_family {
+                                    found.lock().unwrap().push_back((name, probe));
                                     pause.store(true, Ordering::Relaxed);
                                 }
                             }
@@ -436,7 +519,10 @@ impl RungScan {
         {
             return Err(error);
         }
-        Ok(self.found.pop_front())
+        Ok(self
+            .found
+            .pop_front()
+            .and_then(|(name, probe)| probe.into_item(name)))
     }
 }
 
