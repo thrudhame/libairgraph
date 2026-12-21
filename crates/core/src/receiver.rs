@@ -1573,6 +1573,14 @@ impl EntryTrials {
             .map(|offset| (self.turn + offset) % count)
             .find(|&index| self.next[index].is_some())?;
         self.turn = (selected + 1) % count;
+        Some((selected, self.trial_slot(selected, budget)))
+    }
+
+    fn trial_slot(
+        &mut self,
+        selected: usize,
+        budget: &mut u64,
+    ) -> Result<Option<VerifiedEntry>, ReceiveError> {
         let counter = self.next[selected].expect("selected active counter");
         *budget -= 1;
         let encrypted = self.context.encrypted[selected]
@@ -1584,7 +1592,7 @@ impl EntryTrials {
         } else {
             None
         };
-        Some((selected, result))
+        result
     }
 }
 
@@ -1779,24 +1787,33 @@ impl ProcessScanner {
         &self.trials.context.authenticated
     }
 
-    pub(crate) fn advance(&mut self, budget: &mut u64) -> Vec<VerifiedEntry> {
-        let mut entries = Vec::new();
-        while let Some((_, result)) = self.trials.trial(budget) {
-            match result {
-                Ok(None) => continue,
-                Ok(Some(entry)) => {
-                    self.positions.push(entry.position);
-                    entries.push(entry);
-                }
-                Err(_) => {}
-            }
+    pub(crate) fn next_positions(&self) -> impl Iterator<Item = (Position, usize)> + '_ {
+        self.trials
+            .next
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, _)| Some((self.next_position(slot)?, slot)))
+    }
+
+    pub(crate) fn next_position(&self, slot: usize) -> Option<Position> {
+        self.trials.next[slot].map(|counter| Position {
+            epoch: self.epoch(),
+            counter,
+        })
+    }
+
+    pub(crate) fn trial_slot(&mut self, slot: usize, budget: &mut u64) -> Option<VerifiedEntry> {
+        let entry = self.trials.trial_slot(slot, budget).ok().flatten();
+        if self.trials.next[slot].is_none() {
             self.unresolved -= 1;
         }
-        entries.sort_by_key(|entry| entry.position);
+        if let Some(entry) = &entry {
+            self.positions.push(entry.position);
+        }
         if self.finished() {
             self.positions.sort_unstable();
         }
-        entries
+        entry
     }
 
     pub(crate) fn finished(&self) -> bool {

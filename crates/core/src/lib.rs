@@ -26,6 +26,7 @@ pub mod registration;
 pub mod ring;
 pub mod seats;
 pub mod stream;
+mod stream_scan;
 pub mod tenant;
 pub mod wake;
 
