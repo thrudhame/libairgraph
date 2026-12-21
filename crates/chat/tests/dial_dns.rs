@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver};
@@ -20,12 +20,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Exercise the real lookup with an injected wall sample at the period edge.
 // The CLI cases below use the executable and the normal system clock.
+#[path = "support/chat_command.rs"]
+mod chat_command;
 #[allow(dead_code)]
 #[path = "../src/dial.rs"]
 mod dial;
 #[allow(dead_code)]
 #[path = "../src/dns.rs"]
 mod dns;
+use chat_command::chat_command;
 
 const A: u16 = 1;
 const TXT: u16 = 16;
@@ -201,17 +204,15 @@ fn loopback() -> UdpSocket {
     UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
 }
 
-fn chat(data: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_airgraph-chat"));
+fn chat(data: &Path, dns: Option<SocketAddr>) -> Command {
+    let mut command = chat_command(dns);
     command.arg("--data").arg(data);
     command
 }
 
 fn session(data: &Path, nameserver: SocketAddr, extra: &[&str]) -> Output {
-    let port = loopback().local_addr().unwrap().port();
-    let mut child = chat(data)
-        .args(["--plain", "--port", &port.to_string()])
-        .args(["--dns", &nameserver.to_string()])
+    let mut child = chat(data, Some(nameserver))
+        .arg("--plain")
         .args(extra)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -262,7 +263,8 @@ fn open_test_node(path: &Path, addr: SocketAddr, create: bool) -> BlockingNode {
 
 struct DialClient {
     child: Child,
-    pointer: SocketAddr,
+    data: PathBuf,
+    ip: IpAddr,
     output: Receiver<String>,
     seen: Vec<String>,
     hub_answered: bool,
@@ -270,19 +272,12 @@ struct DialClient {
 
 impl DialClient {
     fn start(data: &Path, dns: SocketAddr, extra: &[&str]) -> Self {
-        let pointer = loopback().local_addr().unwrap();
-        Self::start_at(data, dns, extra, pointer)
+        Self::start_at(data, dns, extra, Ipv4Addr::LOCALHOST.into())
     }
 
-    fn start_at(data: &Path, dns: SocketAddr, extra: &[&str], pointer: SocketAddr) -> Self {
-        let mut child = chat(data)
-            .args([
-                "--plain",
-                "--port",
-                &pointer.port().to_string(),
-                "--dns",
-                &dns.to_string(),
-            ])
+    fn start_at(data: &Path, dns: SocketAddr, extra: &[&str], ip: IpAddr) -> Self {
+        let mut child = chat(data, Some(dns))
+            .arg("--plain")
             .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -299,7 +294,8 @@ impl DialClient {
         });
         Self {
             child,
-            pointer,
+            data: data.to_owned(),
+            ip,
             output,
             seen: Vec::new(),
             hub_answered: false,
@@ -308,6 +304,18 @@ impl DialClient {
 
     fn wait_for(&mut self, expected: &str, mut hub: Option<&mut BlockingNode>) {
         let deadline = Instant::now() + Duration::from_secs(180);
+        if self.seen.is_empty() {
+            // Startup saves the actual port before it prints any stdout.
+            let first = self
+                .output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("waiting for chat startup output");
+            self.seen.push(first);
+        }
+        let pointer = hub.as_ref().map(|_| {
+            let port = fs::read_to_string(self.data.join("port.txt")).unwrap();
+            SocketAddr::new(self.ip, port.trim().parse().unwrap())
+        });
         while !self.seen.iter().any(|line| line == expected)
             || (expected == "network\tconnected" && hub.is_some() && !self.hub_answered)
         {
@@ -315,7 +323,7 @@ impl DialClient {
                 && let Some(NodeOutput::Observation(Trace::UdpSent {
                     reply: true, to, ..
                 })) = hub.poll_output(Duration::from_millis(10)).unwrap()
-                && to == self.pointer
+                && Some(to) == pointer
             {
                 self.hub_answered = true;
             }
@@ -412,6 +420,28 @@ fn scan(dns: SocketAddr, now: u64, domains: &[&str], ip: Option<IpAddr>) -> Test
         )
         .unwrap(),
     )
+}
+
+#[test]
+fn chat_launcher_defaults_to_a_local_empty_nameserver() {
+    let command = chat_command(None);
+    let mut args = command.get_args();
+    assert_eq!(args.next().unwrap(), "--dns");
+    let address: SocketAddr = args.next().unwrap().to_str().unwrap().parse().unwrap();
+    assert!(address.ip().is_loopback());
+    let resolver = dns::Resolver::new(Some(address)).unwrap();
+    assert!(
+        resolver
+            .lookup(DOMAIN, dns::Kind::Txt)
+            .unwrap()
+            .name_missing
+    );
+}
+
+#[test]
+#[should_panic(expected = "chat tests must use a loopback DNS resolver")]
+fn test_resolver_refuses_to_use_the_system_nameservers() {
+    let _ = dns::Resolver::new(None);
 }
 
 fn domain_addresses(dns: SocketAddr, now: u64) -> Vec<SocketAddr> {
@@ -1054,7 +1084,6 @@ fn fresh_sticker_without_ip_joins_an_ipv6_only_hook() {
         }
         Err(error) => panic!("could not prepare IPv6 loopback: {error}"),
     };
-    let pointer = UdpSocket::bind("[::1]:0").unwrap().local_addr().unwrap();
     let silent = UdpSocket::bind("[::1]:0").unwrap();
     let dead = silent.local_addr().unwrap();
     let wrong_family = loopback();
@@ -1087,7 +1116,7 @@ fn fresh_sticker_without_ip_joins_an_ipv6_only_hook() {
             "--domain",
             DOMAIN,
         ],
-        pointer,
+        live.ip(),
     );
     client.wait_for("network\tsearching", Some(&mut hub));
     assert_join(&mut client, &mut hub);
@@ -1186,7 +1215,7 @@ fn dial_info_prints_two_periods_and_optional_psl_namespace_without_creating_stat
     let period = current_period();
     let custom = &dial_private_namespaces()[0];
     let text = success(
-        chat(&data)
+        chat(&data, None)
             .args(["--dial-info", "WWW.Example.ORG."])
             .output()
             .unwrap(),
@@ -1205,7 +1234,7 @@ fn dial_info_prints_two_periods_and_optional_psl_namespace_without_creating_stat
         }
     }
     let text = success(
-        chat(&data)
+        chat(&data, None)
             .args(["--dial-info", "--namespace", custom])
             .output()
             .unwrap(),

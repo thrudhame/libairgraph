@@ -2065,12 +2065,15 @@ mod tests {
         let data = root.path().join("chat");
         ensure_state(&data).unwrap();
         let addr = node_address("127.0.0.1".parse().unwrap(), None).unwrap();
+        let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let args = Args::try_parse_from([
             "airgraph-chat",
             "--port",
             &addr.port().to_string(),
             "--seed",
             &addr.to_string(),
+            "--dns",
+            &dns.local_addr().unwrap().to_string(),
         ])
         .unwrap();
         let recipe = profiles::load_recipe(&args.profile).unwrap();

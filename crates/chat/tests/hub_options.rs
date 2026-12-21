@@ -1,13 +1,16 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 #[path = "support/delivery_wait.rs"]
 mod delivery_wait;
 use delivery_wait::DELIVERY_WAIT;
+#[path = "support/chat_command.rs"]
+mod chat_command;
+use chat_command::chat_command;
 
 const WAIT: Duration = Duration::from_secs(150);
 
@@ -56,7 +59,7 @@ struct Participant {
 
 impl Participant {
     fn start(data: &Path, bind: SocketAddr, seeds: &[SocketAddr], flags: &[&str]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_airgraph-chat"));
+        let mut cmd = chat_command(None);
         cmd.arg("--plain").arg("--data").arg(data).args([
             "--ip",
             &bind.ip().to_string(),

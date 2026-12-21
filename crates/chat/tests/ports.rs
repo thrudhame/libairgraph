@@ -2,9 +2,13 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
+
+#[path = "support/chat_command.rs"]
+mod chat_command;
+use chat_command::chat_command;
 
 fn local_socket(port: u16) -> UdpSocket {
     UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap()
@@ -17,7 +21,7 @@ struct Chat {
 
 impl Chat {
     fn start(data: &Path, seed: &UdpSocket, port: Option<u16>) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_airgraph-chat"));
+        let mut command = chat_command(None);
         command.args(["--plain", "--data"]).arg(data).args([
             "--ip",
             "127.0.0.1",
@@ -157,10 +161,7 @@ fn occupied_remembered_port_is_reported_and_replaced() {
 
 #[test]
 fn help_describes_automatic_port_selection_and_hub_override() {
-    let help = Command::new(env!("CARGO_BIN_EXE_airgraph-chat"))
-        .arg("--help")
-        .output()
-        .unwrap();
+    let help = chat_command(None).arg("--help").output().unwrap();
     assert!(help.status.success());
     let text = String::from_utf8(help.stdout).unwrap();
     assert!(text.contains("port.txt") && text.contains("OS"), "{text}");

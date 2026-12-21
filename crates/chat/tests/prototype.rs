@@ -4,14 +4,17 @@ use std::fs;
 use std::io::Write;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
+#[path = "support/chat_command.rs"]
+mod chat_command;
 #[path = "support/delivery_wait.rs"]
 mod delivery_wait;
 #[path = "support/first_contact_chat.rs"]
 mod first_contact_chat;
 #[path = "support/knock_udp.rs"]
 mod knock_udp;
+use chat_command::chat_command;
 use delivery_wait::DELIVERY_WAIT;
 
 fn local_socket() -> UdpSocket {
@@ -20,7 +23,7 @@ fn local_socket() -> UdpSocket {
 
 fn session(data: &Path, mode: &str, seeds: &[&str], commands: &str) -> Output {
     let port = local_socket().local_addr().unwrap().port();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_airgraph-chat"));
+    let mut command = chat_command(None);
     command
         .arg(mode)
         .arg("--data")
@@ -124,16 +127,10 @@ fn unavailable_discovery_allows_local_commands_and_invalid_seeds_still_error() {
     // Give discovery a DNS server that cannot answer. Do not use the host
     // resolver or assume that the absence of seeds.txt precludes discovery.
     let dns = local_socket();
-    let mut searching = Command::new(env!("CARGO_BIN_EXE_airgraph-chat"))
+    let mut searching = chat_command(Some(dns.local_addr().unwrap()))
         .arg("--data")
         .arg(&data)
-        .args([
-            "--plain",
-            "--dns",
-            &dns.local_addr().unwrap().to_string(),
-            "--domain",
-            "example.org",
-        ])
+        .args(["--plain", "--domain", "example.org"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
