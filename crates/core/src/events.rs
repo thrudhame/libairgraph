@@ -20,6 +20,7 @@ use crate::pull::{
     Ask, AskKind, AskPool, Pull, PullId, ReachProgress, ReaderLevers, Reservation, WaitingAsk,
     shuffle,
 };
+use crate::reach::{Next, Route, after_direct_failure, route_for};
 use crate::receive_batch::{BodyWork, ReconnectInventory};
 use crate::receiver::{
     BodyProbe, EntryAdmission, EntryPosition, EntryScanner, Installation, ProcessScanner,
@@ -1205,6 +1206,7 @@ struct RegistrationDiscovery {
 #[derive(Debug)]
 struct Discovery {
     lookup: Lookup,
+    namers: HashMap<Peer, Peer>,
     pull: Pull,
     failed: HashSet<NodeId>,
     priority: PullPriority,
@@ -1213,6 +1215,7 @@ impl Discovery {
     fn new(lookup: Lookup, pull: Pull) -> Self {
         Self {
             lookup,
+            namers: HashMap::new(),
             pull,
             failed: HashSet::new(),
             priority: PullPriority::Background,
@@ -1311,6 +1314,9 @@ struct DirectoryFlight {
     // Late arrivals that cannot use the current carrier still need their own
     // fresh direct observation when this flight is over.
     waiting: Vec<DirectorySubscriber>,
+    // Failed groups re-resolve after the remaining exact carrier groups
+    // have had their turn on this token.
+    recover: Vec<DirectorySubscriber>,
 }
 
 impl DirectoryFlight {
@@ -1341,7 +1347,11 @@ impl DirectoryFlight {
         self.fallbacks
             .retain(|subscriber| keep(subscriber.consumer));
         self.waiting.retain(|subscriber| keep(subscriber.consumer));
-        !self.active.is_empty() || !self.fallbacks.is_empty() || !self.waiting.is_empty()
+        self.recover.retain(|subscriber| keep(subscriber.consumer));
+        !self.active.is_empty()
+            || !self.fallbacks.is_empty()
+            || !self.waiting.is_empty()
+            || !self.recover.is_empty()
     }
 }
 
@@ -1384,7 +1394,7 @@ struct CopyWork {
     original: [u8; 32],
     boxed: VerifiedBox,
     primary_thread: Option<[u8; 32]>,
-    lookups: BTreeMap<Shelf, Lookup>,
+    lookups: BTreeMap<Shelf, NamedLookup>,
     checks: Vec<CopyCheck>,
     started: HashSet<(Shelf, [u8; 32])>,
 }
@@ -1418,6 +1428,12 @@ struct Attempt {
     relay_predecessor: Option<Box<Attempt>>,
 }
 
+#[derive(Clone, Copy)]
+struct AnsweredCopyCheck {
+    ask: Ask,
+    route: Route,
+}
+
 /// Local mover fact for an authenticated inbound FORWARD, not a wire object.
 #[doc(hidden)]
 #[derive(Clone, Copy)]
@@ -1434,6 +1450,17 @@ pub enum HelperRelayRetirement {
 }
 
 impl Attempt {
+    fn answered_copy_check(&self, ask: Ask) -> AnsweredCopyCheck {
+        AnsweredCopyCheck {
+            ask,
+            route: Route {
+                peer: self.metadata.recipient,
+                namer: self.namer,
+                carrier: self.via.map(|(carrier, _)| carrier),
+            },
+        }
+    }
+
     fn owns_relay_handoff(&self, metadata: NetworkMetadata) -> bool {
         matches!(self.purpose, Pending::Forward { .. })
             && metadata.reverse_path.is_some()
@@ -1498,6 +1525,19 @@ impl Attempt {
         }
         let expected = self.completion_metadata();
         metadata.recipient == expected.recipient && metadata.path == expected.path
+    }
+
+    fn owns_failed_directory_expiry(&self, completion: NetworkCompletion) -> bool {
+        let metadata = completion.metadata;
+        self.resolving
+            && matches!(self.purpose, Pending::Directory(_))
+            && completion.outcome == NetworkOutcome::GaveUp
+            && metadata.origin == self.metadata.origin
+            && metadata.recipient == self.metadata.recipient
+            && match metadata.path {
+                NetworkPath::Direct => self.failed_paths.contains(&metadata.recipient),
+                NetworkPath::Carried { carrier } => self.failed_paths.contains(&carrier),
+            }
     }
 
     fn accepts_reply_ingress(&self, metadata: NetworkMetadata) -> bool {
@@ -1622,7 +1662,13 @@ impl Attempt {
             Pending::Forward { hops_left, .. } => hops_left,
             _ => v0::MAX_HELPERS,
         };
-        self.namer.zip((hops_left > 0).then_some(hops_left))
+        match after_direct_failure(Route {
+            namer: self.namer,
+            ..Route::direct(self.metadata.recipient)
+        }) {
+            Next::Carry(namer) if hops_left > 0 => Some((namer, hops_left)),
+            _ => None,
+        }
     }
 }
 #[derive(Debug)]
@@ -3283,13 +3329,29 @@ impl Node {
             id: RequestId(id),
         })
     }
+    fn route_for(
+        &self,
+        context: GenerationContext,
+        peer: NodeId,
+        exact: Option<Route>,
+    ) -> Option<Route> {
+        let work = self
+            .rings
+            .get(&context.ring)
+            .filter(|work| work.ring.accepts(context))?;
+        let resolved = self
+            .contact_resolutions
+            .get(&(context, peer))
+            .and_then(|work| work.resolved);
+        route_for(work.ring.book(), resolved, work.ring.peer(), peer, exact)
+    }
+
     fn send_request(
         &mut self,
         key: RingKey,
-        peer: Peer,
+        route: Route,
         verb: Verb,
         purpose: Pending,
-        namer: Option<Peer>,
         entropy: &mut dyn Entropy,
     ) -> Result<Effect, StepError> {
         let work = self.rings.get(&key).ok_or(StepError::InvalidInput)?;
@@ -3302,12 +3364,12 @@ impl Node {
         let metadata = NetworkMetadata {
             request: token,
             origin,
-            recipient: peer,
+            recipient: route.peer,
             path: NetworkPath::Direct,
             origin_validation: OriginValidation::Unvalidated,
             reverse_path: None,
         };
-        self.send_attempt(metadata, verb, purpose, namer)
+        self.send_attempt(metadata, verb, purpose, route.namer, route.carrier)
     }
     fn send_attempt(
         &mut self,
@@ -3315,30 +3377,24 @@ impl Node {
         verb: Verb,
         purpose: Pending,
         namer: Option<Peer>,
+        carrier: Option<Peer>,
     ) -> Result<Effect, StepError> {
-        let bytes = verb.encode().map_err(|_| StepError::InvalidInput)?;
-        let length = bytes.len();
-        self.attempts.insert(
-            metadata.request,
-            Attempt {
-                metadata,
-                verb,
-                purpose,
-                namer,
-                via: None,
-                foreground: true,
-                delivered: false,
-                resolving: false,
-                failed_paths: HashSet::new(),
-                finite_copy_seen: None,
-                relay_predecessor: None,
-            },
-        );
-        Ok(Effect::Send(Box::new(NetworkEnvelope {
+        let attempt = Attempt {
             metadata,
-            body: BoundedBytes::new(bytes, ByteLimit(length))
-                .map_err(|_| StepError::InvalidInput)?,
-        })))
+            verb,
+            purpose,
+            namer,
+            via: carrier.map(|peer| (peer, v0::MAX_HELPERS)),
+            foreground: true,
+            delivered: false,
+            resolving: false,
+            failed_paths: HashSet::new(),
+            finite_copy_seen: None,
+            relay_predecessor: None,
+        };
+        let effect = attempt.send_current_round()?;
+        self.attempts.insert(metadata.request, attempt);
+        Ok(effect)
     }
     fn reply(&self, metadata: NetworkMetadata, response: Response) -> Result<Effect, StepError> {
         Self::make_reply(metadata, response)
@@ -3668,6 +3724,7 @@ impl Node {
         };
         let own = work.ring.peer();
         let (seeds, peers) = walk.advance(v0::LOOKUP_ALPHA, v0::K_REPLY);
+        let context = work.ring.context();
         let peers: Vec<_> = peers
             .into_iter()
             .map(|peer| (peer, walk.named.namer(peer, own)))
@@ -3680,23 +3737,31 @@ impl Node {
         for pointer in seeds {
             effects.push(self.send_request(
                 key,
-                Peer {
+                Route::direct(Peer {
                     id: [0; 32],
                     pointer,
-                },
+                }),
                 Verb::FindNode { target: own.id },
                 Pending::Join { bootstrap: true },
-                None,
                 entropy,
             )?);
         }
         for (peer, namer) in peers {
+            let route = self
+                .route_for(
+                    context,
+                    peer.id,
+                    Some(Route {
+                        namer,
+                        ..Route::direct(peer)
+                    }),
+                )
+                .expect("live join route");
             effects.push(self.send_request(
                 key,
-                peer,
+                route,
                 Verb::FindNode { target: own.id },
                 Pending::Join { bootstrap: false },
-                namer,
                 entropy,
             )?);
         }
@@ -4029,7 +4094,9 @@ impl Node {
     ) -> Result<Effect, StepError> {
         let effect = self.send_request(
             context.ring,
-            peer,
+            // Each subscriber owns its own namer; sharing the dial must not
+            // give another subscriber authority to use it.
+            Route::direct(peer),
             Verb::FindNode { target },
             Pending::Directory(Box::new(DirectoryFlight {
                 query,
@@ -4037,8 +4104,8 @@ impl Node {
                 active,
                 fallbacks: Vec::new(),
                 waiting: Vec::new(),
+                recover: Vec::new(),
             })),
-            None,
             entropy,
         )?;
         let Effect::Send(send) = &effect else {
@@ -4318,50 +4385,53 @@ impl Node {
             return Ok(false);
         }
         let own = work.ring.peer();
-        let route = if ask.remote == own.id {
-            Some(Contact {
-                peer: own,
-                namer: None,
-                first_hand: true,
-            })
-        } else {
-            work.ring
-                .book()
-                .contacts()
-                .into_iter()
-                .find(|contact| contact.peer.id == ask.remote)
-        }
-        .or_else(|| {
-            let uncarried = |peer| Contact {
-                peer,
-                namer: None,
-                first_hand: false,
-            };
-            self.copy_consumers
-                .get(&id)
-                .and_then(|key| self.copy_work.get(key))
-                .and_then(|work| {
-                    work.checks
-                        .iter()
-                        .find(|check| check.shelf == ask.shelf && check.member.id == ask.remote)
-                        .map(|check| check.member)
-                })
-                .map(uncarried)
-                // A temporary point route can survive an old-wins book
-                // refusal. Shelf discovery must not strip its existing namer.
-                .or_else(|| resolution?.resolved)
-                .or_else(|| {
-                    self.pulls.get(&id).and_then(|discovery| {
-                        discovery
-                            .lookup
-                            .members()
-                            .iter()
-                            .find(|peer| peer.id == ask.remote)
-                            .copied()
-                            .map(uncarried)
+        let copy_route = self
+            .copy_consumers
+            .get(&id)
+            .and_then(|key| self.copy_work.get(key))
+            .and_then(|work| {
+                work.checks
+                    .iter()
+                    .find(|check| check.shelf == ask.shelf && check.member.id == ask.remote)
+                    .map(|check| {
+                        let peer = check.member;
+                        Route {
+                            namer: work
+                                .lookups
+                                .get(&ask.shelf)
+                                .and_then(|walk| walk.namer(peer, own)),
+                            ..Route::direct(peer)
+                        }
                     })
+            });
+        let route = self
+            .route_for(ask.context, ask.remote, None)
+            .map(|route| {
+                copy_route
+                    .filter(|copy| copy.peer == route.peer && copy.namer.is_some())
+                    .unwrap_or(route)
+            })
+            .or(copy_route)
+            .or_else(|| {
+                self.pulls.get(&id).and_then(|discovery| {
+                    discovery
+                        .lookup
+                        .members()
+                        .iter()
+                        .find(|peer| peer.id == ask.remote)
+                        .copied()
+                        .map(|peer| {
+                            Route::from_contact(
+                                Contact {
+                                    peer,
+                                    namer: discovery.namers.get(&peer).copied(),
+                                    first_hand: false,
+                                },
+                                own,
+                            )
+                        })
                 })
-        });
+            });
         let Some(route) = route else {
             return self.resolve_holder(id, ask, entropy, effects);
         };
@@ -4401,7 +4471,8 @@ impl Node {
                     metadata,
                     verb,
                     Pending::Reader,
-                    route.independent_namer(own),
+                    route.namer,
+                    None,
                 )?);
                 self.mark_ask_issued(id, ask, token, pause, effects)?;
             }
@@ -4643,12 +4714,21 @@ impl Node {
         queries
             .into_iter()
             .map(|(peer, namer)| {
+                let route = self
+                    .route_for(
+                        context,
+                        peer.id,
+                        Some(Route {
+                            namer,
+                            ..Route::direct(peer)
+                        }),
+                    )
+                    .expect("live resolution route");
                 let effect = self.send_request(
                     context.ring,
-                    peer,
+                    route,
                     Verb::FindNode { target },
                     Pending::ResolveContact(target),
-                    namer,
                     entropy,
                 )?;
                 if self.ask_wait_trace.is_some()
@@ -4689,6 +4769,7 @@ impl Node {
             return Ok(Vec::new());
         };
         let mut registration = false;
+        let mut effects = Vec::new();
         for consumer in resolution.consumers {
             if let ResolutionConsumer::Registration(ladder) = consumer {
                 self.finish_registration_referral(key, ladder, None);
@@ -4696,10 +4777,22 @@ impl Node {
                 continue;
             }
             if let ResolutionConsumer::Recover(token) = consumer {
-                if let Some(attempt) = self.attempts.remove(&token)
-                    && matches!(attempt.purpose, Pending::Reader)
-                {
-                    self.close_failed_reader(token);
+                if let Some(mut attempt) = self.attempts.remove(&token) {
+                    match std::mem::replace(&mut attempt.purpose, Pending::Carry) {
+                        Pending::Directory(flight) => {
+                            self.apply_directory_result(flight.query, &flight.active, None);
+                            effects.extend(
+                                self.continue_directory_attempt(attempt, *flight, entropy)?,
+                            );
+                        }
+                        purpose => {
+                            effects.extend(self.fail_purpose(
+                                purpose,
+                                attempt.metadata,
+                                entropy,
+                            )?);
+                        }
+                    }
                 }
                 continue;
             }
@@ -4728,10 +4821,9 @@ impl Node {
             }
         }
         if registration {
-            self.advance_registrations(context.ring, entropy)
-        } else {
-            Ok(Vec::new())
+            effects.extend(self.advance_registrations(context.ring, entropy)?);
         }
+        Ok(effects)
     }
 
     fn retire_contact_resolution(
@@ -4788,7 +4880,6 @@ impl Node {
             .contacts()
             .into_iter()
             .filter(|contact| contact.peer.id != own.id)
-            .map(|contact| contact.peer)
             .collect();
         let destination = boxed.placement();
         let destinations = if primary_thread.is_some() {
@@ -4802,7 +4893,7 @@ impl Node {
         };
         let lookups = destinations
             .into_iter()
-            .map(|shelf| (shelf, Lookup::new(shelf.key(), book.clone())))
+            .map(|shelf| (shelf, NamedLookup::new(shelf.key(), book.iter().copied())))
             .collect();
         self.copy_consumers.insert(consumer, copy);
         self.copy_work.insert(
@@ -4854,40 +4945,53 @@ impl Node {
         let mut effects = Vec::new();
         for copy in copies {
             let mut queries = Vec::new();
+            let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
+            let context = self.rings[&key].ring.context();
             {
                 let work = self.copy_work.get_mut(&copy).expect("copy pass");
-                for (shelf, lookup) in &mut work.lookups {
-                    for peer in lookup.advance_lookup(v0::LOOKUP_ALPHA) {
-                        queries.push((*shelf, peer));
+                for (shelf, walk) in &mut work.lookups {
+                    for peer in walk.lookup.advance_lookup(v0::LOOKUP_ALPHA) {
+                        queries.push((
+                            *shelf,
+                            Route {
+                                namer: walk.namer(peer, own),
+                                ..Route::direct(peer)
+                            },
+                        ));
                     }
                 }
             }
-            for (shelf, peer) in queries {
+            for (shelf, candidate) in queries {
+                let route = self
+                    .route_for(context, candidate.peer.id, Some(candidate))
+                    .expect("live copy route");
                 effects.push(self.send_request(
                     key,
-                    peer,
+                    route,
                     Verb::FindNode {
                         target: shelf.key(),
                     },
                     Pending::CopyFind(copy, shelf),
-                    None,
                     entropy,
                 )?);
             }
-            let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
             let work = self.copy_work.get_mut(&copy).expect("copy pass");
-            if work.checks.is_empty() && work.lookups.values().all(Lookup::settled) {
+            if work.checks.is_empty() && work.lookups.values().all(|walk| walk.lookup.settled()) {
                 work.checks = if work.primary_thread.is_some() {
                     let shelf = work.boxed.placement();
-                    seat_members(&shelf.key(), work.lookups[&shelf].members(), v0::N_IDX)
-                        .iter()
-                        .filter_map(|seat| stripe_member(seat, &work.original))
-                        .map(|member| CopyCheck {
-                            shelf,
-                            member,
-                            blob_id: copy.blob,
-                        })
-                        .collect()
+                    seat_members(
+                        &shelf.key(),
+                        work.lookups[&shelf].lookup.members(),
+                        v0::N_IDX,
+                    )
+                    .iter()
+                    .filter_map(|seat| stripe_member(seat, &work.original))
+                    .map(|member| CopyCheck {
+                        shelf,
+                        member,
+                        blob_id: copy.blob,
+                    })
+                    .collect()
                 } else {
                     plan_ancestor_copies(
                         work.original,
@@ -4898,7 +5002,7 @@ impl Node {
                             let mut peers = work
                                 .lookups
                                 .get(&shelf)
-                                .map(|lookup| lookup.members().to_vec())
+                                .map(|walk| walk.lookup.members().to_vec())
                                 .unwrap_or_default();
                             peers.push(own);
                             seat_members(&shelf.key(), &peers, v0::N_IDX)
@@ -4937,7 +5041,7 @@ impl Node {
             .iter()
             .filter(|(copy, work)| {
                 copy.ring == key
-                    && work.lookups.values().all(Lookup::settled)
+                    && work.lookups.values().all(|walk| walk.lookup.settled())
                     && work
                         .checks
                         .iter()
@@ -4955,20 +5059,20 @@ impl Node {
     fn finish_copy_consumers(
         &mut self,
         consumers: &[PullId],
-        ask: Ask,
+        answered: AnsweredCopyCheck,
         verified: &[VerifiedBox],
         snapshot: Fingerprint,
         entropy: &mut dyn Entropy,
         read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
         let held_ids: Vec<_> = verified.iter().map(VerifiedBox::id).collect();
-        self.finish_copy_consumers_for_ids(consumers, ask, &held_ids, snapshot, entropy, read)
+        self.finish_copy_consumers_for_ids(consumers, answered, &held_ids, snapshot, entropy, read)
     }
 
     fn finish_copy_consumers_for_ids(
         &mut self,
         consumers: &[PullId],
-        ask: Ask,
+        AnsweredCopyCheck { ask, route }: AnsweredCopyCheck,
         held_ids: &[NodeId],
         snapshot: Fingerprint,
         entropy: &mut dyn Entropy,
@@ -5014,7 +5118,7 @@ impl Node {
                 self.knock_deposits.push(knocks::KnockDeposit {
                     thread,
                     context: ask.context,
-                    member: check.member,
+                    route,
                     epoch,
                     boxed: work.boxed.clone(),
                 });
@@ -5025,7 +5129,7 @@ impl Node {
             };
             effects.push(self.send_request(
                 copy.ring,
-                check.member,
+                route,
                 Verb::Deposit {
                     shelf: check.shelf.placement(),
                     snapshot: own_set,
@@ -5033,7 +5137,6 @@ impl Node {
                     boxes: vec![bytes],
                 },
                 Pending::Carry,
-                None,
                 entropy,
             )?);
         }
@@ -5280,18 +5383,28 @@ impl Node {
             return Ok(Vec::new());
         }
         let jobs = self.registrations.eligible(work.ring.context(), initial);
+        let context = work.ring.context();
         let mut effects = Vec::new();
         for (job, namer) in jobs {
+            let route = self
+                .route_for(
+                    context,
+                    job.member.id,
+                    Some(Route {
+                        namer,
+                        ..Route::direct(job.member)
+                    }),
+                )
+                .expect("scheduled registration route");
             let effect = self.send_request(
                 key,
-                job.member,
+                route,
                 Verb::Register {
                     shelf: job.shelf.placement(),
                     write_depth: job.write_depth,
                     epoch: job.epoch,
                 },
                 Pending::Register,
-                namer,
                 entropy,
             )?;
             let Effect::Send(envelope) = &effect else {
@@ -5591,16 +5704,11 @@ impl Node {
                 fingerprint,
             };
             let resolution = (context, target.id);
-            let contact = self.rings[&key]
-                .ring
-                .book()
-                .contacts()
-                .into_iter()
-                .find(|contact| contact.peer.id == target.id);
-            if let Some(contact) =
-                contact.filter(|_| !self.contact_resolutions.contains_key(&resolution))
+            if let Some(route) = self
+                .route_for(context, target.id, None)
+                .filter(|_| !self.contact_resolutions.contains_key(&resolution))
             {
-                effects.extend(self.dial_wake(context, intent, contact, entropy)?);
+                effects.extend(self.dial_wake(context, intent, route, entropy)?);
             } else {
                 effects.extend(self.resolve_contact(
                     resolution,
@@ -5639,29 +5747,27 @@ impl Node {
         &mut self,
         context: GenerationContext,
         intent: WakeIntent,
-        contact: Contact,
+        route: Route,
         entropy: &mut dyn Entropy,
     ) -> Result<Option<Effect>, StepError> {
-        let Some(work) = self
+        if !self
             .rings
             .get(&context.ring)
-            .filter(|work| work.ring.accepts(context) && work.ring.phase() == RingPhase::Ready)
-        else {
+            .is_some_and(|work| work.ring.accepts(context) && work.ring.phase() == RingPhase::Ready)
+        {
             return Ok(None);
         };
         if !self.tenants.contains_key(&intent.held) {
             return Ok(None);
         }
-        let own = work.ring.peer();
         self.send_request(
             context.ring,
-            contact.peer,
+            route,
             Verb::Wake {
                 shelf: intent.recipient.placement(),
                 fingerprint: intent.fingerprint,
             },
             Pending::Wake { intent },
-            contact.independent_namer(own),
             entropy,
         )
         .map(Some)
@@ -5700,11 +5806,12 @@ impl Node {
         if resolution.consumers.is_empty() {
             self.retire_contact_resolution(key);
         }
+        let own = self.rings[&key.0.ring].ring.peer();
+        let route = Route::from_contact(contact, own);
         let mut effects = Vec::new();
         for intent in wakes {
-            effects.extend(self.dial_wake(key.0, intent, contact, entropy)?);
+            effects.extend(self.dial_wake(key.0, intent, route, entropy)?);
         }
-        let own = self.rings[&key.0.ring].ring.peer();
         for token in recoveries {
             if let Some(attempt) = self
                 .attempts
@@ -5712,9 +5819,15 @@ impl Node {
                 .filter(|attempt| attempt.resolving)
             {
                 attempt.resolving = false;
-                attempt.metadata.recipient = contact.peer;
-                attempt.namer = contact.independent_namer(own);
+                attempt.metadata.recipient = route.peer;
+                attempt.namer = route.namer;
                 attempt.via = None;
+                if let Pending::CopyFind(copy, shelf) = attempt.purpose
+                    && let Some(work) = self.copy_work.get_mut(&copy)
+                    && let Some(walk) = work.lookups.get_mut(&shelf)
+                {
+                    walk.lookup.replace_pending_peer(route.peer);
+                }
                 effects.push(attempt.send_current_round()?);
             }
         }
@@ -6395,10 +6508,9 @@ impl Node {
         if let Observation::Probe(probe) = observed {
             effects.push(self.send_request(
                 key,
-                probe.incumbent(),
+                Route::direct(probe.incumbent()),
                 Verb::Ping,
                 Pending::Probe(probe),
-                None,
                 entropy,
             )?);
         }
@@ -6651,13 +6763,13 @@ impl Node {
                         reverse_path: metadata.reverse_path,
                         ..metadata
                     };
-                    let namer = self.rings[&key]
-                        .ring
-                        .book()
-                        .contacts()
-                        .iter()
-                        .find(|contact| contact.peer == admission.target)
-                        .and_then(|contact| contact.namer);
+                    let route = self
+                        .route_for(
+                            metadata.request.context,
+                            admission.target.id,
+                            Some(Route::direct(admission.target)),
+                        )
+                        .expect("admitted relay route");
                     let predecessor = replacing_relay.then(|| {
                         Box::new(
                             self.attempts
@@ -6676,7 +6788,8 @@ impl Node {
                                 .filter(|round| round.session == session.session)
                                 .map(|round| round.number),
                         },
-                        namer,
+                        route.namer,
+                        None,
                     );
                     if let Some(previous) = predecessor {
                         if sent.is_ok() {
@@ -6791,7 +6904,7 @@ impl Node {
                 if !self.attempts.values().any(|attempt| attempt.metadata.request.context == ingress.request.context
                     && matches!(attempt.purpose, Pending::HelperProbe(scope, _) if scope == owner))
                     && let Some(peer) = self.rings[&ring].helper.oldest_incumbent(owner) {
-                    effects.push(self.send_request(ring, peer, Verb::Ping, Pending::HelperProbe(owner, peer), None, entropy)?);
+                    effects.push(self.send_request(ring, Route::direct(peer), Verb::Ping, Pending::HelperProbe(owner, peer), entropy)?);
                 }
                 Ok(false)
             }
@@ -6901,7 +7014,7 @@ impl Node {
             };
             let results = match response {
                 Response::Nodes(nodes) if !flight.active.is_empty() => {
-                    Some((self.file_nodes(key, namer, &nodes), namer))
+                    Some(self.file_nodes(key, namer, &nodes))
                 }
                 _ => None,
             };
@@ -6910,7 +7023,7 @@ impl Node {
                 &flight.active,
                 results
                     .as_ref()
-                    .map(|(peers, namer)| (peers.as_slice(), *namer)),
+                    .map(|peers| (origin, peers.as_slice(), namer)),
             );
             effects.extend(self.continue_directory_attempt(attempt, *flight, entropy)?);
             effects.extend(self.refill_directory(entropy)?);
@@ -6967,9 +7080,10 @@ impl Node {
             (Pending::CopyFind(copy, shelf), Response::Nodes(nodes)) => {
                 let peers = self.file_nodes(key, namer, &nodes);
                 if let Some(work) = self.copy_work.get_mut(&copy)
-                    && let Some(lookup) = work.lookups.get_mut(&shelf)
+                    && let Some(walk) = work.lookups.get_mut(&shelf)
                 {
-                    lookup.observe_reply(origin.id, &peers);
+                    walk.lookup.observe_reply(origin.id, &peers);
+                    walk.learn(&peers, namer);
                 }
                 effects.extend(self.advance_copies(key, entropy)?);
             }
@@ -7201,7 +7315,12 @@ impl Node {
                         .is_none_or(|(offers, ..)| offers.is_empty())
                 {
                     effects.extend(self.finish_copy_consumers(
-                        &consumers, ask, &verified, snapshot, entropy, read,
+                        &consumers,
+                        attempt.answered_copy_check(ask),
+                        &verified,
+                        snapshot,
+                        entropy,
+                        read,
                     )?);
                 }
                 // A mailbox single-check reads no tenancy and stores no other
@@ -7497,7 +7616,7 @@ impl Node {
         if page.single_copy_checked {
             effects.extend(self.finish_copy_consumers_for_ids(
                 &page.consumers,
-                page.ask,
+                page.attempt.answered_copy_check(page.ask),
                 &page.copy_ids,
                 page.snapshot,
                 entropy,
@@ -7580,7 +7699,7 @@ impl Node {
             if let Some(seen) = finite_copy_seen {
                 effects.extend(self.finish_copy_consumers_for_ids(
                     &consumers,
-                    ask,
+                    attempt.answered_copy_check(ask),
                     &seen.into_iter().collect::<Vec<_>>(),
                     snapshot,
                     entropy,
@@ -7778,9 +7897,9 @@ impl Node {
             }
             Pending::CopyFind(copy, shelf) => {
                 if let Some(work) = self.copy_work.get_mut(&copy)
-                    && let Some(lookup) = work.lookups.get_mut(&shelf)
+                    && let Some(walk) = work.lookups.get_mut(&shelf)
                 {
-                    lookup.failed(metadata.recipient.id);
+                    walk.lookup.failed(metadata.recipient.id);
                 }
                 effects.extend(self.advance_copies(key, entropy)?);
             }
@@ -11171,7 +11290,8 @@ impl Node {
             .values_mut()
             .filter(|work| work.pull.context == context)
         {
-            discovery.lookup.forget_peer(peer);
+            discovery.lookup.forget_idle_peer(peer);
+            discovery.namers.remove(&peer);
         }
         let key = (context, peer.id);
         if let Some(resolution) = self.contact_resolutions.get_mut(&key)
@@ -11215,7 +11335,7 @@ impl Node {
         &mut self,
         (context, peer, _): DirectoryQuery,
         active: &[DirectorySubscriber],
-        nodes: Option<(&[Peer], Peer)>,
+        nodes: Option<(Peer, &[Peer], Peer)>,
     ) -> (bool, bool) {
         let mut reader = false;
         let mut registration = false;
@@ -11223,9 +11343,11 @@ impl Node {
             match subscriber.consumer {
                 DirectoryConsumer::Reader(id) => {
                     if let Some(work) = self.pulls.get_mut(&id) {
-                        if let Some((peers, _)) = nodes {
+                        if let Some((answering_peer, peers, namer)) = nodes {
+                            work.lookup.replace_pending_peer(answering_peer);
                             work.lookup.observe_reply(peer.id, peers);
                             work.lookup.add_candidates(peers);
+                            work.namers.extend(peers.iter().map(|&peer| (peer, namer)));
                         } else {
                             work.fail_lookup_peer(peer.id);
                         }
@@ -11234,12 +11356,13 @@ impl Node {
                 }
                 DirectoryConsumer::Registration(ladder) => {
                     if let Some(work) = self.registration_lookups.get_mut(&(context.ring, ladder)) {
-                        if let Some((peers, namer)) = nodes {
+                        if let Some((answering_peer, peers, namer)) = nodes {
                             let peers: Vec<_> = peers
                                 .iter()
                                 .copied()
                                 .filter(|peer| !work.excluded.contains(peer))
                                 .collect();
+                            work.walk.lookup.replace_pending_peer(answering_peer);
                             work.walk.lookup.observe_reply(peer.id, &peers);
                             work.walk.learn(&peers, namer);
                         } else {
@@ -11259,7 +11382,7 @@ impl Node {
         mut attempt: Attempt,
         mut flight: DirectoryFlight,
         entropy: &mut dyn Entropy,
-    ) -> Result<Option<Effect>, StepError> {
+    ) -> Result<Effects, StepError> {
         let query = flight.query;
         flight.active.clear();
         if let Some(carrier) = flight.next_carrier() {
@@ -11273,14 +11396,28 @@ impl Node {
                 self.directory_flights.remove(&query);
             })?;
             self.attempts.insert(attempt.metadata.request, attempt);
-            return Ok(Some(effect));
+            return Ok(vec![effect]);
+        }
+        if !flight.recover.is_empty() {
+            flight.active = std::mem::take(&mut flight.recover);
+            let token = attempt.metadata.request;
+            attempt.delivered = false;
+            attempt.foreground = false;
+            attempt.resolving = true;
+            attempt.purpose = Pending::Directory(Box::new(flight));
+            self.attempts.insert(token, attempt);
+            return self.resolve_contact(
+                (query.0, query.1.id),
+                ResolutionConsumer::Recover(token),
+                entropy,
+            );
         }
         if flight.waiting.is_empty() {
             self.directory_flights.remove(&query);
-            Ok(None)
+            Ok(Vec::new())
         } else {
             self.start_directory_query(query, flight.waiting, flight.priority, entropy)
-                .map(Some)
+                .map(|effect| vec![effect])
                 .inspect_err(|_| {
                     self.directory_flights.remove(&query);
                 })
@@ -11302,6 +11439,9 @@ impl Node {
         if completion.metadata.origin != attempt.metadata.origin {
             return Ok(Vec::new());
         }
+        if attempt.resolving && outcome != NetworkOutcome::GaveUp {
+            return Ok(Vec::new());
+        }
         match outcome {
             NetworkOutcome::FinalDelivered => {
                 attempt.delivered = true;
@@ -11312,6 +11452,18 @@ impl Node {
             NetworkOutcome::CarrierRefused { by } if matches!(completion.metadata.path, NetworkPath::Carried { carrier } if carrier == by) =>
                 {}
             _ => return Ok(Vec::new()),
+        }
+        if path_failed || outcome == NetworkOutcome::FinalDelivered {
+            let Pending::Directory(flight) = &attempt.purpose else {
+                unreachable!("owned directory flight");
+            };
+            for entry in &flight.active {
+                if let DirectoryConsumer::Reader(id) = entry.consumer
+                    && let Some(work) = self.pulls.get_mut(&id)
+                {
+                    work.lookup.move_to_background(flight.query.1.id);
+                }
+            }
         }
         let mut effects = Vec::new();
         if outcome != NetworkOutcome::FinalDelivered {
@@ -11328,17 +11480,50 @@ impl Node {
             {
                 self.forget_reader_route(token.context, attempt.metadata.recipient);
             }
-            if path_failed && attempt.via.is_none() {
+            if attempt.resolving {
+                self.cancel_reach_resolution(token, attempt.metadata.recipient.id);
+            }
+            let failed_route =
+                path_failed || matches!(outcome, NetworkOutcome::CarrierRefused { .. });
+            let recipient = attempt.metadata.recipient;
+            if failed_route {
                 if flight
                     .active
                     .iter()
                     .any(|entry| matches!(entry.consumer, DirectoryConsumer::Reader(_)))
                 {
-                    self.forget_reader_route(token.context, attempt.metadata.recipient);
+                    self.forget_reader_route(token.context, recipient);
                 }
+                attempt.failed_paths.insert(recipient);
+                if let Some((carrier, _)) = attempt.via {
+                    attempt.failed_paths.insert(carrier);
+                }
+            }
+            if path_failed && attempt.via.is_none() {
                 flight.active.retain(|subscriber| {
-                    if subscriber.namer.is_some() {
-                        flight.fallbacks.push(*subscriber);
+                    let namer = if recipient != flight.query.1 {
+                        attempt.namer
+                    } else {
+                        subscriber.namer
+                    };
+                    if let Next::Carry(namer) = after_direct_failure(Route {
+                        namer,
+                        ..Route::direct(recipient)
+                    }) {
+                        flight.fallbacks.push(DirectorySubscriber {
+                            namer: Some(namer),
+                            ..*subscriber
+                        });
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            if failed_route {
+                flight.active.retain(|subscriber| {
+                    if matches!(subscriber.consumer, DirectoryConsumer::Reader(_)) {
+                        flight.recover.push(*subscriber);
                         false
                     } else {
                         true
@@ -11349,6 +11534,7 @@ impl Node {
                 // A terminal result closes the token, including the named
                 // fallbacks that still depend on its original mover owner.
                 flight.active.append(&mut flight.fallbacks);
+                flight.active.append(&mut flight.recover);
             }
             let (_, registration) = self.apply_directory_result(flight.query, &flight.active, None);
             effects.extend(self.continue_directory_attempt(attempt, *flight, entropy)?);
@@ -11392,7 +11578,9 @@ impl Node {
         let Some(attempt) = self.attempts.get(&token) else {
             return Ok(Vec::new());
         };
-        if !attempt.owns_completion(completion.metadata) {
+        if !attempt.owns_completion(completion.metadata)
+            && !attempt.owns_failed_directory_expiry(completion)
+        {
             return Ok(Vec::new());
         }
         if self
@@ -11436,7 +11624,14 @@ impl Node {
         };
         let wake = matches!(attempt.purpose, Pending::Wake { .. });
         let purpose = &attempt.purpose;
-        let reach = wake || matches!(purpose, Pending::Reader);
+        let reach =
+            wake || matches!(
+                purpose,
+                Pending::Reader | Pending::CopyFind(..) | Pending::KnockDeposit { .. }
+            ) || matches!(
+                (&attempt.verb, purpose),
+                (Verb::Deposit { .. }, Pending::Carry)
+            );
         let recipient = attempt.metadata.recipient;
         let hop = attempt.via.map_or(recipient, |(peer, _)| peer);
         let recover =
@@ -11472,6 +11667,17 @@ impl Node {
             }
             self.attempts.remove(&token);
         } else if recover {
+            if hop != recipient && !self.attempts[&token].failed_paths.contains(&recipient) {
+                // The direct failure already retired that pair, if it was
+                // dialled. A current observation can seed a later pull even
+                // though this attempt still excludes the failed pair.
+                self.forget_reader_route(token.context, recipient);
+                self.attempts
+                    .get_mut(&token)
+                    .expect("attempt")
+                    .failed_paths
+                    .insert(recipient);
+            }
             self.release_attempt_foreground(token, NetworkOutcome::DirectUnreachable);
             self.attempts.get_mut(&token).expect("attempt").resolving = true;
             effects.extend(self.resolve_contact(
@@ -11627,10 +11833,9 @@ impl Node {
         for probe in probes {
             match self.send_request(
                 key,
-                probe.peer,
+                Route::direct(probe.peer),
                 Verb::Ping,
                 Pending::BookMaintenance(probe),
-                None,
                 entropy,
             ) {
                 Ok(effect) => effects.push(effect),
@@ -11851,8 +12056,12 @@ impl Node {
     #[doc(hidden)]
     pub fn relay_final_peer(&self, next: NetworkMetadata) -> Option<Peer> {
         let attempt = self.attempts.get(&next.request)?;
-        (matches!(attempt.purpose, Pending::Forward { .. }) && attempt.owns_completion(next))
-            .then_some(attempt.metadata.recipient)
+        let relayed =
+            matches!(attempt.purpose, Pending::Forward { .. }) && attempt.owns_completion(next);
+        let carried_deposit = matches!(attempt.verb, Verb::Deposit { .. })
+            && attempt.via.is_some()
+            && attempt.send_metadata() == next;
+        (relayed || carried_deposit).then_some(attempt.metadata.recipient)
     }
 
     /// Driver supplies actual still-installed sessions, never send preference.
@@ -13041,13 +13250,12 @@ mod observation_tests {
             let Effect::Send(sent) = node
                 .send_request(
                     ring,
-                    target,
+                    Route::direct(target),
                     Verb::Get {
                         shelf: shelf.placement(),
                         recognition,
                     },
                     Pending::Reader,
-                    None,
                     &mut entropy,
                 )
                 .unwrap()
@@ -16613,7 +16821,13 @@ mod observation_tests {
         wake_contact(&mut node, ring, stale);
         wake_contact(&mut node, ring, other);
         let send = node
-            .send_request(ring, stale, Verb::Ping, Pending::Carry, None, &mut entropy)
+            .send_request(
+                ring,
+                Route::direct(stale),
+                Verb::Ping,
+                Pending::Carry,
+                &mut entropy,
+            )
             .unwrap();
         let Effect::Send(send) = send else {
             panic!("expected a direct request");
@@ -17315,13 +17529,12 @@ mod observation_tests {
         let Effect::Send(nonmatch) = writer
             .send_request(
                 key,
-                recipient,
+                Route::direct(recipient),
                 Verb::Wake {
                     shelf: Shelf::cut(child.depth(), [0; 32]).unwrap().placement(),
                     fingerprint: [20; 16],
                 },
                 Pending::Carry,
-                None,
                 &mut WakeEntropy,
             )
             .unwrap()
@@ -17358,13 +17571,12 @@ mod observation_tests {
             let Effect::Send(send) = writer
                 .send_request(
                     key,
-                    recipient,
+                    Route::direct(recipient),
                     Verb::Wake {
                         shelf: shelf.placement(),
                         fingerprint: [fingerprint; 16],
                     },
                     Pending::Carry,
-                    None,
                     &mut WakeEntropy,
                 )
                 .unwrap()
@@ -17470,13 +17682,12 @@ mod observation_tests {
         let Effect::Send(send) = writer
             .send_request(
                 key,
-                recipient,
+                Route::direct(recipient),
                 Verb::Wake {
                     shelf: shelf.placement(),
                     fingerprint: [serial; 16],
                 },
                 Pending::Carry,
-                None,
                 &mut WakeEntropy,
             )
             .unwrap()
@@ -22735,9 +22946,10 @@ mod observation_tests {
                 round: Some(2),
             },
             None,
+            None,
         )
         .unwrap();
-        node.send_attempt(ordinary, Verb::Ping, Pending::Carry, None)
+        node.send_attempt(ordinary, Verb::Ping, Pending::Carry, None, None)
             .unwrap();
         let stale = NetworkMetadata {
             reverse_path: Some(ReversePathToken([9; 32])),

@@ -18,6 +18,49 @@ fn answer(
     wake_deliver(node, entropy, &reply)
 }
 
+#[test]
+fn reader_discovers_the_seat_through_its_own_namer() {
+    let (mut node, mut entropy, key) = wake_node(40);
+    node.enable_observations();
+    let shelf = Shelf::cut(3, [0xc0; 32]).unwrap();
+    let [helper, unreachable, holder] = [10, 11, 12].map(holder_peer);
+    wake_contact(&mut node, key, helper);
+    b06_hold(&mut node, shelf, 1);
+    let start = node
+        .schedule_pulls(key, PullScope::Wake(shelf), &mut entropy)
+        .unwrap();
+    let first = fixture_directory_query(&start, shelf, helper).metadata;
+    let next = answer(&mut node, &mut entropy, first, b03_nodes(unreachable));
+    let direct = fixture_directory_query(&next, shelf, unreachable).metadata;
+    let carried = b03_complete(
+        &mut node,
+        &mut entropy,
+        direct,
+        NetworkOutcome::DirectUnreachable,
+    );
+    assert!(wake_requests(&carried).any(|(send, verb)| {
+        send.metadata.recipient == helper
+            && send.metadata.request == direct.request
+            && matches!(verb, Verb::Forward { to, message, .. }
+                if to == unreachable.pointer && *message == Verb::FindNode { target: shelf.key() })
+    }));
+    let next = answer(
+        &mut node,
+        &mut entropy,
+        NetworkMetadata {
+            path: NetworkPath::Carried { carrier: helper },
+            ..direct
+        },
+        b03_nodes(holder),
+    );
+    let contact = fixture_directory_query(&next, shelf, holder).metadata;
+    answer(&mut node, &mut entropy, contact, Response::Nodes(vec![]));
+    assert!(node.take_observations().iter().any(|observation| {
+        matches!(observation, PolicyObservation::DirectorySettled { members, .. }
+            if members.contains(&holder.id))
+    }));
+}
+
 fn chain(reader: bool, registration: bool) -> (Vec<Vec<Peer>>, Vec<NodeId>, Vec<NodeId>) {
     let (mut node, mut entropy, key) = wake_node(40);
     node.enable_observations();

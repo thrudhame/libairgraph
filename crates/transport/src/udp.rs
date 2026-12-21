@@ -1033,6 +1033,8 @@ enum ReachKind {
     Index(Placement),
     Get(Placement),
     Wake(Placement),
+    FindNode(Digest),
+    Deposit(Placement, u64),
 }
 
 impl ReachKind {
@@ -1041,6 +1043,8 @@ impl ReachKind {
             Verb::Index { shelf, .. } => Some(Self::Index(shelf)),
             Verb::Get { shelf, .. } => Some(Self::Get(shelf)),
             Verb::Wake { shelf, .. } => Some(Self::Wake(shelf)),
+            Verb::FindNode { target } => Some(Self::FindNode(target)),
+            Verb::Deposit { shelf, epoch, .. } => Some(Self::Deposit(shelf, epoch)),
             _ => None,
         }
     }
@@ -1952,17 +1956,22 @@ impl UdpMover {
         let mut metadata = envelope.metadata;
         let mut track_owner = false;
         if !reply && metadata.origin.id == local {
-            if let Some(Verb::Forward { to, .. }) = &verb {
-                let original = self
-                    .attempt_owners
-                    .get(&metadata.request)
-                    .ok_or(MoverError::UnknownRequest)?
-                    .metadata;
-                if original.recipient.pointer != *to {
+            if let Some(Verb::Forward { to, message, .. }) = &verb {
+                let recipient = if let Some(owner) = self.attempt_owners.get(&metadata.request) {
+                    owner.metadata.recipient
+                } else if let (Some(peer), Verb::Deposit { .. }) = (final_peer, message.as_ref()) {
+                    // The core owns the exact checked target for this fresh
+                    // token. Admission below installs the ordinary owner.
+                    track_owner = true;
+                    peer
+                } else {
+                    return Err(MoverError::UnknownRequest);
+                };
+                if recipient.pointer != *to {
                     return Err(MoverError::WrongPeer);
                 }
                 metadata = NetworkMetadata {
-                    recipient: original.recipient,
+                    recipient,
                     path: NetworkPath::Carried {
                         carrier: metadata.recipient,
                     },
@@ -1976,7 +1985,10 @@ impl UdpMover {
             .then(|| verb.as_ref().and_then(local_get_shelf))
             .flatten();
         let previous = self.attempt_owners.get(&metadata.request);
-        let reach = verb.as_ref().and_then(ReachKind::of);
+        let reach = verb.as_ref().and_then(|verb| match verb {
+            Verb::Forward { message, .. } => ReachKind::of(message),
+            _ => ReachKind::of(verb),
+        });
         let redial =
             track_owner && previous.is_some_and(|owner| owner.allows_redial(metadata, reach));
         if track_owner
@@ -2338,6 +2350,9 @@ impl UdpMover {
         } else if !reply
             && let Some(owner) = self.attempt_owners.get_mut(&metadata.request)
             && owner.owns_route(metadata)
+            // A shared directory flight can finish one carrier group while
+            // another still needs to re-resolve within the original cutoff.
+            && !matches!(owner.reach, Some(ReachKind::FindNode(_)))
         {
             owner.failed = None;
         }
@@ -4218,7 +4233,8 @@ impl UdpMover {
     }
 
     fn requeue_unadmitted(&mut self, key: MessageKey, outgoing: &mut Outbound) -> bool {
-        if outgoing.redialed
+        if outgoing.metadata.path != NetworkPath::Direct
+            || outgoing.redialed
             || !outgoing.origin.initial_request
             || outgoing.outcome.is_some()
             || !self.owns_initial_round(outgoing.metadata, key.round)
@@ -4350,12 +4366,26 @@ impl UdpMover {
         let rto = retransmission_timeout(Duration::ZERO);
         // While core resolves a replacement, no wire round owns this cut.
         // Return it on the failed path so only that still-waiting reach can close.
-        for owner in self.attempt_owners.values_mut() {
+        for (token, owner) in &mut self.attempt_owners {
             if owner
                 .recovery_born
                 .is_some_and(|born| request_expired(born, now))
                 && let Some(metadata) = owner.failed.take()
             {
+                let round = self
+                    .rounds
+                    .get(token)
+                    .and_then(|(next, _)| next.checked_sub(1));
+                if self.queued.iter().any(|queued| {
+                    queued.metadata.request == *token
+                        && !queued.wire.reply
+                        && Some(queued.wire.round) == round
+                }) || self.outgoing.iter().any(|(key, outgoing)| {
+                    outgoing.metadata.request == *token && !key.reply && Some(key.round) == round
+                }) {
+                    // That transfer reports its own lifetime expiration.
+                    continue;
+                }
                 output
                     .events
                     .extend(abandoned_send(metadata, false).map(MoverEvent::Completion));

@@ -13,6 +13,7 @@ pub struct Lookup {
     known: Vec<Peer>,
     queried: HashSet<NodeId>,
     pending: HashSet<NodeId>,
+    background: HashSet<NodeId>,
     round_nearest: Option<NodeId>,
     round_members: HashSet<NodeId>,
     settled: bool,
@@ -25,6 +26,7 @@ impl Lookup {
             known: seeds,
             queried: HashSet::new(),
             pending: HashSet::new(),
+            background: HashSet::new(),
             round_nearest: None,
             round_members: HashSet::new(),
             settled: false,
@@ -45,7 +47,7 @@ impl Lookup {
         self.settled
     }
     pub fn observe_reply(&mut self, from: NodeId, peers: &[Peer]) {
-        if !self.pending.remove(&from) {
+        if !self.pending.remove(&from) && !self.background.remove(&from) {
             return;
         }
         for peer in peers {
@@ -56,14 +58,36 @@ impl Lookup {
     }
     pub fn failed(&mut self, from: NodeId) {
         self.pending.remove(&from);
+        self.background.remove(&from);
         self.known.retain(|peer| peer.id != from);
     }
     pub(crate) fn forget_peer(&mut self, peer: Peer) {
         if self.known.contains(&peer) {
             self.known.retain(|known| *known != peer);
             self.pending.remove(&peer.id);
+            self.background.remove(&peer.id);
         }
     }
+    pub(crate) fn move_to_background(&mut self, id: NodeId) {
+        if self.pending.remove(&id) {
+            self.background.insert(id);
+        }
+    }
+
+    pub(crate) fn forget_idle_peer(&mut self, peer: Peer) {
+        if !self.pending.contains(&peer.id) && !self.background.contains(&peer.id) {
+            self.forget_peer(peer);
+        }
+    }
+
+    pub(crate) fn replace_pending_peer(&mut self, peer: Peer) {
+        if (self.pending.contains(&peer.id) || self.background.contains(&peer.id))
+            && let Some(old) = self.known.iter_mut().find(|old| old.id == peer.id)
+        {
+            *old = peer;
+        }
+    }
+
     /// A round settles only with neither a closer node NOR a new member.
     /// The candidate set is not truncated to a single bounded nodes response.
     pub fn advance_lookup(&mut self, alpha: usize) -> Vec<Peer> {
@@ -110,7 +134,7 @@ impl Lookup {
         }
         self.known
             .sort_by_key(|peer| xor_distance(&peer.id, &self.target));
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.background.is_empty() {
             let nearest = self
                 .known
                 .first()
@@ -149,6 +173,7 @@ impl Lookup {
             self.pending.insert(peer.id);
         }
         if self.pending.is_empty()
+            && self.background.is_empty()
             && self
                 .known
                 .iter()
@@ -183,6 +208,35 @@ fn lookup_admission_leaves_deferred_members_unqueried_and_settles_without_a_gran
     assert_eq!(lookup.advance_lookup_admitted(3, |_| false), []);
     assert!(lookup.settled());
     assert_eq!(lookup.members(), peers);
+}
+
+#[cfg(test)]
+#[test]
+fn route_failure_keeps_an_active_lookup_slot_for_the_replacement_peer() {
+    let first = Peer {
+        id: [1; 32],
+        pointer: ([192, 0, 2, 1], 1700).into(),
+    };
+    let replacement = Peer {
+        pointer: ([192, 0, 2, 2], 1700).into(),
+        ..first
+    };
+    let mut lookup = Lookup::new(first.id, vec![first]);
+    assert_eq!(lookup.advance_lookup(1), [first]);
+    lookup.move_to_background(first.id);
+    lookup.forget_idle_peer(first);
+    lookup.advance_lookup(1);
+    assert!(
+        !lookup.settled(),
+        "the background query still owns its answer"
+    );
+    lookup.replace_pending_peer(replacement);
+    lookup.observe_reply(replacement.id, &[]);
+    lookup.advance_lookup(1);
+    assert!(lookup.settled());
+    assert_eq!(lookup.members(), [replacement]);
+    lookup.forget_idle_peer(replacement);
+    assert!(lookup.members().is_empty());
 }
 
 /// A walk owns the exact pointer/namer pairs it learned, even if the book

@@ -112,6 +112,11 @@ async fn p2_helper_scope_retirement_releases_one_exact_relay_ingress() {
     routed_chain(ChainCut::Retirement);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn fresh_deposit_on_a_carrier_completes_the_original_token() {
+    routed_chain(ChainCut::FreshDeposit);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainCut {
     Result,
@@ -119,6 +124,7 @@ enum ChainCut {
     FallbackExpiry,
     SuccessorExpiry,
     Retirement,
+    FreshDeposit,
 }
 
 fn use_legacy_result_domain(
@@ -171,26 +177,38 @@ fn routed_chain(cut: ChainCut) {
     let shelf = Placement::new([0; 32], 4).unwrap();
     let fingerprint = [8; 16];
     let salt = [7; 16];
-    let find = if cut == ChainCut::SuccessorExpiry {
-        Verb::Get {
+    let find = match cut {
+        ChainCut::SuccessorExpiry => Verb::Get {
             shelf,
             recognition: Recognition::Fingerprint(fingerprint),
-        }
-    } else {
-        Verb::FindNode { target: [8; 32] }
+        },
+        ChainCut::FreshDeposit => Verb::Deposit {
+            shelf,
+            snapshot: fingerprint,
+            epoch: 0,
+            boxes: vec![vec![
+                1;
+                airgraph_wire::schema::derive_box_geometry()
+                    .unwrap()
+                    .box_bytes
+            ]],
+        },
+        _ => Verb::FindNode { target: [8; 32] },
     };
     let wrap = |hop| Verb::Forward {
         to: final_peer.pointer,
         hops_left: hop,
         message: Box::new(find.clone()),
     };
-    nodes[0]
-        .queue(envelope(ask, find.encode().unwrap()), Duration::ZERO)
-        .unwrap();
-    withhold_ordinary_dial(&mut nodes[0], ask, Duration::ZERO);
     let first_at = Duration::from_secs(3);
+    if cut != ChainCut::FreshDeposit {
+        nodes[0]
+            .queue(envelope(ask, find.encode().unwrap()), Duration::ZERO)
+            .unwrap();
+        withhold_ordinary_dial(&mut nodes[0], ask, Duration::ZERO);
+    }
     nodes[0]
-        .queue(
+        .queue_owned_effect(
             envelope(
                 NetworkMetadata {
                     recipient: first,
@@ -199,7 +217,11 @@ fn routed_chain(cut: ChainCut) {
                 wrap(6).encode().unwrap(),
             ),
             first_at,
+            Producer::MoverApi,
+            None,
+            (cut == ChainCut::FreshDeposit).then_some(final_peer),
         )
+        .map(|admission| assert!(matches!(admission, QueueAdmission::Queued)))
         .unwrap();
     let out = nodes[0].tick(first_at).unwrap();
     let a_input = service(&mut nodes, 0, out, first_at).0[1].pop().unwrap();
@@ -318,10 +340,10 @@ fn routed_chain(cut: ChainCut) {
         assert!(nodes[1].tick(cut).unwrap().events.is_empty());
         return;
     }
-    let result = if cut == ChainCut::SuccessorExpiry {
-        Response::RecognitionChallenge { salt }
-    } else {
-        Response::Nodes(vec![])
+    let result = match cut {
+        ChainCut::SuccessorExpiry => Response::RecognitionChallenge { salt },
+        ChainCut::FreshDeposit => Response::Accepted,
+        _ => Response::Nodes(vec![]),
     };
     let bytes = result.encode().unwrap();
     nodes[3]

@@ -151,18 +151,37 @@ impl Node {
         }
         let mut effects = Vec::new();
         for peer in peers {
+            let own = self.rings[&context.ring].ring.peer();
             let namer = match consumer {
-                DirectoryConsumer::Reader(_) => None,
+                DirectoryConsumer::Reader(id) => Contact {
+                    peer,
+                    namer: self.pulls[&id].namers.get(&peer).copied(),
+                    first_hand: false,
+                }
+                .independent_namer(own),
                 DirectoryConsumer::Registration(ladder) => self.registration_lookups
                     [&(context.ring, ladder)]
                     .walk
-                    .namer(peer, self.rings[&context.ring].ring.peer()),
+                    .namer(peer, own),
             };
+            let route = self
+                .route_for(
+                    context,
+                    peer.id,
+                    Some(Route {
+                        namer,
+                        ..Route::direct(peer)
+                    }),
+                )
+                .expect("live directory route");
             effects.extend(self.query_directory(
                 context.ring,
-                peer,
+                route.peer,
                 target,
-                DirectorySubscriber { consumer, namer },
+                DirectorySubscriber {
+                    consumer,
+                    namer: route.namer,
+                },
                 priority,
                 entropy,
             )?);
