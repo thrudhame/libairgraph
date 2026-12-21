@@ -1557,7 +1557,7 @@ fn run_chat(
     out: impl Write,
 ) -> Result<()> {
     let mut editor = matches!(keys, Some(Console::Keys(_))).then(PromptEditor::default);
-    let mut terminal = render::Terminal::new(out, mode);
+    let mut terminal = render::Terminal::new(out, mode, Box::new(prompt::terminal_columns));
     let mut lines = Vec::new();
     chat.resume_pending(node, mode, &mut lines)?;
     if mode == Mode::Interactive {
@@ -1569,7 +1569,11 @@ fn run_chat(
             b"No established conversations. Use /card or /connect to start, /knocks and /accept to answer, or /help.\n",
         );
     }
-    terminal.show(&lines, chat.active_label())?;
+    if let Some(editor) = &editor {
+        terminal.show_with_edit(&lines, chat.active_label(), Some(editor.edit()))?;
+    } else {
+        terminal.show(&lines, chat.active_label())?;
+    }
     lines.clear();
     while !stop.load(Ordering::Relaxed) {
         let event = keys.as_mut().map(Console::next).transpose()?.flatten();
@@ -1910,16 +1914,38 @@ mod tests {
 
     #[test]
     fn run_chat_recalls_commands_and_preserves_a_draft_during_live_output() {
+        use crate::render::test_support::Screen;
         use std::cell::RefCell;
 
-        struct Transcript<'a>(&'a RefCell<Vec<u8>>);
+        struct Frame {
+            rows: Vec<String>,
+            cursor_row: usize,
+        }
 
-        impl Write for Transcript<'_> {
+        impl Frame {
+            fn active_line(&self) -> &str {
+                self.rows[self.cursor_row].trim_end()
+            }
+        }
+
+        struct TerminalDisplay<'a> {
+            screen: Screen,
+            pending: Vec<u8>,
+            frames: &'a RefCell<Vec<Frame>>,
+        }
+
+        impl Write for TerminalDisplay<'_> {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.borrow_mut().write(bytes)
+                self.pending.write(bytes)
             }
 
             fn flush(&mut self) -> io::Result<()> {
+                self.screen.apply(&self.pending);
+                self.pending.clear();
+                self.frames.borrow_mut().push(Frame {
+                    rows: self.screen.rows().collect(),
+                    cursor_row: self.screen.cursor.0,
+                });
                 Ok(())
             }
         }
@@ -1934,8 +1960,9 @@ mod tests {
         let mut node = start_chat_node(&args, &data, addr.ip(), vec![addr], &recipe).unwrap();
         let mut chat = Chat::new(Vec::new(), data.join(FILE_NAME)).unwrap();
 
-        let transcript = RefCell::new(Vec::new());
+        let frames = RefCell::new(Vec::<Frame>::new());
         let mut first = Some(Key::Char('x'));
+        let mut saw_ready = false;
         let mut tail = [Key::CtrlU]
             .into_iter()
             .chain("/help".chars().map(Key::Char))
@@ -1945,12 +1972,37 @@ mod tests {
             if let Some(key) = first.take() {
                 return Ok(Some(InputEvent::Key(key)));
             }
-            assert!(Instant::now() < deadline, "no Ready event");
-            let ready = transcript
-                .borrow()
-                .windows(7)
-                .any(|bytes| bytes == b"Ready.\n");
-            Ok(ready.then(|| tail.next()).flatten().map(InputEvent::Key))
+            let frames = frames.borrow();
+            let frame = frames.last().expect("prompt was shown");
+            if !saw_ready {
+                let Some(ready_row) = frame
+                    .rows
+                    .iter()
+                    .position(|line| line.trim_end() == "Ready.")
+                else {
+                    assert!(Instant::now() < deadline, "no visible Ready notice");
+                    return Ok(None);
+                };
+                assert_eq!(frame.cursor_row, ready_row + 1);
+                assert_eq!(frame.active_line(), "> x");
+                saw_ready = true;
+            }
+            let key = tail.next().expect("last key interrupts chat");
+            match key {
+                Key::Char('d') => assert!(
+                    frames.iter().any(|frame| {
+                        frame.cursor_row > 0
+                            && frame.active_line().is_empty()
+                            && frame.rows[frame.cursor_row - 1].trim_end() == "> /help"
+                    }),
+                    "the submitted command remained visible above the next row"
+                ),
+                Key::Up => assert_eq!(frame.active_line(), "> d"),
+                Key::Down => assert_eq!(frame.active_line(), "> /help"),
+                Key::CtrlC => assert_eq!(frame.active_line(), "> d"),
+                _ => {}
+            }
+            Ok(Some(InputEvent::Key(key)))
         }));
         run_chat(
             &mut node,
@@ -1959,18 +2011,15 @@ mod tests {
             &AtomicBool::new(false),
             Mode::Interactive,
             false,
-            Transcript(&transcript),
+            TerminalDisplay {
+                screen: Screen::new(80),
+                pending: Vec::new(),
+                frames: &frames,
+            },
         )
         .unwrap();
         node.stop().unwrap();
-
-        let output = String::from_utf8(transcript.into_inner()).unwrap();
-        assert!(output.contains("> x\r\x1b[2KReady.\n> x"), "{output:?}");
-        assert!(output.contains("> /help\n"), "{output:?}");
-        assert!(
-            output.contains("> d\r\x1b[2K> /help\r\x1b[2K> d"),
-            "{output:?}"
-        );
+        assert!(saw_ready, "the Ready notice was visible above the draft");
     }
 
     #[test]
@@ -2311,7 +2360,8 @@ mod tests {
         let mut lines = Vec::new();
         finish_command(failure(), Mode::Interactive, &mut lines).unwrap();
         let mut out = Vec::new();
-        let mut terminal = render::Terminal::new(&mut out, Mode::Interactive);
+        let mut terminal =
+            render::Terminal::new(&mut out, Mode::Interactive, Box::new(|| Some(80)));
         terminal.input_received();
         terminal.show(&lines, Some("friend")).unwrap();
         assert_eq!(out, b"Command failed: transient command error\n[friend]> ");
