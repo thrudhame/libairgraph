@@ -643,6 +643,9 @@ sweep instead progresses through the holder's frozen inventory until empty.
 Eviction counts appear in opt-in trace and node status.
 The disk setting checks staging space, including room for another replacement
 image, and does not evict. See [shelf capacity](implementation-choices.md#shelf-capacity).
+An invitation post retries the same sealed box within its ring generation
+and Network Epoch; a replacement ring generation seals a fresh box for the
+same thread.
 Ordinary orphan deposits and ancestor copies still go through the same
 directory admission: current edition, proximity (including closer refusal),
 and the existing deposit budget. In disk mode, the store checks staging

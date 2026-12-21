@@ -1,4 +1,5 @@
 use super::*;
+use crate::events::knocks::sealed_knock_key;
 
 fn reopen_knock_sender(
     saved: Snapshot,
@@ -80,6 +81,11 @@ fn has_knock_deposit(effects: &Effects, epoch: u64) -> bool {
 }
 
 fn queued_knock_sender() -> (Node, RingKey, Sequence) {
+    let (node, key, entropy, _) = queued_knock_sender_and_recipient();
+    (node, key, entropy)
+}
+
+fn queued_knock_sender_and_recipient() -> (Node, RingKey, Sequence, crate::identity::SelfIdentity) {
     let (mut node, mut entropy, _, bob, _) = contacts();
     node.online = false;
     let clock = node.last_clock;
@@ -87,7 +93,7 @@ fn queued_knock_sender() -> (Node, RingKey, Sequence) {
         .queue_knock(&bob.export_card().unwrap(), terms(), &mut entropy)
         .unwrap();
     let (node, key) = reopen_knock_sender(phase2_checkpoint(&queued), clock, &mut entropy);
-    (node, key, entropy)
+    (node, key, entropy, bob)
 }
 
 fn lose_knock_request(
@@ -287,6 +293,155 @@ fn knock_post_retry_stops_when_the_check_finds_the_knock() {
     );
 }
 
+fn sent_knock_deposit(effects: &Effects, epoch: u64) -> (NetworkMetadata, VerifiedBox) {
+    let (metadata, shelf, posted, boxes) = wake_requests(effects)
+        .find_map(|(send, verb)| match verb {
+            Verb::Deposit {
+                shelf,
+                epoch,
+                boxes,
+                ..
+            } => Some((send.metadata, shelf, epoch, boxes)),
+            _ => None,
+        })
+        .expect("primary DEPOSIT");
+    assert_eq!(posted, epoch);
+    let [bytes] = boxes.try_into().expect("one invitation box");
+    let boxed = VerifiedBox::verify(bytes, Shelf::from_placement(shelf)).unwrap();
+    (metadata, boxed)
+}
+
+fn first_knock_deposit(
+    node: &mut Node,
+    key: RingKey,
+    entropy: &mut Sequence,
+) -> (NetworkMetadata, VerifiedBox) {
+    let epoch = Node::network_epoch(node.last_clock);
+    let release = complete_primary_knock_check(node, key, entropy);
+    let wal = release
+        .into_iter()
+        .filter(|effect| matches!(effect, Effect::Persist(_)))
+        .collect();
+    let sent = node
+        .step(persistence_receipt(wal), node.last_clock, entropy)
+        .unwrap();
+    sent_knock_deposit(&sent, epoch)
+}
+
+fn finish_knock_sender_rejoin(
+    node: &mut Node,
+    key: RingKey,
+    moved: Effects,
+    entropy: &mut Sequence,
+) -> Effects {
+    let current = node.context_for(key).unwrap();
+    let own = node.peer_for(key).unwrap();
+    let hub = holder_peer(61);
+    let armed = node
+        .step(persistence_receipt(moved), node.last_clock, entropy)
+        .unwrap();
+    let join = armed
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::ArmDeadline(deadline)
+                if matches!(node.deadlines[&deadline.token], Task::Join(ring) if ring == key) =>
+            {
+                Some(deadline)
+            }
+            _ => None,
+        })
+        .expect("IP change must schedule a new join");
+    let DeadlineAt::Calendar(at) = join.at else {
+        panic!("expected a calendar join deadline");
+    };
+    let clock = ClockSample {
+        wall: at,
+        ..node.last_clock
+    };
+    let joining = node
+        .step(Input::Deadline(join.token), clock, entropy)
+        .unwrap();
+    let (probe, _) = wake_requests(&joining)
+        .find(|(send, verb)| {
+            send.metadata.recipient.pointer == hub.pointer
+                && matches!(verb, Verb::FindNode { target } if *target == own.id)
+        })
+        .expect("rejoin FIND_NODE to the retained hub");
+    assert_eq!(probe.metadata.request.context, current);
+    let ready = receive_answer(
+        node,
+        NetworkMetadata {
+            recipient: hub,
+            ..probe.metadata
+        },
+        Response::Nodes(vec![]),
+        entropy,
+    );
+    assert!(ready.iter().any(|effect| matches!(
+        effect,
+        Effect::Emit(event)
+            if matches!(decode_event(event), Ok(NodeEvent::LocalReady { ring, id, .. })
+                if ring == key && id == own.id)
+    )));
+    ready
+}
+
+#[test]
+fn validated_ip_change_redrops_a_fresh_box_for_the_same_thread() {
+    let (mut node, key, mut entropy, recipient) = queued_knock_sender_and_recipient();
+    let epoch = Node::network_epoch(node.last_clock);
+    let (deposit, first) = first_knock_deposit(&mut node, key, &mut entropy);
+    receive_answer(&mut node, deposit, Response::Accepted, &mut entropy);
+
+    let old = deposit.request.context;
+    confirm_current_pointer(&mut node, old, &mut entropy);
+    let moved = observe_own_pointer(&mut node, old, holder_peer(55).pointer, &mut entropy);
+    assert_ne!(node.context_for(key), Some(old));
+    let ready = finish_knock_sender_rejoin(&mut node, key, moved, &mut entropy);
+    let shelf = first.placement();
+    let (find, _) = wake_requests(&ready)
+        .find(|(send, verb)| {
+            send.metadata.recipient == holder_peer(61)
+                && matches!(verb, Verb::FindNode { target } if *target == shelf.key())
+        })
+        .expect("rejoin scheduled a primary knock lookup");
+    let get = start_primary_knock_check(&mut node, find.metadata, shelf, &mut entropy);
+    let sent = answer_empty_knock_check(&mut node, get, shelf, &mut entropy);
+    let (redrop, second) = sent_knock_deposit(&sent, epoch);
+    assert_eq!(redrop.request.context, node.context_for(key).unwrap());
+    assert_eq!(redrop.origin.pointer, holder_peer(55).pointer);
+    assert_ne!(second.id(), first.id(), "rejoin reused the prior box ID");
+    assert_eq!(node.sealed_knocks.len(), 1, "retired ring kept its seal");
+
+    let first = open_knock_drop(&recipient, epoch, M1_CARD_DEPTH, &first).unwrap();
+    let second = open_knock_drop(&recipient, epoch, M1_CARD_DEPTH, &second).unwrap();
+    assert_eq!(second.keys.thread_id, first.keys.thread_id);
+    assert_eq!(second.keys.transcript_hash, first.keys.transcript_hash);
+}
+
+#[test]
+fn validated_port_change_retries_the_identical_knock_box() {
+    let (mut node, key, mut entropy) = queued_knock_sender();
+    let epoch = Node::network_epoch(node.last_clock);
+    let (deposit, first) = first_knock_deposit(&mut node, key, &mut entropy);
+    lose_knock_request(&mut node, deposit, true, &mut entropy);
+
+    let context = deposit.request.context;
+    confirm_current_pointer(&mut node, context, &mut entropy);
+    let pointer = SocketAddr::new(deposit.origin.pointer.ip(), 41001);
+    let adopted = observe_own_pointer(&mut node, context, pointer, &mut entropy);
+    node.step(persistence_receipt(adopted), node.last_clock, &mut entropy)
+        .unwrap();
+    assert_eq!(node.context_for(key), Some(context));
+
+    let sent = complete_primary_knock_check(&mut node, key, &mut entropy);
+    let (retry, second) = sent_knock_deposit(&sent, epoch);
+    assert_eq!(retry.request.context, context);
+    assert_eq!(retry.origin.pointer, pointer);
+    assert_eq!(second.id(), first.id());
+    assert_eq!(second.bytes(), first.bytes());
+}
+
 #[test]
 fn retry_reuses_the_same_sealed_knock_box_within_an_epoch() {
     for refused in [true, false] {
@@ -342,6 +497,34 @@ fn retry_reuses_the_same_sealed_knock_box_within_an_epoch() {
 }
 
 #[test]
+fn sealed_knock_key_separates_ring_contexts_editions_and_threads() {
+    let ring = RingKey {
+        connection: ConnectionId(1),
+        family: AddressFamily::Ipv4,
+    };
+    let context = GenerationContext {
+        ring,
+        generation: Generation(1),
+    };
+    let rejoined = GenerationContext {
+        generation: Generation(2),
+        ..context
+    };
+    let other_ring = GenerationContext {
+        ring: RingKey {
+            family: AddressFamily::Ipv6,
+            ..ring
+        },
+        ..context
+    };
+    let key = sealed_knock_key(context, 3, [4; 32]);
+    assert_ne!(key, sealed_knock_key(rejoined, 3, [4; 32]));
+    assert_ne!(key, sealed_knock_key(other_ring, 3, [4; 32]));
+    assert_ne!(key, sealed_knock_key(context, 4, [4; 32]));
+    assert_ne!(key, sealed_knock_key(context, 3, [5; 32]));
+}
+
+#[test]
 fn sealed_knock_cache_drops_prior_epochs_and_closed_threads() {
     let (mut node, key, mut entropy) = queued_knock_sender();
     let before = node.last_clock;
@@ -349,7 +532,8 @@ fn sealed_knock_cache_drops_prior_epochs_and_closed_threads() {
     let thread = node.state.outbound_knocks[0].thread.keys.thread_id;
     start_primary_knock_lookup(&mut node, key, &mut entropy);
     let first = node.copy_work.values().next().unwrap().boxed.clone();
-    node.sealed_knocks.insert((epoch, thread), first.clone());
+    let old_key = sealed_knock_key(node.context_for(key).unwrap(), epoch, thread);
+    node.sealed_knocks.insert(old_key, first.clone());
 
     let turn = ClockSample {
         wall: WallTime(Duration::from_secs(
@@ -360,7 +544,7 @@ fn sealed_knock_cache_drops_prior_epochs_and_closed_threads() {
     node.last_clock = turn;
     node.calendar(before.wall, turn, &mut entropy).unwrap();
     assert!(
-        !node.sealed_knocks.contains_key(&(epoch, thread)),
+        !node.sealed_knocks.contains_key(&old_key),
         "prior epoch survived"
     );
 
@@ -370,7 +554,8 @@ fn sealed_knock_cache_drops_prior_epochs_and_closed_threads() {
     start_primary_knock_lookup(&mut node, key, &mut entropy);
     let next = &node.copy_work.values().next().unwrap().boxed;
     assert_ne!(first.id(), next.id());
-    assert_eq!(node.sealed_knocks.get(&(epoch + 1, thread)), Some(next));
+    let new_key = sealed_knock_key(node.context_for(key).unwrap(), epoch + 1, thread);
+    assert_eq!(node.sealed_knocks.get(&new_key), Some(next));
 
     let row = &mut node.state.outbound_knocks[0];
     assert!(row.record_release(epoch + 1, turn.wall));
