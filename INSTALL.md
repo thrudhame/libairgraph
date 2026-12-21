@@ -12,8 +12,7 @@ future builds may not read existing state.
 | 3 | Windows x86-64 | `airgraph-chat-windows-x86_64.exe` |
 
 There is no Intel Mac, Linux ARM64 or Windows ARM64 build in this set.
-The `airgraph-m1-fixture-linux-x86_64` asset is developer tooling, not required
-for normal chat. Download `LICENSE`, `COPYING.LESSER` and `COPYING` from the
+Download `LICENSE`, `COPYING.LESSER` and `COPYING` from the
 same release for the license texts.
 
 ## Upgrading from an earlier test build
