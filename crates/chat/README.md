@@ -3,15 +3,18 @@
 ## Start a conversation
 
 First contact supports fresh single-device identities. Alice and Bob each
-start `airgraph-chat` with a new data directory and the address of a reachable
-distribution-centre seed:
+start `airgraph-chat` with a new data directory:
 
 ```sh
 # Alice
-airgraph-chat --data Alice --seed HUB:PORT
+airgraph-chat --data Alice
 # Bob
-airgraph-chat --data Bob --seed HUB:PORT
+airgraph-chat --data Bob
 ```
+
+Chat tries known addresses first and uses DNS if none answer. To provide a
+starting address explicitly, pass `--seed HUB:PORT` with a reachable
+distribution centre.
 
 1. Bob runs `/card` and shares the standalone `airgraph1:...` line with Alice.
 2. Alice runs `/connect <Bob's card> hello`. `Knock queued.` confirms that the
@@ -27,10 +30,17 @@ airgraph-chat --data Bob --seed HUB:PORT
    never peer proof.
 
 Use `/quit` to close the chat. Reopen with `airgraph-chat --data KIT` and
-the same directory; the initial seed is remembered in `seeds.txt`. Chat also
-stores `state/`, `state.vault/`, and an optional `contacts.toml` there. If
-`--data` is omitted, the binary's directory is used. `--ip` overrides the
-interface selected by the seed route.
+the same directory. Chat reads `KIT/seeds.txt` for starting addresses unless
+you pass `--seed`. It can create the file with explicit seeds for a new
+identity, but never rewrites it. DNS-discovered addresses are saved separately
+in the data directory. Chat also stores `state/`, `state.vault/`, and an
+optional `contacts.toml` there. If `--data` is omitted, the binary's directory
+is used. `--ip` overrides the address selected from the seed route.
+
+On startup, `Ready.` means the local chat is ready; `Connected to the network.`
+means a device answered. If you see `No answer from the network yet. Still searching.`,
+check that your network allows DNS and UDP traffic. Chat keeps trying on its
+own. In saved airplane mode it skips DNS and reports `Offline.`
 
 If there is no `KIT/port.txt`, the OS chooses a free local UDP port and chat
 saves it there for later starts. If the saved port is in use, chat reports it
@@ -45,7 +55,8 @@ the shipped profiles), `--shelf-limit <BYTES|disk>` selects shelf capacity, and
 Chat shows a prompt when both stdin and stdout are terminals. Use `--plain`
 for a line-oriented pipe or `--interactive` to force the prompt. Chat opens a
 sole installed conversation automatically.
-Long input wraps across terminal rows; wide-character widths are best effort.
+Long input wraps across terminal rows without repeating the prompt;
+wide-character widths are best effort.
 
 Type text to send to the active conversation. Use `/open <nickname or unique
 ID prefix>` to switch, or `/send <target> <text>` to send without switching.
@@ -58,9 +69,14 @@ quotes and escape embedded `"` and `\` with `\`. For example:
 ```
 
 Use `/name <conversation ID or unique hex prefix> <nickname>` to save a unique
-local name. `/history [n]` shows the last 20 messages by default. Interactive
-chat also shows that history when it opens a conversation. Opening clears its
-session unread count. `/probe [n]`, `/help`, and `/quit` work in either mode.
+local name. `/history [n]` shows the last 20 messages by default, keeping each
+sender's messages in the order they were sent when that order is known.
+History saved by older builds keeps its existing order. A message that
+arrives after a newer one from the same sender appears in live interactive
+chat as `(earlier message, arrived late)` and is placed before that sender's
+newer messages in history. Interactive chat also shows recent history when it
+opens a conversation. Opening clears its session unread count. `/probe [n]`,
+`/help`, and `/quit` work in either mode.
 
 | Status | Meaning |
 |---|---|
@@ -68,7 +84,7 @@ session unread count. `/probe [n]`, `/help`, and `/quit` work in either mode.
 | Ready for first message | The requester can submit a message to start opening. |
 | Opening | The initial controls are being placed. An accepter must wait before sending. |
 | Ready to chat | The local writer can send. Peer proof and peer genesis are shown separately. |
-| Listener | The conversation is read only. |
+| Listener (read only) | The conversation is read only. |
 | Opening failed | Chat cannot send on this conversation. Text retained locally after a failed opening is not shown as sent. |
 
 The shipped profiles use a provisional 16-epoch prekey validity window and
@@ -77,9 +93,12 @@ This is separate from the 64 h invitation window.
 
 ## Plain output
 
-Plain mode writes `ready` when online and `[HH:MM] <target>: <text>` for
-incoming chat. Quoted targets use the same grammar as `/send`. Embedded
-carriage returns and line feeds in messages are displayed as `\r` and `\n`.
+Plain mode writes `ready` when the local chat is ready. Network status uses
+`network<TAB>searching`, `network<TAB>connected`, or `network<TAB>offline`,
+where `<TAB>` is a tab character. Incoming chat still uses
+`[HH:MM] <target>: <text>` with no late-message marker. Quoted targets use
+the same grammar as `/send`. Embedded carriage returns and line feeds in
+messages are displayed as `\r` and `\n`.
 
 `/list` starts with `conversations<TAB>COUNT`. Each row has the label, short
 ID, unread count, last message snippet, status, peer status, and full ID.
