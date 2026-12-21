@@ -49,7 +49,7 @@ impl LiveParticipant {
         flags: &[&str],
         stderr: Stdio,
     ) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_airgraph-chat"));
+        let mut command = chat_command(None);
         command.arg("--plain").arg("--data").arg(data);
         if let Some(port) = port {
             command.args(["--ip", "127.0.0.1", "--port", &port.to_string()]);

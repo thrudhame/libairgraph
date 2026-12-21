@@ -109,7 +109,10 @@ Use `/list` and `/open <conversation ID>` to select the conversation. Alice
 can send at **Ready for first message**; Bob can reply at **Ready to chat**.
 
 Use `/quit` to exit. To restart, repeat the launch command with the same
-`--data` path. Discovered addresses are saved automatically.
+`--data` path. Chat tries saved network pointers first. If none answer, it
+keeps searching the DNS dial and reports when a peer answers. An existing
+`seeds.txt` still supplies starting addresses; DNS does not rewrite it.
+Chat skips network discovery in airplane mode.
 Keep that entire data directory private: it contains
 identity state and local chat history, not just settings.
 

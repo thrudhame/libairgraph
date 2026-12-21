@@ -7,6 +7,9 @@ use knock_udp::LiveParticipant;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+#[path = "first_contact_chat/receive_stall.rs"]
+mod receive_stall;
+
 struct Hub(BlockingNode);
 
 impl Drop for Hub {
@@ -315,6 +318,10 @@ fn fresh_chat_accepts_a_live_knock_and_exchanges_messages_across_restart() {
     let alice_port = fs::read_to_string(alice_data.join("port.txt")).unwrap();
     let bob_port = fs::read_to_string(bob_data.join("port.txt")).unwrap();
     assert_ne!(alice_port, bob_port);
+    for port in [&alice_port, &bob_port] {
+        let address = (Ipv4Addr::LOCALHOST, port.trim().parse().unwrap()).into();
+        drop(super::port_wait::wait_for_udp_port(address, DELIVERY_WAIT));
+    }
     let mut alice_reopened = LiveParticipant::with_remembered_port(&alice_data, None);
     let mut bob_reopened = LiveParticipant::with_remembered_port(&bob_data, None);
     for (peer, data, old_port, original_card) in [

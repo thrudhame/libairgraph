@@ -86,6 +86,9 @@ impl Default for ShelfLimit {
 }
 
 type AvailableBytes = dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync;
+type RecoveredRingProvider =
+    dyn FnOnce(&Snapshot) -> std::io::Result<Option<(RingConfig, std::net::SocketAddr)>>;
+type PreparedCore = (CoreNode, HashMap<RingKey, UdpMover>);
 
 struct DiskSpace {
     path: PathBuf,
@@ -2153,15 +2156,56 @@ impl Node {
         entropy: Box<dyn Entropy + Send>,
         available_bytes: impl Fn(&Path) -> std::io::Result<u64> + Send + Sync + 'static,
     ) -> Result<Self, DriverError> {
-        let sample = clock.sample()?;
-        let limit = options.core.state_limit;
-        let movers = options
-            .core
+        Self::open_with_recovery(options, shelf_limit, clock, entropy, available_bytes, None)
+    }
+
+    pub(super) fn open_with_ring_provider(
+        options: OpenOptions,
+        shelf_limit: ShelfLimit,
+        provider: impl FnOnce(&Snapshot) -> std::io::Result<Option<(RingConfig, std::net::SocketAddr)>>
+        + 'static,
+    ) -> Result<Self, DriverError> {
+        Self::open_with_recovery(
+            options,
+            shelf_limit,
+            SystemClock::default(),
+            Box::new(OsEntropy),
+            airgraph_store::platform::available_bytes,
+            Some(Box::new(provider)),
+        )
+    }
+
+    fn prepare_core(
+        config: NodeConfig,
+        provided_bind: Option<std::net::SocketAddr>,
+    ) -> Result<PreparedCore, DriverError> {
+        let movers = config
             .rings
             .iter()
-            .map(|ring| Ok((ring.key, UdpMover::offline(ring.pointer)?)))
+            .map(|ring| {
+                Ok((
+                    ring.key,
+                    UdpMover::offline(provided_bind.unwrap_or(ring.pointer))?,
+                ))
+            })
             .collect::<Result<HashMap<_, _>, MoverError>>()?;
-        let mut core = CoreNode::new(options.core)?;
+        Ok((CoreNode::new(config)?, movers))
+    }
+
+    fn open_with_recovery(
+        options: OpenOptions,
+        shelf_limit: ShelfLimit,
+        clock: SystemClock,
+        entropy: Box<dyn Entropy + Send>,
+        available_bytes: impl Fn(&Path) -> std::io::Result<u64> + Send + Sync + 'static,
+        provider: Option<Box<RecoveredRingProvider>>,
+    ) -> Result<Self, DriverError> {
+        let sample = clock.sample()?;
+        let limit = options.core.state_limit;
+        let (configured, deferred) = match provider {
+            Some(provider) => (None, Some((options.core, provider))),
+            None => (Some(Self::prepare_core(options.core, None)?), None),
+        };
         let mode = if options.create {
             OpenMode::CreateWithOrdinalProof(to_store(
                 Snapshot::default().encode_reference_state(limit)?,
@@ -2280,6 +2324,17 @@ impl Node {
             StoreWorker::open(initialize)?
         };
         let (snapshot, cut, last_store, recognition_verified, recognition, measuring_line) = boot;
+        let (mut core, movers) = match deferred {
+            Some((mut config, provider)) => {
+                config.rings.clear();
+                let bind = provider(&snapshot)?.map(|(ring, bind)| {
+                    config.rings.push(ring);
+                    bind
+                });
+                Self::prepare_core(config, bind)?
+            }
+            None => configured.expect("fixed ring configuration was prepared"),
+        };
         let durable_airplane = snapshot.airplane;
         let cleanup_needed = cut.cleanup;
         core.defer_scope_settlement();
@@ -3433,6 +3488,13 @@ impl Node {
             self.running = true;
         }
         self.command_boundary(Command::Airplane(on), true).await
+    }
+    pub async fn add_seeds(
+        &mut self,
+        pointers: Vec<std::net::SocketAddr>,
+    ) -> Result<CommandId, DriverError> {
+        self.command_boundary(Command::AddSeeds { pointers }, true)
+            .await
     }
     pub async fn import_bundle(
         &mut self,
@@ -4812,7 +4874,19 @@ mod tests {
         assert_eq!(decode_frame(&packet).unwrap().kind, FrameKind::Hello);
         assert!(!node.service_turn_owed);
 
-        node.poll_output(Duration::ZERO).await.unwrap();
+        let settled = node.poll_output(Duration::ZERO).await.unwrap().unwrap();
+        assert!(matches!(
+            settled,
+            Output::Event(OwnedEvent {
+                event: NodeEvent::NoContact,
+                ..
+            })
+        ));
+        assert_eq!(reads.load(Ordering::Relaxed), 64);
+        assert!(node.service_turn_owed);
+
+        let next = node.poll_output(Duration::ZERO).await.unwrap();
+        assert!(next.is_none());
         assert_eq!(reads.load(Ordering::Relaxed), 65);
     }
 
@@ -5177,6 +5251,8 @@ mod tests {
 
         let ready = node.poll_event(Duration::ZERO).await.unwrap().unwrap();
         assert!(matches!(ready.event, NodeEvent::LocalReady { ring: key, .. } if key == ring));
+        let settled = node.poll_event(Duration::ZERO).await.unwrap().unwrap();
+        assert_eq!(settled.event, NodeEvent::NoContact);
         assert!(node.poll_event(Duration::ZERO).await.unwrap().is_none());
     }
 
@@ -5210,6 +5286,14 @@ mod tests {
             .expect("UDP receive reset must not abort poll")
             .expect("poll must still deliver the local join event");
         assert!(matches!(ready.event, NodeEvent::LocalReady { ring: key, .. } if key == ring));
+        let settled = node.poll_output(Duration::ZERO).await.unwrap().unwrap();
+        assert!(matches!(
+            settled,
+            Output::Event(OwnedEvent {
+                event: NodeEvent::NoContact,
+                ..
+            })
+        ));
         assert!(
             matches!(node.poll_output(Duration::ZERO).await.unwrap(), Some(Output::PollWarning(warning))
             if warning.operation == SocketOperation::Receive && warning.error.kind() == ErrorKind::ConnectionReset)
@@ -5333,6 +5417,14 @@ mod tests {
                 event: NodeEvent::LocalReady { ring: key, .. },
                 ..
             }) if key == ring
+        ));
+        let settled = node.poll_output(Duration::ZERO).await.unwrap().unwrap();
+        assert!(matches!(
+            settled,
+            Output::Event(OwnedEvent {
+                event: NodeEvent::NoContact,
+                ..
+            })
         ));
         let warning = node.poll_output(Duration::ZERO).await.unwrap().unwrap();
         assert!(matches!(warning, Output::PollWarning(warning)

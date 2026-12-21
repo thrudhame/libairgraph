@@ -132,6 +132,7 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> Result<(AgEvent, Vec<u8>)
             view.conv_id = conv_id;
         }
         NodeEvent::Conversations(_) => unreachable!("the driver owns list command replies"),
+        NodeEvent::NoContact => unreachable!("the C poll loop skips Rust-only discovery events"),
         NodeEvent::Knocks(_)
         | NodeEvent::ConversationChanged(_)
         | NodeEvent::ConversationStates(_)

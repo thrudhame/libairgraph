@@ -26,7 +26,7 @@ use airgraph_wire::schema::{Digest, Placement, Response, Verb, b, decode_verb, t
 use airgraph_wire::v0::*;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use std::{fmt, io};
@@ -384,6 +384,15 @@ mod socket_tests {
         assert!(diagnostic.contains("UDP send_to: Other"));
         assert!(diagnostic.contains(&format!("{kind:?} (OS code {code})")));
     }
+}
+
+/// An unspecified address is never a destination, and a socket bound to
+/// loopback cannot reach a peer on another interface.
+pub fn destination_in_bind_scope(bind: Option<IpAddr>, destination: SocketAddr) -> bool {
+    let ip = destination.ip().to_canonical();
+    !ip.is_unspecified()
+        && destination.port() != 0
+        && bind.is_none_or(|bind| !bind.to_canonical().is_loopback() || ip.is_loopback())
 }
 
 fn validate_datagram(datagram: &Datagram, ipv4: bool) -> Result<(), MoverError> {
@@ -2797,9 +2806,8 @@ impl UdpMover {
         let socket = self.socket.as_ref().ok_or(MoverError::Offline)?;
         for datagram in datagrams {
             validate_datagram(datagram, self.bind.is_ipv4())?;
-            let sent = socket
-                .registered
-                .send_to(&datagram.bytes, datagram.to)
+            let sent = self
+                .send_datagram(&socket.registered, datagram)
                 .await
                 .map_err(|error| socket_failure(SocketOperation::Send, error))?;
             check_sent(datagram, sent)?;
@@ -2816,15 +2824,20 @@ impl UdpMover {
         dispatch_datagrams(
             datagrams,
             self.bind.is_ipv4(),
-            async |datagram| {
-                socket
-                    .registered
-                    .send_to(&datagram.bytes, datagram.to)
-                    .await
-            },
+            async |datagram| self.send_datagram(&socket.registered, datagram).await,
             record,
         )
         .await
+    }
+
+    async fn send_datagram(&self, socket: &UdpSocket, datagram: &Datagram) -> io::Result<usize> {
+        if !destination_in_bind_scope(Some(self.bind.ip()), datagram.to) {
+            return Err(io::Error::new(
+                io::ErrorKind::NetworkUnreachable,
+                "UDP destination is outside the bound socket's address scope",
+            ));
+        }
+        socket.send_to(&datagram.bytes, datagram.to).await
     }
     /// Apply one datagram, including prompt send progression for standalone
     /// callers. Call `tick` separately for maintenance without inbound work.

@@ -1,13 +1,19 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 #[path = "support/delivery_wait.rs"]
 mod delivery_wait;
 use delivery_wait::DELIVERY_WAIT;
+#[path = "support/chat_command.rs"]
+mod chat_command;
+use chat_command::chat_command;
+#[path = "support/port_wait.rs"]
+mod port_wait;
+use port_wait::{wait_for_event, wait_for_udp_port};
 
 const WAIT: Duration = Duration::from_secs(150);
 
@@ -56,7 +62,7 @@ struct Participant {
 
 impl Participant {
     fn start(data: &Path, bind: SocketAddr, seeds: &[SocketAddr], flags: &[&str]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_airgraph-chat"));
+        let mut cmd = chat_command(None);
         cmd.arg("--plain").arg("--data").arg(data).args([
             "--ip",
             &bind.ip().to_string(),
@@ -108,16 +114,9 @@ impl Participant {
     }
 
     fn wait_for_exit(&mut self) {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            if let Some(exit) = self.child.try_wait().unwrap() {
-                let trace: Vec<_> = self.trace.try_iter().collect();
-                assert!(exit.success(), "{exit}: {trace:?}");
-                break;
-            }
-            assert!(Instant::now() < deadline, "chat did not exit");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let exit = wait_for_event(WAIT, "chat to exit", || self.child.try_wait().unwrap());
+        let trace: Vec<_> = self.trace.try_iter().collect();
+        assert!(exit.success(), "{exit}: {trace:?}");
     }
 
     #[cfg(unix)]
@@ -158,7 +157,7 @@ fn no_input_survives_eof_then_stops_cleanly_on_both_signals() {
         );
         hub.ready();
         hub.interrupt(signal);
-        UdpSocket::bind(addr).unwrap();
+        drop(wait_for_udp_port(addr, WAIT));
     }
 }
 

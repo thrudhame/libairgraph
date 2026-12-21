@@ -2,9 +2,18 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
+
+#[path = "support/chat_command.rs"]
+mod chat_command;
+use chat_command::chat_command;
+#[path = "support/port_wait.rs"]
+mod port_wait;
+use port_wait::wait_for_udp_port;
+
+const WAIT: Duration = Duration::from_secs(150);
 
 fn local_socket(port: u16) -> UdpSocket {
     UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap()
@@ -17,7 +26,7 @@ struct Chat {
 
 impl Chat {
     fn start(data: &Path, seed: &UdpSocket, port: Option<u16>) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_airgraph-chat"));
+        let mut command = chat_command(None);
         command.args(["--plain", "--data"]).arg(data).args([
             "--ip",
             "127.0.0.1",
@@ -50,7 +59,7 @@ impl Chat {
     fn bound_port(&self, data: &Path) -> u16 {
         let line = self
             .first_line
-            .recv_timeout(Duration::from_secs(150))
+            .recv_timeout(WAIT)
             .expect("waiting for chat startup")
             .unwrap();
         assert!(
@@ -92,6 +101,7 @@ fn fresh_chat_uses_an_os_port_and_remembers_it_on_reopen() {
     let first = Chat::start(&data, &seed, None);
     let port = first.bound_port(&data);
     assert!(first.stop().is_empty());
+    drop(wait_for_udp_port((Ipv4Addr::LOCALHOST, port).into(), WAIT));
     let reopened = Chat::start(&data, &seed, None);
     assert_eq!(reopened.bound_port(&data), port);
     assert!(reopened.stop().is_empty());
@@ -132,6 +142,10 @@ fn explicit_port_replaces_the_remembered_port() {
     let chat = Chat::start(data, &seed, Some(explicit));
     assert_eq!(chat.bound_port(data), explicit);
     assert!(chat.stop().is_empty());
+    drop(wait_for_udp_port(
+        (Ipv4Addr::LOCALHOST, explicit).into(),
+        WAIT,
+    ));
     let reopened = Chat::start(data, &seed, None);
     assert_eq!(reopened.bound_port(data), explicit);
     assert!(reopened.stop().is_empty());
@@ -157,10 +171,7 @@ fn occupied_remembered_port_is_reported_and_replaced() {
 
 #[test]
 fn help_describes_automatic_port_selection_and_hub_override() {
-    let help = Command::new(env!("CARGO_BIN_EXE_airgraph-chat"))
-        .arg("--help")
-        .output()
-        .unwrap();
+    let help = chat_command(None).arg("--help").output().unwrap();
     assert!(help.status.success());
     let text = String::from_utf8(help.stdout).unwrap();
     assert!(text.contains("port.txt") && text.contains("OS"), "{text}");
