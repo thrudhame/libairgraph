@@ -3434,6 +3434,13 @@ impl Node {
         }
         self.command_boundary(Command::Airplane(on), true).await
     }
+    pub async fn add_seeds(
+        &mut self,
+        pointers: Vec<std::net::SocketAddr>,
+    ) -> Result<CommandId, DriverError> {
+        self.command_boundary(Command::AddSeeds { pointers }, true)
+            .await
+    }
     pub async fn import_bundle(
         &mut self,
         bytes: Vec<u8>,
@@ -4812,7 +4819,19 @@ mod tests {
         assert_eq!(decode_frame(&packet).unwrap().kind, FrameKind::Hello);
         assert!(!node.service_turn_owed);
 
-        node.poll_output(Duration::ZERO).await.unwrap();
+        let settled = node.poll_output(Duration::ZERO).await.unwrap().unwrap();
+        assert!(matches!(
+            settled,
+            Output::Event(OwnedEvent {
+                event: NodeEvent::NoContact,
+                ..
+            })
+        ));
+        assert_eq!(reads.load(Ordering::Relaxed), 64);
+        assert!(node.service_turn_owed);
+
+        let next = node.poll_output(Duration::ZERO).await.unwrap();
+        assert!(next.is_none());
         assert_eq!(reads.load(Ordering::Relaxed), 65);
     }
 
@@ -5177,6 +5196,8 @@ mod tests {
 
         let ready = node.poll_event(Duration::ZERO).await.unwrap().unwrap();
         assert!(matches!(ready.event, NodeEvent::LocalReady { ring: key, .. } if key == ring));
+        let settled = node.poll_event(Duration::ZERO).await.unwrap().unwrap();
+        assert_eq!(settled.event, NodeEvent::NoContact);
         assert!(node.poll_event(Duration::ZERO).await.unwrap().is_none());
     }
 
@@ -5210,6 +5231,14 @@ mod tests {
             .expect("UDP receive reset must not abort poll")
             .expect("poll must still deliver the local join event");
         assert!(matches!(ready.event, NodeEvent::LocalReady { ring: key, .. } if key == ring));
+        let settled = node.poll_output(Duration::ZERO).await.unwrap().unwrap();
+        assert!(matches!(
+            settled,
+            Output::Event(OwnedEvent {
+                event: NodeEvent::NoContact,
+                ..
+            })
+        ));
         assert!(
             matches!(node.poll_output(Duration::ZERO).await.unwrap(), Some(Output::PollWarning(warning))
             if warning.operation == SocketOperation::Receive && warning.error.kind() == ErrorKind::ConnectionReset)
@@ -5333,6 +5362,14 @@ mod tests {
                 event: NodeEvent::LocalReady { ring: key, .. },
                 ..
             }) if key == ring
+        ));
+        let settled = node.poll_output(Duration::ZERO).await.unwrap().unwrap();
+        assert!(matches!(
+            settled,
+            Output::Event(OwnedEvent {
+                event: NodeEvent::NoContact,
+                ..
+            })
         ));
         let warning = node.poll_output(Duration::ZERO).await.unwrap().unwrap();
         assert!(matches!(warning, Output::PollWarning(warning)

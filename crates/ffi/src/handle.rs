@@ -687,7 +687,8 @@ pub unsafe extern "C" fn ag_poll_event(
                         if matches!(&row.event, airgraph_transport::NodeEvent::KnockReceived { .. }
                             | airgraph_transport::NodeEvent::AcceptanceCandidate { .. }
                             | airgraph_transport::NodeEvent::ConversationChanged(_)
-                            | airgraph_transport::NodeEvent::ConversationStates(_))
+                            | airgraph_transport::NodeEvent::ConversationStates(_)
+                            | airgraph_transport::NodeEvent::NoContact)
                 ) {
                     break event;
                 }

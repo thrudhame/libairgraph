@@ -294,6 +294,10 @@ impl BlockingNode {
         self.call(move |rt, node| rt.block_on(node.set_airplane(on)).map(|id| id.0))
     }
 
+    pub fn add_seeds(&mut self, pointers: Vec<SocketAddr>) -> Result<u64, BlockingError> {
+        self.call(move |rt, node| rt.block_on(node.add_seeds(pointers)).map(|id| id.0))
+    }
+
     pub fn import_bundle(
         &mut self,
         bytes: Vec<u8>,
@@ -527,6 +531,8 @@ mod tests {
             .unwrap()
             .expect("diagnostic wait for the ordinary seedless join expired");
         assert!(matches!(first.event, NodeEvent::LocalReady { .. }));
+        let settled = node.poll_event(Duration::ZERO).unwrap().unwrap();
+        assert_eq!(settled.event, NodeEvent::NoContact);
         node.set_airplane(true).unwrap();
         drop(std::net::UdpSocket::bind(bound).unwrap());
         node.stop().unwrap();
