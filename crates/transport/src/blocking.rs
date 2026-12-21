@@ -25,6 +25,13 @@ pub struct BlockingRing {
     pub seeds: Vec<SocketAddr>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveredNetwork {
+    pub airplane: bool,
+    pub saved_ipv4_seeds: bool,
+    pub saved_ipv6_seeds: bool,
+}
+
 #[derive(Debug)]
 pub struct BlockingOptions {
     pub path: PathBuf,
@@ -83,37 +90,39 @@ impl std::error::Error for BlockingError {
     }
 }
 
+fn ring_config(ring: Option<BlockingRing>) -> Result<Vec<RingConfig>, &'static str> {
+    let Some(BlockingRing { bind, seeds }) = ring else {
+        return Ok(Vec::new());
+    };
+    let ipv4 = bind.is_ipv4();
+    if bind.port() == 0
+        || seeds
+            .iter()
+            .any(|seed| seed.is_ipv4() != ipv4 || seed.port() == 0)
+    {
+        return Err("bind and seeds must have nonzero ports and the same address family");
+    }
+    Ok(vec![RingConfig {
+        key: RingKey {
+            connection: ConnectionId(1),
+            family: if ipv4 {
+                AddressFamily::Ipv4
+            } else {
+                AddressFamily::Ipv6
+            },
+        },
+        pointer: bind,
+        seeds,
+    }])
+}
+
 fn node_options(options: BlockingOptions) -> Result<OpenOptions, BlockingError> {
     if options.minimum_depth > options.read_depth || options.read_depth >= 256 {
         return Err(BlockingError::InvalidOptions(
             "read depths require minimum_depth <= read_depth < 256",
         ));
     }
-    let mut rings = Vec::new();
-    if let Some(BlockingRing { bind, seeds }) = options.ring {
-        let ipv4 = bind.is_ipv4();
-        if bind.port() == 0
-            || seeds
-                .iter()
-                .any(|seed| seed.is_ipv4() != ipv4 || seed.port() == 0)
-        {
-            return Err(BlockingError::InvalidOptions(
-                "bind and seeds must have nonzero ports and the same address family",
-            ));
-        }
-        rings.push(RingConfig {
-            key: RingKey {
-                connection: ConnectionId(1),
-                family: if ipv4 {
-                    AddressFamily::Ipv4
-                } else {
-                    AddressFamily::Ipv6
-                },
-            },
-            pointer: bind,
-            seeds,
-        });
-    }
+    let rings = ring_config(options.ring).map_err(BlockingError::InvalidOptions)?;
     Ok(OpenOptions {
         path: options.path,
         create: options.create,
@@ -215,6 +224,42 @@ impl BlockingNode {
         let mut options = node_options(options)?;
         options.core.distribution_centre = distribution_centre;
         Self::open_worker(move || Node::open_with_shelf_limit(options, shelf_limit))
+    }
+
+    /// Configure the ring once from recovered state, while the node still owns
+    /// the same exclusive store and before Start can bind or send.
+    pub fn open_with_ring_provider(
+        mut options: BlockingOptions,
+        shelf_limit: ShelfLimit,
+        distribution_centre: bool,
+        provider: impl FnOnce(RecoveredNetwork) -> io::Result<Option<BlockingRing>> + Send + 'static,
+    ) -> Result<Self, BlockingError> {
+        options.ring = None;
+        let mut options = node_options(options)?;
+        options.core.distribution_centre = distribution_centre;
+        Self::open_worker(move || {
+            Node::open_with_ring_provider(options, shelf_limit, move |snapshot| {
+                let has_seeds = |family| {
+                    snapshot.rings.iter().any(|ring| {
+                        ring.context.ring
+                            == RingKey {
+                                connection: ConnectionId(1),
+                                family,
+                            }
+                            && ring
+                                .seeds
+                                .iter()
+                                .any(|pointer| *pointer != ring.peer.pointer)
+                    })
+                };
+                let state = RecoveredNetwork {
+                    airplane: snapshot.airplane,
+                    saved_ipv4_seeds: has_seeds(AddressFamily::Ipv4),
+                    saved_ipv6_seeds: has_seeds(AddressFamily::Ipv6),
+                };
+                ring_config(provider(state)?).map_err(io::Error::other)
+            })
+        })
     }
 
     /// Override calendar time for verification harnesses. The worker still
@@ -454,6 +499,59 @@ mod tests {
             minimum_depth: 4,
             prekey_policy: None,
         }
+    }
+
+    #[test]
+    fn ring_provider_sees_recovered_airplane_and_seeds_before_any_bind() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state");
+        let mut first = options(path.clone(), true);
+        let bind = first.ring.as_ref().unwrap().bind;
+        let seed_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        first
+            .ring
+            .as_mut()
+            .unwrap()
+            .seeds
+            .push(seed_socket.local_addr().unwrap());
+        let mut node = BlockingNode::open(first).unwrap();
+        node.start().unwrap();
+        node.set_airplane(true).unwrap();
+        drop(node);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider_calls = calls.clone();
+        let mut reopened = BlockingNode::open_with_ring_provider(
+            options(path, false),
+            ShelfLimit::default(),
+            false,
+            move |recovered| {
+                provider_calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(
+                    recovered,
+                    RecoveredNetwork {
+                        airplane: true,
+                        saved_ipv4_seeds: true,
+                        saved_ipv6_seeds: false,
+                    }
+                );
+                drop(std::net::UdpSocket::bind(bind)?);
+                Ok(Some(BlockingRing {
+                    bind,
+                    seeds: vec![],
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(reopened.status().unwrap().bound.is_empty());
+        reopened.start().unwrap();
+        let status = reopened.status().unwrap();
+        assert!(status.airplane && status.bound.is_empty());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]

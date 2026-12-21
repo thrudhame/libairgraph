@@ -86,6 +86,8 @@ impl Default for ShelfLimit {
 }
 
 type AvailableBytes = dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync;
+type RecoveredRingProvider = dyn FnOnce(&Snapshot) -> std::io::Result<Vec<RingConfig>>;
+type PreparedCore = (CoreNode, HashMap<RingKey, UdpMover>);
 
 struct DiskSpace {
     path: PathBuf,
@@ -2153,15 +2155,47 @@ impl Node {
         entropy: Box<dyn Entropy + Send>,
         available_bytes: impl Fn(&Path) -> std::io::Result<u64> + Send + Sync + 'static,
     ) -> Result<Self, DriverError> {
-        let sample = clock.sample()?;
-        let limit = options.core.state_limit;
-        let movers = options
-            .core
+        Self::open_with_recovery(options, shelf_limit, clock, entropy, available_bytes, None)
+    }
+
+    pub(super) fn open_with_ring_provider(
+        options: OpenOptions,
+        shelf_limit: ShelfLimit,
+        provider: impl FnOnce(&Snapshot) -> std::io::Result<Vec<RingConfig>> + 'static,
+    ) -> Result<Self, DriverError> {
+        Self::open_with_recovery(
+            options,
+            shelf_limit,
+            SystemClock::default(),
+            Box::new(OsEntropy),
+            airgraph_store::platform::available_bytes,
+            Some(Box::new(provider)),
+        )
+    }
+
+    fn prepare_core(config: NodeConfig) -> Result<PreparedCore, DriverError> {
+        let movers = config
             .rings
             .iter()
             .map(|ring| Ok((ring.key, UdpMover::offline(ring.pointer)?)))
             .collect::<Result<HashMap<_, _>, MoverError>>()?;
-        let mut core = CoreNode::new(options.core)?;
+        Ok((CoreNode::new(config)?, movers))
+    }
+
+    fn open_with_recovery(
+        options: OpenOptions,
+        shelf_limit: ShelfLimit,
+        clock: SystemClock,
+        entropy: Box<dyn Entropy + Send>,
+        available_bytes: impl Fn(&Path) -> std::io::Result<u64> + Send + Sync + 'static,
+        provider: Option<Box<RecoveredRingProvider>>,
+    ) -> Result<Self, DriverError> {
+        let sample = clock.sample()?;
+        let limit = options.core.state_limit;
+        let (configured, deferred) = match provider {
+            Some(provider) => (None, Some((options.core, provider))),
+            None => (Some(Self::prepare_core(options.core)?), None),
+        };
         let mode = if options.create {
             OpenMode::CreateWithOrdinalProof(to_store(
                 Snapshot::default().encode_reference_state(limit)?,
@@ -2280,6 +2314,13 @@ impl Node {
             StoreWorker::open(initialize)?
         };
         let (snapshot, cut, last_store, recognition_verified, recognition, measuring_line) = boot;
+        let (mut core, movers) = match deferred {
+            Some((mut config, provider)) => {
+                config.rings = provider(&snapshot)?;
+                Self::prepare_core(config)?
+            }
+            None => configured.expect("fixed ring configuration was prepared"),
+        };
         let durable_airplane = snapshot.airplane;
         let cleanup_needed = cut.cleanup;
         core.defer_scope_settlement();

@@ -118,31 +118,48 @@ fn fresh_session_can_read_seeds_from_an_existing_file() {
 }
 
 #[test]
-fn failed_discovery_and_invalid_seeds_are_reported_before_initialization() {
+fn unavailable_discovery_allows_local_commands_and_invalid_seeds_still_error() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("missing");
     // Give discovery a DNS server that cannot answer. Do not use the host
     // resolver or assume that the absence of seeds.txt precludes discovery.
     let dns = local_socket();
-    let missing = Command::new(env!("CARGO_BIN_EXE_airgraph-chat"))
+    let mut searching = Command::new(env!("CARGO_BIN_EXE_airgraph-chat"))
         .arg("--data")
         .arg(&data)
-        .args(["--dns", &dns.local_addr().unwrap().to_string()])
-        .output()
+        .args([
+            "--plain",
+            "--dns",
+            &dns.local_addr().unwrap().to_string(),
+            "--domain",
+            "example.org",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    assert!(!missing.status.success());
-    let error = String::from_utf8(missing.stderr).unwrap();
-    assert!(
-        error.contains("--seed") && error.contains("seeds.txt"),
-        "{error}"
-    );
-    assert!(!data.exists());
-    for invalid in ["127.0.0.1:0", "0.0.0.0:1", "[::]:1", "localhost"] {
+    searching
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"/card\n/quit\n")
+        .unwrap();
+    let output = successful_text(searching.wait_with_output().unwrap());
+    printed_card(&output);
+    assert!(data.join("state/current.agstore").is_file());
+    assert!(!data.join("seeds.txt").exists());
+    for (index, invalid) in ["127.0.0.1:0", "0.0.0.0:1", "[::]:1", "localhost"]
+        .into_iter()
+        .enumerate()
+    {
+        let data = temp.path().join(format!("invalid-{index}"));
         let output = session(&data, "--plain", &[invalid], "/quit\n");
         assert!(!output.status.success());
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(error.contains("invalid seed"), "{error}");
-        assert!(!data.exists());
+        assert!(data.join("state/current.agstore").is_file());
+        assert!(!data.join("seeds.txt").exists());
     }
 }
 

@@ -1,0 +1,549 @@
+use crate::dial::{Candidate, DialScan};
+use crate::dns::Resolver;
+use crate::{Mode, render};
+use airgraph_transport::NodeEvent;
+use airgraph_transport::blocking::BlockingNode;
+use airgraph_transport::driver::SystemClock;
+use std::io::{self, Write};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Discovery {
+    #[default]
+    Idle,
+    Trying,
+    Scanning,
+    Waiting,
+    Connected,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Input {
+    Started { has_pointers: bool },
+    Candidate,
+    Exhausted,
+    NoContact,
+    RemoteJoined,
+    Offline,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    None,
+    Scan { fresh: bool, announce: bool },
+    TryCandidate,
+    Wait,
+    Connect,
+    Stop,
+}
+
+impl Discovery {
+    fn handle(&mut self, input: Input) -> Action {
+        let (next, action) = match (&*self, input) {
+            (_, Input::Offline) => (Self::Idle, Action::Stop),
+            (Self::Idle, Input::Started { has_pointers: true }) => (Self::Trying, Action::None),
+            (
+                Self::Idle,
+                Input::Started {
+                    has_pointers: false,
+                },
+            ) => (
+                Self::Scanning,
+                Action::Scan {
+                    fresh: true,
+                    announce: false,
+                },
+            ),
+            (Self::Trying | Self::Connected, Input::NoContact) => (
+                Self::Scanning,
+                Action::Scan {
+                    fresh: false,
+                    announce: true,
+                },
+            ),
+            (Self::Scanning, Input::Candidate) => (Self::Trying, Action::TryCandidate),
+            (Self::Scanning, Input::Exhausted) => (Self::Waiting, Action::Wait),
+            (Self::Waiting, Input::NoContact) => (
+                Self::Scanning,
+                Action::Scan {
+                    fresh: true,
+                    announce: true,
+                },
+            ),
+            (Self::Trying | Self::Scanning | Self::Waiting, Input::RemoteJoined) => {
+                (Self::Connected, Action::Connect)
+            }
+            _ => return Action::None,
+        };
+        *self = next;
+        action
+    }
+}
+
+#[derive(Clone)]
+struct ScanOptions {
+    dns: Option<SocketAddr>,
+    domains: Vec<String>,
+}
+
+struct ScanWorker {
+    cancelled: Arc<AtomicBool>,
+    requests: Sender<()>,
+    results: Receiver<io::Result<Option<Candidate>>>,
+    pending: bool,
+}
+
+impl ScanWorker {
+    fn spawn(options: ScanOptions) -> io::Result<Self> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let scan_cancelled = cancelled.clone();
+        let (requests, request) = mpsc::channel();
+        let (result, results) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("chat-dial".into())
+            .spawn(move || {
+                if request.recv().is_err() || scan_cancelled.load(Ordering::Relaxed) {
+                    return;
+                }
+                let scan = (|| {
+                    let dns = Resolver::new(options.dns)?;
+                    let now = SystemClock::default().sample().map_err(io::Error::other)?;
+                    DialScan::new(
+                        dns,
+                        now.wall.0.as_secs(),
+                        None,
+                        options.domains,
+                        scan_cancelled.clone(),
+                    )
+                })();
+                let mut scan = match scan {
+                    Ok(scan) => scan,
+                    Err(error) => {
+                        let _ = result.send(Err(error));
+                        return;
+                    }
+                };
+                while !scan_cancelled.load(Ordering::Relaxed) {
+                    if result.send(scan.next()).is_err() || request.recv().is_err() {
+                        return;
+                    }
+                }
+            })?;
+        Ok(Self {
+            cancelled,
+            requests,
+            results,
+            pending: false,
+        })
+    }
+
+    fn request_next(&mut self) -> io::Result<()> {
+        self.requests.send(()).map_err(io::Error::other)?;
+        self.pending = true;
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Option<io::Result<Option<Candidate>>> {
+        if !self.pending {
+            return None;
+        }
+        let result = match self.results.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(io::Error::other("DNS worker stopped")),
+        };
+        self.pending = false;
+        Some(result)
+    }
+}
+
+impl Drop for ScanWorker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(super) struct StartupDiscovery {
+    state: Discovery,
+    options: ScanOptions,
+    ipv4: bool,
+    worker: Option<ScanWorker>,
+    displayed: Option<render::NetworkStatus>,
+}
+
+impl StartupDiscovery {
+    pub(super) fn new(dns: Option<SocketAddr>, domains: Vec<String>, ipv4: bool) -> Self {
+        Self {
+            state: Discovery::Idle,
+            options: ScanOptions { dns, domains },
+            ipv4,
+            worker: None,
+            displayed: None,
+        }
+    }
+
+    pub(super) fn start(
+        &mut self,
+        has_pointers: bool,
+        mode: Mode,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        self.handle(Input::Started { has_pointers }, mode, out)?;
+        Ok(())
+    }
+
+    pub(super) fn node_event(
+        &mut self,
+        event: &NodeEvent,
+        mode: Mode,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        let input = match event {
+            NodeEvent::NoContact => Input::NoContact,
+            NodeEvent::RemoteJoined { .. } => Input::RemoteJoined,
+            NodeEvent::Offline { .. } => Input::Offline,
+            _ => return Ok(()),
+        };
+        self.handle(input, mode, out)?;
+        Ok(())
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        node: &mut BlockingNode,
+        mode: Mode,
+        out: &mut impl Write,
+    ) -> crate::Result<()> {
+        let Some(result) = self.worker.as_mut().and_then(ScanWorker::poll) else {
+            return Ok(());
+        };
+        match result {
+            Ok(Some(mut candidate)) => {
+                candidate
+                    .addresses
+                    .retain(|address| address.is_ipv4() == self.ipv4);
+                if candidate.addresses.is_empty() {
+                    render::unusable_candidate(out, mode, &candidate.name, self.ipv4)?;
+                    return Ok(self.request_scan(false, mode, out)?);
+                }
+                if self.handle(Input::Candidate, mode, out)? == Action::TryCandidate {
+                    node.add_seeds(candidate.addresses)?;
+                }
+            }
+            Ok(None) => {
+                self.handle(Input::Exhausted, mode, out)?;
+            }
+            Err(error) => self.report_scan_error(error, mode, out)?,
+        }
+        Ok(())
+    }
+
+    fn report_scan_error(
+        &mut self,
+        error: io::Error,
+        mode: Mode,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        if self.state == Discovery::Scanning {
+            eprintln!("airgraph-chat: DNS bootstrap: {error}");
+            self.handle(Input::Exhausted, mode, out)?;
+        }
+        Ok(())
+    }
+
+    fn request_scan(&mut self, fresh: bool, mode: Mode, out: &mut impl Write) -> io::Result<()> {
+        if fresh {
+            self.worker = None;
+        }
+        let request = (|| {
+            if self.worker.is_none() {
+                self.worker = Some(ScanWorker::spawn(self.options.clone())?);
+            }
+            self.worker.as_mut().expect("scan worker").request_next()
+        })();
+        if let Err(error) = request {
+            self.report_scan_error(error, mode, out)?;
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, input: Input, mode: Mode, out: &mut impl Write) -> io::Result<Action> {
+        use render::NetworkStatus::{Connected, Offline, Searching};
+
+        let action = self.state.handle(input);
+        match action {
+            Action::Scan { fresh, announce } => {
+                if announce {
+                    self.show(Searching, mode, out)?;
+                }
+                self.request_scan(fresh, mode, out)?;
+            }
+            Action::Wait => self.show(Searching, mode, out)?,
+            Action::Connect => {
+                if self.worker.as_ref().is_some_and(|worker| worker.pending) {
+                    self.worker = None;
+                }
+                self.show(Connected, mode, out)?;
+            }
+            Action::Stop => {
+                self.worker = None;
+                self.show(Offline, mode, out)?;
+            }
+            _ => {}
+        }
+        Ok(action)
+    }
+
+    fn show(
+        &mut self,
+        status: render::NetworkStatus,
+        mode: Mode,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        if self.displayed != Some(status) {
+            render::network_status(out, mode, status)?;
+            self.displayed = Some(status);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Discovery::{Connected, Idle, Scanning, Trying, Waiting};
+    use airgraph_transport::blocking::BlockingRing;
+    use airgraph_transport::driver::Output;
+    use airgraph_transport::trace::Trace;
+    use airgraph_wire::v0::PULL_SECS;
+    use std::net::UdpSocket;
+    use std::sync::atomic::AtomicU64;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn startup_and_join_events_drive_discovery_transitions() {
+        for (from, input, action, to) in [
+            (
+                Idle,
+                Input::Started { has_pointers: true },
+                Action::None,
+                Trying,
+            ),
+            (
+                Idle,
+                Input::Started {
+                    has_pointers: false,
+                },
+                Action::Scan {
+                    fresh: true,
+                    announce: false,
+                },
+                Scanning,
+            ),
+            (Trying, Input::RemoteJoined, Action::Connect, Connected),
+            (
+                Trying,
+                Input::NoContact,
+                Action::Scan {
+                    fresh: false,
+                    announce: true,
+                },
+                Scanning,
+            ),
+            (Scanning, Input::Candidate, Action::TryCandidate, Trying),
+            (Scanning, Input::Exhausted, Action::Wait, Waiting),
+            (
+                Waiting,
+                Input::NoContact,
+                Action::Scan {
+                    fresh: true,
+                    announce: true,
+                },
+                Scanning,
+            ),
+            (
+                Connected,
+                Input::NoContact,
+                Action::Scan {
+                    fresh: false,
+                    announce: true,
+                },
+                Scanning,
+            ),
+            (Waiting, Input::RemoteJoined, Action::Connect, Connected),
+            (Scanning, Input::RemoteJoined, Action::Connect, Connected),
+            (Connected, Input::RemoteJoined, Action::None, Connected),
+            (Scanning, Input::NoContact, Action::None, Scanning),
+        ] {
+            let mut state = from;
+            assert_eq!(state.handle(input), action);
+            assert_eq!(state, to);
+        }
+        for mut state in [Idle, Trying, Scanning, Waiting, Connected] {
+            assert_eq!(state.handle(Input::Offline), Action::Stop);
+            assert_eq!(state, Idle);
+        }
+    }
+
+    fn answer_apex_query(dns: &UdpSocket, dead: SocketAddr) -> bool {
+        let mut query = [0; 512];
+        let (length, from) = match dns.recv_from(&mut query) {
+            Ok(request) => request,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return false,
+            Err(error) => panic!("mock DNS receive failed: {error}"),
+        };
+        assert_eq!(&query[length - 4..length], &[0, 16, 0, 1]);
+        let mut reply = query[..length].to_vec();
+        reply[2..4].copy_from_slice(&[0x81, 0x80]);
+        reply[6..8].copy_from_slice(&[0, 1]);
+        let text = format!("airgraph1 {dead}");
+        reply.extend_from_slice(&[
+            0xc0,
+            12,
+            0,
+            16,
+            0,
+            1,
+            0,
+            0,
+            0,
+            60,
+            0,
+            (text.len() + 1) as u8,
+        ]);
+        reply.push(text.len() as u8);
+        reply.extend_from_slice(text.as_bytes());
+        dns.send_to(&reply, from).unwrap();
+        true
+    }
+
+    fn service_discovery(
+        node: &mut BlockingNode,
+        discovery: &mut StartupDiscovery,
+        output: &mut Vec<u8>,
+    ) {
+        match node.poll_output(Duration::from_millis(10)).unwrap() {
+            Some(Output::Event(row)) => discovery
+                .node_event(&row.event, Mode::Plain, output)
+                .unwrap(),
+            Some(_) => {}
+            None => discovery.poll(node, Mode::Plain, output).unwrap(),
+        }
+    }
+
+    #[test]
+    fn all_candidates_dead_then_the_same_candidate_answers_on_a_later_scan() {
+        let root = tempfile::tempdir().unwrap();
+        crate::ensure_state(root.path()).unwrap();
+        let port = || UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dns = port();
+        dns.set_nonblocking(true).unwrap();
+        let available_bind = port();
+        let dead = port().local_addr().unwrap();
+        let bind = available_bind.local_addr().unwrap();
+        drop(available_bind);
+        let recipe = crate::profiles::load_recipe("relaxed").unwrap();
+        let mut options = crate::chat_node_options(root.path(), &recipe);
+        options.ring = Some(BlockingRing {
+            bind,
+            seeds: Vec::new(),
+        });
+        let now = SystemClock::default().sample().unwrap().wall.0.as_secs();
+        let wall = Arc::new(AtomicU64::new(now));
+        let mut node =
+            BlockingNode::open_with_wall_clock(options, 8 * 1024 * 1024, wall.clone()).unwrap();
+        node.start().unwrap();
+        let mut chat = crate::Chat::new(vec![], root.path().join(crate::FILE_NAME)).unwrap();
+        let mut discovery = StartupDiscovery::new(
+            Some(dns.local_addr().unwrap()),
+            vec!["example.org".into()],
+            true,
+        );
+        let mut output = Vec::new();
+        discovery.start(false, Mode::Plain, &mut output).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(250);
+        let mut queries = 0;
+        while discovery.state != Waiting {
+            queries += usize::from(answer_apex_query(&dns, dead));
+            service_discovery(&mut node, &mut discovery, &mut output);
+            assert!(
+                Instant::now() < deadline,
+                "the dead candidate never settled"
+            );
+        }
+        assert_eq!(queries, 1);
+        crate::run_command(
+            crate::Input::Card,
+            &mut chat,
+            &mut node,
+            Mode::Plain,
+            &mut output,
+        )
+        .unwrap();
+        service_discovery(&mut node, &mut discovery, &mut output);
+        assert_eq!(discovery.state, Waiting);
+        assert!(!answer_apex_query(&dns, dead));
+
+        wall.fetch_add(PULL_SECS * 2, Ordering::Relaxed);
+        while !answer_apex_query(&dns, dead) {
+            service_discovery(&mut node, &mut discovery, &mut output);
+            assert!(
+                Instant::now() < deadline,
+                "cadence did not cause a fresh scan"
+            );
+        }
+        assert_eq!(discovery.state, Scanning);
+        assert!(!String::from_utf8_lossy(&output).contains("network\tconnected"));
+
+        // The cadence walk has already failed. Open a hub only after DNS
+        // publishes that same saved pointer again, and hold the clock still
+        // so no subsequent cadence walk can account for the connection.
+        let hub_data = root.path().join("hub");
+        std::fs::create_dir(&hub_data).unwrap();
+        let mut hub_options = crate::chat_node_options(&hub_data, &recipe);
+        hub_options.create = true;
+        hub_options.ring = Some(BlockingRing {
+            bind: dead,
+            seeds: Vec::new(),
+        });
+        let mut hub =
+            BlockingNode::open_with_wall_clock(hub_options, 8 * 1024 * 1024, wall).unwrap();
+        hub.enable_observations().unwrap();
+        hub.start().unwrap();
+        let mut hub_answered = false;
+        while discovery.state != Connected || !hub_answered {
+            service_discovery(&mut node, &mut discovery, &mut output);
+            if let Some(Output::Observation(Trace::UdpSent {
+                reply: true, to, ..
+            })) = hub.poll_output(Duration::from_millis(10)).unwrap()
+                && to == bind
+            {
+                hub_answered = true;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the republished pointer did not answer"
+            );
+        }
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|line| *line == "network\tsearching")
+                .count(),
+            1
+        );
+        assert!(text.lines().any(|line| line.starts_with("airgraph1:")));
+        assert_eq!(
+            text.lines()
+                .filter(|line| *line == "network\tconnected")
+                .count(),
+            1
+        );
+        node.stop().unwrap();
+        hub.stop().unwrap();
+    }
+}

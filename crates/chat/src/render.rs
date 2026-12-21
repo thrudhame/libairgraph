@@ -92,6 +92,45 @@ pub fn error(out: &mut impl Write, mode: Mode, detail: impl std::fmt::Display) -
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NetworkStatus {
+    Searching,
+    Connected,
+    Offline,
+}
+
+pub(super) fn network_status(
+    out: &mut impl Write,
+    mode: Mode,
+    status: NetworkStatus,
+) -> io::Result<()> {
+    let (plain, interactive) = match status {
+        NetworkStatus::Searching => (
+            "searching",
+            "No answer from the network yet. Still searching.",
+        ),
+        NetworkStatus::Connected => ("connected", "Connected to the network."),
+        NetworkStatus::Offline => ("offline", "Offline."),
+    };
+    match mode {
+        Mode::Plain => writeln!(out, "network\t{plain}"),
+        Mode::Interactive => writeln!(out, "{interactive}"),
+    }
+}
+
+pub(super) fn unusable_candidate(
+    out: &mut impl Write,
+    mode: Mode,
+    name: &str,
+    ipv4: bool,
+) -> io::Result<()> {
+    let family = if ipv4 { "IPv4" } else { "IPv6" };
+    match mode {
+        Mode::Plain => writeln!(out, "network\tunusable\t{name}\t{family}"),
+        Mode::Interactive => writeln!(out, "No {family} address at {name}. Still searching."),
+    }
+}
+
 pub fn command_error(
     out: &mut impl Write,
     mode: Mode,

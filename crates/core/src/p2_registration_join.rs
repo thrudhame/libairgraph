@@ -111,6 +111,32 @@ fn running_ring_tries_new_seeds_and_restores_them_from_its_checkpoint() {
 }
 
 #[test]
+fn add_seeds_retries_a_saved_pointer_after_an_empty_own_id_walk() {
+    let (mut node, mut entropy, key) = wake_node(2);
+    let own = node.peer_for(key).unwrap();
+    let pointer = remote(4, 4).pointer;
+    let mut previous = None;
+    for id in [CommandId(1), CommandId(2)] {
+        assert!(node.rings[&key].join.is_none());
+        assert!(!node.has_remote_contacts(key));
+        let add = Command::AddSeeds {
+            pointers: vec![pointer],
+        }
+        .encode(id)
+        .unwrap();
+        let written = node.step(add, node.last_clock, &mut entropy).unwrap();
+        let effects = node.step(persistence_receipt(written), node.last_clock, &mut entropy).unwrap();
+        let [request]: [NetworkMetadata; 1] = find(&effects, own.id).try_into().unwrap();
+        assert_eq!(request.recipient, Peer { id: [0; 32], pointer });
+        assert_ne!(Some(request.request), previous);
+        previous = Some(request.request);
+        assert_eq!(node.rings[&key].ring.seeds(), [pointer]);
+        let settled = b03_complete(&mut node, &mut entropy, request, NetworkOutcome::GaveUp);
+        assert_eq!(settled.iter().filter(|effect| no_contact(effect)).count(), 1);
+    }
+}
+
+#[test]
 fn adding_seeds_to_an_active_walk_preserves_its_pending_requests() {
     let (mut node, mut entropy, key) = wake_node(2);
     let own = node.peer_for(key).unwrap();
