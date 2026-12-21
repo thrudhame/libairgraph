@@ -2195,7 +2195,7 @@ pub struct Node {
     copy_work: HashMap<CopyKey, CopyWork>,
     copy_consumers: HashMap<PullId, CopyKey>,
     knock_posts: HashSet<(GenerationContext, NodeId)>,
-    sealed_knocks: HashMap<(u64, NodeId), VerifiedBox>,
+    sealed_knocks: HashMap<knocks::SealedKnockKey, VerifiedBox>,
     card_read: Option<knocks::CardRead>,
     own_card_first_epoch: Option<u64>,
     own_card_last_epoch: Option<u64>,
@@ -9418,6 +9418,8 @@ impl Node {
 
     fn retire_copy_ring(&mut self, key: RingKey) {
         self.knock_posts.retain(|(context, _)| context.ring != key);
+        self.sealed_knocks
+            .retain(|(context, _, _), _| context.ring != key);
         let consumers: Vec<_> = self
             .copy_work
             .iter()
@@ -9598,7 +9600,7 @@ impl Node {
         if private_live {
             self.retire_pending_plaintext(clock.wall);
         }
-        self.sealed_knocks.retain(|&(edition, thread), _| {
+        self.sealed_knocks.retain(|&(_, edition, thread), _| {
             edition == epoch
                 && self
                     .state

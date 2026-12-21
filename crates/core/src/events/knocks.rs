@@ -102,13 +102,24 @@ fn knock_error(error: CryptoError) -> StepError {
     }
 }
 
+pub(super) type SealedKnockKey = (GenerationContext, u64, NodeId);
+
+pub(super) fn sealed_knock_key(
+    ring: GenerationContext,
+    epoch: u64,
+    thread: NodeId,
+) -> SealedKnockKey {
+    (ring, epoch, thread)
+}
+
 fn sealed_knock_drop(
-    sealed_knocks: &mut HashMap<(u64, NodeId), VerifiedBox>,
+    sealed_knocks: &mut HashMap<SealedKnockKey, VerifiedBox>,
+    ring: GenerationContext,
     epoch: u64,
     thread: &KnockThread,
     entropy: &mut dyn Entropy,
 ) -> Result<VerifiedBox, StepError> {
-    let owner = (epoch, thread.keys.thread_id);
+    let owner = sealed_knock_key(ring, epoch, thread.keys.thread_id);
     if let Some(boxed) = sealed_knocks.get(&owner) {
         return Ok(boxed.clone());
     }
@@ -216,8 +227,13 @@ impl Node {
             if self.knock_edition_is_live(row, ready.epoch, now)
                 && !self.knock_post_pending(ready.context, ready.epoch, thread)
             {
-                let boxed =
-                    sealed_knock_drop(&mut self.sealed_knocks, ready.epoch, &row.thread, entropy)?;
+                let boxed = sealed_knock_drop(
+                    &mut self.sealed_knocks,
+                    ready.context,
+                    ready.epoch,
+                    &row.thread,
+                    entropy,
+                )?;
                 self.begin_deposit_work(ring, own.id, ready.epoch, boxed, Some(thread))?;
                 started = true;
             }
