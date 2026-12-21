@@ -8,25 +8,14 @@ use airgraph_core::dial::{
     in_previous_period_grace, normalize_dial_namespace, parse_dial_txt_record, registrable_domain,
 };
 use airgraph_transport::driver::OsEntropy;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const SCAN_WORKERS: usize = 16;
-
-pub(super) fn resolve_domain_seeds(
-    resolver: &Resolver,
-    domain: &str,
-    unix_seconds: u64,
-    bind_ip: Option<IpAddr>,
-) -> io::Result<Vec<SocketAddr>> {
-    let domain = registrable_domain(domain)
-        .ok_or_else(|| invalid_input(format!("invalid registrable domain {domain:?}")))?;
-    probe_domain(resolver, &domain, unix_seconds, bind_ip, false, || false)
-}
 
 fn probe_domain(
     resolver: &Resolver,
@@ -150,98 +139,241 @@ fn usable_seeds(
         .collect()
 }
 
-pub(super) fn scan_dial_seeds(
-    resolver: &Resolver,
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Candidate {
+    pub(super) name: String,
+    pub(super) addresses: Vec<SocketAddr>,
+}
+
+pub(super) struct DialScan {
+    resolver: Resolver,
     unix_seconds: u64,
     bind_ip: Option<IpAddr>,
-) -> io::Result<Vec<SocketAddr>> {
-    let period = dial_period(unix_seconds);
-    let mut public = DIAL_NAMESPACES.to_vec();
-    let mut private: Vec<_> = dial_private_namespaces()
-        .iter()
-        .map(String::as_str)
-        .collect();
-    shuffle(&mut public)?;
-    shuffle(&mut private)?;
-    let bands = [&public[..], &private[..]];
-    for band in bands {
-        let found = scan_rung(resolver, unix_seconds, bind_ip, band.len(), |index| {
-            dial_single_word_name(period, band[index])
-        })?;
-        if !found.is_empty() {
-            return Ok(found);
-        }
-    }
+    cancelled: Arc<AtomicBool>,
+    tried: BTreeSet<String>,
+    source: Names,
+}
 
-    let mut pair_order: Vec<_> = (0..dial_menu_pairs(period, DIAL_NAMESPACES[0]).len()).collect();
-    shuffle(&mut pair_order)?;
-    for band in bands {
-        let found = scan_rung(
+enum Names {
+    Explicit(std::vec::IntoIter<String>),
+    Automatic(Menu),
+}
+
+impl DialScan {
+    pub(super) fn new(
+        resolver: Resolver,
+        unix_seconds: u64,
+        bind_ip: Option<IpAddr>,
+        domains: Vec<String>,
+        cancelled: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
+        let source = if domains.is_empty() {
+            Names::Automatic(Menu::new(unix_seconds)?)
+        } else {
+            Names::Explicit(domains.into_iter())
+        };
+        Ok(Self {
             resolver,
             unix_seconds,
             bind_ip,
-            band.len() * pair_order.len(),
-            |index| {
-                let namespace = band[index % band.len()];
-                let left = pair_order[index / band.len()];
-                let pair = dial_menu_pairs(period, namespace)
-                    .nth(left)
-                    .expect("menu index in range");
-                menu_name(namespace, pair)
-            },
-        )?;
-        if !found.is_empty() {
-            return Ok(found);
-        }
+            cancelled,
+            tried: BTreeSet::new(),
+            source,
+        })
     }
-    Ok(Vec::new())
-}
 
-fn scan_rung(
-    resolver: &Resolver,
-    unix_seconds: u64,
-    bind_ip: Option<IpAddr>,
-    count: usize,
-    name_at: impl Fn(usize) -> String + Sync,
-) -> io::Result<Vec<SocketAddr>> {
-    let next = AtomicUsize::new(0);
-    let result = OnceLock::new();
-    let saw_reply = AtomicBool::new(false);
-    let first_error = OnceLock::new();
-    std::thread::scope(|scope| {
-        for _ in 0..count.min(SCAN_WORKERS) {
-            scope.spawn(|| {
-                let cancelled = || result.get().is_some();
-                while !cancelled() {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    if index >= count {
-                        break;
-                    }
-                    let name = name_at(index);
-                    if registrable_domain(&name).as_deref() != Some(name.as_str()) {
+    pub(super) fn next(&mut self) -> io::Result<Option<Candidate>> {
+        let cancelled = || self.cancelled.load(Ordering::Relaxed);
+        while !cancelled() {
+            let found = match &mut self.source {
+                Names::Explicit(domains) => {
+                    let Some(domain) = domains.next() else {
+                        return Ok(None);
+                    };
+                    let name = registrable_domain(&domain).ok_or_else(|| {
+                        invalid_input(format!("invalid registrable domain {domain:?}"))
+                    })?;
+                    if self.tried.contains(&name) {
                         continue;
                     }
-                    match probe_domain(resolver, &name, unix_seconds, bind_ip, true, cancelled) {
-                        Ok(seeds) => {
-                            saw_reply.store(true, Ordering::Relaxed);
-                            if !seeds.is_empty() {
-                                let _ = result.set(seeds);
+                    let addresses = probe_domain(
+                        &self.resolver,
+                        &name,
+                        self.unix_seconds,
+                        self.bind_ip,
+                        false,
+                        cancelled,
+                    )?;
+                    Some(Candidate { name, addresses })
+                }
+                Names::Automatic(menu) => menu.next(
+                    &self.resolver,
+                    self.unix_seconds,
+                    self.bind_ip,
+                    &self.cancelled,
+                )?,
+            };
+            let Some(found) = found else {
+                return Ok(None);
+            };
+            if !cancelled()
+                && let Some(candidate) = next_candidate(found, &mut self.tried)
+            {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn next_candidate(found: Candidate, tried: &mut BTreeSet<String>) -> Option<Candidate> {
+    (!found.addresses.is_empty() && tried.insert(found.name.clone())).then_some(found)
+}
+
+struct Menu {
+    period: u64,
+    public: Vec<&'static str>,
+    private: Vec<&'static str>,
+    pair_order: Vec<usize>,
+    rung: usize,
+    scan: RungScan,
+}
+
+impl Menu {
+    fn new(unix_seconds: u64) -> io::Result<Self> {
+        let mut public = DIAL_NAMESPACES.to_vec();
+        let mut private: Vec<_> = dial_private_namespaces()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        shuffle(&mut public)?;
+        shuffle(&mut private)?;
+        Ok(Self {
+            period: dial_period(unix_seconds),
+            public,
+            private,
+            pair_order: Vec::new(),
+            rung: 0,
+            scan: RungScan::default(),
+        })
+    }
+
+    fn next(
+        &mut self,
+        resolver: &Resolver,
+        unix_seconds: u64,
+        bind_ip: Option<IpAddr>,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Option<Candidate>> {
+        while self.rung < 4 && !cancelled.load(Ordering::Relaxed) {
+            let band = if self.rung.is_multiple_of(2) {
+                &self.public
+            } else {
+                &self.private
+            };
+            let singles = self.rung < 2;
+            if !singles && self.pair_order.is_empty() {
+                self.pair_order =
+                    (0..dial_menu_pairs(self.period, DIAL_NAMESPACES[0]).len()).collect();
+                shuffle(&mut self.pair_order)?;
+            }
+            let count = if singles {
+                band.len()
+            } else {
+                band.len() * self.pair_order.len()
+            };
+            let found =
+                self.scan
+                    .next(resolver, unix_seconds, bind_ip, cancelled, count, |index| {
+                        if singles {
+                            dial_single_word_name(self.period, band[index])
+                        } else {
+                            let namespace = band[index % band.len()];
+                            let left = self.pair_order[index / band.len()];
+                            let pair = dial_menu_pairs(self.period, namespace)
+                                .nth(left)
+                                .expect("menu index in range");
+                            menu_name(namespace, pair)
+                        }
+                    })?;
+            if found.is_some() {
+                return Ok(found);
+            }
+            self.rung += 1;
+            self.scan = RungScan::default();
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Default)]
+struct RungScan {
+    next: usize,
+    found: VecDeque<Candidate>,
+    saw_reply: bool,
+}
+
+impl RungScan {
+    fn next(
+        &mut self,
+        resolver: &Resolver,
+        unix_seconds: u64,
+        bind_ip: Option<IpAddr>,
+        cancelled: &AtomicBool,
+        count: usize,
+        name_at: impl Fn(usize) -> String + Sync,
+    ) -> io::Result<Option<Candidate>> {
+        if let Some(candidate) = self.found.pop_front() {
+            return Ok(Some(candidate));
+        }
+        let next = AtomicUsize::new(self.next);
+        let found = Mutex::new(VecDeque::new());
+        let pause = AtomicBool::new(false);
+        let saw_reply = AtomicBool::new(self.saw_reply);
+        let first_error = OnceLock::new();
+        let cancelled = || cancelled.load(Ordering::Relaxed);
+        std::thread::scope(|scope| {
+            for _ in 0..(count - self.next).min(SCAN_WORKERS) {
+                scope.spawn(|| {
+                    while !cancelled() && !pause.load(Ordering::Relaxed) {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= count {
+                            break;
+                        }
+                        let name = name_at(index);
+                        if registrable_domain(&name).as_deref() != Some(name.as_str()) {
+                            continue;
+                        }
+                        match probe_domain(resolver, &name, unix_seconds, bind_ip, true, cancelled)
+                        {
+                            Ok(addresses) => {
+                                saw_reply.store(true, Ordering::Relaxed);
+                                if !addresses.is_empty() {
+                                    found
+                                        .lock()
+                                        .unwrap()
+                                        .push_back(Candidate { name, addresses });
+                                    pause.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            Err(error) => {
+                                let _ = first_error.set(error);
                             }
                         }
-                        Err(error) => {
-                            let _ = first_error.set(error);
-                        }
                     }
-                }
-            });
+                });
+            }
+        });
+        self.next = next.into_inner().min(count);
+        self.saw_reply = saw_reply.into_inner();
+        self.found = found.into_inner().unwrap();
+        if !self.saw_reply
+            && let Some(error) = first_error.into_inner()
+        {
+            return Err(error);
         }
-    });
-    if !saw_reply.into_inner()
-        && let Some(error) = first_error.into_inner()
-    {
-        return Err(error);
+        Ok(self.found.pop_front())
     }
-    Ok(result.into_inner().unwrap_or_default())
 }
 
 fn shuffle<T>(values: &mut [T]) -> io::Result<()> {
@@ -323,4 +455,31 @@ pub(super) fn format_dial_info(
         }
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_name_counts_as_tried_only_after_a_usable_answer_is_yielded() {
+        let mut tried = BTreeSet::new();
+        let name = "example.org".to_string();
+        assert!(
+            next_candidate(
+                Candidate {
+                    name: name.clone(),
+                    addresses: vec![]
+                },
+                &mut tried
+            )
+            .is_none()
+        );
+        let candidate = || Candidate {
+            name: name.clone(),
+            addresses: vec!["127.0.0.1:1700".parse().unwrap()],
+        };
+        assert_eq!(next_candidate(candidate(), &mut tried), Some(candidate()));
+        assert!(next_candidate(candidate(), &mut tried).is_none());
+    }
 }

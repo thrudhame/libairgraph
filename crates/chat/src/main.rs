@@ -29,6 +29,7 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -297,15 +298,25 @@ fn load_seeds(data: &Path, args: &Args) -> Result<(Vec<SocketAddr>, Vec<String>)
 fn discover_seeds(args: &Args) -> Result<Vec<SocketAddr>> {
     let resolver = dns::Resolver::new(args.dns)?;
     let unix_seconds = SystemClock::default().sample()?.wall.0.as_secs();
+    let mut scan = dial::DialScan::new(
+        resolver,
+        unix_seconds,
+        args.ip,
+        args.domain.clone(),
+        Arc::new(AtomicBool::new(false)),
+    )?;
     if args.domain.is_empty() {
         eprintln!("Looking for an Airgraph bootstrap seed using DNS...");
-        return Ok(dial::scan_dial_seeds(&resolver, unix_seconds, args.ip)?);
+        return Ok(scan
+            .next()?
+            .map_or_else(Vec::new, |candidate| candidate.addresses));
     }
     let mut seeds = Vec::new();
     let mut seen = BTreeSet::new();
-    for domain in &args.domain {
+    while let Some(candidate) = scan.next()? {
         seeds.extend(
-            dial::resolve_domain_seeds(&resolver, domain, unix_seconds, args.ip)?
+            candidate
+                .addresses
                 .into_iter()
                 .filter(|seed| seen.insert(*seed)),
         );

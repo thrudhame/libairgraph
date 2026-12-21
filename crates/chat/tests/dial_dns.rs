@@ -9,6 +9,7 @@ use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -265,6 +266,48 @@ fn is_sibling_canary(query: &Query, domain: &str) -> bool {
     })
 }
 
+fn domain_addresses(dns: SocketAddr, now: u64) -> Vec<SocketAddr> {
+    let resolver = dns::Resolver::new(Some(dns)).unwrap();
+    let mut scan = dial::DialScan::new(
+        resolver,
+        now,
+        None,
+        vec![DOMAIN.into()],
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    scan.next()
+        .unwrap()
+        .map_or_else(Vec::new, |candidate| candidate.addresses)
+}
+
+#[test]
+fn scanner_resumes_the_same_rung_and_does_not_return_a_name_twice() {
+    let now = 24 * DIAL_PERIOD_HOURS * 3600 + NETWORK_EPOCH_HOURS * 3600;
+    let period = dial_period(now);
+    let names = DIAL_NAMESPACES.map(|suffix| dial_single_word_name(period, suffix));
+    let published = names.clone();
+    let dns = MockDns::start(move |query| {
+        if query.kind == TXT && published.contains(&query.name) {
+            Reply::answer(vec![Record::txt(&["airgraph1 127.0.0.1:1702"])])
+        } else {
+            panic!("the scan left the current rung: {query:?}");
+        }
+    });
+    let mut scan = dial::DialScan::new(
+        dns::Resolver::new(Some(dns.addr)).unwrap(),
+        now,
+        None,
+        vec![],
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let returned: BTreeSet<_> = (0..names.len())
+        .map(|_| scan.next().unwrap().unwrap().name)
+        .collect();
+    assert_eq!(returned, BTreeSet::from(names));
+}
+
 #[test]
 fn sticker_uses_apex_txt_and_concatenates_only_inside_one_record() {
     let mock = MockDns::start(|query| {
@@ -395,14 +438,13 @@ fn wildcard_address_pools_are_rejected_per_family() {
             }
             Reply::default()
         });
-        let resolver = dns::Resolver::new(Some(mock.addr)).unwrap();
         let expected = if wildcard_aaaa {
             "127.0.0.1:1702"
         } else {
             "[::1]:1700"
         };
         assert_eq!(
-            dial::resolve_domain_seeds(&resolver, DOMAIN, NOW, None).unwrap(),
+            domain_addresses(mock.addr, NOW),
             [expected.parse::<SocketAddr>().unwrap()]
         );
         let queries = mock.queries();
@@ -429,9 +471,8 @@ fn explicit_derived_a_is_kept_when_the_canary_returns_nxdomain() {
             Reply::missing()
         }
     });
-    let resolver = dns::Resolver::new(Some(mock.addr)).unwrap();
     assert_eq!(
-        dial::resolve_domain_seeds(&resolver, DOMAIN, NOW, None).unwrap(),
+        domain_addresses(mock.addr, NOW),
         ["127.0.0.1:1700".parse::<SocketAddr>().unwrap()]
     );
     let queries = mock.queries();
@@ -493,9 +534,8 @@ fn grace_tries_previous_period_until_exact_end_of_one_network_epoch() {
             Reply::default()
         }
     });
-    let resolver = dns::Resolver::new(Some(mock.addr)).unwrap();
     assert_eq!(
-        dial::resolve_domain_seeds(&resolver, DOMAIN, turn + grace - 1, None).unwrap(),
+        domain_addresses(mock.addr, turn + grace - 1),
         ["127.0.0.1:1702".parse::<SocketAddr>().unwrap()],
     );
     let current_slots = [
@@ -513,11 +553,7 @@ fn grace_tries_previous_period_until_exact_end_of_one_network_epoch() {
         mock.queries(),
         [&current_slots[..], &previous_slots[..]].concat()
     );
-    assert!(
-        dial::resolve_domain_seeds(&resolver, DOMAIN, turn + grace, None)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(domain_addresses(mock.addr, turn + grace).is_empty());
     assert_eq!(&mock.queries()[7..], &current_slots);
 }
 
