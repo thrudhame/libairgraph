@@ -1,0 +1,22 @@
+libairgraph
+Copyright (C) 2026 libairgraph contributors
+
+SPDX-License-Identifier: LGPL-3.0-or-later
+
+libairgraph is free software: you can redistribute it and/or modify it
+under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+libairgraph is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Lesser General Public License for more details.
+
+The full license texts are in COPYING.LESSER and COPYING. LGPL version 3
+incorporates GPL version 3 with additional permissions.
+
+This grant covers the original libairgraph project files, including its
+libraries, command-line applications, tools, tests and documentation.
+Third-party dependencies and separately attributed material retain their
+respective licenses and notices.
