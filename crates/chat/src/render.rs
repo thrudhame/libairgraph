@@ -359,27 +359,191 @@ pub fn history(out: &mut impl Write, record: &history::Record) -> io::Result<()>
     )
 }
 
-pub struct Terminal<W> {
-    out: W,
-    mode: Mode,
-    prompt_visible: bool,
+fn display_columns(ch: char) -> usize {
+    match ch {
+        '\u{0300}'..='\u{036f}'
+        | '\u{0483}'..='\u{0489}'
+        | '\u{0591}'..='\u{05bd}'
+        | '\u{0610}'..='\u{061a}'
+        | '\u{064b}'..='\u{065f}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{20d0}'..='\u{20ff}'
+        | '\u{fe00}'..='\u{fe0f}'
+        | '\u{fe20}'..='\u{fe2f}'
+        | '\u{e0100}'..='\u{e01ef}' => 0,
+        '\u{1100}'..='\u{115f}'
+        | '\u{2e80}'..='\u{a4cf}'
+        | '\u{ac00}'..='\u{d7a3}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{fe30}'..='\u{fe4f}'
+        | '\u{ff00}'..='\u{ff60}'
+        | '\u{ffe0}'..='\u{ffe6}'
+        | '\u{1f300}'..='\u{1f64f}'
+        | '\u{1f900}'..='\u{1f9ff}'
+        | '\u{20000}'..='\u{3fffd}' => 2,
+        _ => 1,
+    }
 }
 
-impl<W: Write> Terminal<W> {
-    pub fn new(out: W, mode: Mode) -> Self {
-        Self {
-            out,
-            mode,
-            prompt_visible: false,
+fn display_width(text: &str) -> usize {
+    text.chars().map(display_columns).sum()
+}
+
+#[derive(Clone, Copy, Default)]
+struct Position {
+    row: usize,
+    col: usize,
+}
+
+impl Position {
+    fn advance(&mut self, ch: char, columns: usize) {
+        let width = display_columns(ch).min(columns);
+        if width == 0 {
+            return;
+        }
+        if width > columns - self.col {
+            self.row += 1;
+            self.col = 0;
+        }
+        self.col += width;
+    }
+
+    fn after_wrap(self, columns: usize) -> Self {
+        if self.col == columns {
+            Self {
+                row: self.row + 1,
+                col: 0,
+            }
+        } else {
+            self
         }
     }
 
+    fn move_from(self, out: &mut impl Write, from: Self) -> io::Result<()> {
+        if from.row > self.row {
+            write!(out, "\x1b[{}A", from.row - self.row)?;
+        } else if self.row > from.row {
+            write!(out, "\x1b[{}B", self.row - from.row)?;
+        } else if self.col == from.col {
+            return Ok(());
+        }
+        out.write_all(b"\r")?;
+        if self.col != 0 {
+            write!(out, "\x1b[{}C", self.col)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Layout {
+    rows: usize,
+    cursor_row: usize,
+    cursor_col: usize,
+    end_col: usize,
+    ends_at_margin: bool,
+}
+
+impl Layout {
+    fn cursor(&self) -> Position {
+        Position {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        }
+    }
+
+    fn end(&self) -> Position {
+        Position {
+            row: self.rows - 1,
+            col: self.end_col,
+        }
+    }
+}
+
+fn prompt_layout(prompt: &str, text: &str, cursor: usize, columns: usize) -> Layout {
+    let mut position = Position::default();
+    let prompt_width = display_width(prompt);
+    if prompt_width <= columns {
+        position.col = prompt_width;
+    } else {
+        for ch in prompt.chars() {
+            position.advance(ch, columns);
+        }
+    }
+    let (before, after) = text.split_at(cursor);
+    for ch in before.chars() {
+        position.advance(ch, columns);
+    }
+    let cursor = position.after_wrap(columns);
+    for ch in after.chars() {
+        position.advance(ch, columns);
+    }
+    let end = position.after_wrap(columns);
+    Layout {
+        rows: end.row + 1,
+        cursor_row: cursor.row,
+        cursor_col: cursor.col,
+        end_col: end.col,
+        ends_at_margin: position.col == columns,
+    }
+}
+
+struct Drawn {
+    prompt: String,
+    text: String,
+    cursor: usize,
+}
+
+impl Drawn {
+    fn layout(&self, columns: usize) -> Layout {
+        prompt_layout(&self.prompt, &self.text, self.cursor, columns)
+    }
+}
+
+pub struct Terminal<W> {
+    out: W,
+    mode: Mode,
+    columns: Box<dyn FnMut() -> Option<usize>>,
+    drawn: Option<Drawn>,
+}
+
+impl<W: Write> Terminal<W> {
+    pub fn new(out: W, mode: Mode, columns: Box<dyn FnMut() -> Option<usize>>) -> Self {
+        Self {
+            out,
+            mode,
+            columns,
+            drawn: None,
+        }
+    }
+
+    fn columns(&mut self) -> usize {
+        (self.columns)()
+            .filter(|&columns| columns != 0)
+            .unwrap_or(80)
+    }
+
     pub fn input_received(&mut self) {
-        self.prompt_visible = false;
+        self.drawn = None;
     }
 
     pub fn commit_input(&mut self) -> io::Result<()> {
-        self.out.write_all(b"\n")?;
+        let newline: &[u8] = if self.mode == Mode::Interactive {
+            let columns = self.columns();
+            let mut newline = b"\r\n".as_slice();
+            if let Some(drawn) = &self.drawn {
+                let layout = drawn.layout(columns);
+                layout.end().move_from(&mut self.out, layout.cursor())?;
+                if layout.ends_at_margin {
+                    // The margin-ending draft already advanced to the output row.
+                    newline = b"";
+                }
+            }
+            newline
+        } else {
+            b"\n"
+        };
+        self.out.write_all(newline)?;
         self.out.flush()?;
         self.input_received();
         Ok(())
@@ -409,38 +573,508 @@ impl<W: Write> Terminal<W> {
         }
         if !lines.is_empty() {
             self.clear_prompt()?;
-            self.out.write_all(lines)?;
+            if edit.is_some() {
+                self.write_editor_lines(lines)?;
+            } else {
+                self.out.write_all(lines)?;
+            }
         }
-        if !self.prompt_visible {
-            match active {
-                Some(label) => write!(self.out, "[{label}]> ")?,
-                None => self.out.write_all(b"> ")?,
-            }
-            if let Some((buffer, cursor)) = edit {
-                self.out.write_all(buffer.as_bytes())?;
-                let remaining = buffer[cursor..].chars().count();
-                if remaining != 0 {
-                    write!(self.out, "\x1b[{remaining}D")?;
-                }
-            }
-            self.out.flush()?;
-            self.prompt_visible = true;
+        if self.drawn.is_none() {
+            self.draw_prompt(active, edit.unwrap_or(("", 0)))?;
         }
         Ok(())
     }
 
+    fn write_editor_lines(&mut self, lines: &[u8]) -> io::Result<()> {
+        // A console in delayed-wrap mode can advance on LF without returning
+        // to column zero. Start each output line at the left margin explicitly.
+        for line in lines.split_inclusive(|&byte| byte == b'\n') {
+            if let Some(text) = line.strip_suffix(b"\n") {
+                let text = text.strip_suffix(b"\r").unwrap_or(text);
+                self.out.write_all(text)?;
+                self.out.write_all(b"\r\n")?;
+            } else {
+                self.out.write_all(line)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_prompt(
+        &mut self,
+        active: Option<&str>,
+        (text, cursor): (&str, usize),
+    ) -> io::Result<()> {
+        let prompt = active.map_or_else(|| "> ".to_owned(), |label| format!("[{label}]> "));
+        let layout = prompt_layout(&prompt, text, cursor, self.columns());
+        self.out.write_all(prompt.as_bytes())?;
+        self.out.write_all(text.as_bytes())?;
+        if layout.ends_at_margin {
+            self.out.write_all(b"\r\n")?;
+        }
+        layout.cursor().move_from(&mut self.out, layout.end())?;
+        self.out.flush()?;
+        self.drawn = Some(Drawn {
+            prompt,
+            text: text.to_owned(),
+            cursor,
+        });
+        Ok(())
+    }
+
     fn clear_prompt(&mut self) -> io::Result<()> {
-        if self.prompt_visible {
-            self.out.write_all(b"\r\x1b[2K")?;
-            self.prompt_visible = false;
+        if let Some(drawn) = self.drawn.take() {
+            let layout = drawn.layout(self.columns());
+            Position::default().move_from(&mut self.out, layout.cursor())?;
+            self.out.write_all(b"\x1b[J")?;
         }
         Ok(())
     }
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) struct Screen {
+        columns: usize,
+        cells: Vec<Vec<String>>,
+        pub(crate) cursor: (usize, usize),
+        pub(super) pending_wrap: bool,
+        pub(super) translate_newlines: bool,
+    }
+
+    impl Screen {
+        pub(crate) fn new(columns: usize) -> Self {
+            Self {
+                columns,
+                cells: vec![vec![" ".into(); columns]; 24],
+                cursor: (0, 0),
+                pending_wrap: false,
+                translate_newlines: true,
+            }
+        }
+
+        fn line_feed(&mut self) {
+            self.cursor.0 += 1;
+            self.pending_wrap = false;
+            if self.cursor.0 == self.cells.len() {
+                self.cells.rotate_left(1);
+                self.cursor.0 -= 1;
+                self.cells[self.cursor.0].fill(" ".into());
+            }
+        }
+
+        fn print(&mut self, ch: char) {
+            // The width cases exercised below, independent of the renderer.
+            let width = match ch {
+                '\u{0301}' => 0,
+                '界' => 2,
+                _ => 1,
+            };
+            let (row, col) = self.cursor;
+            if width == 0 {
+                let base = if self.pending_wrap { col } else { col - 1 };
+                self.cells[row][base].push(ch);
+                return;
+            }
+            if self.pending_wrap || col + width > self.columns {
+                self.line_feed();
+                self.cursor.1 = 0;
+            }
+            let (row, col) = self.cursor;
+            self.cells[row][col] = ch.to_string();
+            if width == 2 {
+                self.cells[row][col + 1].clear();
+            }
+            let next = col + width;
+            self.pending_wrap = next == self.columns;
+            self.cursor.1 = next.min(self.columns - 1);
+        }
+
+        pub(crate) fn apply(&mut self, bytes: &[u8]) {
+            let mut input = std::str::from_utf8(bytes).unwrap().chars();
+            while let Some(ch) = input.next() {
+                match ch {
+                    '\r' => {
+                        self.cursor.1 = 0;
+                        self.pending_wrap = false;
+                    }
+                    '\n' => {
+                        if self.translate_newlines {
+                            self.cursor.1 = 0;
+                        }
+                        self.line_feed();
+                    }
+                    '\x1b' => {
+                        assert_eq!(input.next(), Some('['));
+                        let mut parameter = String::new();
+                        let command = loop {
+                            let ch = input.next().unwrap();
+                            if !ch.is_ascii_digit() {
+                                break ch;
+                            }
+                            parameter.push(ch);
+                        };
+                        self.control(command, parameter.parse().ok());
+                    }
+                    _ => self.print(ch),
+                }
+            }
+        }
+
+        fn control(&mut self, command: char, parameter: Option<usize>) {
+            let (row, col) = self.cursor;
+            let distance = parameter.unwrap_or(1);
+            self.pending_wrap = false;
+            match command {
+                'A' => self.cursor.0 = row.saturating_sub(distance),
+                'B' => self.cursor.0 = (row + distance).min(self.cells.len() - 1),
+                'C' => self.cursor.1 = (col + distance).min(self.columns - 1),
+                'D' => self.cursor.1 = col.saturating_sub(distance),
+                'J' => {
+                    self.cells[row][col..].fill(" ".into());
+                    for line in &mut self.cells[row + 1..] {
+                        line.fill(" ".into());
+                    }
+                }
+                'K' if parameter == Some(2) => self.cells[row].fill(" ".into()),
+                'K' => self.cells[row][col..].fill(" ".into()),
+                _ => panic!("unexpected terminal command {parameter:?} {command}"),
+            }
+        }
+
+        pub(super) fn row(&self, row: usize) -> String {
+            self.cells[row].concat()
+        }
+
+        pub(crate) fn rows(&self) -> impl Iterator<Item = String> + '_ {
+            self.cells.iter().map(|line| line.concat())
+        }
+
+        pub(super) fn draft_text(&self, expected: &str) {
+            let visible: String = self.rows().collect();
+            assert_eq!(visible.trim_end(), expected.trim_end());
+        }
+
+        pub(super) fn draft(&self, expected: &str, row: usize, col: usize) {
+            self.draft_text(expected);
+            assert_eq!(self.cursor, (row, col));
+            assert!(!self.pending_wrap);
+        }
+
+        pub(super) fn reflow_draft(&mut self, columns: usize) {
+            // This test reflows one ASCII logical line, with no preceding output.
+            let text: String = self.rows().collect();
+            let offset = self.cursor.0 * self.columns + self.cursor.1;
+            *self = Self::new(columns);
+            self.apply(text.trim_end().as_bytes());
+            self.cursor = (offset / columns, offset % columns);
+            self.pending_wrap = false;
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::Screen;
     use super::*;
+    use crate::prompt::{EditAction, Key, PromptEditor};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    const LABEL: &str = "747eb2ab";
+    const PROMPT: &str = "[747eb2ab]> ";
+    const SENTENCE: &str = "Длинное сообщение в чате должно переноситься на следующую строку, \
+        сохраняя введённый текст и показывая курсор в том месте, где продолжается правка.";
+
+    fn replay(terminal: &mut Terminal<Vec<u8>>, screen: &mut Screen) {
+        screen.apply(&std::mem::take(&mut terminal.out));
+    }
+
+    fn terminal_at(columns: usize) -> Terminal<Vec<u8>> {
+        Terminal::new(
+            Vec::new(),
+            Mode::Interactive,
+            Box::new(move || Some(columns)),
+        )
+    }
+
+    fn type_key(
+        terminal: &mut Terminal<Vec<u8>>,
+        screen: &mut Screen,
+        editor: &mut PromptEditor,
+        key: Key,
+    ) {
+        assert_eq!(editor.apply(key), EditAction::Redraw);
+        terminal.redraw_prompt(Some(LABEL), editor.edit()).unwrap();
+        replay(terminal, screen);
+    }
+
+    #[test]
+    fn typing_past_the_right_margin_shows_one_copy_of_the_line() {
+        let sentence: String = SENTENCE
+            .chars()
+            .chain(std::iter::repeat('.'))
+            .take(150)
+            .collect();
+        assert_eq!(sentence.chars().count(), 150);
+        for columns in [20, 40, 80] {
+            let mut terminal = terminal_at(columns);
+            let mut screen = Screen::new(columns);
+            let mut editor = PromptEditor::default();
+            terminal.show(b"", Some(LABEL)).unwrap();
+            replay(&mut terminal, &mut screen);
+            let mut expected = PROMPT.to_owned();
+            for (index, ch) in sentence.chars().enumerate() {
+                type_key(&mut terminal, &mut screen, &mut editor, Key::Char(ch));
+                expected.push(ch);
+                let cells = PROMPT.len() + index + 1;
+                screen.draft_text(&expected);
+                let (row, col) = screen.cursor;
+                let offset = row * columns + col + usize::from(screen.pending_wrap);
+                assert_eq!(offset, cells);
+            }
+        }
+    }
+
+    #[test]
+    fn text_ending_exactly_at_the_margin_keeps_one_copy() {
+        let mut terminal = terminal_at(20);
+        let mut screen = Screen::new(20);
+        let mut editor = PromptEditor::default();
+        for ch in "1234567".chars() {
+            type_key(&mut terminal, &mut screen, &mut editor, Key::Char(ch));
+        }
+        for (ch, text, col) in [
+            ('8', "12345678", 0),
+            ('9', "123456789", 1),
+            ('0', "1234567890", 2),
+        ] {
+            type_key(&mut terminal, &mut screen, &mut editor, Key::Char(ch));
+            screen.draft(&format!("{PROMPT}{text}"), 1, col);
+        }
+    }
+
+    #[test]
+    fn submitting_a_margin_ending_draft_uses_the_next_row_for_output() {
+        let text = "12345678";
+        for cursor in [0, text.len()] {
+            let mut terminal = terminal_at(20);
+            let mut screen = Screen::new(20);
+            screen.translate_newlines = false;
+            terminal.redraw_prompt(Some(LABEL), (text, cursor)).unwrap();
+            terminal.commit_input().unwrap();
+            terminal
+                .show_with_edit(b"Command output\n", None, Some(("", 0)))
+                .unwrap();
+            replay(&mut terminal, &mut screen);
+            assert_eq!(screen.row(0), format!("{PROMPT}{text}"));
+            assert_eq!(screen.row(1).trim_end(), "Command output");
+            assert_eq!(screen.row(2).trim_end(), ">");
+        }
+    }
+
+    #[test]
+    fn cursor_moves_and_edits_cross_wrapped_rows() {
+        let mut terminal = terminal_at(20);
+        let mut screen = Screen::new(20);
+        let mut editor = PromptEditor::default();
+        let text = "012345678901234567890123456789";
+        for ch in text.chars() {
+            editor.apply(Key::Char(ch));
+        }
+        for (key, row, col) in [
+            (Key::Left, 2, 1),
+            (Key::Left, 2, 0),
+            (Key::Left, 1, 19),
+            (Key::Right, 2, 0),
+            (Key::Home, 0, 12),
+            (Key::End, 2, 2),
+            (Key::Left, 2, 1),
+            (Key::Left, 2, 0),
+        ] {
+            type_key(&mut terminal, &mut screen, &mut editor, key);
+            screen.draft(&format!("{PROMPT}{text}"), row, col);
+        }
+        type_key(&mut terminal, &mut screen, &mut editor, Key::Backspace);
+        screen.draft(&format!("{PROMPT}01234567890123456789012345689"), 1, 19);
+        type_key(&mut terminal, &mut screen, &mut editor, Key::Char('Я'));
+        screen.draft(&format!("{PROMPT}012345678901234567890123456Я89"), 2, 0);
+    }
+
+    #[test]
+    fn a_message_arriving_over_a_wrapped_draft_keeps_one_draft() {
+        let mut terminal = terminal_at(20);
+        let mut screen = Screen::new(20);
+        screen.translate_newlines = false;
+        let text = "012345678901234567890123456789";
+        terminal.redraw_prompt(Some(LABEL), (text, 9)).unwrap();
+        replay(&mut terminal, &mut screen);
+        terminal
+            .show_with_edit(b"New message\n", Some(LABEL), Some((text, 9)))
+            .unwrap();
+        replay(&mut terminal, &mut screen);
+        assert_eq!(screen.row(0).trim_end(), "New message");
+        assert_eq!(screen.row(1), format!("{PROMPT}01234567"));
+        assert_eq!(screen.row(2), "89012345678901234567");
+        assert_eq!(screen.row(3).trim_end(), "89");
+        assert!(screen.row(4).trim_end().is_empty());
+        assert_eq!(screen.cursor, (2, 1));
+    }
+
+    #[test]
+    fn enter_in_the_middle_of_a_wrapped_draft_keeps_every_row() {
+        let mut terminal = terminal_at(20);
+        let mut screen = Screen::new(20);
+        screen.translate_newlines = false;
+        let mut editor = PromptEditor::default();
+        let text = "012345678901234567890123456789";
+        for ch in text.chars() {
+            editor.apply(Key::Char(ch));
+        }
+        terminal.redraw_prompt(Some(LABEL), editor.edit()).unwrap();
+        replay(&mut terminal, &mut screen);
+        type_key(&mut terminal, &mut screen, &mut editor, Key::Home);
+        assert_eq!(screen.cursor, (0, PROMPT.len()));
+        assert_eq!(editor.apply(Key::Enter), EditAction::Submit(text.into()));
+        terminal.commit_input().unwrap();
+        terminal
+            .show_with_edit(b"Command output\n", None, Some(editor.edit()))
+            .unwrap();
+        replay(&mut terminal, &mut screen);
+        assert_eq!(screen.row(0), format!("{PROMPT}01234567"));
+        assert_eq!(screen.row(1), "89012345678901234567");
+        assert_eq!(screen.row(2).trim_end(), "89");
+        assert_eq!(screen.row(3).trim_end(), "Command output");
+        assert_eq!(screen.row(4).trim_end(), ">");
+    }
+
+    #[test]
+    fn shrinking_or_deleting_a_wrapped_draft_leaves_no_stale_rows() {
+        let mut terminal = terminal_at(20);
+        let mut screen = Screen::new(20);
+        let mut editor = PromptEditor::default();
+        let text = "012345678901234567890123456789";
+        for ch in text.chars() {
+            type_key(&mut terminal, &mut screen, &mut editor, Key::Char(ch));
+        }
+        for end in (7..text.len()).rev() {
+            type_key(&mut terminal, &mut screen, &mut editor, Key::Backspace);
+            let cells = PROMPT.len() + end;
+            screen.draft(&format!("{PROMPT}{}", &text[..end]), cells / 20, cells % 20);
+        }
+        for ch in text.chars() {
+            type_key(&mut terminal, &mut screen, &mut editor, Key::Char(ch));
+        }
+        type_key(&mut terminal, &mut screen, &mut editor, Key::CtrlU);
+        screen.draft(PROMPT, 0, PROMPT.len());
+    }
+
+    #[test]
+    fn a_width_change_between_draws_clears_from_the_first_row() {
+        let columns = Rc::new(Cell::new(80));
+        let mut terminal = Terminal::new(
+            Vec::new(),
+            Mode::Interactive,
+            Box::new({
+                let columns = Rc::clone(&columns);
+                move || Some(columns.get())
+            }),
+        );
+        let mut screen = Screen::new(80);
+        let text = "0123456789".repeat(10);
+        terminal
+            .redraw_prompt(Some(LABEL), (&text, text.len()))
+            .unwrap();
+        replay(&mut terminal, &mut screen);
+        screen.draft(&format!("{PROMPT}{text}"), 1, 32);
+        screen.reflow_draft(40);
+        columns.set(40);
+        terminal
+            .redraw_prompt(Some(LABEL), (&text, text.len()))
+            .unwrap();
+        replay(&mut terminal, &mut screen);
+        screen.draft(&format!("{PROMPT}{text}"), 2, 32);
+    }
+
+    #[test]
+    fn wide_and_combining_characters_use_their_display_width() {
+        let mut terminal = terminal_at(15);
+        let mut screen = Screen::new(15);
+        let text = "ab界e\u{301}界";
+        terminal.redraw_prompt(Some(LABEL), (text, 5)).unwrap();
+        replay(&mut terminal, &mut screen);
+        assert_eq!(screen.row(0), format!("{PROMPT}ab "));
+        assert_eq!(screen.row(1).trim_end(), "界e\u{301}界");
+        assert!(screen.row(2).trim_end().is_empty());
+        assert_eq!(screen.cursor, (1, 2));
+        terminal.redraw_prompt(Some(LABEL), (text, 8)).unwrap();
+        replay(&mut terminal, &mut screen);
+        assert_eq!(screen.cursor, (1, 3));
+    }
+
+    #[test]
+    fn display_width_counts_columns_instead_of_chars_or_bytes() {
+        for (ch, width) in [
+            ('a', 1),
+            ('Я', 1),
+            ('界', 2),
+            ('🙂', 2),
+            ('\u{301}', 0),
+            ('\u{200d}', 0),
+        ] {
+            assert_eq!(display_columns(ch), width, "{ch:?}");
+        }
+        assert_eq!(display_width("aЯ界🙂e\u{301}\u{200d}"), 7);
+    }
+
+    #[test]
+    fn prompt_layout_wraps_a_wide_char_that_does_not_fit() {
+        assert_eq!(
+            prompt_layout("> ", "a界", "a界".len(), 4),
+            Layout {
+                rows: 2,
+                cursor_row: 1,
+                cursor_col: 2,
+                end_col: 2,
+                ends_at_margin: false,
+            },
+        );
+        assert_eq!(
+            prompt_layout("> ", "界\u{301}", "界".len(), 4),
+            Layout {
+                rows: 2,
+                cursor_row: 1,
+                cursor_col: 0,
+                end_col: 0,
+                ends_at_margin: true,
+            },
+        );
+        assert_eq!(
+            prompt_layout("> ", "界a", "界".len(), 1),
+            Layout {
+                rows: 5,
+                cursor_row: 3,
+                cursor_col: 0,
+                end_col: 0,
+                ends_at_margin: true,
+            },
+        );
+    }
+
+    #[test]
+    fn an_unavailable_terminal_width_defaults_to_eighty_columns() {
+        for fallback in [None, Some(0)] {
+            let mut terminal =
+                Terminal::new(Vec::new(), Mode::Interactive, Box::new(move || fallback));
+            let mut screen = Screen::new(80);
+            let text = "X".repeat(70);
+            terminal
+                .redraw_prompt(Some(LABEL), (&text, text.len()))
+                .unwrap();
+            replay(&mut terminal, &mut screen);
+            screen.draft(&format!("{PROMPT}{text}"), 1, 2);
+        }
+    }
 
     #[test]
     fn target_tokens_round_trip_without_moving_the_separator() {
@@ -492,7 +1126,11 @@ mod tests {
             "A: hello\r\n\x1b",
         )
         .unwrap();
-        let mut terminal = Terminal::new(Spy::default(), Mode::Plain);
+        let mut terminal = Terminal::new(
+            Spy::default(),
+            Mode::Plain,
+            Box::new(|| panic!("plain output must not measure the terminal")),
+        );
         terminal.show(b"", Some("Friend")).unwrap();
         terminal.show(&lines, Some("Friend")).unwrap();
         assert_eq!(terminal.out.flushes, 1);
@@ -504,20 +1142,23 @@ mod tests {
 
     #[test]
     fn interactive_notice_reprints_the_active_prompt() {
-        let mut terminal = Terminal::new(Vec::new(), Mode::Interactive);
+        let mut terminal = terminal_at(80);
+        let mut screen = Screen::new(80);
         terminal.show(b"Connecting...\n", Some("ark")).unwrap();
         let mut lines = Vec::new();
         message(&mut lines, Mode::Interactive, "12:00", "bob", true, "hi").unwrap();
         terminal.show(&lines, Some("ark")).unwrap();
-        assert_eq!(
-            terminal.out,
-            b"Connecting...\n[ark]> \r\x1b[2K[12:00] [new in bob] bob: hi\n[ark]> "
-        );
+        replay(&mut terminal, &mut screen);
+        assert_eq!(screen.row(0).trim_end(), "Connecting...");
+        assert_eq!(screen.row(1).trim_end(), "[12:00] [new in bob] bob: hi");
+        assert_eq!(screen.row(2).trim_end(), "[ark]>");
+        assert_eq!(screen.cursor, (2, 7));
     }
 
     #[test]
     fn interactive_message_reprints_the_draft_at_its_cursor() {
-        let mut terminal = Terminal::new(Vec::new(), Mode::Interactive);
+        let mut terminal = terminal_at(80);
+        let mut screen = Screen::new(80);
         terminal.show(b"", Some("ark")).unwrap();
         terminal.redraw_prompt(Some("ark"), ("hélo", 3)).unwrap();
         let mut lines = Vec::new();
@@ -525,16 +1166,20 @@ mod tests {
         terminal
             .show_with_edit(&lines, Some("ark"), Some(("hélo", 3)))
             .unwrap();
+        replay(&mut terminal, &mut screen);
+        assert_eq!(screen.row(0).trim_end(), "[12:00] [new in bob] bob: hi");
+        assert_eq!(screen.row(1).trim_end(), "[ark]> hélo");
+        assert_eq!(screen.cursor, (1, 9));
         terminal.commit_input().unwrap();
-        assert_eq!(
-            terminal.out,
-            "[ark]> \r\x1b[2K[ark]> hélo\x1b[2D\r\x1b[2K[12:00] [new in bob] bob: hi\n[ark]> hélo\x1b[2D\n".as_bytes()
-        );
+        replay(&mut terminal, &mut screen);
+        assert_eq!(screen.row(1).trim_end(), "[ark]> hélo");
+        assert_eq!(screen.cursor, (2, 0));
     }
 
     #[test]
     fn live_conversation_notice_redraws_the_new_active_prompt() {
-        let mut terminal = Terminal::new(Vec::new(), Mode::Interactive);
+        let mut terminal = terminal_at(80);
+        let mut screen = Screen::new(80);
         terminal.show(b"", None).unwrap();
         let row = ConversationState {
             conv_id: [0xab; 32],
@@ -550,10 +1195,13 @@ mod tests {
         let mut lines = Vec::new();
         conversation_changed(&mut lines, Mode::Interactive, row, "abababab", Some("Bob")).unwrap();
         terminal.show(&lines, Some("Bob")).unwrap();
+        replay(&mut terminal, &mut screen);
         assert_eq!(
-            terminal.out,
-            b"> \r\x1b[2KConversation abababab [Bob]: Ready to chat; awaiting peer genesis.\n[Bob]> "
+            screen.row(0).trim_end(),
+            "Conversation abababab [Bob]: Ready to chat; awaiting peer genesis."
         );
+        assert_eq!(screen.row(1).trim_end(), "[Bob]>");
+        assert_eq!(screen.cursor, (1, 7));
     }
 
     #[test]

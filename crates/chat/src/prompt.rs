@@ -291,12 +291,23 @@ impl KeyParser {
 
 #[cfg(unix)]
 pub use unix::TerminalInput;
+#[cfg(unix)]
+pub use unix::terminal_columns;
 
 #[cfg(unix)]
 mod unix {
     use super::{InputEvent, Key, KeyParser};
     use std::collections::VecDeque;
     use std::io;
+
+    pub fn terminal_columns() -> Option<usize> {
+        // SAFETY: ioctl writes to the live winsize storage with TIOCGWINSZ.
+        unsafe {
+            let mut size = std::mem::zeroed::<libc::winsize>();
+            (libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) == 0)
+                .then_some(usize::from(size.ws_col))
+        }
+    }
 
     struct RawMode(libc::termios);
 
@@ -394,6 +405,8 @@ mod unix {
 
 #[cfg(windows)]
 pub use windows::TerminalInput;
+#[cfg(windows)]
+pub use windows::terminal_columns;
 
 #[cfg(windows)]
 mod windows {
@@ -401,12 +414,26 @@ mod windows {
     use std::io;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Console::{
-        ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT,
+        CONSOLE_SCREEN_BUFFER_INFO, DISABLE_NEWLINE_AUTO_RETURN, ENABLE_ECHO_INPUT,
+        ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT,
         ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode,
-        GetNumberOfConsoleInputEvents, GetStdHandle, INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD,
-        LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED,
-        ReadConsoleInputW, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+        GetConsoleScreenBufferInfo, GetNumberOfConsoleInputEvents, GetStdHandle, INPUT_RECORD,
+        KEY_EVENT, KEY_EVENT_RECORD, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED,
+        RIGHT_CTRL_PRESSED, ReadConsoleInputW, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
     };
+
+    pub fn terminal_columns() -> Option<usize> {
+        // SAFETY: the standard output handle is borrowed, and the API writes
+        // into live storage for the screen buffer information.
+        unsafe {
+            let mut info = std::mem::zeroed::<CONSOLE_SCREEN_BUFFER_INFO>();
+            if GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) == 0 {
+                return None;
+            }
+            // The console wraps at the buffer edge, even if the window is narrower.
+            usize::try_from(info.dwSize.X).ok()
+        }
+    }
 
     // Virtual-key codes from WinUser.h; the console records carry these even
     // without the windows-sys keyboard API feature.
@@ -470,7 +497,9 @@ mod windows {
             )?;
             let output = ConsoleMode::change(
                 STD_OUTPUT_HANDLE,
-                ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+                ENABLE_PROCESSED_OUTPUT
+                    | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+                    | DISABLE_NEWLINE_AUTO_RETURN,
                 0,
             )?;
             Ok(Self {

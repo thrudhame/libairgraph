@@ -45,6 +45,7 @@ the shipped profiles), `--shelf-limit <BYTES|disk>` selects shelf capacity, and
 Chat shows a prompt when both stdin and stdout are terminals. Use `--plain`
 for a line-oriented pipe or `--interactive` to force the prompt. Chat opens a
 sole installed conversation automatically.
+Long input wraps across terminal rows; wide-character widths are best effort.
 
 Type text to send to the active conversation. Use `/open <nickname or unique
 ID prefix>` to switch, or `/send <target> <text>` to send without switching.
