@@ -1545,6 +1545,7 @@ struct EntryTrials {
     context: OpenContext,
     next: Vec<Option<u64>>,
     turn: usize,
+    last_counter: u64,
 }
 
 impl EntryTrials {
@@ -1558,6 +1559,7 @@ impl EntryTrials {
             context,
             next,
             turn: 0,
+            last_counter: u64::MAX,
         }
     }
 
@@ -1588,7 +1590,9 @@ impl EntryTrials {
             .expect("selected encrypted slot");
         let result = open_inner(&self.context, counter, encrypted);
         self.next[selected] = if matches!(result, Ok(None)) {
-            counter.checked_add(1)
+            counter
+                .checked_add(1)
+                .filter(|&next| next <= self.last_counter)
         } else {
             None
         };
@@ -1700,7 +1704,7 @@ impl EntryScanner {
             finished: false,
         }
     }
-    /// Only an image-owned range can select each verified witness directly.
+    /// An image-owned range bounds every slot, regardless of its array index.
     pub(crate) fn open_own_commit_at(
         mut self,
         first: u64,
@@ -1709,10 +1713,10 @@ impl EntryScanner {
         if count == 0 || self.trials.next.len() as u64 != count {
             return Err(ReceiveError::Shape);
         }
-        for (i, next) in self.trials.next.iter_mut().enumerate() {
-            *next = Some(first.checked_add(i as u64).ok_or(ReceiveError::Position)?);
-        }
-        self.advance(count)?.ok_or(ReceiveError::Unopenable)
+        self.trials.last_counter = first.checked_add(count - 1).ok_or(ReceiveError::Position)?;
+        self.trials.next.fill(Some(first));
+        let budget = count.checked_mul(count).ok_or(ReceiveError::Shape)?;
+        self.advance(budget)?.ok_or(ReceiveError::Unopenable)
     }
 
     /// At most budget actual message-key trials, across the whole piece. All
@@ -1737,8 +1741,7 @@ impl EntryScanner {
             .iter_mut()
             .map(|entry| entry.take().expect("complete entries"))
             .collect();
-        validate_batch(&entries)?;
-        entries.sort_by_key(|entry| entry.position);
+        validate_batch(&mut entries)?;
         self.finished = true;
         Ok(Some(OpenedPiece {
             conv_id: self.conv_id(),
@@ -1859,8 +1862,7 @@ pub fn verify_open_entry(
         }
         entries.push(found.ok_or(ReceiveError::Unopenable)?);
     }
-    validate_batch(&entries)?;
-    entries.sort_by_key(|entry| entry.position);
+    validate_batch(&mut entries)?;
     let authenticated = Arc::into_inner(context.authenticated).expect("unshared strict receive");
     Ok(OpenedPiece {
         conv_id: context.conv,
@@ -2518,7 +2520,8 @@ fn open_inner(
     }))
 }
 
-fn validate_batch(entries: &[VerifiedEntry]) -> Result<(), ReceiveError> {
+fn validate_batch(entries: &mut [VerifiedEntry]) -> Result<(), ReceiveError> {
+    entries.sort_unstable_by_key(|entry| entry.position);
     if entries.is_empty()
         || entries.windows(2).any(|pair| {
             pair[0].position.epoch != pair[1].position.epoch
@@ -2529,4 +2532,92 @@ fn validate_batch(entries: &[VerifiedEntry]) -> Result<(), ReceiveError> {
     } else {
         Ok(())
     }
+}
+
+#[cfg(test)]
+fn strict_own_batch(counters: [u64; 2]) -> EntryScanner {
+    use crate::stream::Tip;
+    use airgraph_crypto::{Secret, aead::aead_seal};
+    use airgraph_wire::codec::encode_canonical;
+    use airgraph_wire::schema::FragHeader;
+
+    let tip = Tip {
+        epoch: 10,
+        chain: Secret::new([29; 32]),
+    };
+    let mut fixture = reference_audit_entry();
+    let members = counters
+        .into_iter()
+        .enumerate()
+        .map(|(index, counter)| {
+            fixture.position.counter = counter;
+            sign_fixture_branch(&mut fixture);
+            Value::Bytes(
+                aead_seal(
+                    &tip.message_key(counter).unwrap(),
+                    &[index as u8; 24],
+                    &[],
+                    &fixture.signed.bytes,
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let certificate = fixture.signed.certificate;
+    let authenticated = Arc::new(AuthenticatedPiece {
+        cert: fixture.author_cert,
+        certificate,
+        device_key: check_device_signing_key(&certificate.device_pub).unwrap(),
+        piece: Piece {
+            frag: FragHeader {
+                kind: 0,
+                blob_ref: [0; 32],
+                index: 0,
+                count: 1,
+            },
+            payload: encode_canonical(&Value::Array(vec![
+                Value::Uint(u64::from(TYPE_ENTRIES)),
+                Value::Array(members),
+            ])),
+            piece_sig: [0; 64],
+        },
+        epoch: tip.epoch,
+    });
+    EntryScanner::from_context(OpenContext {
+        encrypted: authenticated.encrypted_slots().unwrap().into(),
+        authenticated,
+        stream_index: fixture.stream_index,
+        writer_generation: 1,
+        conv: [9; 32],
+        tip,
+    })
+}
+
+#[test]
+fn strict_batch_own_commit_members_can_open_in_reverse_array_order() {
+    let opened = strict_own_batch([8, 7]).open_own_commit_at(7, 2).unwrap();
+    assert_eq!(
+        opened
+            .entries
+            .iter()
+            .map(|entry| entry.position.counter)
+            .collect::<Vec<_>>(),
+        [7, 8]
+    );
+}
+
+#[test]
+fn strict_batch_own_commit_does_not_try_past_its_range() {
+    assert_eq!(
+        strict_own_batch([7, 9]).open_own_commit_at(7, 2).err(),
+        Some(ReceiveError::Unopenable)
+    );
+}
+
+#[test]
+fn strict_batch_validation_rejects_different_epochs() {
+    let mut entries = [reference_audit_entry(), reference_audit_entry()];
+    entries[1].position.epoch += 1;
+    entries[1].position.counter += 1;
+    assert_eq!(validate_batch(&mut entries), Err(ReceiveError::Position));
 }

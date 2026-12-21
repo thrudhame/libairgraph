@@ -3417,11 +3417,60 @@ fn genuine_piece_and_outer_cannot_hide_inner_signature_or_position_tampering() {
         verify_open_entry(knowledge, &boxed, &[10], 0..4, 8).err(),
         Some(ReceiveError::Position)
     );
-    let boxed = authenticated_batch(&state, &[inner_case(1, 1), inner_case(0, 999)]);
+    let mut invalid = inner_case(1, 100);
+    invalid.position.epoch = 11;
+    let boxed = authenticated_batch(&state, &[inner_case(0, 100), invalid]);
     assert_eq!(
         verify_open_entry(knowledge, &boxed, &[10], 0..4, 8).err(),
         Some(ReceiveError::Position)
     );
+}
+
+#[test]
+fn strict_batch_readers_accept_reversed_consecutive_positions() {
+    let state = snapshot(7);
+    let knowledge = knowledge(&state);
+    let boxed = authenticated_batch(&state, &[inner_case(1, 1), inner_case(0, 999)]);
+    let strict = verify_open_entry(knowledge, &boxed, &[10], 0..2, 8);
+    let incremental = EntryScanner::new(knowledge, &boxed, &[10], 8)
+        .unwrap()
+        .advance(4);
+    assert!(
+        strict.is_ok() && matches!(&incremental, Ok(Some(_))),
+        "range reader error: {:?}; incremental reader error: {:?}",
+        strict.as_ref().err(),
+        incremental.as_ref().err()
+    );
+    let strict = strict.unwrap();
+    let incremental = incremental.unwrap().unwrap();
+    for opened in [strict, incremental] {
+        let counters: Vec<_> = opened
+            .entries
+            .iter()
+            .map(|entry| entry.position.counter)
+            .collect();
+        assert_eq!(counters, [0, 1]);
+    }
+}
+
+#[test]
+fn strict_batch_readers_reject_gaps_and_duplicate_positions() {
+    let state = snapshot(7);
+    let knowledge = knowledge(&state);
+    for counters in [[2, 0], [1, 1]] {
+        let boxed = authenticated_batch(&state, &counters.map(|counter| inner_case(counter, 1)));
+        assert_eq!(
+            verify_open_entry(knowledge, &boxed, &[10], 0..3, 8).err(),
+            Some(ReceiveError::Position)
+        );
+        assert_eq!(
+            EntryScanner::new(knowledge, &boxed, &[10], 8)
+                .unwrap()
+                .advance(6)
+                .err(),
+            Some(ReceiveError::Position)
+        );
+    }
 }
 
 #[test]
