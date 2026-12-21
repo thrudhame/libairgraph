@@ -283,6 +283,10 @@ impl DialScan {
         self.cancelled.clone()
     }
 
+    pub(super) fn started_at(&self) -> u64 {
+        self.unix_seconds
+    }
+
     pub(super) fn next(&mut self) -> io::Result<Option<DialItem>> {
         let cancelled = || {
             self.cancelled.load(Ordering::Relaxed)

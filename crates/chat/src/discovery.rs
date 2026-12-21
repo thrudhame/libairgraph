@@ -1,6 +1,7 @@
 use crate::dial::{Candidate, DialItem, DialScan};
 use crate::dns::Resolver;
 use crate::{Mode, render};
+use airgraph_core::dial::{dial_period, in_previous_period_grace};
 use airgraph_transport::NodeEvent;
 use airgraph_transport::blocking::BlockingNode;
 use airgraph_transport::driver::SystemClock;
@@ -92,17 +93,23 @@ struct ScanOptions {
 }
 
 impl ScanOptions {
-    fn open(&self, cancelled: Arc<AtomicBool>) -> io::Result<DialScan> {
+    fn open(&self, now: u64, cancelled: Arc<AtomicBool>) -> io::Result<DialScan> {
         let resolver = Resolver::new(self.dns)?;
-        let now = SystemClock::default().sample().map_err(io::Error::other)?;
-        DialScan::new(
-            resolver,
-            now.wall.0.as_secs(),
-            self.bind_ip,
-            self.domains.clone(),
-            cancelled,
-        )
+        DialScan::new(resolver, now, self.bind_ip, self.domains.clone(), cancelled)
     }
+}
+
+fn dial_time() -> io::Result<u64> {
+    Ok(SystemClock::default()
+        .sample()
+        .map_err(io::Error::other)?
+        .wall
+        .0
+        .as_secs())
+}
+
+fn scan_reusable(period: u64, grace: bool, now: u64) -> bool {
+    period == dial_period(now) && grace == in_previous_period_grace(now)
 }
 
 pub(super) struct InitialScan {
@@ -119,7 +126,7 @@ pub(super) fn first_candidate(
         domains,
         bind_ip: None,
     };
-    let mut scan = options.open(Arc::new(AtomicBool::new(false)))?;
+    let mut scan = options.open(dial_time()?, Arc::new(AtomicBool::new(false)))?;
     scan.watch_stop(&crate::STOP_REQUESTED);
     let Some(DialItem::Candidate(mut candidate)) = scan.next()? else {
         return Ok(None);
@@ -135,10 +142,12 @@ struct ScanWorker {
     requests: Sender<()>,
     results: Receiver<io::Result<Option<DialItem>>>,
     pending: bool,
+    started_at: u64,
 }
 
 impl ScanWorker {
-    fn spawn(options: ScanOptions, initial: Option<DialScan>) -> io::Result<Self> {
+    fn spawn(options: ScanOptions, initial: Option<DialScan>, now: u64) -> io::Result<Self> {
+        let started_at = initial.as_ref().map_or(now, DialScan::started_at);
         let cancelled = initial
             .as_ref()
             .map_or_else(|| Arc::new(AtomicBool::new(false)), DialScan::cancellation);
@@ -151,7 +160,7 @@ impl ScanWorker {
                 if request.recv().is_err() || scan_cancelled.load(Ordering::Relaxed) {
                     return;
                 }
-                let scan = initial.map_or_else(|| options.open(scan_cancelled.clone()), Ok);
+                let scan = initial.map_or_else(|| options.open(now, scan_cancelled.clone()), Ok);
                 let mut scan = match scan {
                     Ok(scan) => scan,
                     Err(error) => {
@@ -170,6 +179,7 @@ impl ScanWorker {
             requests,
             results,
             pending: false,
+            started_at,
         })
     }
 
@@ -321,15 +331,26 @@ impl StartupDiscovery {
     }
 
     fn request_scan(&mut self, fresh: bool, mode: Mode, out: &mut impl Write) -> io::Result<()> {
-        if fresh {
-            self.worker = None;
-            self.initial_scan = None;
-        }
         let request = (|| {
+            let now = dial_time()?;
+            let started_at = self
+                .worker
+                .as_ref()
+                .map(|worker| worker.started_at)
+                .or_else(|| self.initial_scan.as_ref().map(DialScan::started_at));
+            if fresh
+                || started_at.is_some_and(|start| {
+                    !scan_reusable(dial_period(start), in_previous_period_grace(start), now)
+                })
+            {
+                self.worker = None;
+                self.initial_scan = None;
+            }
             if self.worker.is_none() {
                 self.worker = Some(ScanWorker::spawn(
                     self.options.clone(),
                     self.initial_scan.take(),
+                    now,
                 )?);
             }
             self.worker.as_mut().expect("scan worker").request_next()
@@ -393,6 +414,24 @@ mod tests {
     use std::net::UdpSocket;
     use std::sync::atomic::AtomicU64;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_scan_is_reused_only_in_its_original_period_and_grace_window() {
+        use airgraph_core::dial::DIAL_PERIOD_HOURS;
+        use airgraph_wire::v0::NETWORK_EPOCH_HOURS;
+
+        let period = 2;
+        let period_start = period * DIAL_PERIOD_HOURS * 3600;
+        let grace_end = period_start + NETWORK_EPOCH_HOURS * 3600;
+        let next_period = period_start + DIAL_PERIOD_HOURS * 3600;
+        assert!(scan_reusable(period, true, grace_end - 1));
+        assert!(!scan_reusable(period, true, grace_end));
+        assert!(scan_reusable(period, false, grace_end));
+        assert!(!scan_reusable(period, false, grace_end - 1));
+        assert!(scan_reusable(period, false, next_period - 1));
+        assert!(!scan_reusable(period, false, next_period));
+        assert!(!scan_reusable(period, true, next_period));
+    }
 
     #[test]
     fn startup_and_join_events_drive_discovery_transitions() {
