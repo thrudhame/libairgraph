@@ -14,6 +14,8 @@ mod delivery_wait;
 mod first_contact_chat;
 #[path = "support/knock_udp.rs"]
 mod knock_udp;
+#[path = "support/port_wait.rs"]
+mod port_wait;
 use chat_command::chat_command;
 use delivery_wait::DELIVERY_WAIT;
 
@@ -22,13 +24,12 @@ fn local_socket() -> UdpSocket {
 }
 
 fn session(data: &Path, mode: &str, seeds: &[&str], commands: &str) -> Output {
-    let port = local_socket().local_addr().unwrap().port();
     let mut command = chat_command(None);
     command
         .arg(mode)
         .arg("--data")
         .arg(data)
-        .args(["--ip", "127.0.0.1", "--port", &port.to_string()])
+        .args(["--ip", "127.0.0.1"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

@@ -28,12 +28,16 @@ mod dial;
 #[allow(dead_code)]
 #[path = "../src/dns.rs"]
 mod dns;
+#[path = "support/port_wait.rs"]
+mod port_wait;
 use chat_command::chat_command;
+use port_wait::wait_for_udp_port;
 
 const A: u16 = 1;
 const TXT: u16 = 16;
 const AAAA: u16 = 28;
 const DOMAIN: &str = "example.org";
+const WAIT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 struct Query {
@@ -303,7 +307,7 @@ impl DialClient {
     }
 
     fn wait_for(&mut self, expected: &str, mut hub: Option<&mut BlockingNode>) {
-        let deadline = Instant::now() + Duration::from_secs(180);
+        let deadline = Instant::now() + WAIT;
         if self.seen.is_empty() {
             // Startup saves the actual port before it prints any stdout.
             let first = self
@@ -1180,7 +1184,7 @@ fn saved_pointer_precedes_sticker_until_the_saved_hub_stops_answering() {
 
     saved_hub.stop().unwrap();
     drop(saved_hub);
-    let _silent_saved = UdpSocket::bind(saved).unwrap();
+    let _silent_saved = wait_for_udp_port(saved, WAIT);
     let mut reopened = DialClient::start(&data, dns.addr, &sticker);
     reopened.wait_for("network\tsearching", Some(&mut replacement_hub));
     assert_join(&mut reopened, &mut replacement_hub);

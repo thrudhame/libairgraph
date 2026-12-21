@@ -11,6 +11,9 @@ use delivery_wait::DELIVERY_WAIT;
 #[path = "support/chat_command.rs"]
 mod chat_command;
 use chat_command::chat_command;
+#[path = "support/port_wait.rs"]
+mod port_wait;
+use port_wait::{wait_for_event, wait_for_udp_port};
 
 const WAIT: Duration = Duration::from_secs(150);
 
@@ -111,16 +114,9 @@ impl Participant {
     }
 
     fn wait_for_exit(&mut self) {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            if let Some(exit) = self.child.try_wait().unwrap() {
-                let trace: Vec<_> = self.trace.try_iter().collect();
-                assert!(exit.success(), "{exit}: {trace:?}");
-                break;
-            }
-            assert!(Instant::now() < deadline, "chat did not exit");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let exit = wait_for_event(WAIT, "chat to exit", || self.child.try_wait().unwrap());
+        let trace: Vec<_> = self.trace.try_iter().collect();
+        assert!(exit.success(), "{exit}: {trace:?}");
     }
 
     #[cfg(unix)]
@@ -161,7 +157,7 @@ fn no_input_survives_eof_then_stops_cleanly_on_both_signals() {
         );
         hub.ready();
         hub.interrupt(signal);
-        UdpSocket::bind(addr).unwrap();
+        drop(wait_for_udp_port(addr, WAIT));
     }
 }
 

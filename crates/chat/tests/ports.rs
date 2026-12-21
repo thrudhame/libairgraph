@@ -9,6 +9,11 @@ use std::time::Duration;
 #[path = "support/chat_command.rs"]
 mod chat_command;
 use chat_command::chat_command;
+#[path = "support/port_wait.rs"]
+mod port_wait;
+use port_wait::wait_for_udp_port;
+
+const WAIT: Duration = Duration::from_secs(150);
 
 fn local_socket(port: u16) -> UdpSocket {
     UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap()
@@ -54,7 +59,7 @@ impl Chat {
     fn bound_port(&self, data: &Path) -> u16 {
         let line = self
             .first_line
-            .recv_timeout(Duration::from_secs(150))
+            .recv_timeout(WAIT)
             .expect("waiting for chat startup")
             .unwrap();
         assert!(
@@ -96,6 +101,7 @@ fn fresh_chat_uses_an_os_port_and_remembers_it_on_reopen() {
     let first = Chat::start(&data, &seed, None);
     let port = first.bound_port(&data);
     assert!(first.stop().is_empty());
+    drop(wait_for_udp_port((Ipv4Addr::LOCALHOST, port).into(), WAIT));
     let reopened = Chat::start(&data, &seed, None);
     assert_eq!(reopened.bound_port(&data), port);
     assert!(reopened.stop().is_empty());
@@ -136,6 +142,10 @@ fn explicit_port_replaces_the_remembered_port() {
     let chat = Chat::start(data, &seed, Some(explicit));
     assert_eq!(chat.bound_port(data), explicit);
     assert!(chat.stop().is_empty());
+    drop(wait_for_udp_port(
+        (Ipv4Addr::LOCALHOST, explicit).into(),
+        WAIT,
+    ));
     let reopened = Chat::start(data, &seed, None);
     assert_eq!(reopened.bound_port(data), explicit);
     assert!(reopened.stop().is_empty());
