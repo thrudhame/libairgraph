@@ -528,13 +528,18 @@ impl<W: Write> Terminal<W> {
     }
 
     pub fn commit_input(&mut self) -> io::Result<()> {
-        let newline = if self.mode == Mode::Interactive {
+        let newline: &[u8] = if self.mode == Mode::Interactive {
             let columns = self.columns();
+            let mut newline = b"\r\n".as_slice();
             if let Some(drawn) = &self.drawn {
                 let layout = drawn.layout(columns);
                 layout.end().move_from(&mut self.out, layout.cursor())?;
+                if layout.ends_at_margin {
+                    // The margin-ending draft already advanced to the output row.
+                    newline = b"";
+                }
             }
-            &b"\r\n"[..]
+            newline
         } else {
             b"\n"
         };
@@ -846,6 +851,25 @@ mod tests {
         ] {
             type_key(&mut terminal, &mut screen, &mut editor, Key::Char(ch));
             screen.draft(&format!("{PROMPT}{text}"), 1, col);
+        }
+    }
+
+    #[test]
+    fn submitting_a_margin_ending_draft_uses_the_next_row_for_output() {
+        let text = "12345678";
+        for cursor in [0, text.len()] {
+            let mut terminal = terminal_at(20);
+            let mut screen = Screen::new(20);
+            screen.translate_newlines = false;
+            terminal.redraw_prompt(Some(LABEL), (text, cursor)).unwrap();
+            terminal.commit_input().unwrap();
+            terminal
+                .show_with_edit(b"Command output\n", None, Some(("", 0)))
+                .unwrap();
+            replay(&mut terminal, &mut screen);
+            assert_eq!(screen.row(0), format!("{PROMPT}{text}"));
+            assert_eq!(screen.row(1).trim_end(), "Command output");
+            assert_eq!(screen.row(2).trim_end(), ">");
         }
     }
 

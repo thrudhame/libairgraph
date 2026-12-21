@@ -430,7 +430,8 @@ mod windows {
             if GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) == 0 {
                 return None;
             }
-            usize::try_from(i32::from(info.srWindow.Right) - i32::from(info.srWindow.Left) + 1).ok()
+            // The console wraps at the buffer edge, even if the window is narrower.
+            usize::try_from(info.dwSize.X).ok()
         }
     }
 
