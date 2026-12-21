@@ -65,14 +65,23 @@ pub fn message(
     time: &str,
     label: &str,
     inactive: bool,
+    late: bool,
     text: &str,
 ) -> io::Result<()> {
     let text = one_line(text);
-    match mode {
-        Mode::Plain => writeln!(out, "[{time}] {}: {text}", format_target_token(label)),
-        Mode::Interactive if inactive => writeln!(out, "[{time}] [new in {label}] {label}: {text}"),
-        Mode::Interactive => writeln!(out, "[{time}] {label}: {text}"),
+    if mode == Mode::Plain {
+        return writeln!(out, "[{time}] {}: {text}", format_target_token(label));
     }
+    write!(out, "[{time}] ")?;
+    if inactive {
+        write!(out, "[new in {label}] ")?;
+    }
+    let marker = if late {
+        " (earlier message, arrived late)"
+    } else {
+        ""
+    };
+    writeln!(out, "{label}{marker}: {text}")
 }
 
 pub fn error(out: &mut impl Write, mode: Mode, detail: impl std::fmt::Display) -> io::Result<()> {
@@ -1116,12 +1125,22 @@ mod tests {
         }
 
         let mut lines = Vec::new();
-        message(&mut lines, Mode::Plain, "12:00", "Friend: A", true, "hello").unwrap();
+        message(
+            &mut lines,
+            Mode::Plain,
+            "12:00",
+            "Friend: A",
+            true,
+            true,
+            "hello",
+        )
+        .unwrap();
         message(
             &mut lines,
             Mode::Plain,
             "12:00",
             "Friend",
+            false,
             false,
             "A: hello\r\n\x1b",
         )
@@ -1146,11 +1165,23 @@ mod tests {
         let mut screen = Screen::new(80);
         terminal.show(b"Connecting...\n", Some("ark")).unwrap();
         let mut lines = Vec::new();
-        message(&mut lines, Mode::Interactive, "12:00", "bob", true, "hi").unwrap();
+        message(
+            &mut lines,
+            Mode::Interactive,
+            "12:00",
+            "bob",
+            true,
+            true,
+            "hi",
+        )
+        .unwrap();
         terminal.show(&lines, Some("ark")).unwrap();
         replay(&mut terminal, &mut screen);
         assert_eq!(screen.row(0).trim_end(), "Connecting...");
-        assert_eq!(screen.row(1).trim_end(), "[12:00] [new in bob] bob: hi");
+        assert_eq!(
+            screen.row(1).trim_end(),
+            "[12:00] [new in bob] bob (earlier message, arrived late): hi"
+        );
         assert_eq!(screen.row(2).trim_end(), "[ark]>");
         assert_eq!(screen.cursor, (2, 7));
     }
@@ -1162,7 +1193,16 @@ mod tests {
         terminal.show(b"", Some("ark")).unwrap();
         terminal.redraw_prompt(Some("ark"), ("hélo", 3)).unwrap();
         let mut lines = Vec::new();
-        message(&mut lines, Mode::Interactive, "12:00", "bob", true, "hi").unwrap();
+        message(
+            &mut lines,
+            Mode::Interactive,
+            "12:00",
+            "bob",
+            true,
+            false,
+            "hi",
+        )
+        .unwrap();
         terminal
             .show_with_edit(&lines, Some("ark"), Some(("hélo", 3)))
             .unwrap();

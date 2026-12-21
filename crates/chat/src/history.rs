@@ -1,8 +1,9 @@
 //! Chat-owned records, kept outside the library store and under its writer lock.
 use airgraph_chat_contacts::{Id, hex};
 use airgraph_core::contract::CommandId;
+use airgraph_core::stream::Position;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,12 @@ pub struct Record {
     pub dir: Direction,
     pub entry_id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counter: Option<u64>,
 }
 
 impl Record {
@@ -30,8 +37,44 @@ impl Record {
             dir,
             entry_id: hex(&entry_id),
             text,
+            author: None,
+            epoch: None,
+            counter: None,
         }
     }
+
+    pub fn with_position(mut self, author: Option<Id>, position: Position) -> Self {
+        self.author = author.as_ref().map(hex);
+        self.epoch = Some(position.epoch);
+        self.counter = Some(position.counter);
+        self
+    }
+
+    fn writer_position(&self) -> Option<(&str, Position)> {
+        Some((
+            self.author.as_deref()?,
+            Position {
+                epoch: self.epoch?,
+                counter: self.counter?,
+            },
+        ))
+    }
+}
+
+fn is_late(highest_for_writer: Option<Position>, position: Position) -> bool {
+    highest_for_writer.is_some_and(|highest| position < highest)
+}
+
+fn place(rows: &[Record], new: &Record) -> usize {
+    let Some((author, position)) = new.writer_position() else {
+        return rows.len();
+    };
+    rows.iter()
+        .position(|row| {
+            row.writer_position()
+                .is_some_and(|(writer, stored)| writer == author && stored > position)
+        })
+        .unwrap_or(rows.len())
 }
 
 pub fn unix_elapsed() -> Duration {
@@ -94,7 +137,14 @@ fn sync_directory(_: &Path) -> io::Result<()> {
 pub struct Log {
     path: PathBuf,
     records: Vec<Record>,
-    by_entry: BTreeMap<String, usize>,
+    by_entry: HashMap<String, usize>,
+    highest_by_writer: HashMap<String, Position>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Append {
+    Duplicate,
+    Stored { late: bool },
 }
 
 impl Log {
@@ -103,7 +153,8 @@ impl Log {
         let mut log = Self {
             path,
             records: Vec::new(),
-            by_entry: BTreeMap::new(),
+            by_entry: HashMap::new(),
+            highest_by_writer: HashMap::new(),
         };
         match ensure_private(&log.path, false) {
             Ok(()) => log.load()?,
@@ -155,18 +206,33 @@ impl Log {
         Ok(true)
     }
 
-    fn index(&mut self, record: Record) -> io::Result<()> {
-        if !self.duplicate(&record)? {
-            self.by_entry
-                .insert(record.entry_id.clone(), self.records.len());
-            self.records.push(record);
+    fn index(&mut self, record: Record) -> io::Result<Append> {
+        if self.duplicate(&record)? {
+            return Ok(Append::Duplicate);
         }
-        Ok(())
+        let mut index = self.records.len();
+        if let Some((author, position)) = record.writer_position() {
+            if is_late(self.highest_by_writer.get(author).copied(), position) {
+                index = place(&self.records, &record);
+            } else {
+                self.highest_by_writer.insert(author.to_owned(), position);
+            }
+        }
+        let late = index < self.records.len();
+        for row in &self.records[index..] {
+            *self
+                .by_entry
+                .get_mut(&row.entry_id)
+                .expect("indexed history row") += 1;
+        }
+        self.by_entry.insert(record.entry_id.clone(), index);
+        self.records.insert(index, record);
+        Ok(Append::Stored { late })
     }
 
-    pub fn append(&mut self, record: Record) -> io::Result<bool> {
+    pub fn append(&mut self, record: Record) -> io::Result<Append> {
         if self.duplicate(&record)? {
-            return Ok(false);
+            return Ok(Append::Duplicate);
         }
         let mut options = OpenOptions::new();
         options.create(true).append(true);
@@ -183,8 +249,7 @@ impl Log {
         file.flush()?;
         file.sync_all()?;
         sync_directory(self.path.parent().expect("history log parent"))?;
-        self.index(record)?;
-        Ok(true)
+        self.index(record)
     }
 
     pub fn tail(&self, count: usize) -> &[Record] {
@@ -260,14 +325,140 @@ impl PendingSends {
 mod tests {
     use super::*;
 
+    fn position_record(id: u8, author: u8, epoch: u64, counter: u64) -> Record {
+        Record::new(0, Direction::In, [id; 32], id.to_string())
+            .with_position(Some([author; 32]), Position { epoch, counter })
+    }
+
+    #[test]
+    fn place_compares_only_complete_positions_from_the_same_writer() {
+        let legacy = Record::new(0, Direction::In, [8; 32], "legacy".into());
+        let mut partial = position_record(7, 1, 2, 9);
+        partial.counter = None;
+        let rows = [
+            legacy,
+            position_record(1, 1, 1, 3),
+            position_record(2, 2, 3, 9),
+            partial,
+            position_record(3, 1, 2, 0),
+        ];
+        assert_eq!(place(&rows, &position_record(4, 1, 2, 1)), rows.len());
+        assert_eq!(place(&rows, &position_record(4, 1, 1, 2)), 1);
+        assert_eq!(place(&rows, &position_record(4, 1, 1, 3)), 4);
+        assert_eq!(place(&rows, &position_record(4, 3, 0, 0)), rows.len());
+        assert_eq!(place(&rows, &rows[3]), rows.len());
+    }
+
+    #[test]
+    fn a_position_is_late_only_below_its_writers_highest() {
+        let at = |epoch, counter| Position { epoch, counter };
+        let highest = Some(at(2, 3));
+        assert!(!is_late(None, at(1, 9)));
+        assert!(is_late(highest, at(1, 9)));
+        assert!(is_late(highest, at(2, 2)));
+        assert!(!is_late(highest, at(2, 3)));
+        assert!(!is_late(highest, at(2, 4)));
+        assert!(!is_late(highest, at(3, 0)));
+    }
+
+    #[test]
+    fn history_log_replays_late_placement_without_rewriting_old_rows() {
+        let kit = tempfile::tempdir().unwrap();
+        let directory = open_directory(kit.path()).unwrap();
+        let mut log = Log::open(&directory, &[9; 32]).unwrap();
+        let legacy = Record::new(0, Direction::In, [5; 32], "legacy".into());
+        for row in [
+            legacy,
+            position_record(3, 1, 2, 3),
+            position_record(6, 2, 2, 2),
+        ] {
+            assert_eq!(log.append(row).unwrap(), Append::Stored { late: false });
+        }
+        let before = fs::read(&log.path).unwrap();
+        assert_eq!(
+            log.append(position_record(2, 1, 2, 2)).unwrap(),
+            Append::Stored { late: true },
+        );
+        assert!(fs::read(&log.path).unwrap().starts_with(&before));
+        assert_eq!(
+            log.append(position_record(6, 2, 2, 2)).unwrap(),
+            Append::Duplicate,
+        );
+        let texts = |log: &Log| {
+            log.tail(4)
+                .iter()
+                .map(|row| row.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(texts(&log), ["legacy", "2", "3", "6"]);
+        let reopened = Log::open(&directory, &[9; 32]).unwrap();
+        assert_eq!(texts(&reopened), texts(&log));
+        let legacy = &reopened.tail(4)[0];
+        assert_eq!(
+            (&legacy.author, legacy.epoch, legacy.counter),
+            (&None, None, None)
+        );
+    }
+
+    #[test]
+    fn history_fast_path_matches_place_on_a_mixed_sequence() {
+        let kit = tempfile::tempdir().unwrap();
+        let directory = open_directory(kit.path()).unwrap();
+        let id = [9; 32];
+        let mut log = Log::open(&directory, &id).unwrap();
+        let rows = || {
+            let mut partial = position_record(4, 1, 3, 1);
+            partial.counter = None;
+            [
+                Record::new(0, Direction::In, [0; 32], "old-format row".into()),
+                position_record(1, 1, 1, 1),
+                position_record(2, 2, 1, 7),
+                position_record(3, 1, 1, 9),
+                partial,
+                position_record(5, 1, 1, 3),
+                position_record(10, 1, 1, 5),
+                position_record(6, 1, 1, 9),
+                position_record(7, 2, 1, 2),
+                Record::new(0, Direction::In, [8; 32], "unknown writer".into()).with_position(
+                    None,
+                    Position {
+                        epoch: 3,
+                        counter: 9,
+                    },
+                ),
+                position_record(9, 1, 2, 0),
+            ]
+        };
+        let mut expected = Vec::new();
+        for (row, reference) in rows().into_iter().zip(rows()) {
+            let index = place(&expected, &reference);
+            assert_eq!(
+                log.append(row).unwrap(),
+                Append::Stored {
+                    late: index < expected.len()
+                }
+            );
+            expected.insert(index, reference);
+        }
+        let entry_ids = |rows: &[Record]| {
+            rows.iter()
+                .map(|row| row.entry_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(entry_ids(log.tail(usize::MAX)), entry_ids(&expected));
+        let log = Log::open(&directory, &id).unwrap();
+        assert_eq!(entry_ids(log.tail(usize::MAX)), entry_ids(&expected));
+    }
+
     #[test]
     fn log_reopens_deduplicates_and_recovers_an_interrupted_tail() {
         let kit = tempfile::tempdir().unwrap();
         let directory = open_directory(kit.path()).unwrap();
         let mut log = Log::open(&directory, &[1; 32]).unwrap();
-        assert!(
+        assert_eq!(
             log.append(Record::new(1, Direction::In, [2; 32], "hi".into()))
-                .unwrap()
+                .unwrap(),
+            Append::Stored { late: false },
         );
         let path = log.path.clone();
         let first = fs::read(&path).unwrap();
@@ -277,15 +468,17 @@ mod tests {
         drop(writer);
         let mut reopened = Log::open(&directory, &[1; 32]).unwrap();
         assert_eq!(reopened.tail(20).len(), 1);
-        assert!(
-            !reopened
+        assert_eq!(
+            reopened
                 .append(Record::new(3, Direction::In, [2; 32], "hi".into()))
-                .unwrap()
+                .unwrap(),
+            Append::Duplicate,
         );
-        assert!(
+        assert_eq!(
             reopened
                 .append(Record::new(4, Direction::Out, [3; 32], "back".into()))
-                .unwrap()
+                .unwrap(),
+            Append::Stored { late: false },
         );
         let reopened = Log::open(&directory, &[1; 32]).unwrap();
         assert_eq!(reopened.tail(20).len(), 2);

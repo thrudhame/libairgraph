@@ -3417,11 +3417,60 @@ fn genuine_piece_and_outer_cannot_hide_inner_signature_or_position_tampering() {
         verify_open_entry(knowledge, &boxed, &[10], 0..4, 8).err(),
         Some(ReceiveError::Position)
     );
-    let boxed = authenticated_batch(&state, &[inner_case(1, 1), inner_case(0, 999)]);
+    let mut invalid = inner_case(1, 100);
+    invalid.position.epoch = 11;
+    let boxed = authenticated_batch(&state, &[inner_case(0, 100), invalid]);
     assert_eq!(
         verify_open_entry(knowledge, &boxed, &[10], 0..4, 8).err(),
         Some(ReceiveError::Position)
     );
+}
+
+#[test]
+fn strict_batch_readers_accept_reversed_consecutive_positions() {
+    let state = snapshot(7);
+    let knowledge = knowledge(&state);
+    let boxed = authenticated_batch(&state, &[inner_case(1, 1), inner_case(0, 999)]);
+    let strict = verify_open_entry(knowledge, &boxed, &[10], 0..2, 8);
+    let incremental = EntryScanner::new(knowledge, &boxed, &[10], 8)
+        .unwrap()
+        .advance(4);
+    assert!(
+        strict.is_ok() && matches!(&incremental, Ok(Some(_))),
+        "range reader error: {:?}; incremental reader error: {:?}",
+        strict.as_ref().err(),
+        incremental.as_ref().err()
+    );
+    let strict = strict.unwrap();
+    let incremental = incremental.unwrap().unwrap();
+    for opened in [strict, incremental] {
+        let counters: Vec<_> = opened
+            .entries
+            .iter()
+            .map(|entry| entry.position.counter)
+            .collect();
+        assert_eq!(counters, [0, 1]);
+    }
+}
+
+#[test]
+fn strict_batch_readers_reject_gaps_and_duplicate_positions() {
+    let state = snapshot(7);
+    let knowledge = knowledge(&state);
+    for counters in [[2, 0], [1, 1]] {
+        let boxed = authenticated_batch(&state, &counters.map(|counter| inner_case(counter, 1)));
+        assert_eq!(
+            verify_open_entry(knowledge, &boxed, &[10], 0..3, 8).err(),
+            Some(ReceiveError::Position)
+        );
+        assert_eq!(
+            EntryScanner::new(knowledge, &boxed, &[10], 8)
+                .unwrap()
+                .advance(6)
+                .err(),
+            Some(ReceiveError::Position)
+        );
+    }
 }
 
 #[test]
@@ -4336,6 +4385,113 @@ fn c08_message_counters(kernel: &kernel::Kernel) -> Vec<u64> {
         .collect()
 }
 
+fn message_order_boxes(writer: &Snapshot, counters_by_box_id: &[u64]) -> Vec<VerifiedBox> {
+    // Select one fixture from each disjoint box-ID band so the input
+    // permutation is independent of the order in which START finds the boxes.
+    let band_count = counters_by_box_id.len();
+    counters_by_box_id
+        .iter()
+        .enumerate()
+        .map(|(band, &counter)| {
+            (1..=200u8)
+                .map(|tag| {
+                    let mut blob_ref = [tag; 32];
+                    blob_ref[0] = counter as u8;
+                    authenticated_batch_variant(writer, &[inner_case(counter, 1)], tag, blob_ref)
+                })
+                .find(|boxed| usize::from(boxed.id()[0]) * band_count / 256 == band)
+                .expect("a deterministic box ID in the requested fixture band")
+        })
+        .collect()
+}
+
+fn message_order_reader(
+    mut state: Snapshot,
+    boxes: Vec<VerifiedBox>,
+    max_counter_trials: u64,
+    root: &std::path::Path,
+) -> kernel::Kernel {
+    let now = wall(72000);
+    state.held.extend(
+        boxes
+            .into_iter()
+            .map(|boxed| (boxed.placement(), boxed, now)),
+    );
+    let config = NodeConfig {
+        max_counter_trials,
+        ..c06_config()
+    };
+    let mut kernel = kernel::Kernel::new(root, vec![config], vec![state], now);
+    kernel.command(0, Command::Start);
+    kernel
+}
+
+#[test]
+fn message_order_lower_counter_precedes_box_that_could_open_first() {
+    let writer = snapshot(7);
+    let boxes = message_order_boxes(&writer, &[4, 1]);
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = message_order_reader(listener(&writer), boxes, 5, root.path());
+    kernel.until_process_marker(0, 0);
+    kernel.drain();
+    assert_eq!(c08_message_counters(&kernel), [1, 4]);
+}
+
+#[test]
+fn message_order_four_single_entry_boxes_follow_one_writer() {
+    let writer = snapshot(7);
+    let boxes = message_order_boxes(&writer, &[1, 3, 2, 0]);
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = message_order_reader(listener(&writer), boxes, 16, root.path());
+    kernel.until_process_marker(0, 0);
+    kernel.drain();
+    assert_eq!(c08_message_counters(&kernel), [0, 1, 2, 3]);
+}
+
+#[test]
+fn message_order_an_unopened_slot_does_not_block_another_writer() {
+    let now = wall(72000);
+    let a = fixture_identity(10);
+    let b = fixture_identity(20);
+    let (mut writer_a, writer_b) = established_pair(12, 2, &a, &b, now);
+    let mut boxes = message_order_boxes(&writer_a, &[1, 0]);
+    boxes.extend(message_order_boxes(&writer_b, &[1, 0]));
+    let mut unresolved = inner_case(2, 1);
+    unresolved.key_counter = u64::MAX;
+    let unreadable = authenticated_batch_variant(&writer_a, &[unresolved], 90, [230; 32]);
+    let unreadable_id = unreadable.id();
+    boxes.push(unreadable);
+    writer_a.sole_conversation_mut().unwrap().author = None;
+    let root = tempfile::tempdir().unwrap();
+    let mut kernel = message_order_reader(writer_a, boxes, 6, root.path());
+    kernel.until(|k| c08_message_counters(k).len() == 4);
+    for writer in [a, b] {
+        let cert = cert_digest(&writer.cert).unwrap();
+        let counters: Vec<_> = kernel
+            .events
+            .iter()
+            .filter_map(|(_, event)| match event {
+                NodeEvent::Message {
+                    author_cert,
+                    position,
+                    ..
+                } if *author_cert == cert => Some(position.counter),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(counters, [0, 1]);
+    }
+    assert!(
+        kernel
+            .recovered(0)
+            .batch
+            .remaining
+            .unwrap()
+            .contains(&unreadable_id)
+    );
+    assert_eq!(kernel.journal_marker(0), None);
+}
+
 #[test]
 fn c10_missing_parent_is_durable_without_blocking_delivery() {
     let writer = snapshot(7);
@@ -5018,6 +5174,10 @@ fn c14_reopen_before_marker(ack: bool) {
         panic!("expected exactly one Message at the crash cut, got {delivered:?}");
     };
     let first = *first;
+    assert_eq!(
+        first, fixtures[0].0,
+        "the first receipt follows chain order"
+    );
     let (_, _, completed_body, completed_piece) =
         fixtures.iter().find(|f| f.0 == first).copied().unwrap();
     let (second, remaining_box, remaining_body, remaining_piece) =
@@ -5088,14 +5248,12 @@ fn c14_reopen_before_marker(ack: bool) {
         1,
         "unfinished body must still run PROCESS"
     );
-    let mut required = vec![second];
-    if !ack {
-        required.push(first);
-    }
-    let mut actual = messages(restarted);
-    actual.sort();
-    required.sort();
-    assert_eq!(actual, required);
+    let required = if ack {
+        vec![second]
+    } else {
+        vec![first, second]
+    };
+    assert_eq!(messages(restarted), required);
 }
 
 #[test]

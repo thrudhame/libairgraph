@@ -37,6 +37,9 @@ use crate::registration::{Ladder, Registrations};
 use crate::ring::{Lookup, NamedLookup, OwnIdWalk, PathObservation, Ring, RingPhase};
 use crate::seats::{NodeId, class_of, seat_members, stripe_member};
 use crate::stream::{Position, erase_value, stream_shelf};
+use crate::stream_scan::{
+    OpenKey, StreamKey, TrialCursors, next_receipt_retry, next_stream, next_trial,
+};
 use crate::tenant::{
     DroppedBoxes, MergeResult, ReadBoxBody, ReaderMembership, ReaderProjection, Shelf, Tenant,
     TenantOwner, VerifiedBox,
@@ -1758,12 +1761,6 @@ impl Publication {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct OpenKey {
-    blob: [u8; 32],
-    conversation: [u8; 32],
-}
-
 struct PendingArchive {
     transaction: TransactionId,
     prepared: Result<PreparedArchive, StepError>,
@@ -2194,7 +2191,7 @@ pub struct Node {
     batch_bodies: VecDeque<BodyWork>,
     next_batch: BTreeMap<[u8; 32], BodyWork>,
     open_turn: usize,
-    open_slice: Option<(OpenKey, u64)>,
+    open_slice: Option<(StreamKey, u64)>,
     copy_work: HashMap<CopyKey, CopyWork>,
     copy_consumers: HashMap<PullId, CopyKey>,
     knock_posts: HashSet<(GenerationContext, NodeId)>,
@@ -8177,7 +8174,7 @@ impl Node {
     fn accept_opened(
         &mut self,
         scanner: &ProcessScanner,
-        entries: Vec<VerifiedEntry>,
+        entry: Option<VerifiedEntry>,
         source: &VerifiedBox,
         replay: bool,
         expires: WallTime,
@@ -8217,7 +8214,7 @@ impl Node {
             .author
             .as_ref()
             .is_none_or(|author| author.identity.local.cert.device_pub != authenticated.signer());
-        for entry in entries {
+        if let Some(entry) = entry {
             let mut action = if peer && !piece_conflict {
                 classify_contact_entry(conv.opening.as_ref(), acceptance, &entry)
             } else {
@@ -8491,27 +8488,25 @@ impl Node {
         self.state.process_coverage.covers(hash, knowledge, &epochs)
     }
 
-    fn retry_members(
-        &self,
+    fn retry_members<'a>(
+        &'a self,
         hash: [u8; 32],
-        conv: &crate::recovery::Conversation,
-        proof: &ProcessProof,
-    ) -> Vec<ReceiptMember> {
+        conv: &'a crate::recovery::Conversation,
+        proof: &'a ProcessProof,
+    ) -> impl Iterator<Item = ReceiptMember> + 'a {
         let knowledge = &conv.knowledge;
-        if !conv
+        let eligible = conv
             .receive_epochs(self.current_wall(), self.private_receive_is_live())
             .contains(&proof.epoch)
-            || self.state.piece_history.conflicted(proof.piece)
-            || !knowledge
+            && !self.state.piece_history.conflicted(proof.piece)
+            && knowledge
                 .row(&proof.cert)
-                .is_some_and(|row| row.current_writer() && row.stream_index == proof.stream)
-        {
-            return Vec::new();
-        }
+                .is_some_and(|row| row.current_writer() && row.stream_index == proof.stream);
         proof
             .counters
             .iter()
-            .filter_map(|&counter| {
+            .filter(move |_| eligible)
+            .filter_map(move |&counter| {
                 let member = conv.reader.original_receipt(
                     hash,
                     proof.cert,
@@ -8523,7 +8518,32 @@ impl Node {
                 )?;
                 (!self.state.acknowledged.contains(&member.entry_id)).then_some(member)
             })
-            .collect()
+    }
+
+    fn receipt_retry_positions(
+        &self,
+        hash: [u8; 32],
+    ) -> impl Iterator<Item = (StreamKey, Position)> + '_ {
+        self.state
+            .conversations
+            .iter()
+            .filter_map(move |(&conversation, conv)| {
+                let proof = self
+                    .state
+                    .process_coverage
+                    .matching(&hash, &conv.knowledge)?;
+                self.retry_members(hash, conv, proof).next()?;
+                Some((
+                    StreamKey {
+                        conversation,
+                        stream: proof.stream,
+                    },
+                    Position {
+                        epoch: proof.epoch,
+                        counter: *proof.counters.first()?,
+                    },
+                ))
+            })
     }
 
     fn schedule_receipt_retry(&mut self) -> Result<Effects, StepError> {
@@ -8555,11 +8575,22 @@ impl Node {
     }
 
     fn resume_receipt_retry(&mut self, read: &mut ReadBoxBody<'_>) -> Result<Effects, StepError> {
-        let Some(hash) = self.receipt_retries.pop_first() else {
+        let candidates = self
+            .receipt_retries
+            .iter()
+            .map(|&hash| (hash, self.receipt_retry_positions(hash).min()));
+        let Some(hash) = next_receipt_retry(candidates) else {
             return Ok(Vec::new());
         };
+        self.receipt_retries.remove(&hash);
         self.receipt_retry_ran_in_wave = true;
         let mut effects = self.schedule_receipt_retry()?;
+        // A scanner turn with only retry-blocked streams stays parked.
+        // Reconsider those streams after retiring this re-offer, even if
+        // its original body is no longer available.
+        if !self.pending_open.is_empty() {
+            effects.extend(self.schedule_open_entries()?);
+        }
         let now = self.current_wall();
         let Some((source, received)) = self
             .state
@@ -8584,7 +8615,7 @@ impl Node {
             let Some(proof) = self.state.process_coverage.matching(&hash, &conv.knowledge) else {
                 continue;
             };
-            let members = self.retry_members(hash, conv, proof);
+            let members: Vec<_> = self.retry_members(hash, conv, proof).collect();
             if members.is_empty() {
                 continue;
             }
@@ -8653,14 +8684,7 @@ impl Node {
             )
             .filter(|(_, received)| !crate::clock::receipt_expired(*received, Self::ttl(), now))
             .map(|(boxed, _)| boxed.body_hash())
-            .filter(|&hash| {
-                self.state.conversations.values().any(|conv| {
-                    self.state
-                        .process_coverage
-                        .matching(&hash, &conv.knowledge)
-                        .is_some_and(|proof| !self.retry_members(hash, conv, proof).is_empty())
-                })
-            })
+            .filter(|&hash| self.receipt_retry_positions(hash).next().is_some())
             .collect();
         self.receipt_retries.extend(retries);
     }
@@ -8699,7 +8723,7 @@ impl Node {
                             conversation,
                         })
                     } else {
-                        !self.pending_open.keys().any(|key| key.blob == id)
+                        !self.has_pending_body(id)
                     }
             } else {
                 include_replay
@@ -8956,8 +8980,19 @@ impl Node {
         }
     }
 
+    fn has_pending_body(&self, blob: [u8; 32]) -> bool {
+        let first = OpenKey {
+            blob,
+            conversation: [0; 32],
+        };
+        self.pending_open
+            .range(first..)
+            .next()
+            .is_some_and(|(key, _)| key.blob == blob)
+    }
+
     fn complete_body_when_idle(&mut self, id: [u8; 32]) -> bool {
-        if self.pending_open.keys().any(|key| key.blob == id) {
+        if self.has_pending_body(id) {
             return false;
         }
         if self.opening_body_blocked(id) {
@@ -9002,7 +9037,7 @@ impl Node {
         // stale scanner immediately, then re-evaluate any still-live work
         // rather than completing it at the marker without a PROCESS result.
         for id in revisit {
-            if !self.pending_open.keys().any(|key| key.blob == id) {
+            if !self.has_pending_body(id) {
                 let (boxed, received) = &self.state.batch.processing[&id];
                 self.batch_bodies.push_back(BodyWork {
                     boxed: boxed.clone(),
@@ -9100,24 +9135,46 @@ impl Node {
         let mut changed = false;
         let mut effects = Vec::new();
         let yield_to_retry = self.receipt_retry_competes();
-        while budget != 0 && !self.pending_open.is_empty() {
-            // Keep the existing scanner rotation and full logical slice. If
-            // a previous scan left fewer trials than a fresh slice, finish
-            // the interrupted slice next turn before rotating again.
+        let retrying: BTreeSet<_> = self
+            .receipt_retries
+            .iter()
+            .flat_map(|&hash| self.receipt_retry_positions(hash).map(|(stream, _)| stream))
+            .collect();
+        let mut streams = BTreeMap::<_, Vec<_>>::new();
+        for (&key, work) in &self.pending_open {
+            let stream = StreamKey {
+                conversation: key.conversation,
+                stream: work.scanner.stream(),
+            };
+            if !retrying.contains(&stream) {
+                streams.entry(stream).or_default().push(key);
+            }
+        }
+        if streams.is_empty() {
+            return Ok(effects);
+        }
+        while budget != 0 && !streams.is_empty() {
+            // Finish an interrupted stream slice before rotating again.
             let (key, slice) = match self.open_slice.take() {
-                Some((key, slice)) if self.pending_open.contains_key(&key) => (key, slice),
+                Some((key, slice)) if streams.contains_key(&key) => (key, slice),
                 _ => {
-                    let index = self.open_turn % self.pending_open.len();
+                    let key = next_stream(streams.keys().copied(), self.open_turn);
                     self.open_turn = self.open_turn.wrapping_add(1);
-                    let key = *self
-                        .pending_open
-                        .keys()
-                        .nth(index)
-                        .expect("scanner selected");
                     (key, self.config.max_counter_trials)
                 }
             };
-            changed |= self.advance_receive_scanner(key, slice, &mut budget, &mut effects, read)?;
+            let offered = slice.min(budget);
+            let mut unused = offered;
+            let (progress, pending) =
+                self.advance_receive_stream(&streams[&key], &mut unused, &mut effects, read)?;
+            changed |= progress;
+            let spent = offered - unused;
+            budget -= spent;
+            if !pending {
+                streams.remove(&key);
+            } else if spent < slice {
+                self.open_slice = Some((key, slice - spent));
+            }
             if yield_to_retry {
                 // One logical slice, even if it finished early or produced
                 // no output. The existing scheduler will run the next token.
@@ -9135,90 +9192,120 @@ impl Node {
         }
     }
 
-    fn advance_receive_scanner(
+    fn advance_receive_stream(
         &mut self,
-        id: OpenKey,
-        slice: u64,
+        scanners: &[OpenKey],
         budget: &mut u64,
         effects: &mut Effects,
         read: &mut ReadBoxBody<'_>,
-    ) -> Result<bool, StepError> {
-        let PendingOpen {
-            mut scanner,
-            received,
-            source,
-            replay,
-            generation,
-            examined,
-        } = self.pending_open.remove(&id).expect("scanner selected");
-        if self.current_wall().0 >= received.0.saturating_add(Self::ttl()) {
-            return Ok(self.complete_body_when_idle(id.blob));
-        }
-        let offered = slice.min(*budget);
-        let mut unused = offered;
-        let entries = scanner.advance(&mut unused);
-        let spent = offered - unused;
-        *budget -= spent;
-        let finished = scanner.finished();
-        let mut changed = !entries.is_empty();
-        if changed || finished {
-            let expires = WallTime(received.0.saturating_add(Self::ttl()));
-            for entry in entries.iter().filter(|entry| entry.content().is_some()) {
-                self.message_validity
-                    .entry(entry.entry_id)
-                    .and_modify(|until| *until = (*until).max(expires))
-                    .or_insert(expires);
-            }
-            let (events, coverage) =
-                self.accept_opened(&scanner, entries, &source, replay, expires, read)?;
-            if let Some(counters) = coverage {
-                let authenticated = scanner.authenticated();
-                // Another family's examined window may have turned while
-                // this scanner was live. Retire it on the next calendar step.
-                self.expiry_examined |= examined.iter().any(|(conv, scope)| {
-                    !scope.live_for(self.state.conversations.get(conv), self.current_wall())
-                });
-                self.state.process_coverage.record(
-                    source.body_hash(),
-                    id.conversation,
-                    ProcessProof {
-                        generation,
-                        received,
-                        epoch: scanner.epoch(),
-                        piece: PieceId::of(authenticated.signer(), &authenticated.piece),
-                        cert: authenticated.cert,
-                        stream: scanner.stream(),
-                        counters,
-                        examined: (*examined).clone(),
-                    },
+    ) -> Result<(bool, bool), StepError> {
+        let now = self.current_wall();
+        let mut changed = false;
+        let mut cursors = TrialCursors::new();
+        for &key in scanners {
+            let Some(work) = self.pending_open.get(&key) else {
+                continue;
+            };
+            if crate::clock::receipt_expired(work.received, Self::ttl(), now)
+                || work.scanner.finished()
+            {
+                self.pending_open.remove(&key);
+                changed |= self.complete_body_when_idle(key.blob);
+            } else {
+                cursors.extend(
+                    work.scanner
+                        .next_positions()
+                        .map(|(position, slot)| (position, key, slot)),
                 );
-                self.note_snapshot_expiry(expires);
             }
-            changed |= !events.is_empty();
-            effects.extend(events.into_iter().map(|event| Self::emit(event, None)));
         }
+
+        // Every hit is at or above every previous hit among slots already
+        // in hand for this stream: each remaining cursor is at least that
+        // high. A later arrival starts at zero and catches up independently.
+        while *budget != 0 {
+            let Some((key, slot)) = next_trial(&cursors) else {
+                break;
+            };
+            cursors.pop_first();
+            let (progress, next) =
+                self.advance_receive_scanner(key, slot, budget, effects, read)?;
+            changed |= progress;
+            if let Some(position) = next {
+                cursors.insert((position, key, slot));
+            }
+        }
+        Ok((changed, !cursors.is_empty()))
+    }
+
+    fn advance_receive_scanner(
+        &mut self,
+        id: OpenKey,
+        slot: usize,
+        budget: &mut u64,
+        effects: &mut Effects,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<(bool, Option<Position>), StepError> {
+        let scanner = &mut self
+            .pending_open
+            .get_mut(&id)
+            .expect("scanner selected")
+            .scanner;
+        let entry = scanner.trial_slot(slot, budget);
+        let next = scanner.next_position(slot);
+        let finished = scanner.finished();
+        let mut changed = entry.is_some();
+        if !changed && !finished {
+            return Ok((false, next));
+        }
+
+        let work = self.pending_open.remove(&id).expect("scanner selected");
+        let expires = WallTime(work.received.0.saturating_add(Self::ttl()));
+        if let Some(entry) = entry.as_ref().filter(|entry| entry.content().is_some()) {
+            self.message_validity
+                .entry(entry.entry_id)
+                .and_modify(|until| *until = (*until).max(expires))
+                .or_insert(expires);
+        }
+        let (events, coverage) = self.accept_opened(
+            &work.scanner,
+            entry,
+            &work.source,
+            work.replay,
+            expires,
+            read,
+        )?;
+        if let Some(counters) = coverage {
+            let authenticated = work.scanner.authenticated();
+            // Another family's examined window may have turned while
+            // this scanner was live. Retire it on the next calendar step.
+            self.expiry_examined |= work.examined.iter().any(|(conv, scope)| {
+                !scope.live_for(self.state.conversations.get(conv), self.current_wall())
+            });
+            self.state.process_coverage.record(
+                work.source.body_hash(),
+                id.conversation,
+                ProcessProof {
+                    generation: work.generation,
+                    received: work.received,
+                    epoch: work.scanner.epoch(),
+                    piece: PieceId::of(authenticated.signer(), &authenticated.piece),
+                    cert: authenticated.cert,
+                    stream: work.scanner.stream(),
+                    counters,
+                    examined: (*work.examined).clone(),
+                },
+            );
+            self.note_snapshot_expiry(expires);
+        }
+        changed |= !events.is_empty();
+        effects.extend(events.into_iter().map(|event| Self::emit(event, None)));
         if finished {
             changed |= self.complete_body_when_idle(id.blob);
         } else {
-            if spent < slice && spent != 0 {
-                self.open_slice = Some((id, slice - spent));
-            }
-            if spent == 0 {
-                *budget = 0;
-            }
-            self.pending_open.insert(
-                id,
-                PendingOpen {
-                    scanner,
-                    received,
-                    source,
-                    replay,
-                    generation,
-                    examined,
-                },
-            );
+            self.pending_open.insert(id, work);
         }
-        Ok(changed)
+        Ok((changed, next))
     }
 }
 
@@ -12232,7 +12319,7 @@ mod observation_tests {
             .step(persistence_receipt(processed), now, &mut entropy)
             .unwrap();
         let mut expected = vec![&a, &b];
-        expected.sort_by_key(|entry| entry.boxed.id());
+        expected.sort_by_key(|entry| (entry.conv_id, entry.stream_index));
         assert_eq!(
             p3_messages(&durable),
             expected
@@ -13586,6 +13673,154 @@ mod observation_tests {
         before
     }
 
+    fn message_order_scan_turn(
+        node: &mut Node,
+        entropy: &mut Sequence,
+    ) -> Vec<([u8; 32], Position, Vec<u8>)> {
+        let effects = c16_open_entries(node, entropy);
+        if effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Persist(_)))
+        {
+            r1_messages(
+                node.step(persistence_receipt(effects), node.last_clock, entropy)
+                    .unwrap(),
+            )
+        } else {
+            assert!(matches!(effects.as_slice(), [] | [Effect::ArmDeadline(_)]));
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn message_order_earlier_epoch_precedes_new_epoch_in_the_same_batch() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        let knowledge = private_receive_fixture();
+        let [earlier, later] = [0, 1].map(|epoch| {
+            let wall = knowledge.clock.boundary(epoch).unwrap();
+            (1..=100)
+                .find_map(|seed| {
+                    let mut entries =
+                        r1_authored_entries(&knowledge, wall, 10, 2, &mut Sequence(seed));
+                    let entry = entries.pop().unwrap();
+                    ((entry.boxed.id()[0] < 128) == (epoch == 1)).then_some(entry)
+                })
+                .expect("a deterministic box for this epoch's fixture ID band")
+        });
+        node.last_clock.wall = knowledge.clock.boundary(1).unwrap();
+        node.config.max_counter_trials = 2;
+        node.state = Snapshot::with_conversation(knowledge, None);
+        for entry in [&earlier, &later] {
+            node.queue_received_box(&entry.boxed, &[], [0; 32]);
+        }
+        r1_stage_scanners(&mut node, &mut entropy);
+        assert_eq!(node.pending_open.len(), 2);
+        let observed: Vec<_> = (0..2)
+            .flat_map(|_| message_order_scan_turn(&mut node, &mut entropy))
+            .map(|(_, position, _)| position)
+            .collect();
+        assert_eq!(observed, [earlier.position, later.position]);
+    }
+
+    #[test]
+    fn message_order_late_box_is_delivered_without_moving_the_reader_tip() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        let knowledge = private_receive_fixture();
+        let conv = knowledge.conv_id;
+        let entries = r1_authored_entries(&knowledge, node.last_clock.wall, 10, 4, &mut entropy);
+        let stream = entries[3].stream_index;
+        let row = knowledge
+            .writers
+            .iter()
+            .find(|row| row.stream_index == stream)
+            .unwrap();
+        let cert = crate::identity::cert_digest(&row.cert).unwrap();
+        node.state = Snapshot::with_conversation(knowledge, None);
+        node.config.max_counter_trials = 4;
+        for entry in [&entries[3], &entries[1]] {
+            node.queue_received_box(&entry.boxed, &[], [0; 32]);
+            r1_stage_scanners(&mut node, &mut entropy);
+            let messages = message_order_scan_turn(&mut node, &mut entropy);
+            assert_eq!(
+                messages.as_slice(),
+                [(
+                    entry.entry_id,
+                    entry.position,
+                    r1_payload(10, entry.position.counter)
+                )]
+            );
+            let marker = c16_open_entries(&mut node, &mut entropy);
+            let (saved, receipt) = c16_checkpoint(&marker);
+            assert_eq!(
+                saved.conversations[&conv]
+                    .reader
+                    .undisputed_head(cert, stream, |_| true),
+                Some((entries[3].position, entries[3].entry_id)),
+            );
+            assert!(
+                r1_messages(node.step(receipt, node.last_clock, &mut entropy).unwrap()).is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn message_order_restart_reoffers_by_position_before_fresh_work() {
+        let (mut node, mut entropy, _, _) = pull_input();
+        let knowledge = private_receive_fixture();
+        let now = node.last_clock;
+        let entries = (1..=100)
+            .map(|seed| r1_authored_entries(&knowledge, now.wall, 10, 3, &mut Sequence(seed)))
+            .find(|entries| entries[0].boxed.body_hash() > entries[1].boxed.body_hash())
+            .expect("a deterministic fixture whose receipt hashes reverse chain order");
+        node.state = Snapshot::with_conversation(knowledge, None);
+        node.config.max_counter_trials = 8;
+        for entry in &entries[..2] {
+            node.hold_box((entry.boxed.placement(), entry.boxed.clone(), now.wall));
+            node.queue_received_box(&entry.boxed, &[], [0; 32]);
+        }
+        r1_stage_scanners(&mut node, &mut entropy);
+        assert_eq!(message_order_scan_turn(&mut node, &mut entropy).len(), 2);
+        let marker = c16_open_entries(&mut node, &mut entropy);
+        let (saved, _) = c16_checkpoint(&marker);
+
+        let (mut restarted, mut entropy, _, _) = pull_input();
+        restarted.last_clock = now;
+        restarted.config.max_counter_trials = 8;
+        restarted.install_restored(saved);
+        restarted.stage_receipt_retries();
+        restarted.queue_received_box(&entries[2].boxed, &[], [0; 32]);
+        r1_stage_scanners(&mut restarted, &mut entropy);
+        restarted.schedule_receipt_retry().unwrap();
+        let mut observed = Vec::new();
+        for _ in &entries[..2] {
+            observed.extend(message_order_scan_turn(&mut restarted, &mut entropy));
+            let retry = *restarted
+                .deadlines
+                .iter()
+                .find(|(_, task)| matches!(task, Task::RetryReceipt(_)))
+                .expect("retry remains armed")
+                .0;
+            observed.extend(r1_messages(
+                restarted
+                    .step(Input::Deadline(retry), now, &mut entropy)
+                    .unwrap(),
+            ));
+        }
+        if !restarted.pending_open.is_empty() {
+            observed.extend(message_order_scan_turn(&mut restarted, &mut entropy));
+        }
+        assert_eq!(
+            observed
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect::<Vec<_>>(),
+            entries
+                .iter()
+                .map(|entry| entry.entry_id)
+                .collect::<Vec<_>>(),
+        );
+    }
+
     fn r1_retry_order(retry_first: bool) {
         let (mut node, mut entropy, _, _) = pull_input();
         let now = node.last_clock;
@@ -13663,8 +13898,7 @@ mod observation_tests {
         node.step(persistence_receipt(ack), now, &mut entropy)
             .unwrap();
 
-        let mut old = [&a[0], &a[1]];
-        old.sort_by_key(|entry| entry.boxed.body_hash());
+        let old = [&a[0], &a[1]];
         node.stage_receipt_retries();
         assert_eq!(
             node.receipt_retries,
@@ -13674,7 +13908,6 @@ mod observation_tests {
             node.schedule_receipt_retry().unwrap();
         }
         let mut fresh = [&a[2], &b[1], &b[2], &b[3]].to_vec();
-        fresh.sort_by_key(|entry| entry.boxed.id());
         for entry in &fresh {
             node.queue_received_box(&entry.boxed, &[], [0; 32]);
         }
@@ -13683,8 +13916,11 @@ mod observation_tests {
             node.schedule_receipt_retry().unwrap();
         }
 
-        let mut turn = node.open_turn;
-        for (wave, retry) in old.into_iter().map(Some).chain([None]).enumerate() {
+        let waves = old
+            .into_iter()
+            .map(Some)
+            .chain((!retry_first).then_some(None));
+        for (wave, retry) in waves.enumerate() {
             // Snapshot before delivering either token, as the driver does.
             // Rearms are not serviced until the next wave, even at this same clock.
             node.step(Input::ClockAdvanced, now, &mut entropy).unwrap();
@@ -13724,24 +13960,32 @@ mod observation_tests {
                     );
                     actual.extend(messages_and_flags(effects));
                 } else {
-                    let (saved, receipt) = c16_checkpoint(&effects);
-                    assert!(messages_and_flags(effects).is_empty());
-                    remaining = saved.batch.remaining;
-                    actual.extend(messages_and_flags(
-                        node.step(receipt, now, &mut entropy).unwrap(),
-                    ));
+                    if wave == 1 && !retry_first {
+                        // The only scanner left belongs to A, whose final
+                        // re-offer has not run yet. Leave the scan parked
+                        // until the retry turn can unblock it.
+                        assert!(effects.is_empty());
+                        remaining = node.state.batch.remaining.clone();
+                    } else {
+                        let (saved, receipt) = c16_checkpoint(&effects);
+                        assert!(messages_and_flags(effects).is_empty());
+                        remaining = saved.batch.remaining;
+                        actual.extend(messages_and_flags(
+                            node.step(receipt, now, &mut entropy).unwrap(),
+                        ));
+                    }
                 }
             }
             let mut expected = Vec::new();
             for &is_retry in expected_order {
                 if is_retry {
                     expected.extend(app_events(retry.unwrap()));
-                } else {
-                    let count = if retry.is_some() { 1 } else { fresh.len() };
-                    for _ in 0..count {
-                        expected.extend(app_events(fresh.remove(turn % fresh.len())));
-                        turn += 1;
-                    }
+                } else if wave == 0 {
+                    // B uses one logical slice, installing all of its boxes
+                    // in position order while the retry lane holds back A.
+                    expected.extend(fresh.drain(1..).flat_map(app_events));
+                } else if wave == 2 || retry_first {
+                    expected.extend(app_events(fresh.remove(0)));
                 }
             }
             assert_eq!(
@@ -13785,7 +14029,7 @@ mod observation_tests {
                 .pop()
                 .unwrap()
         });
-        entries.sort_by_key(|entry| entry.boxed.id());
+        entries.sort_by_key(|entry| entry.stream_index);
         node.state = Snapshot::with_conversation(knowledge, None);
         for entry in &entries {
             node.queue_received_box(&entry.boxed, &[], [0; 32]);
@@ -13936,7 +14180,7 @@ mod observation_tests {
     }
 
     #[test]
-    fn r1_terminal_turn_shares_two_trials_and_rotates_incomplete_scanners() {
+    fn r1_terminal_turn_shares_two_trials_and_rotates_incomplete_streams() {
         let (mut node, mut entropy, _, _) = pull_input();
         let now = node.last_clock;
         let knowledge = private_receive_fixture();
@@ -13944,29 +14188,21 @@ mod observation_tests {
         let b = r1_authored_entries(&knowledge, now.wall, 20, 3, &mut entropy);
         node.state = Snapshot::with_conversation(knowledge, None);
         let fast = &a[0];
-        let mut slow = [&a[2], &b[2]];
-        slow.sort_by_key(|entry| entry.boxed.id());
+        let slow = [&a[2], &b[2]];
         for entry in [fast, slow[0], slow[1]] {
             node.queue_received_box(&entry.boxed, &[], [0; 32]);
         }
         let before = r1_stage_scanners(&mut node, &mut entropy);
         assert_eq!(node.config.max_counter_trials, 2);
         assert_eq!(node.pending_open.len(), 3);
-        let first = node
-            .pending_open
-            .keys()
-            .position(|key| key.blob == fast.boxed.id())
-            .unwrap();
-        node.open_turn = first;
-        let first_slow = (first + 1) % 2;
         let ids = || {
             slow.iter()
                 .map(|entry| entry.boxed.id())
                 .collect::<BTreeSet<_>>()
         };
 
-        // The fast scanner spends one trial. The first slow scanner can use
-        // only the other trial; both genuine slow bodies remain in the image.
+        // A shares its two trials across the two slots at counter zero.
+        // Both genuine slow bodies remain in the durable image.
         let progress = c16_open_entries(&mut node, &mut entropy);
         let (current, receipt) = c16_checkpoint(&progress);
         assert_eq!(current.transaction.0, before.transaction.0 + 1);
@@ -13974,19 +14210,16 @@ mod observation_tests {
         let effects = node.step(receipt, now, &mut entropy).unwrap();
         assert_eq!(r1_messages(effects)[0].0, fast.entry_id);
 
-        // Finish the first slow scanner's slice, then spend one trial on its
-        // peer. No counter hit means no replacement or progress to recover.
+        // B now uses two trials without a hit, so there is no replacement
+        // or progress to recover.
         let volatile = c16_open_entries(&mut node, &mut entropy);
         assert!(matches!(volatile.as_slice(), [Effect::ArmDeadline(_)]));
         assert_eq!(node.state.transaction, current.transaction);
         assert_eq!(node.state.batch.remaining, Some(ids()));
 
         for (index, remaining) in [
-            (
-                first_slow,
-                BTreeSet::from([slow[1 - first_slow].boxed.id()]),
-            ),
-            (1 - first_slow, BTreeSet::new()),
+            (0, BTreeSet::from([slow[1].boxed.id()])),
+            (1, BTreeSet::new()),
         ] {
             let progress = c16_open_entries(&mut node, &mut entropy);
             let (current, receipt) = c16_checkpoint(&progress);

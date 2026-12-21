@@ -533,8 +533,11 @@ Forwarding sweeps, succession, estate freeze, duplicity evidence, REDIRECT
 execution, escrow, multi-box acceptances, and recurring prekey heartbeats
 and heals are outside this implementation.
 
-An ENTRIES scan commits each newly verified member in position order without
-waiting for other slots. The matching progress receipt releases its Message.
+PROCESS rotates over writer streams and takes the lowest untried position
+across the boxes already in hand for each stream. It installs each hit
+immediately; the matching progress receipt releases its Message. An older
+arrival can still be delivered without regressing the reader tip, and pending
+receipt re-offers go in proof order ahead of fresh scans of the same stream.
 Pending slots keep the exact Processing body and withhold both completion
 and full coverage. A malformed member is discarded on its own. Once the scan
 is terminal, proved nonconsecutiveness withholds `PayloadComplete` and full

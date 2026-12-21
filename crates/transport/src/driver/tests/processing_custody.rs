@@ -436,7 +436,6 @@ async fn c23_group_commit_data_and_each_process_receipt_hold_back_messages() {
             assert!(message_rows(&mut node).is_empty());
         }
     }
-    delivered.sort_by_key(|row| row.2);
     assert_eq!(
         delivered,
         [
