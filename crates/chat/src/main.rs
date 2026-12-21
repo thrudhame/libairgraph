@@ -3,11 +3,12 @@ use airgraph_core::contract::{CommandId, CommandRejection};
 use airgraph_core::identity::{author_fingerprint, decode_shareable_card};
 use airgraph_core::opening::PrekeyPolicy;
 use airgraph_transport::blocking::{
-    BlockingError, BlockingNode, BlockingOptions, BlockingRing, ReaderLevers, ShelfLimit,
+    BlockingError, BlockingNode, BlockingOptions, BlockingRing, ReaderLevers, RecoveredNetwork,
+    ShelfLimit,
 };
 use airgraph_transport::driver::{DriverError, Output, OwnedEvent, SystemClock};
 use airgraph_transport::provision::provision_fresh_kit;
-use airgraph_transport::udp::{SocketError, SocketOperation};
+use airgraph_transport::udp::{SocketError, SocketOperation, destination_in_bind_scope};
 #[cfg(test)]
 use airgraph_transport::{ContactOriginInfo, KnockInfo};
 use airgraph_transport::{
@@ -25,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -35,6 +36,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod dial;
+mod discovery;
 mod dns;
 #[cfg(test)]
 mod first_contact_tests;
@@ -61,7 +63,7 @@ struct Args {
     /// Data directory to open or initialize (default: beside the binary).
     #[arg(long)]
     data: Option<PathBuf>,
-    /// Seed address or hostname and UDP port; repeat as needed. Overrides discovery.
+    /// Seed address or hostname and UDP port; repeat as needed. Overrides sticker domains.
     #[arg(long, value_name = "ADDR:PORT")]
     seed: Vec<String>,
     /// Discover seeds from a sticker domain; repeat as needed.
@@ -76,7 +78,7 @@ struct Args {
     /// Include an additional DNS suffix in --dial-info.
     #[arg(long, value_name = "SUFFIX", requires = "dial_info")]
     namespace: Option<String>,
-    /// Override the local address selected from the route to the seed.
+    /// Override the local address selected from the route to a seed or the default bind.
     #[arg(long)]
     ip: Option<IpAddr>,
     /// Local UDP port. Otherwise reuse port.txt, or let the OS pick a free port and save it there.
@@ -256,63 +258,6 @@ fn seed_addrs<'a>(
         .collect())
 }
 
-fn load_seeds(data: &Path, args: &Args) -> Result<(Vec<SocketAddr>, Vec<String>)> {
-    if !args.seed.is_empty() {
-        let seeds = seed_addrs(args.seed.iter().map(String::as_str), args.ip)?;
-        return Ok((seeds, args.seed.clone()));
-    }
-    let path = data.join("seeds.txt");
-    if args.domain.is_empty() {
-        match fs::read_to_string(&path) {
-            Ok(text) => {
-                let entries = text.lines().map(str::trim).filter(|line| !line.is_empty());
-                return Ok((seed_addrs(entries, args.ip)?, Vec::new()));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("{}: {error}", path.display()).into()),
-        }
-    }
-    let hint = || {
-        format!(
-            "Pass --domain DOMAIN, --seed ADDR:PORT, or supply {}",
-            path.display()
-        )
-    };
-    let discovered =
-        discover_seeds(args).map_err(|error| format!("DNS bootstrap: {error}. {}", hint()))?;
-    let Some(first) = discovered.first() else {
-        return Err(format!("DNS bootstrap found no seed. {}", hint()).into());
-    };
-    // Persist only the family used by this single-ring chat instance, so
-    // rediscovery is not needed when the file is read on the next run.
-    let seeds: Vec<_> = discovered
-        .iter()
-        .copied()
-        .filter(|seed| seed.is_ipv4() == first.is_ipv4())
-        .collect();
-    let saved = seeds.iter().map(SocketAddr::to_string).collect();
-    Ok((seeds, saved))
-}
-
-fn discover_seeds(args: &Args) -> Result<Vec<SocketAddr>> {
-    let resolver = dns::Resolver::new(args.dns)?;
-    let unix_seconds = SystemClock::default().sample()?.wall.0.as_secs();
-    if args.domain.is_empty() {
-        eprintln!("Looking for an Airgraph bootstrap seed using DNS...");
-        return Ok(dial::scan_dial_seeds(&resolver, unix_seconds, args.ip)?);
-    }
-    let mut seeds = Vec::new();
-    let mut seen = BTreeSet::new();
-    for domain in &args.domain {
-        seeds.extend(
-            dial::resolve_domain_seeds(&resolver, domain, unix_seconds, args.ip)?
-                .into_iter()
-                .filter(|seed| seen.insert(*seed)),
-        );
-    }
-    Ok(seeds)
-}
-
 fn save_supplied_seeds(data: &Path, supplied: &[String]) -> io::Result<()> {
     let path = data.join("seeds.txt");
     if supplied.is_empty() || path.try_exists()? {
@@ -357,9 +302,9 @@ fn save_port(data: &Path, port: u16) -> io::Result<()> {
     Ok(())
 }
 
-fn ensure_state(data: &Path) -> Result<()> {
+fn ensure_state(data: &Path) -> Result<bool> {
     match fs::symlink_metadata(data.join("state")) {
-        Ok(_) => return Ok(()),
+        Ok(_) => return Ok(false),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
@@ -372,14 +317,14 @@ fn ensure_state(data: &Path) -> Result<()> {
     }
     builder.create(data)?;
     provision_fresh_kit(data, SystemClock::default().sample()?.wall)?;
-    Ok(())
+    Ok(true)
 }
 
 fn node_ip(ip: Option<IpAddr>, seeds: &[SocketAddr]) -> io::Result<IpAddr> {
-    let seed = seeds[0]; // seed_addrs requires one or more addresses.
-    match ip {
-        Some(ip) => Ok(ip),
-        None => {
+    match (ip, seeds.first()) {
+        (Some(ip), _) => Ok(ip),
+        (None, None) => Ok(Ipv4Addr::UNSPECIFIED.into()),
+        (None, Some(seed)) => {
             // UDP connect selects the route without transmitting a packet.
             let socket = UdpSocket::bind(if seed.is_ipv4() {
                 "0.0.0.0:0"
@@ -399,16 +344,50 @@ fn node_address(ip: IpAddr, port: Option<NonZeroU16>) -> io::Result<SocketAddr> 
     }
 }
 
-fn chat_node_options(
-    data: &Path,
-    bind: SocketAddr,
-    seeds: Vec<SocketAddr>,
-    recipe: &profiles::Recipe,
-) -> BlockingOptions {
+fn startup_addresses(
+    ip: Option<IpAddr>,
+    seeds: &[SocketAddr],
+    saved_ipv6_only: bool,
+    dns_selected: bool,
+    port: Option<NonZeroU16>,
+) -> io::Result<(SocketAddr, SocketAddr)> {
+    let ipv6 = ip
+        .or_else(|| seeds.first().map(SocketAddr::ip))
+        .map_or(saved_ipv6_only, |ip| ip.is_ipv6());
+    let (wildcard, loopback): (IpAddr, IpAddr) = if ipv6 {
+        (Ipv6Addr::UNSPECIFIED.into(), Ipv6Addr::LOCALHOST.into())
+    } else {
+        (Ipv4Addr::UNSPECIFIED.into(), Ipv4Addr::LOCALHOST.into())
+    };
+    let configured = ip.unwrap_or(wildcard);
+    let routed = if configured.is_unspecified() && !seeds.is_empty() {
+        match node_ip(None, seeds) {
+            Ok(routed) => routed,
+            Err(_) if dns_selected || ip.is_some() => wildcard,
+            Err(error) => return Err(error),
+        }
+    } else {
+        configured
+    };
+    let bind = node_address(ip.unwrap_or(routed), port)?;
+    // An unconfigured listener can accept any local interface. Until a peer
+    // reports its observed source address, the ring still needs a real pointer.
+    let pointer = SocketAddr::new(
+        if routed.is_unspecified() {
+            loopback
+        } else {
+            routed
+        },
+        bind.port(),
+    );
+    Ok((bind, pointer))
+}
+
+fn chat_node_options(data: &Path, recipe: &profiles::Recipe) -> BlockingOptions {
     BlockingOptions {
         path: data.join("state"),
         create: false,
-        ring: Some(BlockingRing { bind, seeds }),
+        ring: None,
         levers: ReaderLevers {
             ask_while_discovering: recipe.ask_while_discovering,
             withhold: recipe.withhold,
@@ -422,34 +401,124 @@ fn chat_node_options(
     }
 }
 
+#[derive(Clone)]
+struct StartPointers {
+    file: PathBuf,
+    explicit: Vec<String>,
+    ip: Option<IpAddr>,
+    dns: Option<SocketAddr>,
+    domains: Vec<String>,
+}
+
+impl StartPointers {
+    fn resolve(&self, airplane: bool) -> Result<Vec<SocketAddr>> {
+        if airplane {
+            return Ok(Vec::new());
+        }
+        if !self.explicit.is_empty() {
+            return seed_addrs(self.explicit.iter().map(String::as_str), self.ip);
+        }
+        match fs::read_to_string(&self.file) {
+            Ok(text) => seed_addrs(
+                text.lines().map(str::trim).filter(|line| !line.is_empty()),
+                self.ip,
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(format!("{}: {error}", self.file.display()).into()),
+        }
+    }
+
+    fn ring(
+        &self,
+        recovered: RecoveredNetwork,
+        port: Option<NonZeroU16>,
+    ) -> io::Result<(BlockingRing, ChatNetwork)> {
+        let mut seeds = self
+            .resolve(recovered.airplane)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let saved_v6_only = recovered.saved_ipv6_seeds && !recovered.saved_ipv4_seeds;
+        let select_from_dns = !recovered.airplane
+            && self.ip.is_none()
+            && seeds.is_empty()
+            && !recovered.saved_ipv4_seeds
+            && !recovered.saved_ipv6_seeds;
+        let mut initial =
+            select_from_dns.then(|| discovery::first_candidate(self.dns, self.domains.clone()));
+        if let Some(Ok(Some(initial))) = &initial {
+            seeds.extend_from_slice(&initial.candidate.addresses);
+        }
+        let (bind, pointer) =
+            startup_addresses(self.ip, &seeds, saved_v6_only, select_from_dns, port)?;
+        seeds.retain(|&seed| destination_in_bind_scope(Some(bind.ip()), seed));
+        if let Some(Ok(Some(initial))) = &mut initial {
+            initial.bind_to(bind.ip());
+        }
+        let has_saved = if bind.is_ipv4() {
+            recovered.saved_ipv4_seeds
+        } else {
+            recovered.saved_ipv6_seeds
+        };
+        let has_pointers = !seeds.is_empty() || has_saved;
+        let network = ChatNetwork {
+            bind,
+            pointer,
+            airplane: recovered.airplane,
+            has_pointers,
+            initial,
+        };
+        Ok((BlockingRing { bind, seeds }, network))
+    }
+}
+
+struct ChatNetwork {
+    bind: SocketAddr,
+    pointer: SocketAddr,
+    airplane: bool,
+    has_pointers: bool,
+    initial: Option<io::Result<Option<discovery::InitialScan>>>,
+}
+
 fn start_chat_node(
     args: &Args,
     data: &Path,
-    ip: IpAddr,
-    seeds: Vec<SocketAddr>,
     recipe: &profiles::Recipe,
-) -> Result<BlockingNode> {
+) -> Result<(BlockingNode, ChatNetwork)> {
     let remembered = if args.port.is_none() {
         load_remembered_port(data)?
     } else {
         None
     };
-    let mut bind = node_address(ip, args.port.or(remembered))?;
-    let start = |bind| {
-        let options = chat_node_options(data, bind, seeds.clone(), recipe);
+    let pointers = StartPointers {
+        file: data.join("seeds.txt"),
+        explicit: args.seed.clone(),
+        ip: args.ip.map(|ip| ip.to_canonical()),
+        dns: args.dns,
+        domains: sticker_domains(args),
+    };
+    let start = |port| {
+        let options = chat_node_options(data, recipe);
         let shelf_limit = args.shelf_limit.unwrap_or_default();
-        let mut node = if args.distribution_centre {
-            BlockingNode::open_distribution_centre(options, shelf_limit)?
-        } else {
-            BlockingNode::open_with_shelf_limit(options, shelf_limit)?
-        };
+        let (chosen, network) = mpsc::sync_channel(1);
+        let pointers = pointers.clone();
+        let mut node = BlockingNode::open_with_ring_provider(
+            options,
+            shelf_limit,
+            args.distribution_centre,
+            move |recovered| {
+                let (ring, network) = pointers.ring(recovered, port)?;
+                let pointer = network.pointer;
+                chosen.send(network).map_err(io::Error::other)?;
+                Ok(Some((ring, pointer)))
+            },
+        )?;
+        let network = network.recv().map_err(|_| BlockingError::WorkerStopped)?;
         if args.trace {
             node.enable_observations()?;
         }
         node.start()?;
-        Ok(node)
+        Ok((node, network))
     };
-    let node = match start(bind) {
+    let (node, network) = match start(args.port.or(remembered)) {
         Err(BlockingError::Node(DriverError::Mover(MoverError::Socket(SocketError {
             operation: SocketOperation::Bind,
             error,
@@ -458,21 +527,29 @@ fn start_chat_node(
         {
             // The mover binds after the probe socket has been released.
             // Handle a collision even when the first port was OS-selected.
-            bind = node_address(ip, None)?;
+            let (node, network) = start(None)?;
             if let Some(port) = remembered {
                 eprintln!(
                     "airgraph-chat: remembered UDP port {port} is in use; using {}",
-                    bind.port()
+                    network.bind.port()
                 );
             }
-            start(bind)?
+            (node, network)
         }
         result => result?,
     };
-    if remembered.is_none_or(|port| port.get() != bind.port()) {
-        save_port(data, bind.port())?;
+    if remembered.is_none_or(|port| port.get() != network.bind.port()) {
+        save_port(data, network.bind.port())?;
     }
-    Ok(node)
+    Ok((node, network))
+}
+
+fn sticker_domains(args: &Args) -> Vec<String> {
+    if args.seed.is_empty() {
+        args.domain.clone()
+    } else {
+        Vec::new()
+    }
 }
 
 fn printable(payload: &[u8]) -> Option<&str> {
@@ -1550,15 +1627,25 @@ fn install_termination_handler() -> io::Result<()> {
     Ok(())
 }
 
+struct SessionOptions {
+    mode: Mode,
+    trace: bool,
+    discovery: Option<(discovery::StartupDiscovery, ChatNetwork)>,
+}
+
 fn run_chat(
     node: &mut BlockingNode,
     chat: &mut Chat,
     mut keys: Option<Console<'_>>,
     stop: &AtomicBool,
-    mode: Mode,
-    trace: bool,
+    options: SessionOptions,
     out: impl Write,
 ) -> Result<()> {
+    let SessionOptions {
+        mode,
+        trace,
+        discovery,
+    } = options;
     let mut editor = matches!(keys, Some(Console::Keys(_))).then(PromptEditor::default);
     let mut terminal = render::Terminal::new(out, mode, Box::new(prompt::terminal_columns));
     let mut lines = Vec::new();
@@ -1572,6 +1659,14 @@ fn run_chat(
             b"No established conversations. Use /card or /connect to start, /knocks and /accept to answer, or /help.\n",
         );
     }
+    let mut discovery = discovery
+        .map(|(mut discovery, network)| {
+            if !network.airplane {
+                discovery.start(network.has_pointers, network.initial, mode, &mut lines)?;
+            }
+            Ok::<_, io::Error>(discovery)
+        })
+        .transpose()?;
     if let Some(editor) = &editor {
         terminal.show_with_edit(&lines, chat.active_label(), Some(editor.edit()))?;
     } else {
@@ -1627,12 +1722,21 @@ fn run_chat(
         terminal.show_with_edit(&lines, chat.active_label(), edit)?;
         lines.clear();
         if let Some(row) = node.poll_output(wait)? {
+            if let (Some(discovery), Output::Event(event)) = (&mut discovery, &row) {
+                discovery.node_event(&event.event, mode, &mut lines)?;
+            }
             let entry = apply_output(row, chat, node, mode, trace, &mut lines)?;
             terminal.show_with_edit(&lines, chat.active_label(), edit)?;
             lines.clear();
             if let Some(entry) = entry {
                 node.acknowledge(entry)?;
             }
+        } else if let Some(discovery) = &mut discovery {
+            // Earlier node events are consumed before the next DNS result
+            // can put a different set of addresses on trial.
+            discovery.poll(node, mode, &mut lines)?;
+            terminal.show_with_edit(&lines, chat.active_label(), edit)?;
+            lines.clear();
         }
     }
     Ok(())
@@ -1832,12 +1936,10 @@ fn run(args: Args) -> Result<()> {
             .ok_or("binary has no parent folder")?
             .to_path_buf(),
     };
-    let (seeds, supplied) = load_seeds(&data, &args)?;
-    let ip = node_ip(args.ip, &seeds)?;
     let recipe = profiles::load_recipe(&args.profile)?;
-    ensure_state(&data).map_err(|error| format!("{}: {error}", data.display()))?;
+    let fresh = ensure_state(&data).map_err(|error| format!("{}: {error}", data.display()))?;
     install_stop_handlers(args.no_input || raw_input)?;
-    let mut node = start_chat_node(&args, &data, ip, seeds, &recipe)
+    let (mut node, network) = start_chat_node(&args, &data, &recipe)
         .map_err(|error| format!("{}: {error}", data.join("state").display()))?;
     if args.distribution_centre {
         let status = node.status()?;
@@ -1846,7 +1948,11 @@ fn run(args: Args) -> Result<()> {
             status.distribution_centre_shelves
         );
     }
-    save_supplied_seeds(&data, &supplied)?;
+    if fresh {
+        save_supplied_seeds(&data, &args.seed)?;
+    }
+    let domains = sticker_domains(&args);
+    let discovery = discovery::StartupDiscovery::new(args.dns, domains, network.bind.ip());
     let mut chat = Chat::new(node.list_conversation_states()?, data.join(FILE_NAME))?;
     let result = (|| {
         run_chat(
@@ -1854,8 +1960,11 @@ fn run(args: Args) -> Result<()> {
             &mut chat,
             (!args.no_input).then(|| console(raw_input)).transpose()?,
             &STOP_REQUESTED,
-            mode,
-            args.trace,
+            SessionOptions {
+                mode,
+                trace: args.trace,
+                discovery: Some((discovery, network)),
+            },
             io::stdout().lock(),
         )
     })();
@@ -1907,8 +2016,7 @@ mod tests {
     fn chat_configures_prekey_policy_for_both_profiles() {
         for profile in profiles::PROFILE_NAMES {
             let recipe = profiles::load_recipe(profile).unwrap();
-            let addr = "127.0.0.1:1701".parse().unwrap();
-            let options = chat_node_options(Path::new("kit"), addr, vec![addr], &recipe);
+            let options = chat_node_options(Path::new("kit"), &recipe);
             let policy = options.prekey_policy.expect("chat has an opening policy");
             assert_eq!(policy.window_epochs, 16);
             assert_eq!(policy.settle_epochs, 4);
@@ -1957,10 +2065,19 @@ mod tests {
         let data = root.path().join("chat");
         ensure_state(&data).unwrap();
         let addr = node_address("127.0.0.1".parse().unwrap(), None).unwrap();
-        let args =
-            Args::try_parse_from(["airgraph-chat", "--port", &addr.port().to_string()]).unwrap();
+        let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let args = Args::try_parse_from([
+            "airgraph-chat",
+            "--port",
+            &addr.port().to_string(),
+            "--seed",
+            &addr.to_string(),
+            "--dns",
+            &dns.local_addr().unwrap().to_string(),
+        ])
+        .unwrap();
         let recipe = profiles::load_recipe(&args.profile).unwrap();
-        let mut node = start_chat_node(&args, &data, addr.ip(), vec![addr], &recipe).unwrap();
+        let (mut node, _) = start_chat_node(&args, &data, &recipe).unwrap();
         let mut chat = Chat::new(Vec::new(), data.join(FILE_NAME)).unwrap();
 
         let frames = RefCell::new(Vec::<Frame>::new());
@@ -2012,8 +2129,11 @@ mod tests {
             &mut chat,
             Some(keys),
             &AtomicBool::new(false),
-            Mode::Interactive,
-            false,
+            SessionOptions {
+                mode: Mode::Interactive,
+                trace: false,
+                discovery: None,
+            },
             TerminalDisplay {
                 screen: Screen::new(80),
                 pending: Vec::new(),
@@ -2476,8 +2596,7 @@ mod tests {
             let args = Args::try_parse_from(["airgraph-chat", "--profile", profile])
                 .unwrap_or_else(|_| panic!("chat rejected an offered profile: {profile}"));
             let recipe = profiles::load_recipe(&args.profile).unwrap();
-            let addr = "127.0.0.1:1701".parse().unwrap();
-            let options = chat_node_options(Path::new("kit"), addr, vec![addr], &recipe);
+            let options = chat_node_options(Path::new("kit"), &recipe);
             assert_eq!(options.levers.ask_while_discovering, discover);
             assert_eq!(options.levers.withhold, recipe.withhold);
             assert_eq!(options.read_depth, recipe.initial_read_depth);
@@ -2685,6 +2804,36 @@ mod tests {
         assert_eq!(seeds, ["127.0.0.1:7890".parse::<SocketAddr>().unwrap()]);
         assert!(seed_addrs(["127.0.0.1:7890", "[::1]:7890"], None).is_err());
         assert!(resolve_seed("[::ffff:0.0.0.0]:7890").is_err());
+    }
+
+    #[test]
+    fn offline_start_uses_the_bind_override_or_saved_family_without_resolving_seeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut start = StartPointers {
+            file: dir.path().join("seeds.txt"),
+            explicit: vec!["invalid seed hostname".into()],
+            ip: None,
+            dns: None,
+            domains: Vec::new(),
+        };
+        let port = NonZeroU16::new(1700);
+        let mut saved = RecoveredNetwork {
+            airplane: true,
+            saved_ipv4_seeds: false,
+            saved_ipv6_seeds: true,
+        };
+        let (ring, network) = start.ring(saved, port).unwrap();
+        assert_eq!(ring.bind.ip(), Ipv6Addr::UNSPECIFIED);
+        assert!(ring.seeds.is_empty() && network.airplane);
+
+        saved.saved_ipv6_seeds = false;
+        let (ring, _) = start.ring(saved, port).unwrap();
+        assert_eq!(ring.bind.ip(), Ipv4Addr::UNSPECIFIED);
+
+        start.ip = Some(Ipv4Addr::LOCALHOST.into());
+        saved.saved_ipv6_seeds = true;
+        let (ring, _) = start.ring(saved, port).unwrap();
+        assert_eq!(ring.bind.ip(), Ipv4Addr::LOCALHOST);
     }
 
     #[test]

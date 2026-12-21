@@ -229,29 +229,37 @@ impl NamedLookup {
 pub(crate) struct OwnIdWalk {
     pub(crate) named: NamedLookup,
     seeds: VecDeque<SocketAddr>,
+    seed_seen: HashSet<SocketAddr>,
     seed_pending: HashSet<SocketAddr>,
+}
+
+fn usable_seed_pointer(own: SocketAddr, pointer: SocketAddr) -> bool {
+    pointer != own
+        && pointer.is_ipv4() == own.is_ipv4()
+        && !pointer.ip().to_canonical().is_unspecified()
+        && pointer.port() != 0
 }
 
 impl OwnIdWalk {
     pub(crate) fn bootstrap(own: Peer, seeds: &[SocketAddr]) -> Self {
-        let mut distinct = HashSet::new();
-        Self {
-            named: NamedLookup::new(own.id, []),
-            seeds: seeds
-                .iter()
-                .copied()
-                .filter(|pointer| *pointer != own.pointer && distinct.insert(*pointer))
-                .collect(),
-            seed_pending: HashSet::new(),
-        }
+        let mut walk = Self::refresh(own, Vec::new());
+        walk.add_seeds(own.pointer, seeds);
+        walk
     }
 
     pub(crate) fn refresh(own: Peer, contacts: Vec<Contact>) -> Self {
         Self {
             named: NamedLookup::new(own.id, contacts),
             seeds: VecDeque::new(),
+            seed_seen: HashSet::new(),
             seed_pending: HashSet::new(),
         }
+    }
+
+    pub(crate) fn add_seeds(&mut self, own: SocketAddr, seeds: &[SocketAddr]) {
+        self.seeds.extend(seeds.iter().copied().filter(|&pointer| {
+            usable_seed_pointer(own, pointer) && self.seed_seen.insert(pointer)
+        }));
     }
 
     pub(crate) fn advance(
@@ -391,6 +399,23 @@ impl Ring {
     pub fn seeds(&self) -> &[SocketAddr] {
         &self.seeds
     }
+    pub(crate) fn add_seeds(&mut self, pointers: &[SocketAddr]) -> Vec<SocketAddr> {
+        let mut distinct = HashSet::new();
+        let eligible: Vec<_> = pointers
+            .iter()
+            .copied()
+            .filter(|&pointer| {
+                usable_seed_pointer(self.pointer, pointer) && distinct.insert(pointer)
+            })
+            .collect();
+        for &pointer in &eligible {
+            if !self.seeds.contains(&pointer) {
+                self.seeds.push(pointer);
+            }
+        }
+        eligible
+    }
+
     pub fn seed_pointers(&self) -> Vec<SocketAddr> {
         let mut seeds = self.seeds.clone();
         for contact in self

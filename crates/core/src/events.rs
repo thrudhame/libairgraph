@@ -183,6 +183,9 @@ pub enum Command {
     Start,
     Stop,
     Airplane(bool),
+    AddSeeds {
+        pointers: Vec<SocketAddr>,
+    },
     Status,
     ImportBundle {
         bytes: Vec<u8>,
@@ -229,6 +232,15 @@ impl Command {
             Self::Start => Value::Array(vec![Value::Uint(0)]),
             Self::Stop => Value::Array(vec![Value::Uint(1)]),
             Self::Airplane(on) => Value::Array(vec![Value::Uint(2), Value::Bool(on)]),
+            Self::AddSeeds { pointers } => Value::Array(vec![
+                Value::Uint(16),
+                Value::Array(
+                    pointers
+                        .into_iter()
+                        .map(airgraph_wire::schema::pointer_value)
+                        .collect(),
+                ),
+            ]),
             Self::Status => Value::Array(vec![Value::Uint(3)]),
             Self::ImportBundle {
                 bytes,
@@ -314,6 +326,14 @@ fn decode_command_value(value: &Value) -> Result<Command, StepError> {
             }
         }
         (3, 1) => Ok(Command::Status),
+        (16, 2) => Ok(Command::AddSeeds {
+            pointers: fields[1]
+                .array()
+                .map_err(bad)?
+                .iter()
+                .map(|value| airgraph_wire::schema::parse_pointer(value).map_err(bad))
+                .collect::<Result<_, _>>()?,
+        }),
         (4, 3) => Ok(Command::ImportBundle {
             bytes: fields[1].bytes().map_err(bad)?.to_vec(),
             author_fingerprint: fields[2].fixed().map_err(bad)?,
@@ -397,6 +417,8 @@ pub enum NodeEvent {
         ring: RingKey,
         peer: Peer,
     },
+    /// An own-ID walk ended with no remote contact in the routing book.
+    NoContact,
     Imported {
         conv_id: [u8; 32],
     },
@@ -625,6 +647,7 @@ fn event_value(event: &NodeEvent) -> Value {
             b(&peer.id),
             airgraph_wire::schema::pointer_value(peer.pointer),
         ]),
+        NodeEvent::NoContact => Value::Array(vec![Value::Uint(26)]),
         NodeEvent::Imported { conv_id } => Value::Array(vec![Value::Uint(2), b(conv_id)]),
         NodeEvent::ConversationForgotten { conv_id } => {
             Value::Array(vec![Value::Uint(17), b(conv_id)])
@@ -794,6 +817,7 @@ fn decode_event_value(value: &Value) -> Result<NodeEvent, StepError> {
                 pointer: airgraph_wire::schema::parse_pointer(&fields[3]).map_err(bad)?,
             },
         }),
+        (26, 1) => Ok(NodeEvent::NoContact),
         (2, 2) => Ok(NodeEvent::Imported {
             conv_id: fields[1].fixed().map_err(bad)?,
         }),
@@ -1665,6 +1689,7 @@ impl Task {
 #[derive(Debug)]
 enum AfterDurable {
     Start,
+    AddedSeeds(Vec<(GenerationContext, Vec<SocketAddr>)>),
     Offline {
         sealed: bool,
     },
@@ -3423,26 +3448,21 @@ impl Node {
                 }
             }
             let ring = if let Some(saved) = saved.filter(|saved| saved.epoch == epoch) {
+                let mut peer = saved.peer;
+                if peer.pointer.ip().to_canonical().is_unspecified() {
+                    peer.pointer = config.pointer;
+                }
                 // A warm resume still has the observation state. On a
-                // process restart the configured address is the bind address.
+                // process restart the configured pointer is the initial address.
                 let observed = self
                     .rings
                     .get(&config.key)
-                    .filter(|work| {
-                        work.ring.context() == saved.context && work.ring.peer() == saved.peer
-                    })
+                    .filter(|work| work.ring.context() == saved.context && work.ring.peer() == peer)
                     .map_or_else(
-                        || saved.peer.pointer != config.pointer,
+                        || peer.pointer != config.pointer,
                         |work| work.ring.pointer_observed(),
                     );
-                Ring::restore(
-                    saved.context,
-                    saved.peer,
-                    epoch,
-                    seeds,
-                    v0::K_REPLY,
-                    observed,
-                )
+                Ring::restore(saved.context, peer, epoch, seeds, v0::K_REPLY, observed)
             } else {
                 let mut ring = Ring::own_id_join(
                     config.key,
@@ -3638,6 +3658,51 @@ impl Node {
             .any(|contact| contact.peer.pointer != ring.peer().pointer)
     }
 
+    fn add_seeds(&mut self, pointers: &[SocketAddr]) -> Result<Effects, StepError> {
+        if !self.online || self.state.airplane {
+            return Err(StepError::InvalidInput);
+        }
+        let mut trials = Vec::new();
+        for work in self.rings.values_mut() {
+            let eligible = work.ring.add_seeds(pointers);
+            if !eligible.is_empty() {
+                trials.push((work.ring.context(), eligible));
+            }
+        }
+        if trials.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.persist(AfterDurable::AddedSeeds(trials))
+    }
+
+    fn join_added_seeds(
+        &mut self,
+        trials: Vec<(GenerationContext, Vec<SocketAddr>)>,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        if !self.online || self.state.airplane || self.rejoin_pending {
+            return Ok(Vec::new());
+        }
+        let mut effects = Vec::new();
+        for (context, pointers) in trials {
+            let Some(work) = self.rings.get_mut(&context.ring) else {
+                continue;
+            };
+            if !work.ring.accepts(context) {
+                continue;
+            }
+            let own = work.ring.peer();
+            if let Some(walk) = &mut work.join {
+                walk.add_seeds(own.pointer, &pointers);
+            } else {
+                work.recovery_bootstrap = work.ring.phase() == RingPhase::Ready;
+                work.join = Some(OwnIdWalk::bootstrap(own, &pointers));
+            }
+            effects.extend(self.advance_join(context.ring, entropy)?);
+        }
+        Ok(effects)
+    }
+
     fn recover_empty_book_bootstrap(
         &mut self,
         key: RingKey,
@@ -3646,7 +3711,6 @@ impl Node {
         let work = self.rings.get(&key).ok_or(StepError::InvalidInput)?;
         if work.ring.phase() != RingPhase::Ready
             || work.join.is_some()
-            || work.ring.seeds().is_empty()
             || self.has_remote_contacts(key)
         {
             return Ok(Vec::new());
@@ -3702,6 +3766,9 @@ impl Node {
         }
         if done {
             effects.extend(self.finish_join(key, entropy)?);
+            if !self.has_remote_contacts(key) {
+                effects.push(Self::emit(NodeEvent::NoContact, None));
+            }
         }
         Ok(effects)
     }
@@ -9728,6 +9795,7 @@ impl Node {
                 self.persist(AfterDurable::Start)
             }
             Command::Stop => self.suspend_network(),
+            Command::AddSeeds { pointers } => self.add_seeds(&pointers),
             Command::Airplane(on) => {
                 self.state.airplane = on;
                 if on {
@@ -10667,6 +10735,7 @@ impl Node {
             // checkpoint. Let the durable tail persist it before arming Join.
             AfterDurable::Start if self.rejoin_pending => Vec::new(),
             AfterDurable::Start => self.start_after_durable(clock, entropy, read)?,
+            AfterDurable::AddedSeeds(trials) => self.join_added_seeds(trials, entropy)?,
             AfterDurable::Offline { .. } => {
                 let mut effects = self.schedule_open_entries()?;
                 effects.push(Self::emit(

@@ -68,6 +68,138 @@ fn remote(id: u8, subnet: u8) -> Peer {
     }
 }
 
+fn no_contact(effect: &Effect) -> bool {
+    matches!(effect, Effect::Emit(event) if decode_event(event) == Ok(NodeEvent::NoContact))
+}
+
+#[test]
+fn running_ring_tries_new_seeds_and_restores_them_from_its_checkpoint() {
+    let (mut node, mut entropy, key) = wake_node(2);
+    let seed = remote(3, 3);
+    let own = node.peer_for(key).unwrap();
+    let clock = node.last_clock;
+    let add = Command::AddSeeds {
+        pointers: vec![
+            own.pointer,
+            seed.pointer,
+            "[2001:db8::1]:1700".parse().unwrap(),
+            seed.pointer,
+        ],
+    }
+    .encode(CommandId(1))
+    .unwrap();
+    let write = node.step(add, clock, &mut entropy).unwrap();
+    let [Effect::Persist(image)] = write.as_slice() else {
+        panic!("expected a seed checkpoint before the walk");
+    };
+    let PersistOperation::Replace { state } = decode_persist(image).unwrap() else {
+        panic!("expected a replacement image");
+    };
+    let saved = Snapshot::decode(state).unwrap();
+    let start = node
+        .step(Input::Durable(image.transaction), clock, &mut entropy)
+        .unwrap();
+    let [request]: [NetworkMetadata; 1] = find(&start, own.id).try_into().unwrap();
+    assert_eq!(request.recipient.pointer, seed.pointer);
+    assert_eq!(request.recipient.id, [0; 32]);
+
+    let mut reopened = Node::new(node.config).unwrap();
+    assert!(reopened.config.rings[0].seeds.is_empty());
+    reopened.install_restored(saved);
+    reopened.initialize_rings(clock, &mut entropy).unwrap();
+    assert_eq!(reopened.rings[&key].ring.seeds(), [seed.pointer]);
+}
+
+#[test]
+fn add_seeds_retries_a_saved_pointer_after_an_empty_own_id_walk() {
+    let (mut node, mut entropy, key) = wake_node(2);
+    let own = node.peer_for(key).unwrap();
+    let pointer = remote(4, 4).pointer;
+    let mut previous = None;
+    for id in [CommandId(1), CommandId(2)] {
+        assert!(node.rings[&key].join.is_none());
+        assert!(!node.has_remote_contacts(key));
+        let add = Command::AddSeeds {
+            pointers: vec![pointer],
+        }
+        .encode(id)
+        .unwrap();
+        let written = node.step(add, node.last_clock, &mut entropy).unwrap();
+        let effects = node.step(persistence_receipt(written), node.last_clock, &mut entropy).unwrap();
+        let [request]: [NetworkMetadata; 1] = find(&effects, own.id).try_into().unwrap();
+        assert_eq!(request.recipient, Peer { id: [0; 32], pointer });
+        assert_ne!(Some(request.request), previous);
+        previous = Some(request.request);
+        assert_eq!(node.rings[&key].ring.seeds(), [pointer]);
+        let settled = b03_complete(&mut node, &mut entropy, request, NetworkOutcome::GaveUp);
+        assert_eq!(settled.iter().filter(|effect| no_contact(effect)).count(), 1);
+    }
+}
+
+#[test]
+fn adding_seeds_to_an_active_walk_preserves_its_pending_requests() {
+    let (mut node, mut entropy, key) = wake_node(2);
+    let own = node.peer_for(key).unwrap();
+    let first = remote(3, 3).pointer;
+    let second = remote(4, 4).pointer;
+    node.rings.get_mut(&key).unwrap().join = Some(OwnIdWalk::bootstrap(own, &[first]));
+    let started = node.advance_join(key, &mut entropy).unwrap();
+    let [pending]: [NetworkMetadata; 1] = find(&started, own.id).try_into().unwrap();
+    let add = Command::AddSeeds { pointers: vec![first, second] }.encode(CommandId(1)).unwrap();
+    let written = node.step(add, node.last_clock, &mut entropy).unwrap();
+    let effects = node.step(persistence_receipt(written), node.last_clock, &mut entropy).unwrap();
+    let [additional]: [NetworkMetadata; 1] = find(&effects, own.id).try_into().unwrap();
+    assert_eq!(additional.recipient.pointer, second);
+    assert!(node.attempts.contains_key(&pending.request));
+}
+
+#[test]
+fn add_seeds_is_refused_before_start_and_in_airplane_mode() {
+    for airplane in [false, true] {
+        let (mut node, mut entropy, _) = wake_node(2);
+        node.online = false;
+        node.state.airplane = airplane;
+        let add = Command::AddSeeds {
+            pointers: vec![remote(3, 3).pointer],
+        }
+        .encode(CommandId(1))
+        .unwrap();
+        assert!(matches!(
+            node.step(add, node.last_clock, &mut entropy),
+            Err(StepError::InvalidInput)
+        ));
+    }
+}
+
+#[test]
+fn a_settled_walk_reports_no_contact_only_when_it_has_no_remote_contact() {
+    for answered in [false, true] {
+        let (mut node, mut entropy, key) = wake_node(2);
+        let seed = remote(4, 3);
+        let own = node.peer_for(key).unwrap();
+        assert_ne!(seed.id, own.id);
+        assert!(!node.has_remote_contacts(key));
+        // A contact at our own pointer is not remote, even with a different ID.
+        wake_contact(&mut node, key, Peer { id: [9; 32], ..own });
+        assert!(!node.has_remote_contacts(key));
+        node.rings.get_mut(&key).unwrap().join = Some(OwnIdWalk::bootstrap(own, &[seed.pointer]));
+        let start = node.advance_join(key, &mut entropy).unwrap();
+        assert!(!start.iter().any(no_contact));
+        let [request]: [NetworkMetadata; 1] = find(&start, own.id).try_into().unwrap();
+        let settled = if answered {
+            answer(&mut node, &mut entropy, request, seed, Response::Nodes(vec![]))
+        } else {
+            b03_complete(&mut node, &mut entropy, request, NetworkOutcome::GaveUp)
+        };
+        assert!(node.rings[&key].join.is_none());
+        assert_eq!(node.has_remote_contacts(key), answered);
+        assert_eq!(
+            settled.iter().filter(|effect| no_contact(effect)).count(),
+            usize::from(!answered)
+        );
+    }
+}
+
 #[test]
 fn own_card_copies_stay_servable_without_registering_their_ladder() {
     use crate::first_contact::{KnockTerms, M1_CARD_DEPTH, build_knock_thread, seal_knock_drop};

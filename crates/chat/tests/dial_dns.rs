@@ -2,30 +2,42 @@ use airgraph_core::dial::{
     DIAL_NAMESPACES, DIAL_PERIOD_HOURS, dial_menu_pairs, dial_period, dial_private_namespaces,
     dial_single_word_name, dial_subdomain, dial_target, dial_word, registrable_domain,
 };
+use airgraph_transport::blocking::{BlockingNode, BlockingOptions, BlockingRing, ReaderLevers};
+use airgraph_transport::driver::{Output as NodeOutput, SystemClock};
+use airgraph_transport::trace::Trace;
 use airgraph_wire::v0::NETWORK_EPOCH_HOURS;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Exercise the real lookup with an injected wall sample at the period edge.
 // The CLI cases below use the executable and the normal system clock.
+#[path = "support/chat_command.rs"]
+mod chat_command;
 #[allow(dead_code)]
 #[path = "../src/dial.rs"]
 mod dial;
 #[allow(dead_code)]
 #[path = "../src/dns.rs"]
 mod dns;
+#[path = "support/port_wait.rs"]
+mod port_wait;
+use chat_command::chat_command;
+use port_wait::wait_for_udp_port;
 
 const A: u16 = 1;
 const TXT: u16 = 16;
 const AAAA: u16 = 28;
 const DOMAIN: &str = "example.org";
+const WAIT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 struct Query {
@@ -196,17 +208,15 @@ fn loopback() -> UdpSocket {
     UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
 }
 
-fn chat(data: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_airgraph-chat"));
+fn chat(data: &Path, dns: Option<SocketAddr>) -> Command {
+    let mut command = chat_command(dns);
     command.arg("--data").arg(data);
     command
 }
 
 fn session(data: &Path, nameserver: SocketAddr, extra: &[&str]) -> Output {
-    let port = loopback().local_addr().unwrap().port();
-    let mut child = chat(data)
-        .args(["--plain", "--port", &port.to_string()])
-        .args(["--dns", &nameserver.to_string()])
+    let mut child = chat(data, Some(nameserver))
+        .arg("--plain")
         .args(extra)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -226,7 +236,7 @@ fn success(output: Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn assert_join(data: &Path, output: Output, seeds: &str) {
+fn assert_seed_override(data: &Path, output: Output, seeds: &str) {
     assert!(
         success(output)
             .lines()
@@ -236,13 +246,137 @@ fn assert_join(data: &Path, output: Output, seeds: &str) {
     assert!(data.join("state/current.agstore").is_file());
 }
 
+fn open_test_node(path: &Path, addr: SocketAddr, create: bool) -> BlockingNode {
+    BlockingNode::open(BlockingOptions {
+        path: path.to_owned(),
+        create,
+        ring: Some(BlockingRing {
+            bind: addr,
+            seeds: Vec::new(),
+        }),
+        levers: ReaderLevers {
+            ask_while_discovering: false,
+            withhold: false,
+        },
+        read_depth: 4,
+        minimum_depth: 4,
+        prekey_policy: None,
+    })
+    .unwrap()
+}
+
+struct DialClient {
+    child: Child,
+    data: PathBuf,
+    ip: IpAddr,
+    output: Receiver<String>,
+    seen: Vec<String>,
+    hub_answered: bool,
+}
+
+impl DialClient {
+    fn start(data: &Path, dns: SocketAddr, extra: &[&str]) -> Self {
+        Self::start_at(data, dns, extra, Ipv4Addr::LOCALHOST.into())
+    }
+
+    fn start_at(data: &Path, dns: SocketAddr, extra: &[&str], ip: IpAddr) -> Self {
+        let mut child = chat(data, Some(dns))
+            .arg("--plain")
+            .args(extra)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (send, output) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if send.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            data: data.to_owned(),
+            ip,
+            output,
+            seen: Vec::new(),
+            hub_answered: false,
+        }
+    }
+
+    fn wait_for(&mut self, expected: &str, mut hub: Option<&mut BlockingNode>) {
+        let deadline = Instant::now() + WAIT;
+        if self.seen.is_empty() {
+            // Startup saves the actual port before it prints any stdout.
+            let first = self
+                .output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("waiting for chat startup output");
+            self.seen.push(first);
+        }
+        let pointer = hub.as_ref().map(|_| {
+            let port = fs::read_to_string(self.data.join("port.txt")).unwrap();
+            SocketAddr::new(self.ip, port.trim().parse().unwrap())
+        });
+        while !self.seen.iter().any(|line| line == expected)
+            || (expected == "network\tconnected" && hub.is_some() && !self.hub_answered)
+        {
+            if let Some(hub) = &mut hub
+                && let Some(NodeOutput::Observation(Trace::UdpSent {
+                    reply: true, to, ..
+                })) = hub.poll_output(Duration::from_millis(10)).unwrap()
+                && Some(to) == pointer
+            {
+                self.hub_answered = true;
+            }
+            match self.output.recv_timeout(Duration::from_millis(10)) {
+                Ok(line) => self.seen.push(line),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(error) => panic!("expected {expected:?}: {error}; read {:?}", self.seen),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {expected:?}; read {:?}",
+                self.seen
+            );
+        }
+    }
+
+    fn stop(&mut self) {
+        writeln!(self.child.stdin.as_mut().unwrap(), "/quit").unwrap();
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+impl Drop for DialClient {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn assert_join(client: &mut DialClient, hub: &mut BlockingNode) {
+    client.wait_for("network\tconnected", Some(hub));
+    assert!(
+        client.hub_answered,
+        "the live hub never replied to this client"
+    );
+    client.stop();
+}
+
 fn current_period() -> u64 {
-    dial_period(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-    )
+    dial_period(current_seconds())
+}
+
+fn current_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 fn menu_names(period: u64, suffix: &str) -> impl Iterator<Item = String> {
@@ -263,6 +397,82 @@ fn is_sibling_canary(query: &Query, domain: &str) -> bool {
                 .bytes()
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     })
+}
+
+struct TestScan(dial::DialScan);
+
+impl TestScan {
+    fn next(&mut self) -> std::io::Result<Option<dial::Candidate>> {
+        loop {
+            match self.0.next()? {
+                Some(dial::DialItem::Candidate(candidate)) => return Ok(Some(candidate)),
+                Some(dial::DialItem::OtherFamily(_)) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+}
+
+fn scan(dns: SocketAddr, now: u64, domains: &[&str], ip: Option<IpAddr>) -> TestScan {
+    TestScan(
+        dial::DialScan::new(
+            dns::Resolver::new(Some(dns)).unwrap(),
+            now,
+            ip,
+            domains.iter().map(|&domain| domain.to_owned()).collect(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+fn chat_launcher_defaults_to_a_local_empty_nameserver() {
+    let command = chat_command(None);
+    let mut args = command.get_args();
+    assert_eq!(args.next().unwrap(), "--dns");
+    let address: SocketAddr = args.next().unwrap().to_str().unwrap().parse().unwrap();
+    assert!(address.ip().is_loopback());
+    let resolver = dns::Resolver::new(Some(address)).unwrap();
+    assert!(
+        resolver
+            .lookup(DOMAIN, dns::Kind::Txt)
+            .unwrap()
+            .name_missing
+    );
+}
+
+#[test]
+#[should_panic(expected = "chat tests must use a loopback DNS resolver")]
+fn test_resolver_refuses_to_use_the_system_nameservers() {
+    let _ = dns::Resolver::new(None);
+}
+
+fn domain_addresses(dns: SocketAddr, now: u64) -> Vec<SocketAddr> {
+    scan(dns, now, &[DOMAIN], None)
+        .next()
+        .unwrap()
+        .map_or_else(Vec::new, |candidate| candidate.addresses)
+}
+
+#[test]
+fn scanner_resumes_the_same_rung_and_does_not_return_a_name_twice() {
+    let now = 24 * DIAL_PERIOD_HOURS * 3600 + NETWORK_EPOCH_HOURS * 3600;
+    let period = dial_period(now);
+    let names = DIAL_NAMESPACES.map(|suffix| dial_single_word_name(period, suffix));
+    let published = names.clone();
+    let dns = MockDns::start(move |query| {
+        if query.kind == TXT && published.contains(&query.name) {
+            Reply::answer(vec![Record::txt(&["airgraph1 127.0.0.1:1702"])])
+        } else {
+            panic!("the scan left the current rung: {query:?}");
+        }
+    });
+    let mut scan = scan(dns.addr, now, &[], None);
+    let returned: BTreeSet<_> = (0..names.len())
+        .map(|_| scan.next().unwrap().unwrap().name)
+        .collect();
+    assert_eq!(returned, BTreeSet::from(names));
 }
 
 #[test]
@@ -288,27 +498,35 @@ fn sticker_uses_apex_txt_and_concatenates_only_inside_one_record() {
             ..Reply::default()
         }
     });
-    let temp = tempfile::tempdir().unwrap();
-    let data = temp.path();
-    let output = session(
-        data,
-        mock.addr,
-        &["--domain", "WWW.Example.ORG.", "--domain", "example.net"],
-    );
-    assert_join(data, output, "127.0.0.1:1702\n127.0.0.1:1720\n");
+    let now = current_seconds();
+    let mut scan = scan(mock.addr, now, &["WWW.Example.ORG.", "example.net"], None);
+    for (name, pointer) in [
+        (DOMAIN, "127.0.0.1:1702"),
+        ("example.net", "127.0.0.1:1720"),
+    ] {
+        let candidate = scan.next().unwrap().unwrap();
+        assert_eq!(candidate.name, name);
+        assert_eq!(
+            candidate.addresses,
+            [pointer.parse::<SocketAddr>().unwrap()]
+        );
+    }
+    assert!(scan.next().unwrap().is_none());
     let queries = [Query::new(DOMAIN, TXT), Query::new("example.net", TXT)];
     assert_eq!(mock.queries(), queries);
+    let temp = tempfile::tempdir().unwrap();
     let override_seed = loopback();
     let address = override_seed.local_addr().unwrap().to_string();
     let data = temp.path().join("override");
     let output = session(&data, mock.addr, &["--domain", DOMAIN, "--seed", &address]);
-    assert_join(&data, output, &format!("{address}\n"));
+    assert_seed_override(&data, output, &format!("{address}\n"));
     assert_eq!(mock.queries(), queries);
 }
 
 #[test]
 fn sticker_tries_derived_address_records_before_derived_txt() {
-    let subdomain = dial_subdomain(current_period(), DOMAIN).unwrap();
+    let now = current_seconds();
+    let subdomain = dial_subdomain(dial_period(now), DOMAIN).unwrap();
     let expected = subdomain.clone();
     let mock = MockDns::start(move |query| {
         if query.name != subdomain {
@@ -326,12 +544,18 @@ fn sticker_tries_derived_address_records_before_derived_txt() {
             _ => unreachable!(),
         })
     });
-    let temp = tempfile::tempdir().unwrap();
-    let data = temp.path();
-    assert_join(
-        data,
-        session(data, mock.addr, &["--domain", DOMAIN]),
-        "127.0.0.1:1700\n",
+    assert_eq!(
+        scan(
+            mock.addr,
+            now,
+            &[DOMAIN],
+            Some("127.0.0.1".parse().unwrap())
+        )
+        .next()
+        .unwrap()
+        .unwrap()
+        .addresses,
+        ["127.0.0.1:1700".parse::<SocketAddr>().unwrap()],
     );
     let slots = [
         Query::new(DOMAIN, TXT),
@@ -346,11 +570,13 @@ fn sticker_tries_derived_address_records_before_derived_txt() {
         assert_eq!(query.kind, kind);
     }
     assert_eq!(queries[3].name, queries[4].name);
-    let data = temp.path().join("ipv6");
-    assert_join(
-        &data,
-        session(&data, mock.addr, &["--domain", DOMAIN, "--ip", "::1"]),
-        "[::1]:1700\n",
+    assert_eq!(
+        scan(mock.addr, now, &[DOMAIN], Some("::1".parse().unwrap()))
+            .next()
+            .unwrap()
+            .unwrap()
+            .addresses,
+        ["[::1]:1700".parse::<SocketAddr>().unwrap()],
     );
     let queries = mock.queries();
     assert_eq!(queries[5..8], slots);
@@ -395,14 +621,13 @@ fn wildcard_address_pools_are_rejected_per_family() {
             }
             Reply::default()
         });
-        let resolver = dns::Resolver::new(Some(mock.addr)).unwrap();
         let expected = if wildcard_aaaa {
             "127.0.0.1:1702"
         } else {
             "[::1]:1700"
         };
         assert_eq!(
-            dial::resolve_domain_seeds(&resolver, DOMAIN, NOW, None).unwrap(),
+            domain_addresses(mock.addr, NOW),
             [expected.parse::<SocketAddr>().unwrap()]
         );
         let queries = mock.queries();
@@ -429,9 +654,8 @@ fn explicit_derived_a_is_kept_when_the_canary_returns_nxdomain() {
             Reply::missing()
         }
     });
-    let resolver = dns::Resolver::new(Some(mock.addr)).unwrap();
     assert_eq!(
-        dial::resolve_domain_seeds(&resolver, DOMAIN, NOW, None).unwrap(),
+        domain_addresses(mock.addr, NOW),
         ["127.0.0.1:1700".parse::<SocketAddr>().unwrap()]
     );
     let queries = mock.queries();
@@ -442,7 +666,8 @@ fn explicit_derived_a_is_kept_when_the_canary_returns_nxdomain() {
 
 #[test]
 fn sticker_tries_derived_txt_when_addresses_are_unusable() {
-    let subdomain = dial_subdomain(current_period(), DOMAIN).unwrap();
+    let now = current_seconds();
+    let subdomain = dial_subdomain(dial_period(now), DOMAIN).unwrap();
     let expected = subdomain.clone();
     let mock = MockDns::start(move |query| {
         if query.name != subdomain {
@@ -455,12 +680,9 @@ fn sticker_tries_derived_txt_when_addresses_are_unusable() {
             _ => unreachable!(),
         })
     });
-    let temp = tempfile::tempdir().unwrap();
-    let data = temp.path();
-    assert_join(
-        data,
-        session(data, mock.addr, &["--domain", DOMAIN]),
-        "127.0.0.1:1702\n",
+    assert_eq!(
+        domain_addresses(mock.addr, now),
+        ["127.0.0.1:1702".parse::<SocketAddr>().unwrap()],
     );
     let queries = mock.queries();
     assert_eq!(
@@ -493,9 +715,8 @@ fn grace_tries_previous_period_until_exact_end_of_one_network_epoch() {
             Reply::default()
         }
     });
-    let resolver = dns::Resolver::new(Some(mock.addr)).unwrap();
     assert_eq!(
-        dial::resolve_domain_seeds(&resolver, DOMAIN, turn + grace - 1, None).unwrap(),
+        domain_addresses(mock.addr, turn + grace - 1),
         ["127.0.0.1:1702".parse::<SocketAddr>().unwrap()],
     );
     let current_slots = [
@@ -513,17 +734,14 @@ fn grace_tries_previous_period_until_exact_end_of_one_network_epoch() {
         mock.queries(),
         [&current_slots[..], &previous_slots[..]].concat()
     );
-    assert!(
-        dial::resolve_domain_seeds(&resolver, DOMAIN, turn + grace, None)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(domain_addresses(mock.addr, turn + grace).is_empty());
     assert_eq!(&mock.queries()[7..], &current_slots);
 }
 
 #[test]
-fn seedless_launch_scans_public_menu_and_psl_private_names_and_reuses_saved_seeds() {
-    let period = current_period();
+fn automatic_scan_checks_single_words_before_the_public_menu_and_uses_private_names() {
+    let now = current_seconds();
+    let period = dial_period(now);
     let single: BTreeSet<_> = DIAL_NAMESPACES
         .into_iter()
         .chain(dial_private_namespaces().iter().map(String::as_str))
@@ -571,9 +789,12 @@ fn seedless_launch_scans_public_menu_and_psl_private_names_and_reuses_saved_seed
             Reply::missing()
         }
     });
-    let temp = tempfile::tempdir().unwrap();
-    let data = temp.path().join("menu");
-    assert_join(&data, session(&data, mock.addr, &[]), "127.0.0.1:1702\n");
+    let candidate = scan(mock.addr, now, &[], None).next().unwrap().unwrap();
+    assert!(expected.contains(&candidate.name));
+    assert_eq!(
+        candidate.addresses,
+        ["127.0.0.1:1702".parse::<SocketAddr>().unwrap()]
+    );
     let queries = mock.queries();
     let first_menu = queries
         .iter()
@@ -596,9 +817,6 @@ fn seedless_launch_scans_public_menu_and_psl_private_names_and_reuses_saved_seed
                 .contains(&Query::new(&dial_single_word_name(period, suffix), TXT))
         );
     }
-    assert_join(&data, session(&data, mock.addr, &[]), "127.0.0.1:1702\n");
-    assert_eq!(mock.queries(), queries);
-
     let private_names: BTreeSet<_> = dial_private_namespaces()
         .iter()
         .map(|suffix| dial_single_word_name(period, suffix))
@@ -613,13 +831,385 @@ fn seedless_launch_scans_public_menu_and_psl_private_names_and_reuses_saved_seed
             Reply::missing()
         }
     });
-    let data = temp.path().join("private");
-    assert_join(&data, session(&data, mock.addr, &[]), "127.0.0.1:1720\n");
+    let candidate = scan(mock.addr, now, &[], None).next().unwrap().unwrap();
+    assert!(expected.contains(&candidate.name));
+    assert_eq!(
+        candidate.addresses,
+        ["127.0.0.1:1720".parse::<SocketAddr>().unwrap()]
+    );
     assert!(
         mock.queries()
             .iter()
             .any(|query| expected.contains(&query.name))
     );
+}
+
+#[test]
+fn dead_dns_candidate_falls_through_to_a_live_hub_and_reopen_uses_saved_pointers() {
+    let temp = tempfile::tempdir().unwrap();
+    let live_port = loopback();
+    let dead = loopback().local_addr().unwrap();
+    let live = live_port.local_addr().unwrap();
+    drop(live_port);
+    let mut hub = open_test_node(&temp.path().join("hub"), live, true);
+    hub.enable_observations().unwrap();
+    hub.start().unwrap();
+    let period = current_period();
+    let dead_name = dial_single_word_name(period, DIAL_NAMESPACES[0]);
+    let live_names: BTreeSet<_> = dial_private_namespaces()
+        .iter()
+        .map(|suffix| dial_single_word_name(period, suffix))
+        .collect();
+    let dns = MockDns::start(move |query| {
+        if query.kind == TXT && query.name == dead_name {
+            Reply::answer(vec![Record::txt(&[&format!("airgraph1 {dead}")])])
+        } else if query.kind == TXT && live_names.contains(&query.name) {
+            Reply::answer(vec![Record::txt(&[&format!("airgraph1 {live}")])])
+        } else {
+            Reply::missing()
+        }
+    });
+    let data = temp.path().join("client");
+    let mut first = DialClient::start(&data, dns.addr, &[]);
+    first.wait_for("network\tsearching", Some(&mut hub));
+    assert_join(&mut first, &mut hub);
+    assert!(!data.join("seeds.txt").exists());
+
+    let queries = dns.queries();
+    assert!(!queries.is_empty());
+    let mut reopened = DialClient::start(&data, dns.addr, &[]);
+    assert_join(&mut reopened, &mut hub);
+    assert_eq!(dns.queries(), queries);
+    assert!(!data.join("seeds.txt").exists());
+    hub.stop().unwrap();
+}
+
+#[test]
+fn stale_seed_file_falls_through_to_dns_without_rewriting_the_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let live_port = loopback();
+    let dead = loopback().local_addr().unwrap();
+    let live = live_port.local_addr().unwrap();
+    drop(live_port);
+    let mut hub = open_test_node(&temp.path().join("hub"), live, true);
+    hub.enable_observations().unwrap();
+    hub.start().unwrap();
+    let name = dial_single_word_name(current_period(), DIAL_NAMESPACES[0]);
+    let dns = MockDns::start(move |query| {
+        if *query == Query::new(&name, TXT) {
+            Reply::answer(vec![Record::txt(&[&format!("airgraph1 {live}")])])
+        } else {
+            Reply::missing()
+        }
+    });
+    let data = temp.path().join("client");
+    fs::create_dir(&data).unwrap();
+    let text = format!("{dead}\n\n");
+    fs::write(data.join("seeds.txt"), &text).unwrap();
+    let mut client = DialClient::start(&data, dns.addr, &[]);
+    client.wait_for("network\tsearching", Some(&mut hub));
+    assert_join(&mut client, &mut hub);
+    assert_eq!(fs::read_to_string(data.join("seeds.txt")).unwrap(), text);
+    hub.stop().unwrap();
+}
+
+#[test]
+fn opening_in_airplane_mode_never_queries_an_explicit_domain() {
+    let temp = tempfile::tempdir().unwrap();
+    let now = SystemClock::default().sample().unwrap().wall;
+    airgraph_transport::provision::provision_fresh_kit(temp.path(), now).unwrap();
+    let mut offline = open_test_node(
+        &temp.path().join("state"),
+        loopback().local_addr().unwrap(),
+        false,
+    );
+    offline.set_airplane(true).unwrap();
+    drop(offline);
+    let dns = MockDns::start(|_| Reply::answer(vec![Record::txt(&["airgraph1 127.0.0.1:1702"])]));
+    let mut client = DialClient::start(temp.path(), dns.addr, &["--domain", DOMAIN]);
+    client.wait_for(
+        "No established conversations. Use /card or /connect to start, /knocks and /accept to answer, or /help.",
+        None,
+    );
+    assert!(
+        dns.queries().is_empty(),
+        "the resolver saw an airplane-mode query"
+    );
+    client.wait_for("network\toffline", None);
+    client.stop();
+    assert!(dns.queries().is_empty());
+    assert!(!temp.path().join("seeds.txt").exists());
+}
+
+#[test]
+fn failed_first_sticker_does_not_hide_a_later_answering_sticker() {
+    let temp = tempfile::tempdir().unwrap();
+    let live = loopback().local_addr().unwrap();
+    let mut hub = open_test_node(&temp.path().join("hub"), live, true);
+    hub.enable_observations().unwrap();
+    hub.start().unwrap();
+    let dns = MockDns::start(move |query| {
+        if *query == Query::new("later.example", TXT) {
+            Reply::answer(vec![Record::txt(&[&format!("airgraph1 {live}")])])
+        } else {
+            Reply {
+                discard: true,
+                ..Reply::default()
+            }
+        }
+    });
+    let mut client = DialClient::start(
+        &temp.path().join("client"),
+        dns.addr,
+        &[
+            "--ip",
+            "127.0.0.1",
+            "--domain",
+            "failed.example",
+            "--domain",
+            "later.example",
+        ],
+    );
+    assert_join(&mut client, &mut hub);
+    let queries = dns.queries();
+    assert_eq!(queries.first(), Some(&Query::new("failed.example", TXT)));
+    assert_eq!(queries.last(), Some(&Query::new("later.example", TXT)));
+    let mut scan = scan(
+        dns.addr,
+        current_seconds(),
+        &["later.example", "invalid domain!"],
+        None,
+    );
+    assert_eq!(scan.next().unwrap().unwrap().addresses, [live]);
+    assert!(
+        scan.next()
+            .unwrap_err()
+            .to_string()
+            .contains("invalid domain!")
+    );
+    assert!(scan.next().unwrap().is_none());
+    hub.stop().unwrap();
+}
+
+#[test]
+fn wrong_family_apex_does_not_hide_the_same_names_derived_pointer() {
+    let temp = tempfile::tempdir().unwrap();
+    let live = loopback().local_addr().unwrap();
+    let mut hub = open_test_node(&temp.path().join("hub"), live, true);
+    hub.enable_observations().unwrap();
+    hub.start().unwrap();
+    let derived = dial_subdomain(current_period(), DOMAIN).unwrap();
+    let expected = derived.clone();
+    let dns = MockDns::start(move |query| {
+        if *query == Query::new(DOMAIN, TXT) || *query == Query::new("wrong.example", TXT) {
+            Reply::answer(vec![Record::txt(&["airgraph1 [::1]:1702"])])
+        } else if *query == Query::new(&derived, TXT) {
+            Reply::answer(vec![Record::txt(&[&format!("airgraph1 {live}")])])
+        } else {
+            Reply::default()
+        }
+    });
+    let mut client = DialClient::start(
+        &temp.path().join("client"),
+        dns.addr,
+        &[
+            "--ip",
+            "127.0.0.1",
+            "--domain",
+            "wrong.example",
+            "--domain",
+            DOMAIN,
+        ],
+    );
+    assert_join(&mut client, &mut hub);
+    let queries = dns.queries();
+    let apex = queries
+        .iter()
+        .position(|query| *query == Query::new(DOMAIN, TXT));
+    let derived = queries
+        .iter()
+        .position(|query| *query == Query::new(&expected, TXT));
+    assert!(apex.unwrap() < derived.unwrap());
+    let notices: Vec<_> = client
+        .seen
+        .iter()
+        .map(String::as_str)
+        .filter(|line| line.starts_with("network\tunusable\t"))
+        .collect();
+    assert_eq!(notices, ["network\tunusable\twrong.example\tIPv4"]);
+    hub.stop().unwrap();
+}
+
+#[test]
+fn loopback_scan_uses_the_derived_pointer_instead_of_an_off_host_apex() {
+    let now = current_seconds();
+    let derived = dial_subdomain(dial_period(now), DOMAIN).unwrap();
+    let dns = MockDns::start(move |query| {
+        if *query == Query::new(DOMAIN, TXT) {
+            Reply::answer(vec![
+                Record::txt(&["airgraph1 0.0.0.0:1702"]),
+                Record::txt(&["airgraph1 192.0.2.1:1702"]),
+            ])
+        } else if *query == Query::new(&derived, TXT) {
+            Reply::answer(vec![Record::txt(&["airgraph1 127.0.0.1:1702"])])
+        } else {
+            Reply::default()
+        }
+    });
+    let candidate = scan(dns.addr, now, &[DOMAIN], Some(Ipv4Addr::LOCALHOST.into()))
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        candidate.addresses,
+        ["127.0.0.1:1702".parse::<SocketAddr>().unwrap()]
+    );
+}
+
+#[test]
+fn fresh_sticker_without_ip_joins_an_ipv6_only_hook() {
+    use std::io::ErrorKind;
+
+    let probe = match UdpSocket::bind("[::1]:0") {
+        Ok(socket) => socket,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::AddrNotAvailable | ErrorKind::Unsupported
+            ) =>
+        {
+            eprintln!("skipping IPv6 sticker test: guest has no IPv6 loopback ({error})");
+            return;
+        }
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
+            eprintln!("skipping IPv6 sticker test: guest has no IPv6 loopback ({error})");
+            return;
+        }
+        Err(error) => panic!("could not prepare IPv6 loopback: {error}"),
+    };
+    let silent = UdpSocket::bind("[::1]:0").unwrap();
+    let dead = silent.local_addr().unwrap();
+    let wrong_family = loopback();
+    let wrong = wrong_family.local_addr().unwrap();
+    let live = probe.local_addr().unwrap();
+    drop(probe);
+    let temp = tempfile::tempdir().unwrap();
+    let mut hub = open_test_node(&temp.path().join("hub6"), live, true);
+    hub.enable_observations().unwrap();
+    hub.start().unwrap();
+    let dns = MockDns::start(move |query| {
+        if *query == Query::new("dead.example", TXT) {
+            Reply::answer(vec![Record::txt(&[&format!("airgraph1 {dead}")])])
+        } else if *query == Query::new("wrong.example", TXT) {
+            Reply::answer(vec![Record::txt(&[&format!("airgraph1 {wrong}")])])
+        } else if *query == Query::new(DOMAIN, TXT) {
+            Reply::answer(vec![Record::txt(&[&format!("airgraph1 {live}")])])
+        } else {
+            Reply::missing()
+        }
+    });
+    let mut client = DialClient::start_at(
+        &temp.path().join("client"),
+        dns.addr,
+        &[
+            "--domain",
+            "dead.example",
+            "--domain",
+            "wrong.example",
+            "--domain",
+            DOMAIN,
+        ],
+        live.ip(),
+    );
+    client.wait_for("network\tsearching", Some(&mut hub));
+    assert_join(&mut client, &mut hub);
+    let queries = dns.queries();
+    assert_eq!(queries.first(), Some(&Query::new("dead.example", TXT)));
+    assert_eq!(queries.last(), Some(&Query::new(DOMAIN, TXT)));
+    assert_eq!(
+        queries
+            .iter()
+            .filter(|query| query.name == "dead.example")
+            .count(),
+        1
+    );
+    assert_eq!(
+        client
+            .seen
+            .iter()
+            .filter(|line| line.starts_with("network\tunusable\t"))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["network\tunusable\twrong.example\tIPv6"],
+    );
+    hub.stop().unwrap();
+}
+
+#[test]
+fn saved_pointer_precedes_sticker_until_the_saved_hub_stops_answering() {
+    let temp = tempfile::tempdir().unwrap();
+    let saved_port = loopback();
+    let saved = saved_port.local_addr().unwrap();
+    drop(saved_port);
+    let mut saved_hub = open_test_node(&temp.path().join("saved-hub"), saved, true);
+    saved_hub.enable_observations().unwrap();
+    saved_hub.start().unwrap();
+
+    let data = temp.path().join("client");
+    let initial_dns =
+        MockDns::start(move |_| Reply::answer(vec![Record::txt(&[&format!("airgraph1 {saved}")])]));
+    let sticker = ["--ip", "127.0.0.1", "--domain", DOMAIN];
+    let mut first = DialClient::start(&data, initial_dns.addr, &sticker);
+    assert_join(&mut first, &mut saved_hub);
+    assert!(!data.join("seeds.txt").exists());
+
+    let replacement_port = loopback();
+    let replacement = replacement_port.local_addr().unwrap();
+    drop(replacement_port);
+    let mut replacement_hub =
+        open_test_node(&temp.path().join("replacement-hub"), replacement, true);
+    replacement_hub.enable_observations().unwrap();
+    replacement_hub.start().unwrap();
+    let dns = MockDns::start(move |_| {
+        Reply::answer(vec![Record::txt(&[&format!("airgraph1 {replacement}")])])
+    });
+
+    let mut reopened = DialClient::start(&data, dns.addr, &sticker);
+    assert_join(&mut reopened, &mut saved_hub);
+    assert!(
+        dns.queries().is_empty(),
+        "the sticker was queried while the saved pointer still answered"
+    );
+
+    saved_hub.stop().unwrap();
+    drop(saved_hub);
+    let _silent_saved = wait_for_udp_port(saved, WAIT);
+    let mut reopened = DialClient::start(&data, dns.addr, &sticker);
+    reopened.wait_for("network\tsearching", Some(&mut replacement_hub));
+    assert_join(&mut reopened, &mut replacement_hub);
+    assert_eq!(dns.queries(), [Query::new(DOMAIN, TXT)]);
+    assert!(!data.join("seeds.txt").exists());
+    replacement_hub.stop().unwrap();
+}
+
+#[test]
+fn seed_file_precedes_sticker_without_refreshing_the_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("client");
+    fs::create_dir(&data).unwrap();
+    let live = loopback().local_addr().unwrap();
+    let mut hub = open_test_node(&temp.path().join("file-hub"), live, true);
+    hub.enable_observations().unwrap();
+    hub.start().unwrap();
+    let seeds = format!("{live}\n");
+    fs::write(data.join("seeds.txt"), &seeds).unwrap();
+    let dns = MockDns::start(|_| Reply::missing());
+    let mut client = DialClient::start(&data, dns.addr, &["--ip", "127.0.0.1", "--domain", DOMAIN]);
+    assert_join(&mut client, &mut hub);
+    assert!(dns.queries().is_empty());
+    assert_eq!(fs::read_to_string(data.join("seeds.txt")).unwrap(), seeds);
+    hub.stop().unwrap();
 }
 
 #[test]
@@ -629,7 +1219,7 @@ fn dial_info_prints_two_periods_and_optional_psl_namespace_without_creating_stat
     let period = current_period();
     let custom = &dial_private_namespaces()[0];
     let text = success(
-        chat(&data)
+        chat(&data, None)
             .args(["--dial-info", "WWW.Example.ORG."])
             .output()
             .unwrap(),
@@ -648,7 +1238,7 @@ fn dial_info_prints_two_periods_and_optional_psl_namespace_without_creating_stat
         }
     }
     let text = success(
-        chat(&data)
+        chat(&data, None)
             .args(["--dial-info", "--namespace", custom])
             .output()
             .unwrap(),

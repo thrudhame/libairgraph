@@ -211,6 +211,7 @@ pub(super) async fn start_history_node(node: &mut Node, rings: &[RingKey]) {
                 rings.contains(&ring) && !pending.contains(&ring),
                 "indicator before LocalReady or on an unexpected ring {ring:?}"
             ),
+            NodeEvent::NoContact => {}
             _ => panic!("expected LocalReady for {pending:?}, got {event:?}"),
         }
     }

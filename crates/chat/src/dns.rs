@@ -45,6 +45,11 @@ pub(super) struct Resolver {
 
 impl Resolver {
     pub(super) fn new(override_server: Option<SocketAddr>) -> io::Result<Self> {
+        #[cfg(test)]
+        assert!(
+            override_server.is_some_and(|server| server.ip().is_loopback() && server.port() != 0),
+            "chat tests must use a loopback DNS resolver"
+        );
         let mut servers = match override_server {
             Some(server) => vec![server],
             None => system_servers()?,

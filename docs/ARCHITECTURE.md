@@ -770,6 +770,14 @@ start corrective discovery around a silent member. Current placement and
 stripe selection retire released or changed obligations, including their
 attempt owners, without delaying calendar erasure.
 
+Chat chooses its bind and starting pointers after the transport recovers
+the store. The recovered airplane setting gates DNS and seed hostname
+resolution. When an own-ID walk settles with no remote contact, chat
+resumes the DNS dial on a separate worker. A DNS candidate adds pointers
+to the running ring, and a validated join reply signals connection
+independently of LocalReady. Later starts try the core's saved pointers;
+DNS candidates are no longer written to `seeds.txt`.
+
 Pull scheduling is scoped to the trigger. WAKE refreshes its held shelf;
 exact publication, emission and census commits pull the covering read shelf
 at the committed depth. An open pull of that exact shelf releases the write.
