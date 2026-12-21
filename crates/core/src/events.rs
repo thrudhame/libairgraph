@@ -1488,7 +1488,7 @@ impl Attempt {
     fn owns_relay_handoff(&self, metadata: NetworkMetadata) -> bool {
         matches!(self.purpose, Pending::Forward { .. })
             && metadata.reverse_path.is_some()
-            && self.metadata == metadata
+            && self.completion_metadata() == metadata
     }
 
     fn finite_get(&self) -> bool {

@@ -579,6 +579,14 @@ struct RelayReturn {
     upstream: ValidatedPath,
     final_peer: Peer,
     birth: RelayBirth,
+    signal: bool,
+}
+
+fn is_relay_signal(verb: &Verb) -> bool {
+    match verb {
+        Verb::Forward { message, .. } => matches!(message.as_ref(), Verb::Wake { .. }),
+        _ => matches!(verb, Verb::Wake { .. }),
+    }
 }
 
 #[derive(Debug)]
@@ -2122,24 +2130,21 @@ impl UdpMover {
                     abandoned_send(metadata, false).map(Box::new),
                 ));
             }
-            if !matches!(verb, Some(Verb::Wake { .. })) {
-                let target = final_peer.unwrap_or(metadata.recipient);
-                let shelf = verb.as_ref().and_then(local_get_shelf);
-                let birth = self.relay_birth(*ingress, inbound, target, shelf, now);
-                relay_ingress = Some(*ingress);
-                relay = Some(RelayReturn {
-                    ingress: *ingress,
-                    upstream: self
-                        .sessions
-                        .get(&ingress.session)
-                        .ok_or(MoverError::Expired)?
-                        .path(now)?,
-                    final_peer: target,
-                    birth,
-                });
-            } else {
-                close_ingress = Some(*ingress);
-            }
+            let target = final_peer.unwrap_or(metadata.recipient);
+            let shelf = verb.as_ref().and_then(local_get_shelf);
+            let birth = self.relay_birth(*ingress, inbound, target, shelf, now);
+            relay_ingress = Some(*ingress);
+            relay = Some(RelayReturn {
+                ingress: *ingress,
+                upstream: self
+                    .sessions
+                    .get(&ingress.session)
+                    .ok_or(MoverError::Expired)?
+                    .path(now)?,
+                final_peer: target,
+                birth,
+                signal: verb.as_ref().is_some_and(is_relay_signal),
+            });
             // forwarded_for comes from the validated observed inbound path.
             (Some(inbound.path.origin().pointer), None)
         } else {
@@ -3422,6 +3427,9 @@ impl UdpMover {
             )
         };
         if let Some(origin) = open.forwarded_for {
+            if self.pending_origins.contains_key(&key) {
+                return Ok(MoverOutput::default());
+            }
             if self.pending_origins.len() >= MAX_SESSION_MESSAGES {
                 if let Some(events) = &mut self.observations {
                     events.push(
@@ -3440,10 +3448,7 @@ impl UdpMover {
                         .occupancy(self.pending_origins.len(), MAX_SESSION_MESSAGES),
                     );
                 }
-                return Err(MoverError::Limit);
-            }
-            if self.pending_origins.contains_key(&key) {
-                return Ok(MoverOutput::default());
+                return self.refuse_open(key, metadata.origin.id, now);
             }
             let NetworkPath::Carried { carrier } = metadata.path else {
                 return Err(MoverError::InvalidState);
@@ -3468,7 +3473,7 @@ impl UdpMover {
                         .occupancy(occupied, MAX_SESSIONS),
                     );
                 }
-                return Err(MoverError::Limit);
+                return self.refuse_open(key, metadata.origin.id, now);
             }
             self.pending_origins.insert(
                 key,
@@ -3984,6 +3989,20 @@ impl UdpMover {
             NetworkOutcome::Refused | NetworkOutcome::CarrierRefused { .. }
         ) {
             self.remove_outgoing(key);
+        } else if self.outgoing[&key].relay.is_some_and(|relay| relay.signal)
+            && matches!(
+                outcome,
+                NetworkOutcome::IntermediateAccepted { .. } | NetworkOutcome::FinalDelivered
+            )
+        {
+            let mut output = MoverOutput::default();
+            self.finish_acknowledged(
+                key,
+                "relay_hop_handed_off",
+                NetworkOutcome::RelayHopHandedOff,
+                &mut output,
+            );
+            return Ok(output);
         } else if !self.sessions.contains_key(&key.session) {
             // A detached entry owns a semantic reply, not delivery progress
             // on the retired send.
@@ -4933,17 +4952,20 @@ impl UdpMover {
         outcome: NetworkOutcome,
         output: &mut MoverOutput,
     ) {
-        if self
-            .outgoing
-            .get(&key)
-            .is_some_and(|outgoing| outgoing.relay.is_some())
-        {
+        if let Some(relay) = self.outgoing.get(&key).and_then(|outgoing| outgoing.relay) {
             let outgoing = &self.outgoing[&key];
             let metadata = outgoing.metadata;
             if let Some(events) = &mut self.observations {
                 events.push(outgoing.observe(key, "mover_send_released", reason));
             }
-            self.release_outgoing_body(key);
+            if relay.signal {
+                // WAKE has no semantic result to return. The acknowledged
+                // egress releases ingress; a failed egress leaves it for
+                // the ordinary fallback or upstream refusal instead.
+                self.close_relay_ingress(relay.ingress);
+            } else {
+                self.release_outgoing_body(key);
+            }
             output
                 .events
                 .push(MoverEvent::Completion(NetworkCompletion {
