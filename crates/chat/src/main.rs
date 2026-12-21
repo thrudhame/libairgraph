@@ -15,7 +15,7 @@ use airgraph_transport::{
     NodeEvent,
 };
 use clap::Parser;
-use history::{Direction, Log, PendingSends, Record};
+use history::{Append, Direction, Log, PendingSends, Record};
 use mode::Mode;
 #[cfg(test)]
 use prompt::Key;
@@ -1043,6 +1043,7 @@ impl Chat {
         conversation: Id,
         key: u64,
         entry_id: Id,
+        position: airgraph_core::stream::Position,
         mode: Mode,
         out: &mut impl Write,
     ) -> io::Result<()> {
@@ -1064,12 +1065,15 @@ impl Chat {
             .conversations
             .get_mut(&conversation)
             .expect("installed conversation");
-        row.log.append(Record::new(
-            history::unix_elapsed().as_secs(),
-            Direction::Out,
-            entry_id,
-            pending.text.clone(),
-        ))?;
+        row.log.append(
+            Record::new(
+                history::unix_elapsed().as_secs(),
+                Direction::Out,
+                entry_id,
+                pending.text.clone(),
+            )
+            .with_position(row.state.local_author, position),
+        )?;
         self.pending.remove(&self.history_directory, key)
     }
 
@@ -1197,19 +1201,19 @@ impl Chat {
                 conv_id,
                 key,
                 entry_id,
-                ..
+                position,
             } => {
                 if self.pending.items.contains_key(&key) && !self.is_installed(conv_id) {
                     self.refresh(mode, out, query)?;
                 }
-                self.publish_committed(conv_id, key, entry_id, mode, out)?;
+                self.publish_committed(conv_id, key, entry_id, position, mode, out)?;
             }
             NodeEvent::Message {
                 conv_id,
                 author_cert,
                 entry_id,
+                position,
                 payload,
-                ..
             } => {
                 if !self.is_installed(conv_id) {
                     self.refresh(mode, out, query)?;
@@ -1236,14 +1240,13 @@ impl Chat {
                     return Ok(Some(entry_id));
                 }
                 let text = String::from_utf8_lossy(&payload);
-                if !row.log.append(Record::new(
-                    recv_ms / 1000,
-                    Direction::In,
-                    entry_id,
-                    text.into_owned(),
-                ))? {
+                let result = row.log.append(
+                    Record::new(recv_ms / 1000, Direction::In, entry_id, text.into_owned())
+                        .with_position(Some(author_cert), position),
+                )?;
+                let Append::Stored { late } = result else {
                     return Ok(Some(entry_id));
-                }
+                };
                 let inactive = self.active != Some(conv_id);
                 if inactive {
                     row.unread += 1;
@@ -1254,7 +1257,7 @@ impl Chat {
                 {
                     write_probe_sample(out, &label, &entry_id, sample)?;
                 } else if let Some(text) = printable(&payload) {
-                    render::message(out, mode, &local_time::now(), &label, inactive, text)?;
+                    render::message(out, mode, &local_time::now(), &label, inactive, late, text)?;
                 }
                 return Ok(Some(entry_id));
             }
@@ -2197,10 +2200,94 @@ mod tests {
     }
 
     #[test]
+    fn prototype_history_marks_late_interactive_messages() {
+        assert_late_history(Mode::Interactive);
+    }
+
+    #[test]
+    fn prototype_history_keeps_plain_messages_and_reopens_in_chain_order() {
+        assert_late_history(Mode::Plain);
+    }
+
+    fn assert_late_history(mode: Mode) {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_id = [0x12; 32];
+        let author_cert = [0x34; 32];
+        let path = dir.path().join(FILE_NAME);
+        let rows = vec![listener(conv_id)];
+        let mut chat = Chat::new(rows.clone(), path.clone()).unwrap();
+        let label = chat.incoming_label(&conv_id, mode).into_owned();
+        let mut visible = Vec::new();
+        let mut terminal = render::Terminal::new(&mut visible, mode, Box::new(|| Some(80)));
+        for (counter, text) in [(4, "later position"), (1, "earlier position")] {
+            let entry_id = [counter as u8; 32];
+            let mut lines = Vec::new();
+            assert_eq!(
+                chat.event(
+                    uncorrelated(NodeEvent::Message {
+                        conv_id,
+                        author_cert,
+                        entry_id,
+                        position: airgraph_core::stream::Position { epoch: 1, counter },
+                        payload: text.as_bytes().to_vec(),
+                    }),
+                    Instant::now(),
+                    mode,
+                    &mut lines,
+                    no_refresh,
+                )
+                .unwrap(),
+                Some(entry_id)
+            );
+            terminal.show(&lines, chat.active_label()).unwrap();
+        }
+        let visible = String::from_utf8(visible).unwrap();
+        assert!(visible.contains(&format!("{label}: later position\n")));
+        let late = if mode == Mode::Interactive {
+            " (earlier message, arrived late)"
+        } else {
+            ""
+        };
+        assert!(
+            visible.contains(&format!("{label}{late}: earlier position\n")),
+            "{visible}"
+        );
+
+        let history = |chat: &Chat| {
+            let mut output = Vec::new();
+            chat.history(5, &mut output).unwrap();
+            String::from_utf8(output).unwrap()
+        };
+        let displayed = history(&chat);
+        let displayed_lines: Vec<_> = displayed.lines().collect();
+        assert_eq!(displayed_lines.len(), 2);
+        assert!(displayed_lines[0].ends_with("in: earlier position"));
+        assert!(displayed_lines[1].ends_with("in: later position"));
+        drop(chat);
+        assert_eq!(history(&Chat::new(rows, path).unwrap()), displayed);
+
+        let file = dir
+            .path()
+            .join("history")
+            .join(format!("{}.jsonl", hex(&conv_id)));
+        let disk = fs::read_to_string(file).unwrap();
+        let disk_rows: Vec<serde_json::Value> = disk
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(disk_rows[0]["counter"], 4);
+        assert_eq!(disk_rows[1]["counter"], 1);
+        assert_eq!(disk_rows[0]["author"], hex(&author_cert));
+    }
+
+    #[test]
     fn prototype_history_reconciles_the_exact_key_and_keeps_the_latest_five() {
         let dir = tempfile::tempdir().unwrap();
         let conv_id = [0x12; 32];
-        let rows = vec![listener(conv_id)];
+        let local_author = [0x56; 32];
+        let mut row = listener(conv_id);
+        row.local_author = Some(local_author);
+        let rows = vec![row];
         let path = dir.path().join(FILE_NAME);
         let mut chat = Chat::new(rows.clone(), path.clone()).unwrap();
         let keys: Vec<_> = (1..=6)
@@ -2233,8 +2320,8 @@ mod tests {
         let reopened = Chat::new(rows, path).unwrap();
         let log = &reopened.conversations[&conv_id].log;
         assert_eq!(log.tail(20).len(), 6);
-        assert_eq!(log.tail(20)[0].entry_id, hex(&[5; 32]));
-        for (i, record) in log.tail(20).iter().rev().enumerate() {
+        assert_eq!(log.tail(20)[0].entry_id, hex(&[0; 32]));
+        for (i, record) in log.tail(20).iter().enumerate() {
             assert_eq!(record.entry_id, hex(&[i as u8; 32]));
             assert_eq!(record.text, (i + 1).to_string());
             assert_eq!(record.dir, Direction::Out);
@@ -2243,8 +2330,20 @@ mod tests {
         reopened.history(5, &mut out).unwrap();
         let lines = String::from_utf8(out).unwrap();
         assert_eq!(lines.lines().count(), 5);
-        assert!(lines.lines().next().unwrap().ends_with("out: 5"));
-        assert!(lines.lines().last().unwrap().ends_with("out: 1"));
+        assert!(lines.lines().next().unwrap().ends_with("out: 2"));
+        assert!(lines.lines().last().unwrap().ends_with("out: 6"));
+        let raw = fs::read_to_string(
+            dir.path()
+                .join("history")
+                .join(format!("{}.jsonl", hex(&conv_id))),
+        )
+        .unwrap();
+        for (counter, line) in (0..6).rev().zip(raw.lines()) {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(row["author"], hex(&local_author));
+            assert_eq!(row["epoch"], 1);
+            assert_eq!(row["counter"], counter);
+        }
     }
 
     #[test]
