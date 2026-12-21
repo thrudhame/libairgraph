@@ -34,10 +34,10 @@ Make the file executable and start it:
 
 ```sh
 chmod 700 airgraph-chat-linux-x86_64
-./airgraph-chat-linux-x86_64 --data "$HOME/airgraph-test-7a5be63/data" --seed HUB:PORT
+./airgraph-chat-linux-x86_64 --data "$HOME/airgraph-test-7a5be63/data"
 ```
 
-Replace `HUB:PORT` with a reachable distribution-centre seed's address.
+The app discovers distribution centres automatically using DNS.
 No root access or system-wide installation is required. If the loader reports
 a missing library or incompatible glibc version, report the exact error and
 your Linux distribution; do not replace system libraries to run this build.
@@ -60,13 +60,13 @@ Then run:
 
 ```sh
 chmod 700 airgraph-chat-macos-arm64
-./airgraph-chat-macos-arm64 --data "$HOME/airgraph-test-7a5be63/data" --seed HUB:PORT
+./airgraph-chat-macos-arm64 --data "$HOME/airgraph-test-7a5be63/data"
 ```
 
-Replace `HUB:PORT` with the seed's address. This test build is not distributed
-as a notarized installer. If macOS blocks it, verify the download and use the
-individual app approval in **System Settings > Privacy & Security** if you
-choose to trust it. Do not disable Gatekeeper globally.
+The app discovers distribution centres automatically using DNS. This test build
+is not distributed as a notarized installer. If macOS blocks it, verify the
+download and use the individual app approval in **System Settings > Privacy &
+Security** if you choose to trust it. Do not disable Gatekeeper globally.
 
 ## Windows
 
@@ -90,17 +90,17 @@ Write-Host "Checksum OK"
 Continue only after `Checksum OK`. Start the chat from PowerShell:
 
 ```powershell
-.\airgraph-chat-windows-x86_64.exe --data "$dir\data" --seed HUB:PORT
+.\airgraph-chat-windows-x86_64.exe --data "$dir\data"
 ```
 
-Replace `HUB:PORT` with the seed's address. If Windows shows a SmartScreen
-warning, verify the download before deciding whether to run it. Administrator
-rights are not required; do not disable SmartScreen or the firewall globally.
+The app discovers distribution centres automatically using DNS. If Windows shows
+a SmartScreen warning, verify the download before deciding whether to run it.
+Administrator rights are not required; do not disable SmartScreen or the firewall
+globally.
 
 ## First conversation and later starts
 
-Both participants need a reachable seed; this download does not configure a
-public seed for you. Each person must use their own private data directory.
+Each person must use their own private data directory.
 Do not share or run copies of another person's state.
 
 Bob runs `/card` and shares that line with Alice. Alice runs
@@ -109,8 +109,8 @@ Use `/list` and `/open <conversation ID>` to select the conversation. Alice
 can send at **Ready for first message**; Bob can reply at **Ready to chat**.
 
 Use `/quit` to exit. To restart, repeat the launch command with the same
-`--data` path; `--seed` can be omitted after the first successful setup because
-the address is saved. Keep that entire data directory private: it contains
+`--data` path. Discovered addresses are saved automatically.
+Keep that entire data directory private: it contains
 identity state and local chat history, not just settings.
 
 See the [terminal chat guide](crates/chat/README.md) for the full command set
