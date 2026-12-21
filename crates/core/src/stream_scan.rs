@@ -16,6 +16,24 @@ pub(crate) struct OpenKey {
 pub(crate) type TrialCursors = BTreeSet<(Position, OpenKey, usize)>;
 pub(crate) type ReceiptRetryCandidate = ([u8; 32], Option<(StreamKey, Position)>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScanContinuation {
+    pub(crate) scan: bool,
+    pub(crate) retry: bool,
+}
+
+pub(crate) fn after_scan_turn(
+    remaining_work: bool,
+    excluded_for_reoffer: bool,
+    had_eligible_stream: bool,
+    retry_armed: bool,
+) -> ScanContinuation {
+    ScanContinuation {
+        scan: remaining_work && (!excluded_for_reoffer || had_eligible_stream),
+        retry: remaining_work && excluded_for_reoffer && !retry_armed,
+    }
+}
+
 pub(crate) fn next_stream(
     mut streams: impl ExactSizeIterator<Item = StreamKey>,
     turn: usize,
@@ -40,6 +58,50 @@ pub(crate) fn next_receipt_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn after_scan_turn_covers_every_work_and_deadline_combination() {
+        for remaining in [false, true] {
+            for excluded in [false, true] {
+                for runnable in [false, true] {
+                    for armed in [false, true] {
+                        let actual = after_scan_turn(remaining, excluded, runnable, armed);
+                        let expected = match (remaining, excluded, runnable, armed) {
+                            (false, _, _, _) => ScanContinuation {
+                                scan: false,
+                                retry: false,
+                            },
+                            (true, false, _, _) => ScanContinuation {
+                                scan: true,
+                                retry: false,
+                            },
+                            (true, true, false, false) => ScanContinuation {
+                                scan: false,
+                                retry: true,
+                            },
+                            (true, true, false, true) => ScanContinuation {
+                                scan: false,
+                                retry: false,
+                            },
+                            (true, true, true, false) => ScanContinuation {
+                                scan: true,
+                                retry: true,
+                            },
+                            (true, true, true, true) => ScanContinuation {
+                                scan: true,
+                                retry: false,
+                            },
+                        };
+                        assert_eq!(
+                            actual, expected,
+                            "{remaining} {excluded} {runnable} {armed}"
+                        );
+                        assert!(!remaining || actual.scan || actual.retry || armed);
+                    }
+                }
+            }
+        }
+    }
 
     fn stream(index: u8) -> StreamKey {
         StreamKey {

@@ -10,6 +10,8 @@ use airgraph_wire::schema::{EntryBody, PrekeyEntry};
 
 const N: u64 = 4;
 
+mod receive_stall;
+
 fn network_wall(edition: u64) -> WallTime {
     WallTime(Duration::from_secs(
         edition * v0::NETWORK_EPOCH_HOURS * 3600,

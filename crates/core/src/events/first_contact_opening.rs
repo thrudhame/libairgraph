@@ -682,7 +682,7 @@ impl Node {
             NodeEvent::ConversationChanged(self.conversation_state(id)),
             None,
         )];
-        self.stage_retained_entries(true, Some(id), read)?;
+        effects.extend(self.stage_retained_entries(true, Some(id), read)?);
         effects.extend(self.schedule_open_entries()?);
         for ring in self.rings.keys().copied().collect::<Vec<_>>() {
             effects.extend(self.schedule_pulls(ring, PullScope::RejoinReaders, entropy)?);
