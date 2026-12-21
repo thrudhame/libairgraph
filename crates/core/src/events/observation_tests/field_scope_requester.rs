@@ -48,7 +48,7 @@ fn field_scope_carrier_refusal_releases_the_armed_wake() {
     let first_pull = *reader.pulls.keys().next().unwrap();
     let allocated = reader.next_pull;
     let get = find(effects, &mut reader, &mut entropy);
-    reader.attempts.get_mut(&get.request).unwrap().namer = Some(carrier);
+    reader.attempts.get_mut(&get.request).unwrap().route.namer = Some(carrier);
     let carried = step_completion(
         &mut reader,
         &mut entropy,

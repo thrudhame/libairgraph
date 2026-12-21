@@ -52,11 +52,7 @@ fn relay_fallback_uses_only_the_remaining_helper_count() {
         let (mut relay, mut entropy, ring) = wake_node(2);
         let context = relay.context_for(ring).unwrap();
         let [requester, target, namer] = [90, 33, 44].map(holder_peer);
-        relay.observe_book_contact(context, Contact {
-            peer: target,
-            namer: Some(namer),
-            first_hand: false,
-        }, false);
+        relay.observe_book_contact(context, RouteEvidence::Named(target, namer));
         select(&mut relay, &mut entropy, ring, requester, Some([9; 16]));
         ingress(&mut relay, &mut entropy, ring, requester, 1, Verb::FindNode { target: target.id });
         let message = Verb::Get {
@@ -251,12 +247,7 @@ fn p2_helper_scope_two_helpers_record_names_for_their_validated_upstreams() {
     // ordinary search result. The second helper already has the named pair.
     first.observe_book_contact(
         first.context_for(ring).unwrap(),
-        Contact {
-            peer: target,
-            namer: Some(b),
-            first_hand: false,
-        },
-        false,
+        RouteEvidence::Named(target, b),
     );
     wake_contact(&mut second, ring, target);
     select(&mut first, &mut entropy_a, ring, requester, Some(in_a));

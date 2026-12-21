@@ -20,7 +20,7 @@ use crate::pull::{
     Ask, AskKind, AskPool, Pull, PullId, ReachProgress, ReaderLevers, Reservation, WaitingAsk,
     shuffle,
 };
-use crate::reach::{Next, Route, after_direct_failure, route_for};
+use crate::reach::{Next, Route, RouteEvidence, after_direct_failure, route_for, updated_route};
 use crate::receive_batch::{BodyWork, ReconnectInventory};
 use crate::receiver::{
     BodyProbe, EntryAdmission, EntryPosition, EntryScanner, Installation, ProcessScanner,
@@ -1229,8 +1229,7 @@ struct RegistrationDiscovery {
 }
 #[derive(Debug)]
 struct Discovery {
-    lookup: Lookup,
-    namers: HashMap<Peer, Peer>,
+    walk: NamedLookup,
     pull: Pull,
     failed: HashSet<NodeId>,
     priority: PullPriority,
@@ -1238,8 +1237,7 @@ struct Discovery {
 impl Discovery {
     fn new(lookup: Lookup, pull: Pull) -> Self {
         Self {
-            lookup,
-            namers: HashMap::new(),
+            walk: NamedLookup::from_lookup(lookup),
             pull,
             failed: HashSet::new(),
             priority: PullPriority::Background,
@@ -1248,14 +1246,14 @@ impl Discovery {
 
     fn fail_lookup_peer(&mut self, peer: NodeId) {
         self.failed.insert(peer);
-        self.lookup.failed(peer);
+        self.walk.failed(peer);
     }
 
-    fn feed_listed_contact(&mut self, peer: Peer) {
+    fn feed_listed_contact(&mut self, contact: Contact) {
         // The listing names an ID, not a route or a seat. An independently
         // established same-ring contact is only a candidate for FIND_NODE.
-        if self.pull.has_listed_holder(peer.id) && !self.failed.contains(&peer.id) {
-            self.lookup.add_candidates(&[peer]);
+        if self.pull.has_listed_holder(contact.peer.id) && !self.failed.contains(&contact.peer.id) {
+            self.walk.add_contact(contact);
         }
     }
 }
@@ -1293,8 +1291,7 @@ enum ResolutionConsumer {
 
 #[derive(Debug)]
 struct ContactResolution {
-    lookup: Lookup,
-    namers: HashMap<Peer, Peer>,
+    walk: NamedLookup,
     consumers: Vec<ResolutionConsumer>,
     excluded: HashSet<Peer>,
     // A matching NODES reply can supply a path even if the old-wins book
@@ -1324,7 +1321,7 @@ enum DirectoryConsumer {
 #[derive(Debug, Clone, Copy)]
 struct DirectorySubscriber {
     consumer: DirectoryConsumer,
-    namer: Option<Peer>,
+    route: Route,
 }
 
 #[derive(Debug, Clone)]
@@ -1345,7 +1342,7 @@ struct DirectoryFlight {
 
 impl DirectoryFlight {
     fn attach(&mut self, via: Option<(Peer, u8)>, subscriber: DirectorySubscriber) {
-        let next = if via.is_none_or(|(carrier, _)| subscriber.namer == Some(carrier)) {
+        let next = if via.is_none_or(|(carrier, _)| subscriber.route.namer == Some(carrier)) {
             &mut self.active
         } else {
             &mut self.waiting
@@ -1354,9 +1351,9 @@ impl DirectoryFlight {
     }
 
     fn next_carrier(&mut self) -> Option<Peer> {
-        let carrier = self.fallbacks.first()?.namer.expect("named fallback");
+        let carrier = self.fallbacks.first()?.route.namer.expect("named fallback");
         self.fallbacks.retain(|subscriber| {
-            if subscriber.namer == Some(carrier) {
+            if subscriber.route.namer == Some(carrier) {
                 self.active.push(*subscriber);
                 false
             } else {
@@ -1437,8 +1434,9 @@ struct Attempt {
     metadata: NetworkMetadata,
     verb: Verb,
     purpose: Pending,
-    namer: Option<Peer>,
+    route: Contact,
     via: Option<(Peer, u8)>,
+    carried_book_route: Option<ProbeWitness>,
     foreground: bool,
     delivered: bool,
     resolving: bool,
@@ -1474,12 +1472,24 @@ pub enum HelperRelayRetirement {
 }
 
 impl Attempt {
+    fn replace_route(&mut self, route: Route) {
+        self.route = updated_route(Some(self.route), RouteEvidence::Replace(route.contact()));
+        self.metadata.recipient = self.route.peer;
+        self.via = None;
+        self.carried_book_route = None;
+    }
+
+    fn start_carried_leg(&mut self, carrier: Peer, hops_left: u8, book: &crate::book::Book) {
+        self.via = Some((carrier, hops_left));
+        self.carried_book_route = book.named_route_witness(self.route.peer, carrier);
+    }
+
     fn answered_copy_check(&self, ask: Ask) -> AnsweredCopyCheck {
         AnsweredCopyCheck {
             ask,
             route: Route {
-                peer: self.metadata.recipient,
-                namer: self.namer,
+                peer: self.route.peer,
+                namer: self.route.namer,
                 carrier: self.via.map(|(carrier, _)| carrier),
             },
         }
@@ -1682,13 +1692,16 @@ impl Attempt {
     }
 
     fn fallback(&self) -> Option<(Peer, u8)> {
+        if self.via.is_some() {
+            return None;
+        }
         let hops_left = match self.purpose {
             Pending::Forward { hops_left, .. } => hops_left,
             _ => v0::MAX_HELPERS,
         };
         match after_direct_failure(Route {
-            namer: self.namer,
-            ..Route::direct(self.metadata.recipient)
+            namer: self.route.namer,
+            ..Route::direct(self.route.peer)
         }) {
             Next::Carry(namer) if hops_left > 0 => Some((namer, hops_left)),
             _ => None,
@@ -3405,22 +3418,23 @@ impl Node {
             origin_validation: OriginValidation::Unvalidated,
             reverse_path: None,
         };
-        self.send_attempt(metadata, verb, purpose, route.namer, route.carrier)
+        self.send_attempt(metadata, verb, purpose, route)
     }
     fn send_attempt(
         &mut self,
         metadata: NetworkMetadata,
         verb: Verb,
         purpose: Pending,
-        namer: Option<Peer>,
-        carrier: Option<Peer>,
+        route: Route,
     ) -> Result<Effect, StepError> {
-        let attempt = Attempt {
+        debug_assert_eq!(metadata.recipient, route.peer);
+        let mut attempt = Attempt {
             metadata,
             verb,
             purpose,
-            namer,
-            via: carrier.map(|peer| (peer, v0::MAX_HELPERS)),
+            route: updated_route(None, RouteEvidence::Replace(route.contact())),
+            via: None,
+            carried_book_route: None,
             foreground: true,
             delivered: false,
             resolving: false,
@@ -3428,6 +3442,10 @@ impl Node {
             finite_copy_seen: None,
             relay_predecessor: None,
         };
+        if let Some(carrier) = route.carrier {
+            let book = self.rings[&metadata.request.context.ring].ring.book();
+            attempt.start_carried_leg(carrier, v0::MAX_HELPERS, book);
+        }
         let effect = attempt.send_current_round()?;
         self.attempts.insert(metadata.request, attempt);
         Ok(effect)
@@ -4267,17 +4285,17 @@ impl Node {
             let context = discovery.pull.context;
             let key = context.ring;
             let target = discovery.pull.shelf;
-            let was_settled = discovery.lookup.settled();
+            let was_settled = discovery.walk.lookup.settled();
             effects.extend(self.advance_directory(
                 context,
                 DirectoryConsumer::Reader(id),
                 entropy,
             )?);
             let discovery = &self.pulls[&id];
-            let settled = discovery.lookup.settled();
+            let settled = discovery.walk.lookup.settled();
             if settled {
                 let own = self.peer_for(key).ok_or(StepError::InvalidInput)?;
-                let mut candidates = discovery.lookup.members().to_vec();
+                let mut candidates = discovery.walk.lookup.members().to_vec();
                 candidates.push(own);
                 let seats = seat_members(&target.key(), &candidates, v0::N_IDX);
                 let members: Vec<_> = seats
@@ -4483,34 +4501,25 @@ impl Node {
                         }
                     })
             });
-        let route = self
-            .route_for(ask.context, ask.remote, None)
-            .map(|route| {
-                copy_route
-                    .filter(|copy| copy.peer == route.peer && copy.namer.is_some())
-                    .unwrap_or(route)
+        let scoped_route = copy_route.or_else(|| {
+            let walk = &self.pulls.get(&id)?.walk;
+            let peer = walk
+                .lookup
+                .members()
+                .iter()
+                .find(|peer| peer.id == ask.remote)
+                .copied()?;
+            Some(Route {
+                namer: walk.namer(peer, own),
+                ..Route::direct(peer)
             })
-            .or(copy_route)
-            .or_else(|| {
-                self.pulls.get(&id).and_then(|discovery| {
-                    discovery
-                        .lookup
-                        .members()
-                        .iter()
-                        .find(|peer| peer.id == ask.remote)
-                        .copied()
-                        .map(|peer| {
-                            Route::from_contact(
-                                Contact {
-                                    peer,
-                                    namer: discovery.namers.get(&peer).copied(),
-                                    first_hand: false,
-                                },
-                                own,
-                            )
-                        })
-                })
-            });
+        });
+        let route = resolution
+            .and_then(|work| work.resolved)
+            .map(|contact| Route::from_contact(contact, own))
+            .or(scoped_route.filter(|route| route.namer.is_some()))
+            .or_else(|| self.route_for(ask.context, ask.remote, None))
+            .or(scoped_route);
         let Some(route) = route else {
             return self.resolve_holder(id, ask, entropy, effects);
         };
@@ -4546,13 +4555,7 @@ impl Node {
                     origin_validation: OriginValidation::Unvalidated,
                     reverse_path: None,
                 };
-                effects.push(self.send_attempt(
-                    metadata,
-                    verb,
-                    Pending::Reader,
-                    route.namer,
-                    None,
-                )?);
+                effects.push(self.send_attempt(metadata, verb, Pending::Reader, route)?);
                 self.mark_ask_issued(id, ask, token, pause, effects)?;
             }
             Reservation::Shared(_) => unreachable!("exact shares are admitted before routing"),
@@ -4705,7 +4708,7 @@ impl Node {
                 .resolved
                 .is_some_and(|contact| excluded.contains(&contact.peer));
             for peer in &excluded {
-                resolution.lookup.forget_peer(*peer);
+                resolution.walk.forget_peer(*peer);
             }
             resolution.excluded.extend(excluded.iter().copied());
             if !excluded.is_empty() {
@@ -4723,12 +4726,11 @@ impl Node {
             }
             return self.advance_contact_resolution(key, entropy);
         }
-        let (lookup, namers) = self.contact_frontier(key, &excluded);
+        let walk = self.contact_frontier(key, &excluded);
         self.contact_resolutions.insert(
             key,
             ContactResolution {
-                lookup,
-                namers,
+                walk,
                 consumers: vec![consumer],
                 excluded,
                 resolved: None,
@@ -4741,7 +4743,7 @@ impl Node {
         &self,
         (context, target): (GenerationContext, NodeId),
         excluded: &HashSet<Peer>,
-    ) -> (Lookup, HashMap<Peer, Peer>) {
+    ) -> NamedLookup {
         let ring = &self.rings[&context.ring].ring;
         let book = ring.book();
         let seeds = book
@@ -4750,26 +4752,24 @@ impl Node {
             .filter(|peer| !excluded.contains(peer))
             .take(v0::K_REPLY)
             .collect::<Vec<_>>();
-        let namers = book
-            .contacts()
-            .into_iter()
-            .filter(|contact| seeds.contains(&contact.peer))
-            .filter_map(|contact| Some((contact.peer, contact.independent_namer(ring.peer())?)))
-            .collect();
-        (Lookup::new(target, seeds), namers)
+        NamedLookup::new(
+            target,
+            book.contacts()
+                .into_iter()
+                .filter(|contact| seeds.contains(&contact.peer)),
+        )
     }
 
     fn restart_contact_walk(&mut self, key: (GenerationContext, NodeId)) {
         // Resolving a pointer canceled all outstanding queries. On retiring
         // that temporary route, none of the old pending slots can answer.
-        let (lookup, namers) = self.contact_frontier(key, &self.contact_resolutions[&key].excluded);
+        let walk = self.contact_frontier(key, &self.contact_resolutions[&key].excluded);
         let resolution = self
             .contact_resolutions
             .get_mut(&key)
             .expect("live resolution");
         resolution.resolved = None;
-        resolution.lookup = lookup;
-        resolution.namers = namers;
+        resolution.walk = walk;
     }
 
     fn advance_contact_resolution(
@@ -4780,15 +4780,17 @@ impl Node {
         let Some(resolution) = self.contact_resolutions.get_mut(&key) else {
             return Ok(Vec::new());
         };
+        let own = self.rings[&context.ring].ring.peer();
         let next = resolution
+            .walk
             .lookup
             .advance_nearest(v0::LOOKUP_ALPHA, v0::K_REPLY);
-        if resolution.lookup.settled() {
+        if resolution.walk.lookup.settled() {
             return self.fail_contact_resolution(key, entropy);
         }
         let queries: Vec<_> = next
             .into_iter()
-            .map(|peer| (peer, resolution.namers.get(&peer).copied()))
+            .map(|peer| (peer, resolution.walk.namer(peer, own)))
             .collect();
         queries
             .into_iter()
@@ -5510,7 +5512,7 @@ impl Node {
         if closer.is_none() {
             let work = self.registration_discovery(key, ladder);
             work.excluded.insert(job.member);
-            work.walk.lookup.forget_peer(job.member);
+            work.walk.forget_peer(job.member);
             self.prune_directory_owners();
         }
         let own = self.rings[&key].ring.peer();
@@ -5526,10 +5528,7 @@ impl Node {
                 .iter()
                 .find(|contact| contact.peer.id == target && !work.excluded.contains(&contact.peer))
             {
-                work.walk.lookup.add_candidates(&[contact.peer]);
-                if let Some(namer) = contact.namer {
-                    work.walk.learn(&[contact.peer], namer);
-                }
+                work.walk.add_contact(*contact);
             } else if work.referrals.insert(target) {
                 points.push(target);
             }
@@ -5556,10 +5555,7 @@ impl Node {
             && work.referrals.remove(&target)
             && let Some(contact) = contact.filter(|contact| !work.excluded.contains(&contact.peer))
         {
-            work.walk.lookup.add_candidates(&[contact.peer]);
-            if let Some(namer) = contact.namer {
-                work.walk.learn(&[contact.peer], namer);
-            }
+            work.walk.add_contact(contact);
         }
     }
     fn outbox_entry_is_current(&self, entry: &crate::author::CommittedEntry) -> bool {
@@ -5898,14 +5894,45 @@ impl Node {
                 .filter(|attempt| attempt.resolving)
             {
                 attempt.resolving = false;
-                attempt.metadata.recipient = route.peer;
-                attempt.namer = route.namer;
-                attempt.via = None;
-                if let Pending::CopyFind(copy, shelf) = attempt.purpose
-                    && let Some(work) = self.copy_work.get_mut(&copy)
-                    && let Some(walk) = work.lookups.get_mut(&shelf)
-                {
-                    walk.lookup.replace_pending_peer(route.peer);
+                let previous = attempt.route.peer;
+                attempt.replace_route(route);
+                match &mut attempt.purpose {
+                    Pending::Reader => {
+                        for id in self.asks.consumers(token) {
+                            if let Some(work) = self.pulls.get_mut(&id) {
+                                work.walk.replace_idle_route(previous, route.contact());
+                            }
+                        }
+                    }
+                    Pending::CopyFind(copy, shelf) => {
+                        if let Some(walk) = self
+                            .copy_work
+                            .get_mut(copy)
+                            .and_then(|work| work.lookups.get_mut(shelf))
+                        {
+                            walk.replace_pending_route(route.contact());
+                        }
+                    }
+                    Pending::Directory(flight) => {
+                        for subscriber in &mut flight.active {
+                            subscriber.route = route;
+                            match subscriber.consumer {
+                                DirectoryConsumer::Reader(id) => {
+                                    if let Some(work) = self.pulls.get_mut(&id) {
+                                        work.walk.replace_pending_route(route.contact());
+                                    }
+                                }
+                                DirectoryConsumer::Registration(ladder) => {
+                                    if let Some(work) =
+                                        self.registration_lookups.get_mut(&(key.0.ring, ladder))
+                                    {
+                                        work.walk.replace_pending_route(route.contact());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 effects.push(attempt.send_current_round()?);
             }
@@ -6336,25 +6363,9 @@ impl Node {
         pull.index_issued(own.id);
         self.pulls
             .insert(id, Discovery::new(Lookup::new(shelf.key(), vec![]), pull));
-        self.observe_book_contact(
-            context,
-            Contact {
-                peer: target,
-                namer: Some(carrier),
-                first_hand: false,
-            },
-            false,
-        );
+        self.observe_book_contact(context, RouteEvidence::Named(target, carrier));
         let effects = self.advance_pulls(entropy)?;
-        self.observe_book_contact(
-            context,
-            Contact {
-                peer: seed,
-                namer: None,
-                first_hand: true,
-            },
-            true,
-        );
+        self.observe_book_contact(context, RouteEvidence::Exchange(seed, NetworkPath::Direct));
         Ok(effects)
     }
 
@@ -6577,12 +6588,7 @@ impl Node {
         let mut effects = Vec::new();
         let observed = self.observe_book_contact(
             metadata.request.context,
-            Contact {
-                peer: metadata.origin,
-                namer: None,
-                first_hand: true,
-            },
-            metadata.path == NetworkPath::Direct,
+            RouteEvidence::Exchange(metadata.origin, metadata.path),
         );
         if let Observation::Probe(probe) = observed {
             effects.push(self.send_request(
@@ -6867,8 +6873,7 @@ impl Node {
                                 .filter(|round| round.session == session.session)
                                 .map(|round| round.number),
                         },
-                        route.namer,
-                        None,
+                        route,
                     );
                     if let Some(previous) = predecessor {
                         if sent.is_ok() {
@@ -7072,12 +7077,7 @@ impl Node {
         {
             self.observe_book_contact(
                 token.context,
-                Contact {
-                    peer: origin,
-                    namer: None,
-                    first_hand: true,
-                },
-                metadata.path == NetworkPath::Direct,
+                RouteEvidence::Exchange(origin, metadata.path),
             );
         }
         if is_challenge {
@@ -7102,7 +7102,7 @@ impl Node {
                 &flight.active,
                 results
                     .as_ref()
-                    .map(|peers| (origin, peers.as_slice(), namer)),
+                    .map(|peers| (metadata, peers.as_slice(), namer)),
             );
             effects.extend(self.continue_directory_attempt(attempt, *flight, entropy)?);
             effects.extend(self.refill_directory(entropy)?);
@@ -7123,11 +7123,12 @@ impl Node {
                 let Some(walk) = &mut work.join else {
                     return Ok(effects);
                 };
-                walk.named.learn(&peers, namer);
                 if bootstrap {
+                    walk.named.learn(&peers, namer);
                     walk.seed_result(attempt.metadata.recipient.pointer, &peers);
                 } else {
-                    walk.named.lookup.observe_reply(origin.id, &peers);
+                    walk.named
+                        .observe_answer(origin, metadata.path, &peers, namer);
                 }
                 self.observe(|| PolicyObservation::JoinAccepted {
                     token,
@@ -7145,7 +7146,7 @@ impl Node {
             (Pending::ResolveContact(target), Response::Nodes(nodes)) => {
                 effects.extend(self.observe_resolution_nodes(
                     (token.context, target),
-                    origin,
+                    metadata,
                     namer,
                     &nodes,
                     entropy,
@@ -7161,8 +7162,7 @@ impl Node {
                 if let Some(work) = self.copy_work.get_mut(&copy)
                     && let Some(walk) = work.lookups.get_mut(&shelf)
                 {
-                    walk.lookup.observe_reply(origin.id, &peers);
-                    walk.learn(&peers, namer);
+                    walk.observe_answer(origin, metadata.path, &peers, namer);
                 }
                 effects.extend(self.advance_copies(key, entropy)?);
             }
@@ -7283,7 +7283,7 @@ impl Node {
                             entropy,
                         )?;
                         for contact in self.rings[&key].ring.book().contacts() {
-                            discovery.feed_listed_contact(contact.peer);
+                            discovery.feed_listed_contact(contact);
                         }
                         discovery.pull.finish_index(ask.remote);
                         effects.push(Self::emit(
@@ -7819,7 +7819,7 @@ impl Node {
     fn observe_resolution_nodes(
         &mut self,
         key @ (context, target): (GenerationContext, NodeId),
-        respondent: Peer,
+        metadata: NetworkMetadata,
         namer: Peer,
         nodes: &[NodeInfo],
         entropy: &mut dyn Entropy,
@@ -7842,41 +7842,39 @@ impl Node {
             .get_mut(&key)
             .expect("owned point query");
         if let Some(peer) = peers.iter().copied().find(|peer| peer.id == target) {
-            resolution.resolved = Some(Contact {
-                peer,
-                namer: Some(namer),
-                first_hand: false,
-            });
+            let contact = updated_route(None, RouteEvidence::Named(peer, namer));
+            resolution.resolved = Some(updated_route(
+                resolution.resolved,
+                RouteEvidence::Replace(contact),
+            ));
             for consumer in &resolution.consumers {
                 if let ResolutionConsumer::Reader(waiter) = consumer
                     && let Some(discovery) = self.pulls.get_mut(&waiter.consumer)
                     && discovery.pull.context == context
                 {
-                    discovery.feed_listed_contact(peer);
+                    discovery.feed_listed_contact(contact);
                 }
             }
             self.cancel_contact_queries(key);
             return self.send_resolved_contacts(key, entropy);
         }
-        resolution.lookup.observe_reply(respondent.id, &peers);
-        for peer in peers {
-            resolution.namers.entry(peer).or_insert(namer);
-        }
+        resolution
+            .walk
+            .observe_answer(metadata.origin, metadata.path, &peers, namer);
         self.advance_contact_resolution(key, entropy)
     }
 
     fn observe_book_contact(
         &mut self,
         context: GenerationContext,
-        contact: Contact,
-        direct: bool,
+        evidence: RouteEvidence,
     ) -> Observation {
         let now = self.current_wall();
         self.rings
             .get_mut(&context.ring)
             .expect("ring")
             .ring
-            .observe_book_contact(context, contact, now, direct)
+            .observe_book_contact(context, evidence, now)
     }
 
     fn file_nodes(&mut self, key: RingKey, namer: Peer, nodes: &[NodeInfo]) -> Vec<Peer> {
@@ -7896,15 +7894,7 @@ impl Node {
             };
             // A named route is useful to its current lookup even if it
             // cannot be filed. Only the live request path starts admission.
-            self.observe_book_contact(
-                context,
-                Contact {
-                    peer,
-                    namer: Some(namer),
-                    first_hand: false,
-                },
-                false,
-            );
+            self.observe_book_contact(context, RouteEvidence::Named(peer, namer));
             peers.push(peer);
         }
         peers
@@ -7961,7 +7951,7 @@ impl Node {
                     if bootstrap {
                         walk.seed_result(metadata.recipient.pointer, &[]);
                     } else {
-                        walk.named.lookup.failed(metadata.recipient.id);
+                        walk.named.failed(metadata.recipient.id);
                     }
                 }
                 effects.extend(self.advance_join(key, entropy)?);
@@ -7970,7 +7960,7 @@ impl Node {
             Pending::ResolveContact(target) => {
                 let resolution = (metadata.request.context, target);
                 if let Some(work) = self.contact_resolutions.get_mut(&resolution) {
-                    work.lookup.failed(metadata.recipient.id);
+                    work.walk.failed(metadata.recipient.id);
                 }
                 effects.extend(self.advance_contact_resolution(resolution, entropy)?);
             }
@@ -7978,7 +7968,7 @@ impl Node {
                 if let Some(work) = self.copy_work.get_mut(&copy)
                     && let Some(walk) = work.lookups.get_mut(&shelf)
                 {
-                    walk.lookup.failed(metadata.recipient.id);
+                    walk.failed(metadata.recipient.id);
                 }
                 effects.extend(self.advance_copies(key, entropy)?);
             }
@@ -11385,19 +11375,19 @@ impl Node {
                 | Verb::Ping
         )
     }
-    fn forget_reader_route(&mut self, context: GenerationContext, peer: Peer) {
-        self.rings
-            .get_mut(&context.ring)
-            .expect("ring")
-            .ring
-            .forget_contact(context, peer);
+    fn retire_reader_path(&mut self, context: GenerationContext, peer: Peer, direct_failure: bool) {
+        let ring = &mut self.rings.get_mut(&context.ring).expect("ring").ring;
+        if direct_failure {
+            ring.note_direct_failure(context, peer);
+        } else {
+            ring.forget_contact(context, peer);
+        }
         for discovery in self
             .pulls
             .values_mut()
             .filter(|work| work.pull.context == context)
         {
-            discovery.lookup.forget_idle_peer(peer);
-            discovery.namers.remove(&peer);
+            discovery.walk.forget_idle_peer(peer, direct_failure);
         }
         let key = (context, peer.id);
         if let Some(resolution) = self.contact_resolutions.get_mut(&key)
@@ -11407,6 +11397,22 @@ impl Node {
         {
             resolution.excluded.insert(peer);
             self.restart_contact_walk(key);
+        }
+    }
+
+    fn retire_carried_book_route(
+        &mut self,
+        context: GenerationContext,
+        witness: Option<ProbeWitness>,
+    ) {
+        if let Some(witness) = witness {
+            // The failed leg can retire only the naming evidence it used.
+            // A newer observation of this exact pair still belongs to the book.
+            self.rings
+                .get_mut(&context.ring)
+                .expect("ring")
+                .ring
+                .retire_named_route(context, witness);
         }
     }
 
@@ -11441,7 +11447,7 @@ impl Node {
         &mut self,
         (context, peer, _): DirectoryQuery,
         active: &[DirectorySubscriber],
-        nodes: Option<(Peer, &[Peer], Peer)>,
+        nodes: Option<(NetworkMetadata, &[Peer], Peer)>,
     ) -> (bool, bool) {
         let mut reader = false;
         let mut registration = false;
@@ -11449,11 +11455,10 @@ impl Node {
             match subscriber.consumer {
                 DirectoryConsumer::Reader(id) => {
                     if let Some(work) = self.pulls.get_mut(&id) {
-                        if let Some((answering_peer, peers, namer)) = nodes {
-                            work.lookup.replace_pending_peer(answering_peer);
-                            work.lookup.observe_reply(peer.id, peers);
-                            work.lookup.add_candidates(peers);
-                            work.namers.extend(peers.iter().map(|&peer| (peer, namer)));
+                        if let Some((answer, peers, namer)) = nodes {
+                            work.walk
+                                .observe_answer(answer.origin, answer.path, peers, namer);
+                            work.walk.lookup.add_candidates(peers);
                         } else {
                             work.fail_lookup_peer(peer.id);
                         }
@@ -11462,18 +11467,17 @@ impl Node {
                 }
                 DirectoryConsumer::Registration(ladder) => {
                     if let Some(work) = self.registration_lookups.get_mut(&(context.ring, ladder)) {
-                        if let Some((answering_peer, peers, namer)) = nodes {
+                        if let Some((answer, peers, namer)) = nodes {
                             let peers: Vec<_> = peers
                                 .iter()
                                 .copied()
                                 .filter(|peer| !work.excluded.contains(peer))
                                 .collect();
-                            work.walk.lookup.replace_pending_peer(answering_peer);
-                            work.walk.lookup.observe_reply(peer.id, &peers);
-                            work.walk.learn(&peers, namer);
+                            work.walk
+                                .observe_answer(answer.origin, answer.path, &peers, namer);
                         } else {
                             work.excluded.insert(peer);
-                            work.walk.lookup.failed(peer.id);
+                            work.walk.failed(peer.id);
                         }
                         registration = true;
                     }
@@ -11494,7 +11498,8 @@ impl Node {
         if let Some(carrier) = flight.next_carrier() {
             // Keep the original token so that the mover can bind the FORWARD
             // to the originally dialled destination; it owns the wire round.
-            attempt.via = Some((carrier, v0::MAX_HELPERS));
+            let book = self.rings[&query.0.ring].ring.book();
+            attempt.start_carried_leg(carrier, v0::MAX_HELPERS, book);
             attempt.delivered = false;
             attempt.foreground = true;
             attempt.purpose = Pending::Directory(Box::new(flight));
@@ -11567,7 +11572,7 @@ impl Node {
                 if let DirectoryConsumer::Reader(id) = entry.consumer
                     && let Some(work) = self.pulls.get_mut(&id)
                 {
-                    work.lookup.move_to_background(flight.query.1.id);
+                    work.walk.lookup.move_to_background(flight.query.1.id);
                 }
             }
         }
@@ -11584,7 +11589,7 @@ impl Node {
             };
             if outcome == NetworkOutcome::Refused && completion.metadata.path == NetworkPath::Direct
             {
-                self.forget_reader_route(token.context, attempt.metadata.recipient);
+                self.retire_reader_path(token.context, attempt.metadata.recipient, false);
             }
             if attempt.resolving {
                 self.cancel_reach_resolution(token, attempt.metadata.recipient.id);
@@ -11598,7 +11603,11 @@ impl Node {
                     .iter()
                     .any(|entry| matches!(entry.consumer, DirectoryConsumer::Reader(_)))
                 {
-                    self.forget_reader_route(token.context, recipient);
+                    if attempt.via.is_some() {
+                        self.retire_carried_book_route(token.context, attempt.carried_book_route);
+                    } else {
+                        self.retire_reader_path(token.context, recipient, true);
+                    }
                 }
                 attempt.failed_paths.insert(recipient);
                 if let Some((carrier, _)) = attempt.via {
@@ -11606,20 +11615,11 @@ impl Node {
                 }
             }
             if path_failed && attempt.via.is_none() {
+                attempt.route =
+                    updated_route(Some(attempt.route), RouteEvidence::DirectFailure(recipient));
                 flight.active.retain(|subscriber| {
-                    let namer = if recipient != flight.query.1 {
-                        attempt.namer
-                    } else {
-                        subscriber.namer
-                    };
-                    if let Next::Carry(namer) = after_direct_failure(Route {
-                        namer,
-                        ..Route::direct(recipient)
-                    }) {
-                        flight.fallbacks.push(DirectorySubscriber {
-                            namer: Some(namer),
-                            ..*subscriber
-                        });
+                    if let Next::Carry(_) = after_direct_failure(subscriber.route) {
+                        flight.fallbacks.push(*subscriber);
                         false
                     } else {
                         true
@@ -11740,6 +11740,7 @@ impl Node {
             );
         let recipient = attempt.metadata.recipient;
         let hop = attempt.via.map_or(recipient, |(peer, _)| peer);
+        let carried_book_route = attempt.carried_book_route;
         let recover =
             reach && !attempt.delivered && fallback.is_none() && (path_failed || carrier_refused);
         let retire_path = path_failed && (reach || matches!(purpose, Pending::ResolveContact(_)));
@@ -11747,37 +11748,26 @@ impl Node {
             outcome == NetworkOutcome::Refused && completion.metadata.path == NetworkPath::Direct;
         let mut effects = Vec::new();
         if refused_direct {
-            self.forget_reader_route(token.context, recipient);
+            self.retire_reader_path(token.context, recipient, false);
         }
         if retire_path {
-            self.forget_reader_route(token.context, hop);
+            self.retire_reader_path(token.context, hop, true);
             if reach {
-                self.attempts
-                    .get_mut(&token)
-                    .expect("attempt")
-                    .failed_paths
-                    .insert(hop);
+                let attempt = self.attempts.get_mut(&token).expect("attempt");
+                attempt.route =
+                    updated_route(Some(attempt.route), RouteEvidence::DirectFailure(hop));
+                attempt.failed_paths.insert(hop);
             }
         }
         if wake && outcome == NetworkOutcome::FinalDelivered {
-            if hop == recipient {
-                self.observe_book_contact(
-                    token.context,
-                    Contact {
-                        peer: recipient,
-                        namer: None,
-                        first_hand: true,
-                    },
-                    completion.metadata.path == NetworkPath::Direct,
-                );
-            }
+            self.observe_book_contact(
+                token.context,
+                RouteEvidence::Exchange(recipient, completion.metadata.path),
+            );
             self.attempts.remove(&token);
         } else if recover {
-            if hop != recipient && !self.attempts[&token].failed_paths.contains(&recipient) {
-                // The direct failure already retired that pair, if it was
-                // dialled. A current observation can seed a later pull even
-                // though this attempt still excludes the failed pair.
-                self.forget_reader_route(token.context, recipient);
+            if hop != recipient {
+                self.retire_carried_book_route(token.context, carried_book_route);
                 self.attempts
                     .get_mut(&token)
                     .expect("attempt")
@@ -11837,8 +11827,8 @@ impl Node {
             let attempt = self.attempts.get_mut(&token).expect("attempt");
             attempt.delivered |= outcome == NetworkOutcome::FinalDelivered;
             if let Some((namer, hops_left)) = fallback {
-                attempt.namer = None;
-                attempt.via = Some((namer, hops_left));
+                let book = self.rings[&token.context.ring].ring.book();
+                attempt.start_carried_leg(namer, hops_left, book);
                 effects.push(attempt.send_current_round()?);
             }
         }
@@ -20752,13 +20742,16 @@ mod observation_tests {
                 message: Box::new(verb.clone()),
             }
         );
-        let contacts = || {
-            node.rings[&direct.request.context.ring]
+        let ring = direct.request.context.ring;
+        assert!(
+            node.rings[&ring]
                 .ring
                 .book()
                 .contacts()
-        };
-        let old_still_filed = contacts().iter().any(|entry| entry.peer == old);
+                .iter()
+                .any(|entry| { entry.peer == old && entry.namer == Some(carrier) }),
+            "the direct failure leaves the naming evidence for the carried leg"
+        );
         let carried = NetworkMetadata {
             path: NetworkPath::Carried { carrier },
             ..direct
@@ -20773,9 +20766,18 @@ mod observation_tests {
             .map(|(send, verb)| (send.metadata.recipient, verb))
             .collect();
         assert_eq!(
-            (old_still_filed, destinations),
-            (false, vec![(seed, Verb::FindNode { target: old.id })]),
-            "the direct failure must retire the old pair, and the failed carrier must send point resolution to the independent live peer"
+            destinations,
+            vec![(seed, Verb::FindNode { target: old.id })],
+            "the failed carrier must send point resolution to the independent live peer"
+        );
+        assert!(
+            !node.rings[&ring]
+                .ring
+                .book()
+                .contacts()
+                .iter()
+                .any(|entry| entry.peer == old),
+            "the failed carrier retires the old pair after both paths have failed"
         );
         assert!(node.asks.owns(pull));
         let query = holder_query(&lookup, seed, old);
@@ -20923,10 +20925,10 @@ mod observation_tests {
                 wake_contact(&mut node, key, peer);
             }
             let discovery = node.pulls.get_mut(&pull).unwrap();
-            discovery.lookup = Lookup::new(shelf.key(), peers.to_vec());
-            while !discovery.lookup.settled() {
-                for peer in discovery.lookup.advance_lookup(v0::LOOKUP_ALPHA) {
-                    discovery.lookup.observe_reply(peer.id, &[]);
+            discovery.walk = NamedLookup::from_lookup(Lookup::new(shelf.key(), peers.to_vec()));
+            while !discovery.walk.lookup.settled() {
+                for peer in discovery.walk.lookup.advance_lookup(v0::LOOKUP_ALPHA) {
+                    discovery.walk.lookup.observe_reply(peer.id, &[]);
                 }
             }
             discovery.pull = Pull::new(
@@ -23111,12 +23113,16 @@ mod observation_tests {
                 hops_left: 0,
                 round: Some(2),
             },
-            None,
-            None,
+            Route::direct(relayed.recipient),
         )
         .unwrap();
-        node.send_attempt(ordinary, Verb::Ping, Pending::Carry, None, None)
-            .unwrap();
+        node.send_attempt(
+            ordinary,
+            Verb::Ping,
+            Pending::Carry,
+            Route::direct(ordinary.recipient),
+        )
+        .unwrap();
         let stale = NetworkMetadata {
             reverse_path: Some(ReversePathToken([9; 32])),
             ..relayed
@@ -23773,7 +23779,10 @@ mod observation_tests {
         );
         assert_eq!(lookup.metadata.recipient, target);
         assert_eq!(get.metadata.recipient, target);
-        assert_eq!(node.attempts[&get.metadata.request].namer, Some(bridge));
+        assert_eq!(
+            node.attempts[&get.metadata.request].route.namer,
+            Some(bridge)
+        );
         assert!(
             !node.rings[&context.ring]
                 .ring

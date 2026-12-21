@@ -68,7 +68,7 @@ impl Node {
                     .pulls
                     .get(&id)
                     .filter(|work| work.pull.context == context)?;
-                Some((&work.lookup, work.pull.shelf.key(), work.priority))
+                Some((&work.walk.lookup, work.pull.shelf.key(), work.priority))
             }
             DirectoryConsumer::Registration(ladder) => {
                 let work = self.registration_lookups.get(&(context.ring, ladder))?;
@@ -116,7 +116,9 @@ impl Node {
         entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
         let lookup = match consumer {
-            DirectoryConsumer::Reader(id) => &mut self.pulls.get_mut(&id).expect("reader").lookup,
+            DirectoryConsumer::Reader(id) => {
+                &mut self.pulls.get_mut(&id).expect("reader").walk.lookup
+            }
             DirectoryConsumer::Registration(ladder) => {
                 &mut self
                     .registration_lookups
@@ -153,12 +155,7 @@ impl Node {
         for peer in peers {
             let own = self.rings[&context.ring].ring.peer();
             let namer = match consumer {
-                DirectoryConsumer::Reader(id) => Contact {
-                    peer,
-                    namer: self.pulls[&id].namers.get(&peer).copied(),
-                    first_hand: false,
-                }
-                .independent_namer(own),
+                DirectoryConsumer::Reader(id) => self.pulls[&id].walk.namer(peer, own),
                 DirectoryConsumer::Registration(ladder) => self.registration_lookups
                     [&(context.ring, ladder)]
                     .walk
@@ -178,10 +175,7 @@ impl Node {
                 context.ring,
                 route.peer,
                 target,
-                DirectorySubscriber {
-                    consumer,
-                    namer: route.namer,
-                },
+                DirectorySubscriber { consumer, route },
                 priority,
                 entropy,
             )?);

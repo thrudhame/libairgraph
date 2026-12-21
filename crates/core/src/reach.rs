@@ -1,6 +1,50 @@
 use crate::book::{Book, Contact};
-use crate::contract::Peer;
+use crate::contract::{NetworkPath, Peer};
 use crate::seats::NodeId;
+
+/// Evidence about one exact endpoint. A replacement is the only update that
+/// can move an existing owner to another pointer.
+#[derive(Clone, Copy)]
+pub(crate) enum RouteEvidence {
+    Exchange(Peer, NetworkPath),
+    Named(Peer, Peer),
+    DirectFailure(Peer),
+    Replace(Contact),
+}
+
+pub(crate) fn updated_route(current: Option<Contact>, evidence: RouteEvidence) -> Contact {
+    let peer = match evidence {
+        RouteEvidence::Exchange(peer, _)
+        | RouteEvidence::Named(peer, _)
+        | RouteEvidence::DirectFailure(peer) => peer,
+        RouteEvidence::Replace(route) => return route,
+    };
+    let route = current.unwrap_or(Contact {
+        peer,
+        namer: None,
+        first_hand: false,
+    });
+    if route.peer != peer {
+        return route;
+    }
+    match evidence {
+        RouteEvidence::Exchange(_, NetworkPath::Direct) => Contact {
+            namer: None,
+            first_hand: true,
+            ..route
+        },
+        RouteEvidence::Exchange(_, NetworkPath::Carried { carrier }) => Contact {
+            namer: Some(carrier),
+            first_hand: false,
+            ..route
+        },
+        RouteEvidence::Named(_, namer) if !route.first_hand && route.namer.is_none() => Contact {
+            namer: Some(namer),
+            ..route
+        },
+        _ => route,
+    }
+}
 
 /// The peer and the independent node that named this exact pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +69,14 @@ impl Route {
             ..Self::direct(contact.peer)
         }
     }
+
+    pub(crate) fn contact(self) -> Contact {
+        Contact {
+            peer: self.peer,
+            namer: self.namer,
+            first_hand: false,
+        }
+    }
 }
 
 /// A point lookup may have found a contact the old-wins book could not file.
@@ -45,10 +97,9 @@ pub(crate) fn route_for(
     exact
         .filter(|route| route.namer.is_some())
         .or_else(|| {
-            book.contacts()
-                .into_iter()
-                .find(matches)
-                .or_else(|| resolved.filter(matches))
+            resolved
+                .filter(matches)
+                .or_else(|| book.contacts().into_iter().find(matches))
                 .map(|contact| Route::from_contact(contact, own))
         })
         .or(exact)
@@ -133,6 +184,70 @@ mod tests {
                 ..Route::direct(target)
             }),
             Next::Carry(namer)
+        );
+    }
+
+    #[test]
+    fn a2_route_evidence_is_exact_and_replaces_the_whole_pair() {
+        let [first, helper, next_helper] = [2, 3, 4].map(peer);
+        let next = Peer {
+            pointer: peer(5).pointer,
+            ..first
+        };
+        let named = updated_route(None, RouteEvidence::Named(first, helper));
+        assert_eq!(
+            named,
+            Contact {
+                peer: first,
+                namer: Some(helper),
+                first_hand: false
+            }
+        );
+        assert_eq!(
+            updated_route(Some(named), RouteEvidence::DirectFailure(first)),
+            named
+        );
+        assert_eq!(
+            updated_route(
+                Some(named),
+                RouteEvidence::Exchange(next, NetworkPath::Direct)
+            ),
+            named,
+            "evidence about a different pointer cannot update the saved route"
+        );
+        let replacement = updated_route(None, RouteEvidence::Named(next, next_helper));
+        assert_eq!(
+            updated_route(Some(named), RouteEvidence::Replace(replacement)),
+            replacement
+        );
+        let first_hand = updated_route(
+            Some(replacement),
+            RouteEvidence::Exchange(next, NetworkPath::Direct),
+        );
+        assert_eq!(
+            first_hand,
+            Contact {
+                peer: next,
+                namer: None,
+                first_hand: true
+            }
+        );
+        let carried = updated_route(
+            Some(first_hand),
+            RouteEvidence::Exchange(
+                next,
+                NetworkPath::Carried {
+                    carrier: next_helper,
+                },
+            ),
+        );
+        assert_eq!(carried, replacement);
+        assert_eq!(
+            updated_route(
+                Some(carried),
+                RouteEvidence::Exchange(next, NetworkPath::Direct)
+            ),
+            first_hand
         );
     }
 }

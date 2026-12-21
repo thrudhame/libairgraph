@@ -1,8 +1,9 @@
 //! Lookup arithmetic and generation-fenced connection/family lifecycle.
 use crate::book::{Book, Contact, MaintenanceResult, Observation, Probe, ProbeWitness};
 use crate::contract::{
-    Entropy, EntropyError, Generation, GenerationContext, Peer, RingKey, WallTime,
+    Entropy, EntropyError, Generation, GenerationContext, NetworkPath, Peer, RingKey, WallTime,
 };
+use crate::reach::{RouteEvidence, updated_route};
 use crate::seats::{NodeId, xor_distance};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -80,12 +81,17 @@ impl Lookup {
         }
     }
 
-    pub(crate) fn replace_pending_peer(&mut self, peer: Peer) {
-        if (self.pending.contains(&peer.id) || self.background.contains(&peer.id))
+    fn replace_pending_peer(&mut self, peer: Peer) -> Option<Peer> {
+        if self.owns_query(peer.id)
             && let Some(old) = self.known.iter_mut().find(|old| old.id == peer.id)
         {
-            *old = peer;
+            return Some(std::mem::replace(old, peer));
         }
+        None
+    }
+
+    fn owns_query(&self, id: NodeId) -> bool {
+        self.pending.contains(&id) || self.background.contains(&id)
     }
 
     /// A round settles only with neither a closer node NOR a new member.
@@ -245,7 +251,7 @@ fn route_failure_keeps_an_active_lookup_slot_for_the_replacement_peer() {
 #[derive(Debug)]
 pub(crate) struct NamedLookup {
     pub(crate) lookup: Lookup,
-    namers: HashMap<Peer, Peer>,
+    routes: HashMap<Peer, Contact>,
 }
 
 impl NamedLookup {
@@ -256,26 +262,109 @@ impl NamedLookup {
                 target,
                 contacts.iter().map(|contact| contact.peer).collect(),
             ),
-            namers: contacts
+            routes: contacts
                 .into_iter()
-                .filter_map(|contact| Some((contact.peer, contact.namer?)))
+                .filter_map(|contact| {
+                    let namer = contact.namer?;
+                    Some((
+                        contact.peer,
+                        updated_route(None, RouteEvidence::Named(contact.peer, namer)),
+                    ))
+                })
                 .collect(),
+        }
+    }
+
+    pub(crate) fn from_lookup(lookup: Lookup) -> Self {
+        Self {
+            lookup,
+            routes: HashMap::new(),
         }
     }
 
     pub(crate) fn learn(&mut self, peers: &[Peer], namer: Peer) {
         for &peer in peers {
-            self.namers.insert(peer, namer);
+            self.update(peer, RouteEvidence::Named(peer, namer));
+        }
+    }
+
+    fn update(&mut self, peer: Peer, evidence: RouteEvidence) {
+        let route = updated_route(self.routes.get(&peer).copied(), evidence);
+        self.routes.insert(peer, route);
+    }
+
+    pub(crate) fn add_contact(&mut self, contact: Contact) {
+        self.lookup.add_candidates(&[contact.peer]);
+        if let Some(namer) = contact.namer {
+            self.learn(&[contact.peer], namer);
+        }
+    }
+
+    pub(crate) fn replace_pending_route(&mut self, contact: Contact) {
+        if let Some(old) = self.lookup.replace_pending_peer(contact.peer) {
+            self.replace_route(old, contact);
+        }
+    }
+
+    pub(crate) fn replace_idle_route(&mut self, old: Peer, contact: Contact) {
+        // An independent live directory query still owns the pointer it sent.
+        if !self.lookup.owns_query(old.id)
+            && let Some(peer) = self.lookup.known.iter_mut().find(|peer| **peer == old)
+        {
+            *peer = contact.peer;
+            self.replace_route(old, contact);
+        }
+    }
+
+    fn replace_route(&mut self, old: Peer, contact: Contact) {
+        let previous = self.routes.remove(&old);
+        self.routes.insert(
+            contact.peer,
+            updated_route(previous, RouteEvidence::Replace(contact)),
+        );
+    }
+
+    pub(crate) fn observe_answer(
+        &mut self,
+        peer: Peer,
+        path: NetworkPath,
+        peers: &[Peer],
+        namer: Peer,
+    ) {
+        // The book records direct success. The walk still owns its scoped
+        // referral for the next operation (e.g. a copy GET after FIND_NODE).
+        if let NetworkPath::Carried { .. } = path {
+            self.update(peer, RouteEvidence::Exchange(peer, path));
+        }
+        self.lookup.observe_reply(peer.id, peers);
+        self.learn(peers, namer);
+    }
+
+    pub(crate) fn failed(&mut self, id: NodeId) {
+        self.lookup.failed(id);
+        self.routes.retain(|peer, _| peer.id != id);
+    }
+
+    pub(crate) fn forget_peer(&mut self, peer: Peer) {
+        self.lookup.forget_peer(peer);
+        self.routes.remove(&peer);
+    }
+
+    pub(crate) fn forget_idle_peer(&mut self, peer: Peer, direct_failure: bool) {
+        if direct_failure && let Some(route) = self.routes.get_mut(&peer) {
+            *route = updated_route(Some(*route), RouteEvidence::DirectFailure(peer));
+            if route.namer.is_some() {
+                return;
+            }
+        }
+        self.lookup.forget_idle_peer(peer);
+        if !self.lookup.members().contains(&peer) {
+            self.routes.remove(&peer);
         }
     }
 
     pub(crate) fn namer(&self, peer: Peer, own: Peer) -> Option<Peer> {
-        Contact {
-            peer,
-            namer: self.namers.get(&peer).copied(),
-            first_hand: false,
-        }
-        .independent_namer(own)
+        self.routes.get(&peer)?.independent_namer(own)
     }
 }
 
@@ -511,14 +600,13 @@ impl Ring {
     pub(crate) fn observe_book_contact(
         &mut self,
         context: GenerationContext,
-        contact: Contact,
+        evidence: RouteEvidence,
         now: WallTime,
-        direct: bool,
     ) -> Observation {
         if !self.accepts(context) {
             return Observation::Rejected;
         }
-        self.book.observe_at(contact, now, direct)
+        self.book.observe_at(evidence, now)
     }
     pub(crate) fn finish_admission(
         &mut self,
@@ -548,6 +636,16 @@ impl Ring {
     pub(crate) fn forget_contact(&mut self, context: GenerationContext, peer: Peer) {
         if self.accepts(context) {
             self.book.forget_contact(peer);
+        }
+    }
+    pub(crate) fn note_direct_failure(&mut self, context: GenerationContext, peer: Peer) {
+        if self.accepts(context) {
+            self.book.direct_failure(peer);
+        }
+    }
+    pub(crate) fn retire_named_route(&mut self, context: GenerationContext, witness: ProbeWitness) {
+        if self.accepts(context) {
+            self.book.retire_named_route(witness);
         }
     }
     /// Retire immediately, even if fresh entropy fails; old authority never revives.

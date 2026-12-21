@@ -270,9 +270,12 @@ introduced by this seam.
 the direct recipient, or the attempted carrier when metadata identifies one.
 An OPEN that is never admitted reports this verdict after its existing
 retries and any eligible reconnect. Local slot refusal and ordinary expiry
-remain terminal. Outbound routes keep the pointer with its exact namer.
-Core retires failed route evidence, tries that namer once for the route, or
-resolves again with ordinary same-ring `FIND_NODE`. Discovery queries,
+remain terminal. Core updates a stored pointer and its namer together. A
+failed direct leg leaves the pointer's naming evidence intact. A carried
+answer records its helper; only a direct exchange proves a first-hand
+contact. An active lookup keeps its own exact referral for dependent work.
+Core tries the namer once for the route, or resolves again with ordinary
+same-ring `FIND_NODE`. Discovery queries,
 reader requests, deposits and WAKE keep their owning token and original
 promotion deadline across recovery. A copy or invitation deposit starts on
 the route that answered its check, under the new deposit's own token.

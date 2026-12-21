@@ -61,6 +61,103 @@ fn reader_discovers_the_seat_through_its_own_namer() {
     }));
 }
 
+fn a2_reader_after_carried_discovery() -> (Node, Sequence, NetworkMetadata, Verb, Peer) {
+    let (mut node, mut entropy, key) = wake_node(40);
+    node.enable_observations();
+    let shelf = Shelf::cut(3, [0xc0; 32]).unwrap();
+    let [helper, target] = [10, 11].map(holder_peer);
+    wake_contact(&mut node, key, helper);
+    b06_hold(&mut node, shelf, 1);
+    let start = node
+        .schedule_pulls(key, PullScope::Wake(shelf), &mut entropy)
+        .unwrap();
+    let first = fixture_directory_query(&start, shelf, helper).metadata;
+    let next = answer(&mut node, &mut entropy, first, b03_nodes(target));
+    let direct = fixture_directory_query(&next, shelf, target).metadata;
+    let carried = b03_expect_forward(
+        &mut node,
+        &mut entropy,
+        direct,
+        helper,
+        Verb::FindNode {
+            target: shelf.key(),
+        },
+    );
+    let next = answer(&mut node, &mut entropy, carried, Response::Nodes(vec![]));
+    let (ask, verb) = wake_requests(&next)
+        .find(|(send, verb)| {
+            send.metadata.recipient == target && matches!(verb, Verb::Index { .. })
+        })
+        .expect("directory answerer receives a direct INDEX");
+    (node, entropy, ask.metadata, verb, helper)
+}
+
+#[test]
+fn a2_reader_carries_index_through_its_directory_answerer_route() {
+    let (mut node, mut entropy, ask, verb, helper) = a2_reader_after_carried_discovery();
+    let effects = b03_complete(
+        &mut node,
+        &mut entropy,
+        ask,
+        NetworkOutcome::DirectUnreachable,
+    );
+    assert!(
+        wake_requests(&effects).any(|(send, forwarded)| {
+            send.metadata.request == ask.request
+                && send.metadata.recipient == helper
+                && matches!(forwarded, Verb::Forward { to, message, .. }
+                if to == ask.recipient.pointer && *message == verb)
+        }),
+        "reader INDEX must carry through the directory answerer's helper"
+    );
+    answer(
+        &mut node,
+        &mut entropy,
+        NetworkMetadata {
+            path: NetworkPath::Carried { carrier: helper },
+            ..ask
+        },
+        Response::Listing {
+            entries: vec![],
+            holder: None,
+        },
+    );
+    assert!(node.take_observations().iter().any(|observation| {
+        matches!(observation, PolicyObservation::IndexAccepted { token, .. } if *token == ask.request)
+    }));
+}
+
+#[test]
+fn a2_only_direct_success_makes_the_directory_answerer_first_hand() {
+    let (mut node, mut entropy, ask, _, helper) = a2_reader_after_carried_discovery();
+    let contact = |node: &Node| {
+        node.rings[&ask.request.context.ring]
+            .ring
+            .book()
+            .contacts()
+            .into_iter()
+            .find(|contact| contact.peer == ask.recipient)
+            .expect("filed answerer")
+    };
+    assert_eq!(
+        contact(&node).namer,
+        Some(helper),
+        "a carried answer retains its helper"
+    );
+    assert!(!contact(&node).first_hand);
+    answer(
+        &mut node,
+        &mut entropy,
+        ask,
+        Response::Listing {
+            entries: vec![],
+            holder: None,
+        },
+    );
+    assert!(contact(&node).first_hand);
+    assert_eq!(contact(&node).namer, None);
+}
+
 fn chain(reader: bool, registration: bool) -> (Vec<Vec<Peer>>, Vec<NodeId>, Vec<NodeId>) {
     let (mut node, mut entropy, key) = wake_node(40);
     node.enable_observations();
@@ -271,7 +368,7 @@ fn b26_exact_failure_fans_out_once_to_both_walks() {
         };
         assert!(fail(&mut node, &mut entropy, stale).is_empty());
         assert!(node.registration_lookups.contains_key(&(key, ladder)));
-        assert!(!node.pulls.values().next().unwrap().lookup.settled());
+        assert!(!node.pulls.values().next().unwrap().walk.lookup.settled());
         fail(&mut node, &mut entropy, request);
         // Semantic non-NODES for reader-only discovery files failure without
         // immediately driving the next reader pass.

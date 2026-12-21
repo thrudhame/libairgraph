@@ -177,6 +177,7 @@ fn carried_copy_check(primary: bool, place: bool) {
         .attempts
         .get_mut(&check.metadata.request)
         .unwrap()
+        .route
         .namer = Some(helper);
     let check = carry(&mut sender, &mut entropy, check.metadata, &get);
     let deposited = answer_empty_knock_check(&mut sender, check, shelf, &mut entropy);
@@ -237,6 +238,50 @@ fn ancestor_copy_seat_discovery_carries_through_its_namer() {
 #[test]
 fn primary_knock_seat_discovery_carries_through_its_namer() {
     carried_copy_check(true, false);
+}
+
+#[test]
+fn a2_copy_check_carries_through_the_replacement_pointers_namer() {
+    let (mut sender, key, mut entropy) = queued_knock_sender();
+    let (stale, shelf) = start_primary_knock_lookup(&mut sender, key, &mut entropy);
+    let namer = holder_peer(62);
+    let replacement = Peer {
+        pointer: holder_peer(63).pointer,
+        ..stale.recipient
+    };
+    wake_contact(&mut sender, key, namer);
+    let resolution = b03_complete(
+        &mut sender,
+        &mut entropy,
+        stale,
+        NetworkOutcome::DirectUnreachable,
+    );
+    let query = holder_query(&resolution, namer, replacement);
+    let retried = receive_answer(&mut sender, query, b03_nodes(replacement), &mut entropy);
+    let find = fixture_directory_query(&retried, shelf, replacement).metadata;
+    assert_eq!(find.request, stale.request);
+    let checks = receive_answer(&mut sender, find, Response::Nodes(vec![]), &mut entropy);
+    let (check, get) = wake_requests(&checks)
+        .find(|(send, verb)| {
+            send.metadata.recipient == replacement
+                && matches!(verb, Verb::Get { shelf: asked, .. } if *asked == shelf.placement())
+        })
+        .expect("replacement member receives the copy GET");
+    let carried = b03_complete(
+        &mut sender,
+        &mut entropy,
+        check.metadata,
+        NetworkOutcome::DirectUnreachable,
+    );
+    assert!(
+        wake_requests(&carried).any(|(send, verb)| {
+            send.metadata.request == check.metadata.request
+                && send.metadata.recipient == namer
+                && matches!(verb, Verb::Forward { to, message, .. }
+                if to == replacement.pointer && *message == get)
+        }),
+        "copy GET must carry through the replacement pointer's namer"
+    );
 }
 
 #[test]
