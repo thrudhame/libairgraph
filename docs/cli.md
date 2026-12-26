@@ -3,6 +3,26 @@
 The `airgraph` node console is separate from the interactive
 [`airgraph-chat` client](../crates/chat/README.md).
 
+## Terminal chat quick reference
+
+`airgraph-chat --data KIT` opens or initializes a private data directory.
+Chat tries known addresses first, then discovers more via DNS. An existing
+`seeds.txt` supplies starting addresses and is never rewritten.
+
+| When | Interactive | Plain (`--plain`) |
+|---|---|---|
+| Local chat is ready | `Ready.` | `ready` |
+| Still looking for an answer | `No answer from the network yet. Still searching.` | `network<TAB>searching` |
+| A device answered | `Connected to the network.` | `network<TAB>connected` |
+| Saved airplane mode | `Offline.` | `network<TAB>offline` |
+
+`<TAB>` represents a tab character. If chat keeps searching, check DNS and
+UDP access. It retries on its own. Saved airplane mode skips DNS lookups.
+
+`/history [n]` shows recent messages in each sender's original order when
+known. A late arrival is marked `(earlier message, arrived late)` in live
+interactive chat. Plain incoming lines keep their usual format.
+
 ## Conversation API
 
 One node can hold several fixture-established 1:1 conversations. The `node`

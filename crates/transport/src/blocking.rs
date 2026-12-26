@@ -111,7 +111,18 @@ fn ring_config(ring: Option<BlockingRing>) -> Result<Vec<RingConfig>, &'static s
                 AddressFamily::Ipv6
             },
         },
-        pointer: bind,
+        pointer: if bind.ip().is_unspecified() {
+            SocketAddr::new(
+                if ipv4 {
+                    std::net::Ipv4Addr::LOCALHOST.into()
+                } else {
+                    std::net::Ipv6Addr::LOCALHOST.into()
+                },
+                bind.port(),
+            )
+        } else {
+            bind
+        },
         seeds,
     }])
 }
@@ -221,9 +232,10 @@ impl BlockingNode {
         shelf_limit: ShelfLimit,
         distribution_centre: bool,
     ) -> Result<Self, BlockingError> {
+        let bind = options.ring.as_ref().map(|ring| ring.bind);
         let mut options = node_options(options)?;
         options.core.distribution_centre = distribution_centre;
-        Self::open_worker(move || Node::open_with_shelf_limit(options, shelf_limit))
+        Self::open_worker(move || Node::open_with_bound_ring(options, shelf_limit, None, bind))
     }
 
     /// Configure the ring once from recovered state, while the node still owns
@@ -289,8 +301,11 @@ impl BlockingNode {
         line: u64,
         wall: std::sync::Arc<std::sync::atomic::AtomicU64>,
     ) -> Result<Self, BlockingError> {
+        let bind = options.ring.as_ref().map(|ring| ring.bind);
         let options = node_options(options)?;
-        Self::open_worker(move || Node::open_with_wall_clock(options, line, wall))
+        Self::open_worker(move || {
+            Node::open_with_bound_ring(options, ShelfLimit::Fixed(line), Some(wall), bind)
+        })
     }
 
     fn open_worker(
@@ -518,6 +533,42 @@ mod tests {
             minimum_depth: 4,
             prekey_policy: None,
         }
+    }
+
+    #[test]
+    fn ring_config_normalizes_wildcards_in_both_families_only() {
+        for (bind, pointer) in [
+            ("0.0.0.0:1702", "127.0.0.1:1702"),
+            ("[::]:1702", "[::1]:1702"),
+            ("127.0.0.2:1702", "127.0.0.2:1702"),
+        ] {
+            let rings = ring_config(Some(BlockingRing {
+                bind: bind.parse().unwrap(),
+                seeds: Vec::new(),
+            }))
+            .unwrap();
+            assert_eq!(rings[0].pointer, pointer.parse::<SocketAddr>().unwrap());
+        }
+    }
+
+    #[test]
+    fn wildcard_bind_keeps_a_concrete_initial_pointer() {
+        let root = tempfile::tempdir().unwrap();
+        let mut open = options(root.path().join("state"), true);
+        let bind = std::net::UdpSocket::bind("0.0.0.0:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        open.ring.as_mut().unwrap().bind = bind;
+        let mut node = BlockingNode::open(open).unwrap();
+        node.start().unwrap();
+        let status = node.status().unwrap();
+        assert_eq!(status.bound[0].1, bind);
+        assert_eq!(
+            status.peers[0].1.pointer,
+            SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), bind.port())
+        );
+        node.stop().unwrap();
     }
 
     #[test]

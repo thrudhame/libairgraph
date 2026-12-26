@@ -11,7 +11,8 @@ formats, a working C API, and evolving storage formats. Package version
 
 Prebuilt chat binaries are available for Linux x86-64, macOS Apple Silicon
 and Windows x86-64. See [installation instructions](INSTALL.md) for downloads,
-checksum verification and first launch. No Rust installation is needed.
+checksum verification, first launch and upgrades that keep your existing
+identity and conversations. No Rust installation is needed.
 
 ## Build
 
@@ -28,22 +29,33 @@ library. The C header is [`include/airgraph.h`](include/airgraph.h).
 
 ## Try terminal chat
 
-Each participant needs a private data directory and a reachable
-distribution-centre seed. Replace `HUB:PORT` with that seed's address; run
-these commands in separate terminals or on separate machines:
+Each participant needs a private data directory. Run these commands in
+separate terminals or on separate machines:
 
 ```sh
-./target/release/airgraph-chat --data Alice --seed HUB:PORT
-./target/release/airgraph-chat --data Bob --seed HUB:PORT
+./target/release/airgraph-chat --data Alice
+./target/release/airgraph-chat --data Bob
 ```
 
 On Windows, the chat executable is `airgraph-chat.exe`.
+
+Chat tries known addresses first and uses DNS if none answer. To specify
+a distribution centre, pass `--seed HUB:PORT`. An existing `seeds.txt`
+supplies starting addresses and is left unchanged.
+
+`Ready.` means the local chat is ready. `Connected to the network.` means
+a device answered. If you see `No answer from the network yet. Still searching.`,
+check DNS and UDP access; chat keeps trying on its own. In saved airplane mode
+it prints `Offline.` instead of searching.
 
 Bob shares his `/card` output with Alice. Alice runs
 `/connect <Bob's card> hello`; Bob checks `/knocks` and runs
 `/accept <knock ID>`. Use `/list` and `/open <conversation ID>` to select the
 conversation. Alice can send at **Ready for first message**; Bob can reply
 at **Ready to chat**. `/quit` exits; reopen with the same `--data` directory.
+
+Interactive chat marks a delayed earlier message `(earlier message, arrived late)`.
+`/history` shows recent messages in each sender's original order when known.
 
 See the [terminal chat guide](crates/chat/README.md) for commands, saved
 history, bots, and running a distribution centre.

@@ -13,7 +13,7 @@ const RECEIVED: u64 = 10_000;
 const NOW: u64 = RECEIVED + 10;
 const LIMIT: ByteLimit = ByteLimit(1024 * 1024);
 
-fn exact_entry(n: u8) -> (Knowledge, CommittedEntry, NodeEvent) {
+pub(super) fn exact_entry(n: u8) -> (Knowledge, CommittedEntry, NodeEvent) {
     let family = FamilyClock::new(2, 2, 8192).unwrap();
     let now = WallTime(Duration::from_secs(NOW));
     let tip = || Tip {

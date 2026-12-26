@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
     IoDetail, MoverError,
+    path_health::{FaultClass, PathHealth, path_unavailable},
     provenance::{AdmissionOutcome, CoreInput, Producer, TransferAdmission},
     trace::{
         RequestObservation, Trace, datagram_observation, mover_reason, outcome_reason, sent_trace,
@@ -2018,6 +2019,7 @@ pub struct StoreStatus {
 enum DeferredInput {
     Input(Box<Input>, CoreInput),
     ReobservePointer(GenerationContext),
+    PathRecovered(RingKey),
     ServedGet(Box<NetworkMetadata>),
 }
 
@@ -2058,6 +2060,7 @@ pub struct Node {
     disk_space: Option<Arc<DiskSpace>>,
     command_reclaim: Option<bool>,
     movers: HashMap<RingKey, UdpMover>,
+    path_health: HashMap<RingKey, PathHealth>,
     deadlines: Deadlines,
     calendar_wave: Option<VecDeque<DeadlineToken>>,
     calendar_sample_pending: bool,
@@ -2157,6 +2160,26 @@ impl Node {
         available_bytes: impl Fn(&Path) -> std::io::Result<u64> + Send + Sync + 'static,
     ) -> Result<Self, DriverError> {
         Self::open_with_recovery(options, shelf_limit, clock, entropy, available_bytes, None)
+    }
+
+    pub(super) fn open_with_bound_ring(
+        options: OpenOptions,
+        shelf_limit: ShelfLimit,
+        wall: Option<Arc<AtomicU64>>,
+        bind: Option<std::net::SocketAddr>,
+    ) -> Result<Self, DriverError> {
+        let ring = options.core.rings.first().cloned();
+        Self::open_with_recovery(
+            options,
+            shelf_limit,
+            SystemClock {
+                wall_override: wall,
+                ..SystemClock::default()
+            },
+            Box::new(OsEntropy),
+            airgraph_store::platform::available_bytes,
+            Some(Box::new(move |_| Ok(ring.zip(bind)))),
+        )
     }
 
     pub(super) fn open_with_ring_provider(
@@ -2365,6 +2388,7 @@ impl Node {
             disk_space,
             command_reclaim: None,
             movers,
+            path_health: HashMap::new(),
             deadlines: Deadlines::default(),
             calendar_wave: None,
             calendar_sample_pending: false,
@@ -2779,6 +2803,15 @@ impl Node {
             return Ok(None);
         }
         self.sync_network()?;
+        if self
+            .path_health
+            .get(&context.ring)
+            .is_some_and(PathHealth::socket_closed)
+        {
+            self.core.settle_named_scope(original, false);
+            self.core.settle_relay_admission(original, false);
+            return Ok(self.core.unsent_request_completion(original).map(Box::new));
+        }
         if self.skip_retired_request(original, "send") {
             self.core.settle_named_scope(original, false);
             return Ok(None);
@@ -3174,6 +3207,7 @@ impl Node {
             match input {
                 DeferredInput::Input(input, origin) => self.input_adapter(*input, origin)?,
                 DeferredInput::ReobservePointer(context) => self.reobserve_pointer(context)?,
+                DeferredInput::PathRecovered(ring) => self.input(Input::PathRecovered(ring))?,
                 DeferredInput::ServedGet(metadata) => {
                     self.step_sequence = self.step_sequence.saturating_add(1);
                     let effects = self
@@ -3386,11 +3420,14 @@ impl Node {
         let permitted = self.network_permitted();
         let now = self.clock.monotonic().0;
         let mut facts = Vec::new();
+        let mut recovered = Vec::new();
         for (ring, mover) in &mut self.movers {
+            let health = self.path_health.entry(*ring).or_default();
             let context = self.core.context_for(*ring);
             let peer = self.core.peer_for(*ring);
             self.deadlines.retire_ring(*ring, context);
             if !permitted {
+                health.on_network_suspended();
                 if mover.local_addr().is_some() {
                     mover.suspend_network()?;
                 }
@@ -3401,8 +3438,43 @@ impl Node {
                 continue;
             }
             if let (Some(context), Some(peer)) = (context, peer) {
-                if mover.local_addr().is_none() {
-                    mover.start()?;
+                let reopen = health.take_reopen_request();
+                let retry = !reopen && health.retry_closed_socket(now);
+                let start = mover.local_addr().is_none() && !health.socket_closed();
+                if reopen || retry || start {
+                    // Socket lifetime is distinct from outage state, which
+                    // suspension resets. Initial binds still fail normally;
+                    // unavailable addresses on an established mover can retry.
+                    let resumed = mover.was_started();
+                    let result = if reopen {
+                        mover.reopen_socket()
+                    } else {
+                        mover.start()
+                    };
+                    facts.extend(mover.take_recovery_events());
+                    match result {
+                        Ok(_) => {
+                            health.on_reopen_result(true);
+                            // A fresh bind is not proof of reachability. Ask core
+                            // to probe while health waits for actual successful IO.
+                            if resumed {
+                                recovered.push(*ring);
+                            }
+                        }
+                        Err(MoverError::Socket(error))
+                            if resumed
+                                && error.operation == crate::udp::SocketOperation::Bind
+                                && path_unavailable(&error.error) =>
+                        {
+                            if health.on_bind_failed(now, &error.error) {
+                                self.events.push_back(Output::PollWarning(error));
+                            }
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                if health.socket_closed() {
+                    continue;
                 }
                 let previous = mover.active_context();
                 mover.activate(context, peer.id)?;
@@ -3424,15 +3496,20 @@ impl Node {
         }
         self.sync_helper_scopes(self.clock.sample()?)?;
         for fact in facts {
-            if let MoverEvent::ValidatedSession {
-                context,
-                peer,
-                session,
-            } = fact
-            {
-                self.input_validated_session(context, peer, session)?;
+            match fact {
+                MoverEvent::ValidatedSession {
+                    context,
+                    peer,
+                    session,
+                } => self.input_validated_session(context, peer, session)?,
+                MoverEvent::Completion(completion) => {
+                    self.input(Input::NetworkCompletion(completion))?
+                }
+                _ => {}
             }
         }
+        self.deferred
+            .extend(recovered.into_iter().map(DeferredInput::PathRecovered));
         Ok(())
     }
     fn suspend_network(&mut self) -> Result<(), DriverError> {
@@ -3445,6 +3522,10 @@ impl Node {
         let mut first = None;
         let mut facts = Vec::new();
         for (&ring, mover) in &mut self.movers {
+            self.path_health
+                .entry(ring)
+                .or_default()
+                .on_network_suspended();
             if let Err(error) = mover.suspend_network()
                 && first.is_none()
             {
@@ -3891,6 +3972,15 @@ impl Node {
                         self.input_observed_pointer(context, pointer)?;
                     }
                     MoverEvent::Completion(completion) => {
+                        if matches!(
+                            completion.outcome,
+                            NetworkOutcome::DirectUnreachable | NetworkOutcome::GaveUp
+                        ) {
+                            self.path_health
+                                .entry(ring)
+                                .or_default()
+                                .on_request_failed_while_unavailable(self.clock.monotonic().0);
+                        }
                         if self.skip_retired_request(completion.metadata, "network completion") {
                             continue;
                         }
@@ -3981,15 +4071,23 @@ impl Node {
             if self.network_permitted()
                 && self.core.context_for(ring) == before
                 && let Some(mover) = self.movers.get(&ring)
+                && mover.local_addr().is_some()
             {
                 let events = &mut self.events;
                 let observe = self.observe;
+                let health = self.path_health.entry(ring).or_default();
+                let now = self.clock.monotonic().0;
+                let mut recovered = false;
                 datagrams.retain(|packet| mover.owns_prepared_datagram(packet));
                 mover
                     .dispatch_poll(&datagrams, |result| {
-                        record_datagram_sent(events, observe, before, result)
+                        recovered |=
+                            record_datagram_sent(events, observe, before, result, health, now);
                     })
                     .await?;
+                if recovered {
+                    self.deferred.push_back(DeferredInput::PathRecovered(ring));
+                }
             } else if self.observe {
                 self.events.extend(
                     datagrams
@@ -4007,6 +4105,7 @@ impl Node {
         if !self.network_permitted() {
             return Ok(());
         }
+        self.sync_network()?;
         let clock = self.clock.sample()?;
         self.sync_helper_scopes(clock)?;
         let now = clock.monotonic.0;
@@ -4017,6 +4116,9 @@ impl Node {
                 .get_mut(&ring)
                 .ok_or(DriverError::PersistenceProtocol)?;
             let before = mover.active_context();
+            if mover.local_addr().is_none() {
+                continue;
+            }
             let output = mover.tick(now);
             if self.observe {
                 collect_mover_observations(&mut self.events, ring, mover);
@@ -4112,6 +4214,9 @@ impl Node {
     ) -> Result<(), DriverError> {
         match received {
             Ok(DatagramRead::Received(bytes, observed)) => {
+                if self.path_health.entry(ring).or_default().on_io_success() {
+                    self.deferred.push_back(DeferredInput::PathRecovered(ring));
+                }
                 let clock = self.clock.sample()?;
                 let mover = self
                     .movers
@@ -4144,7 +4249,10 @@ impl Node {
                 }
             }
             Ok(DatagramRead::Warning(warning)) => {
-                self.events.push_back(Output::PollWarning(warning))
+                let health = self.path_health.entry(ring).or_default();
+                if warning_visible(health, self.clock.monotonic().0, &warning) {
+                    self.events.push_back(Output::PollWarning(warning));
+                }
             }
             Err(MoverError::Limit) => {} // Oversized incoming datagram.
             Err(error) => return Err(error.into()),
@@ -4248,7 +4356,10 @@ impl Node {
                 received_count += 1;
                 match received {
                     Ok(DatagramRead::Warning(warning)) => {
-                        receive_warnings.push(Output::PollWarning(warning));
+                        let health = self.path_health.entry(ring).or_default();
+                        if warning_visible(health, self.clock.monotonic().0, &warning) {
+                            receive_warnings.push(Output::PollWarning(warning));
+                        }
                     }
                     received => self.ingest_received(ring, received).await?,
                 }
@@ -4362,6 +4473,12 @@ impl Node {
                 .into_iter()
                 .chain(deadline)
                 .chain(expiry)
+                .chain(self.path_health.values().filter_map(|health| {
+                    self.network_permitted()
+                        .then(|| health.next_deadline(clock.monotonic.0))
+                        .flatten()
+                        .map(|at| at.saturating_sub(clock.monotonic.0))
+                }))
                 .chain(self.movers.values().filter_map(|mover| {
                     mover
                         .next_deadline(clock.monotonic.0)
@@ -4441,12 +4558,20 @@ fn collect_mover_observations(events: &mut VecDeque<Output>, ring: RingKey, move
     }
 }
 
+fn warning_visible(health: &mut PathHealth, now: Duration, warning: &SocketError) -> bool {
+    crate::udp::classify_socket_fault(warning.operation, &warning.error)
+        != FaultClass::PathUnavailable
+        || health.on_path_fault(now, &warning.error).emit_warning
+}
+
 fn record_datagram_sent(
     events: &mut VecDeque<Output>,
     observe: bool,
     before: Option<GenerationContext>,
     result: DatagramSent<'_>,
-) {
+    health: &mut PathHealth,
+    now: Duration,
+) -> bool {
     if observe {
         let (stage, datagram, os_error) = match &result {
             DatagramSent::Sent(datagram) => ("udp_sent", datagram, None),
@@ -4462,14 +4587,20 @@ fn record_datagram_sent(
             events.push_back(request_fact(fact));
         }
     }
+    let recovered = matches!(&result, DatagramSent::Sent(_)) && health.on_io_success();
     match result {
         DatagramSent::Sent(datagram) if observe => {
             events.extend(sent_trace(datagram).map(Output::Observation))
         }
         DatagramSent::Sent(_) => {}
-        DatagramSent::Warning(_, warning) => events.push_back(Output::PollWarning(warning)),
+        DatagramSent::Warning(_, warning) => {
+            if warning_visible(health, now, &warning) {
+                events.push_back(Output::PollWarning(warning));
+            }
+        }
         DatagramSent::Failed(_, _) => {}
     }
+    recovered
 }
 
 fn skip_retired_request(
@@ -4544,6 +4675,7 @@ mod tests {
 
     mod fifo_poll;
     mod group_intent;
+    mod path_recovery;
     mod processing_custody;
     mod receive_order;
     mod recognition_reopen;
@@ -5257,6 +5389,34 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn repeated_path_faults_emit_one_warning_and_do_not_stop_polling() {
+        let directory = tempfile::tempdir().unwrap();
+        let ring = context(0).ring;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pointer = socket.local_addr().unwrap();
+        drop(socket);
+        let mut node = network_node(
+            directory.path().join("node"),
+            RingConfig {
+                key: ring,
+                pointer,
+                seeds: vec![],
+            },
+        );
+        node.start().await.unwrap();
+        make_join_due(&mut node, ring);
+        let mut warnings = 0;
+        for _ in 0..50 {
+            node.injected_datagram = Some((ring, std::io::ErrorKind::NetworkUnreachable.into()));
+            while let Some(output) = node.poll_output(Duration::ZERO).await.unwrap() {
+                warnings += usize::from(matches!(output, Output::PollWarning(_)));
+            }
+        }
+        assert_eq!(warnings, 1);
+        node.stop().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn udp_receive_reset_is_advisory_but_other_io_aborts_poll() {
         use crate::udp::SocketOperation;
         use std::io::{Error, ErrorKind};
@@ -5356,7 +5516,16 @@ mod tests {
                             )),
                         }
                     },
-                    |result| record_datagram_sent(&mut node.events, false, None, result),
+                    |result| {
+                        record_datagram_sent(
+                            &mut node.events,
+                            false,
+                            None,
+                            result,
+                            &mut PathHealth::default(),
+                            Duration::ZERO,
+                        );
+                    },
                 )
                 .await?;
                 unreachable!("fault must stop the send loop");

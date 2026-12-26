@@ -97,6 +97,7 @@ pub(super) enum NetworkStatus {
     Searching,
     Connected,
     Offline,
+    Unreachable,
 }
 
 pub(super) fn network_status(
@@ -111,6 +112,10 @@ pub(super) fn network_status(
         ),
         NetworkStatus::Connected => ("connected", "Connected to the network."),
         NetworkStatus::Offline => ("offline", "Offline."),
+        NetworkStatus::Unreachable => (
+            "unreachable",
+            "Network unreachable. Waiting to reconnect...",
+        ),
     };
     match mode {
         Mode::Plain => writeln!(out, "network\t{plain}"),
