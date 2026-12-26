@@ -582,6 +582,14 @@ fn abandoned_send(metadata: NetworkMetadata, reply: bool) -> Option<NetworkCompl
     })
 }
 
+fn reopen_completion_outcome(delivered: bool) -> NetworkOutcome {
+    if delivered {
+        NetworkOutcome::GaveUp
+    } else {
+        NetworkOutcome::DirectUnreachable
+    }
+}
+
 impl MoverOutput {
     fn packet(&mut self, to: SocketAddr, frame: Frame) -> Result<(), MoverError> {
         self.datagrams.push(Datagram {
@@ -1378,6 +1386,7 @@ impl UdpMover {
     pub fn reopen_socket(&mut self) -> Result<SocketAddr, MoverError> {
         let owner = self.owner;
         let mut affected = HashMap::new();
+        let mut delivered = HashSet::new();
         for work in &self.queued {
             if work.reply_path.is_none() {
                 affected.insert(work.metadata.request, work.metadata);
@@ -1385,6 +1394,11 @@ impl UdpMover {
         }
         for work in self.outgoing.values().filter(|work| !work.reply) {
             affected.insert(work.metadata.request, work.metadata);
+            // Delivery leaves the request alive only to await its reply.
+            // Replacement removes that reply owner and its expiry timer.
+            if work.outcome == Some(NetworkOutcome::FinalDelivered) {
+                delivered.insert(work.metadata.request);
+            }
         }
         for failed in self
             .attempt_owners
@@ -1407,7 +1421,7 @@ impl UdpMover {
                 })
                 .map(|metadata| NetworkCompletion {
                     metadata,
-                    outcome: NetworkOutcome::DirectUnreachable,
+                    outcome: reopen_completion_outcome(delivered.contains(&metadata.request)),
                 }),
         );
         self.incoming.record_generation_retirement();
@@ -5347,6 +5361,15 @@ pub(crate) mod tests {
     mod session_capacity;
 
     const NOW: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn replacement_ends_delivered_reply_waits_but_preserves_undelivered_recovery() {
+        assert_eq!(reopen_completion_outcome(true), NetworkOutcome::GaveUp);
+        assert_eq!(
+            reopen_completion_outcome(false),
+            NetworkOutcome::DirectUnreachable
+        );
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn reopen_clears_sessions_and_completes_each_owned_attempt_once() {
