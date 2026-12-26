@@ -11,6 +11,7 @@ pub enum CoreInput {
     Restore,
     Network(RequestToken),
     NetworkCompletion(RequestToken, NetworkOutcome),
+    PathRecovered(RingKey),
     Deadline(DeadlineToken),
     ClockAdvanced,
     Durable(TransactionId),
@@ -29,6 +30,7 @@ impl From<&Input> for CoreInput {
                 Self::NetworkCompletion(completion.metadata.request, completion.outcome)
             }
             Input::Deadline(token) => Self::Deadline(*token),
+            Input::PathRecovered(ring) => Self::PathRecovered(*ring),
             Input::ClockAdvanced => Self::ClockAdvanced,
             Input::Durable(transaction) => Self::Durable(*transaction),
             Input::PersistenceFailed { transaction, .. } => Self::PersistenceFailed(*transaction),

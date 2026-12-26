@@ -231,6 +231,7 @@ pub(crate) struct OwnIdWalk {
     seeds: VecDeque<SocketAddr>,
     seed_seen: HashSet<SocketAddr>,
     seed_pending: HashSet<SocketAddr>,
+    answered_remote: bool,
 }
 
 fn usable_seed_pointer(own: SocketAddr, pointer: SocketAddr) -> bool {
@@ -253,7 +254,24 @@ impl OwnIdWalk {
             seeds: VecDeque::new(),
             seed_seen: HashSet::new(),
             seed_pending: HashSet::new(),
+            answered_remote: false,
         }
+    }
+
+    pub(crate) fn reconnect(own: Peer, contacts: Vec<Contact>, seeds: &[SocketAddr]) -> Self {
+        let mut walk = Self::refresh(own, contacts);
+        walk.seed_seen
+            .extend(walk.named.lookup.members().iter().map(|peer| peer.pointer));
+        walk.add_seeds(own.pointer, seeds);
+        walk
+    }
+
+    pub(crate) fn note_remote_answer(&mut self) {
+        self.answered_remote = true;
+    }
+
+    pub(crate) fn answered_remote(&self) -> bool {
+        self.answered_remote
     }
 
     pub(crate) fn add_seeds(&mut self, own: SocketAddr, seeds: &[SocketAddr]) {

@@ -201,6 +201,95 @@ fn a_settled_walk_reports_no_contact_only_when_it_has_no_remote_contact() {
 }
 
 #[test]
+fn zero_answer_refresh_reports_no_contact_without_erasing_old_wins_book() {
+    let (mut node, mut entropy, key) = wake_node(2);
+    let peer = remote(4, 3);
+    let own = node.peer_for(key).unwrap();
+    wake_contact(&mut node, key, peer);
+    let contacts = node.rings[&key].ring.book().contacts();
+    node.rings.get_mut(&key).unwrap().join = Some(OwnIdWalk::refresh(own, contacts));
+    let start = node.advance_join(key, &mut entropy).unwrap();
+    let [request]: [NetworkMetadata; 1] = find(&start, own.id).try_into().unwrap();
+    let settled = b03_complete(&mut node, &mut entropy, request, NetworkOutcome::GaveUp);
+    assert!(node.rings[&key].join.is_none());
+    assert!(node.has_remote_contacts(key));
+    assert_eq!(settled.iter().filter(|effect| no_contact(effect)).count(), 1);
+}
+
+#[test]
+fn path_recovered_probes_current_contacts_and_distinct_seeds_without_rotating() {
+    let (mut node, mut entropy, key) = wake_node(2);
+    let own = node.peer_for(key).unwrap();
+    let context = node.context_for(key).unwrap();
+    let peer = remote(4, 3);
+    let seed = remote(5, 4).pointer;
+    wake_contact(&mut node, key, peer);
+    node.rings.get_mut(&key).unwrap().ring.add_seeds(&[peer.pointer, seed, own.pointer]);
+    let started = node.step(Input::PathRecovered(key), node.last_clock, &mut entropy).unwrap();
+    let probes = find(&started, own.id);
+    assert_eq!(probes.len(), 2);
+    assert_eq!(probes.iter().filter(|probe| probe.recipient.pointer == peer.pointer).count(), 1);
+    assert_eq!(probes.iter().filter(|probe| probe.recipient.pointer == seed).count(), 1);
+    assert_eq!(node.peer_for(key), Some(own));
+    assert_eq!(node.context_for(key), Some(context));
+    let repeated = node.step(Input::PathRecovered(key), node.last_clock, &mut entropy).unwrap();
+    assert!(repeated.is_empty(), "a running walk owns recovery");
+}
+
+#[test]
+fn path_recovered_waits_for_remote_evidence_then_immediately_schedules_reader_pulls() {
+    let (mut node, mut entropy, key) = wake_node(2);
+    let peer = remote(4, 3);
+    wake_contact(&mut node, key, peer);
+    let knowledge = private_receive_fixture();
+    node.state.conversations.insert(
+        knowledge.conv_id,
+        crate::recovery::Conversation::new(knowledge, None),
+    );
+    let own = node.peer_for(key).unwrap();
+    let context = node.context_for(key).unwrap();
+    confirm_current_pointer(&mut node, context, &mut entropy);
+    let started = node.step(Input::PathRecovered(key), node.last_clock, &mut entropy).unwrap();
+    let [probe]: [NetworkMetadata; 1] = find(&started, own.id).try_into().unwrap();
+    assert!(node.pulls.is_empty(), "no pull before any remote answer");
+    let port_only = SocketAddr::new(own.pointer.ip(), own.pointer.port() + 1);
+    let observed = observe_own_pointer(&mut node, context, port_only, &mut entropy);
+    node.step(persistence_receipt(observed), node.last_clock, &mut entropy).unwrap();
+    assert_eq!(node.context_for(key), Some(context));
+    assert_eq!(node.peer_for(key).unwrap().id, own.id);
+    let answered = answer(&mut node, &mut entropy, probe, peer, Response::Nodes(vec![]));
+    assert!(!answered.iter().any(no_contact));
+    assert!(node.rings[&key].join.is_none());
+    assert!(sends(&answered, |verb| matches!(verb, Verb::FindNode { target } if *target != own.id))
+        .iter().any(|metadata| matches!(
+            &node.attempts[&metadata.request].purpose,
+            Pending::Directory(flight) if flight.active.iter().any(|subscriber|
+                matches!(subscriber.consumer, DirectoryConsumer::Reader(_)))
+        )), "remote recovery must immediately reach the shelf reader");
+    let changed = observe_own_pointer(&mut node, context, remote(9, 9).pointer, &mut entropy);
+    node.step(persistence_receipt(changed), node.last_clock, &mut entropy).unwrap();
+    assert_ne!(node.context_for(key), Some(context));
+    assert_ne!(node.peer_for(key).unwrap().id, own.id);
+}
+
+#[test]
+fn path_recovered_does_not_send_when_offline_airplane_or_joining() {
+    for mode in 0..3 {
+        let (mut node, mut entropy, key) = wake_node(2);
+        wake_contact(&mut node, key, remote(4, 3));
+        match mode {
+            0 => node.online = false,
+            1 => node.state.airplane = true,
+            _ => {
+                let own = node.peer_for(key).unwrap();
+                node.rings.get_mut(&key).unwrap().join = Some(OwnIdWalk::bootstrap(own, &[]));
+            }
+        }
+        assert!(node.step(Input::PathRecovered(key), node.last_clock, &mut entropy).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn own_card_copies_stay_servable_without_registering_their_ladder() {
     use crate::first_contact::{KnockTerms, M1_CARD_DEPTH, build_knock_thread, seal_knock_drop};
     use crate::identity::provision_fresh_identity;

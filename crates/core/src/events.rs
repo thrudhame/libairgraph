@@ -3670,6 +3670,33 @@ impl Node {
             .any(|contact| contact.peer.pointer != ring.peer().pointer)
     }
 
+    fn path_recovered(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        if !self.online || self.state.airplane || self.rejoin_pending {
+            return Ok(Vec::new());
+        }
+        let Some(work) = self.rings.get_mut(&key) else {
+            return Ok(Vec::new());
+        };
+        if work.ring.phase() != RingPhase::Ready || work.join.is_some() {
+            return Ok(Vec::new());
+        }
+        let own = work.ring.peer();
+        let contacts = work
+            .ring
+            .book()
+            .contacts()
+            .into_iter()
+            .filter(|contact| contact.peer.id != own.id && contact.peer.pointer != own.pointer)
+            .collect();
+        work.recovery_bootstrap = true;
+        work.join = Some(OwnIdWalk::reconnect(own, contacts, work.ring.seeds()));
+        self.advance_join(key, entropy)
+    }
+
     fn add_seeds(&mut self, pointers: &[SocketAddr]) -> Result<Effects, StepError> {
         if !self.online || self.state.airplane {
             return Err(StepError::InvalidInput);
@@ -3749,8 +3776,10 @@ impl Node {
             .map(|peer| (peer, walk.named.namer(peer, own)))
             .collect();
         let done = walk.settled();
+        let answered_remote = walk.answered_remote();
         if done {
             work.join = None;
+            work.recovery_bootstrap &= answered_remote;
         }
         let mut effects = Vec::new();
         for pointer in seeds {
@@ -3778,7 +3807,7 @@ impl Node {
         }
         if done {
             effects.extend(self.finish_join(key, entropy)?);
-            if !self.has_remote_contacts(key) {
+            if !self.has_remote_contacts(key) || !answered_remote {
                 effects.push(Self::emit(NodeEvent::NoContact, None));
             }
         }
@@ -7010,6 +7039,9 @@ impl Node {
                 let Some(walk) = &mut work.join else {
                     return Ok(effects);
                 };
+                if origin.pointer != work.ring.peer().pointer {
+                    walk.note_remote_answer();
+                }
                 walk.named.learn(&peers, namer);
                 if bootstrap {
                     walk.seed_result(attempt.metadata.recipient.pointer, &peers);
@@ -12229,6 +12261,7 @@ impl Node {
                 self.network_input(envelope, forward_round, entropy, read)?
             }
             Input::NetworkCompletion(completion) => self.completion(completion, entropy)?,
+            Input::PathRecovered(key) => self.path_recovered(key, entropy)?,
             Input::Deadline(token) => self.deadline(token, entropy, read)?,
             Input::ClockAdvanced => self.book_calendar()?,
             Input::Durable(transaction) => {
