@@ -344,12 +344,38 @@ fn node_address(ip: IpAddr, port: Option<NonZeroU16>) -> io::Result<SocketAddr> 
     }
 }
 
+fn automatic_bind_ip(explicit_ip: Option<IpAddr>, seeds: &[SocketAddr], ipv6: bool) -> IpAddr {
+    if let Some(ip) = explicit_ip {
+        return ip;
+    }
+    let local_only = !seeds.is_empty()
+        && seeds
+            .iter()
+            .all(|seed| seed.ip().to_canonical().is_loopback());
+    match (ipv6, local_only) {
+        (true, true) => Ipv6Addr::LOCALHOST.into(),
+        (true, false) => Ipv6Addr::UNSPECIFIED.into(),
+        (false, true) => Ipv4Addr::LOCALHOST.into(),
+        (false, false) => Ipv4Addr::UNSPECIFIED.into(),
+    }
+}
+
 fn startup_addresses(
     ip: Option<IpAddr>,
     seeds: &[SocketAddr],
     saved_ipv6_only: bool,
-    dns_selected: bool,
+    _dns_selected: bool,
     port: Option<NonZeroU16>,
+) -> io::Result<(SocketAddr, SocketAddr)> {
+    startup_addresses_with_route(ip, seeds, saved_ipv6_only, port, node_ip)
+}
+
+fn startup_addresses_with_route(
+    ip: Option<IpAddr>,
+    seeds: &[SocketAddr],
+    saved_ipv6_only: bool,
+    port: Option<NonZeroU16>,
+    route: impl FnOnce(Option<IpAddr>, &[SocketAddr]) -> io::Result<IpAddr>,
 ) -> io::Result<(SocketAddr, SocketAddr)> {
     let ipv6 = ip
         .or_else(|| seeds.first().map(SocketAddr::ip))
@@ -361,15 +387,11 @@ fn startup_addresses(
     };
     let configured = ip.unwrap_or(wildcard);
     let routed = if configured.is_unspecified() && !seeds.is_empty() {
-        match node_ip(None, seeds) {
-            Ok(routed) => routed,
-            Err(_) if dns_selected || ip.is_some() => wildcard,
-            Err(error) => return Err(error),
-        }
+        route(None, seeds).unwrap_or(loopback)
     } else {
         configured
     };
-    let bind = node_address(ip.unwrap_or(routed), port)?;
+    let bind = node_address(automatic_bind_ip(ip, seeds, ipv6), port)?;
     // An unconfigured listener can accept any local interface. Until a peer
     // reports its observed source address, the ring still needs a real pointer.
     let pointer = SocketAddr::new(
@@ -2769,6 +2791,49 @@ mod tests {
         assert!(input("/probe 4 2").is_err());
         assert!(input("/name abc").is_err());
         assert!(input("/who").is_err());
+    }
+
+    #[test]
+    fn automatic_public_seed_binds_wildcard_with_a_concrete_pointer() {
+        let seeds = ["192.0.2.1:1702".parse().unwrap()];
+        let (bind, pointer) =
+            startup_addresses(None, &seeds, false, false, NonZeroU16::new(1702)).unwrap();
+        assert!(bind.ip().is_unspecified(), "{bind}");
+        assert!(!pointer.ip().is_unspecified(), "{pointer}");
+        assert_eq!(bind.port(), pointer.port());
+    }
+
+    #[test]
+    fn automatic_bind_honors_explicit_addresses_and_loopback_scope_in_both_families() {
+        for (seed, loopback, wildcard) in [
+            ("192.0.2.1:1702", "127.0.0.1", "0.0.0.0"),
+            ("[2001:db8::1]:1702", "::1", "::"),
+        ] {
+            let seed: SocketAddr = seed.parse().unwrap();
+            let loopback: IpAddr = loopback.parse().unwrap();
+            let wildcard: IpAddr = wildcard.parse().unwrap();
+            assert_eq!(automatic_bind_ip(None, &[seed], seed.is_ipv6()), wildcard);
+            assert_eq!(
+                automatic_bind_ip(None, &[SocketAddr::new(loopback, 1702)], seed.is_ipv6()),
+                loopback
+            );
+            for explicit in [seed.ip(), loopback, wildcard] {
+                assert_eq!(
+                    automatic_bind_ip(Some(explicit), &[seed], seed.is_ipv6()),
+                    explicit
+                );
+            }
+            let (bind, pointer) = startup_addresses_with_route(
+                None,
+                &[seed],
+                false,
+                NonZeroU16::new(1702),
+                |_, _| Err(io::ErrorKind::NetworkUnreachable.into()),
+            )
+            .unwrap();
+            assert_eq!(bind, SocketAddr::new(wildcard, 1702));
+            assert_eq!(pointer, SocketAddr::new(loopback, 1702));
+        }
     }
 
     #[test]

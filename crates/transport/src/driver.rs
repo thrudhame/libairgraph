@@ -2159,6 +2159,26 @@ impl Node {
         Self::open_with_recovery(options, shelf_limit, clock, entropy, available_bytes, None)
     }
 
+    pub(super) fn open_with_bound_ring(
+        options: OpenOptions,
+        shelf_limit: ShelfLimit,
+        wall: Option<Arc<AtomicU64>>,
+        bind: Option<std::net::SocketAddr>,
+    ) -> Result<Self, DriverError> {
+        let ring = options.core.rings.first().cloned();
+        Self::open_with_recovery(
+            options,
+            shelf_limit,
+            SystemClock {
+                wall_override: wall,
+                ..SystemClock::default()
+            },
+            Box::new(OsEntropy),
+            airgraph_store::platform::available_bytes,
+            Some(Box::new(move |_| Ok(ring.zip(bind)))),
+        )
+    }
+
     pub(super) fn open_with_ring_provider(
         options: OpenOptions,
         shelf_limit: ShelfLimit,

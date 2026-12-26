@@ -546,6 +546,40 @@ mod tests {
     }
 
     #[test]
+    fn public_dns_candidate_uses_a_wildcard_listener_and_concrete_pointer() {
+        let root = tempfile::tempdir().unwrap();
+        let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+        dns.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let seed = "192.0.2.1:1702".parse().unwrap();
+        let start = crate::StartPointers {
+            file: root.path().join("seeds.txt"),
+            explicit: Vec::new(),
+            ip: None,
+            dns: Some(dns.local_addr().unwrap()),
+            domains: vec!["example.org".into()],
+        };
+        let (ring, network) = std::thread::scope(|scope| {
+            let server = scope.spawn(|| assert!(answer_apex_query(&dns, seed)));
+            let result = start
+                .ring(
+                    airgraph_transport::blocking::RecoveredNetwork {
+                        airplane: false,
+                        saved_ipv4_seeds: false,
+                        saved_ipv6_seeds: false,
+                    },
+                    std::num::NonZeroU16::new(1702),
+                )
+                .unwrap();
+            server.join().unwrap();
+            result
+        });
+        // Configuration only: never transmit mover traffic to a public address.
+        assert!(ring.bind.ip().is_unspecified());
+        assert!(!network.pointer.ip().is_unspecified());
+        assert_eq!(network.pointer.port(), ring.bind.port());
+    }
+
+    #[test]
     fn first_dial_candidate_gives_chat_a_concrete_own_pointer() {
         let root = tempfile::tempdir().unwrap();
         crate::ensure_state(root.path()).unwrap();
@@ -579,15 +613,36 @@ mod tests {
         drop(old_bind);
         let mut old = BlockingNode::open(options).unwrap();
         old.start().unwrap();
-        assert!(
-            old.status().unwrap().peers[0]
-                .1
-                .pointer
-                .ip()
-                .is_unspecified()
-        );
         old.stop().unwrap();
         drop(old);
+        // Construct the legacy on-disk state explicitly: ordinary BlockingNode
+        // callers now normalize wildcard listeners before creating core state.
+        {
+            use airgraph_core::contract::{BoundedBytes, ByteLimit, SchemaVersion, VersionedBytes};
+            use airgraph_core::recovery::Snapshot;
+            use airgraph_store::{DurableBytes, FileStore, OpenMode};
+            let mut store = FileStore::open(root.path().join("state"), OpenMode::Existing).unwrap();
+            let recovered = store.recover_current().unwrap();
+            let limit = ByteLimit(16 << 20);
+            let mut state = Snapshot::decode_reference_state(
+                VersionedBytes {
+                    version: SchemaVersion(recovered.state.schema()),
+                    bytes: BoundedBytes::new(recovered.state.as_slice().to_vec(), limit).unwrap(),
+                },
+                |_| None,
+            )
+            .unwrap();
+            state.rings[0]
+                .peer
+                .pointer
+                .set_ip(std::net::Ipv4Addr::UNSPECIFIED.into());
+            assert!(state.rings[0].peer.pointer.ip().is_unspecified());
+            state.transaction.0 += 1;
+            let image = state.encode_reference_state(limit).unwrap();
+            store
+                .replace_durable(DurableBytes::new(image.version.0, image.bytes.into_vec()))
+                .unwrap();
+        }
 
         let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
         let dns_address = dns.local_addr().unwrap();
