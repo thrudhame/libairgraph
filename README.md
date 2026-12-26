@@ -46,7 +46,10 @@ supplies starting addresses and is left unchanged.
 `Ready.` means the local chat is ready. `Connected to the network.` means
 a device answered. If you see `No answer from the network yet. Still searching.`,
 check DNS and UDP access; chat keeps trying on its own. In saved airplane mode
-it prints `Offline.` instead of searching.
+it prints `Offline.` instead of searching. `Network unreachable. Waiting to reconnect...`
+means the network path is unavailable (`network\tunreachable` with `--plain`,
+where `\t` is a tab). Chat recovers its socket and reconnects automatically
+after sleep, Wi-Fi or VPN changes, without repeated raw socket warnings.
 
 Bob shares his `/card` output with Alice. Alice runs
 `/connect <Bob's card> hello`; Bob checks `/knocks` and runs
