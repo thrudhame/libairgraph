@@ -1697,6 +1697,44 @@ struct ReceiveDeadlineCheckpoint {
     deferred: HashSet<DeadlineToken>,
 }
 
+enum StepDispatch {
+    Early(Effects),
+    Continue(Effects),
+}
+
+struct StepFrame {
+    effects: Effects,
+}
+
+impl StepFrame {
+    fn enter(
+        frames: &mut Vec<Self>,
+        dispatched: Result<StepDispatch, StepError>,
+    ) -> Result<Option<Effects>, StepError> {
+        match dispatched {
+            Ok(StepDispatch::Early(effects)) => Ok(Self::resume(frames, effects)),
+            Ok(StepDispatch::Continue(effects)) => {
+                frames.push(Self { effects });
+                Ok(None)
+            }
+            Err(error) => {
+                frames.clear();
+                Err(error)
+            }
+        }
+    }
+
+    /// Resume a suspended parent, or return the result of the root frame.
+    fn resume(frames: &mut [Self], effects: Effects) -> Option<Effects> {
+        if let Some(parent) = frames.last_mut() {
+            parent.effects.extend(effects);
+            None
+        } else {
+            Some(effects)
+        }
+    }
+}
+
 #[derive(Debug)]
 enum AfterDurable {
     Start,
@@ -12208,6 +12246,72 @@ impl Node {
         read: &mut ReadBoxBody<'_>,
         deferred: bool,
     ) -> Result<Effects, StepError> {
+        // Heap continuations retain each parent's prefix and epilogue. Errors
+        // drop the entire stack and reach the single public rollback boundary.
+        let mut frames = Vec::new();
+        let dispatched =
+            self.dispatch_one_input(input, forward_round, clock, entropy, read, deferred);
+        if let Some(effects) = StepFrame::enter(&mut frames, dispatched)? {
+            return Ok(effects);
+        }
+        loop {
+            let frame = frames.last_mut().expect("active step frame");
+            if let Some((queued, round)) =
+                self.drain_step_frame(&mut frame.effects, entropy, read)?
+            {
+                let dispatched = self.dispatch_one_input(queued, round, clock, entropy, read, true);
+                let _ = StepFrame::enter(&mut frames, dispatched)?;
+                continue;
+            }
+            let mut finished = frames.pop().expect("active step frame");
+            if self.pending.is_none() && !self.poisoned {
+                finished.effects.extend(self.schedule_emission()?);
+                finished.effects.extend(self.schedule_candidate_witness()?);
+            }
+            let filtered = self.filter_current_effects(finished.effects);
+            if let Some(effects) = StepFrame::resume(&mut frames, filtered) {
+                return Ok(effects);
+            }
+        }
+    }
+
+    // Keep Snapshot's by-value decode/install temporaries out of the active
+    // input owner even when release builds inline ordinary dispatch helpers.
+    #[inline(never)]
+    fn step_restore(
+        &mut self,
+        state: VersionedBytes,
+        clock: ClockSample,
+        entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<Effects, StepError> {
+        if self.online || self.pending.is_some() {
+            return Err(StepError::InvalidInput);
+        }
+        let mut state = Snapshot::decode(state)?;
+        state.erase_expired(clock.wall, Self::ttl());
+        self.install_restored(state);
+        self.observe_contact_epoch();
+        if self.scrub_pending {
+            return self.persist_scrub(Vec::new());
+        }
+        if let Some(install) = self.install_candidate()? {
+            return Ok(install);
+        }
+        let mut effects = self.refresh_candidate_reads(entropy, read)?;
+        effects.extend(self.schedule_candidate_witness()?);
+        Ok(effects)
+    }
+
+    fn dispatch_one_input(
+        &mut self,
+        input: Input,
+        forward_round: Option<ForwardRound>,
+        clock: ClockSample,
+        entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
+        deferred: bool,
+    ) -> Result<StepDispatch, StepError> {
         if self.poisoned {
             return Err(StepError::InvalidInput);
         }
@@ -12217,17 +12321,25 @@ impl Node {
             && let Ok(command) = Command::decode(envelope)
         {
             match command {
-                Command::Status => return Ok(vec![self.status_effect(envelope.id)]),
-                Command::ListConversations => return self.conversation_output(envelope.id),
+                Command::Status => {
+                    return Ok(StepDispatch::Early(vec![self.status_effect(envelope.id)]));
+                }
+                Command::ListConversations => {
+                    return self
+                        .conversation_output(envelope.id)
+                        .map(StepDispatch::Early);
+                }
                 Command::ListConversationStates => {
-                    return Ok(self.conversation_states_output(envelope.id));
+                    return Ok(StepDispatch::Early(
+                        self.conversation_states_output(envelope.id),
+                    ));
                 }
                 _ => {}
             }
             if let Some(rejected) =
                 self.reject_root_held_publication(&command, envelope.id, deferred)
             {
-                return rejected;
+                return rejected.map(StepDispatch::Early);
             }
         }
         let previous_wall = self.last_clock.wall;
@@ -12245,22 +12357,22 @@ impl Node {
             )
         {
             self.queued.push_back((input, forward_round));
-            return Ok(Vec::new());
+            return Ok(StepDispatch::Early(Vec::new()));
         }
         if self.pending.is_none()
             && !matches!(input, Input::Durable(_) | Input::Restore(_))
             && self.advance_marker_wipe()?
         {
             self.queued.push_back((input, forward_round));
-            return self.persist_scrub(Vec::new());
+            return self.persist_scrub(Vec::new()).map(StepDispatch::Early);
         }
         if self.rejoin_pending && self.pending.is_none() && !matches!(input, Input::Durable(_)) {
             self.queued.push_back((input, forward_round));
-            return self.persist(AfterDurable::Start);
+            return self.persist(AfterDurable::Start).map(StepDispatch::Early);
         }
         if self.scrub_pending && self.pending.is_none() && !matches!(input, Input::Durable(_)) {
             self.queued.push_back((input, forward_round));
-            return self.persist_scrub(Vec::new());
+            return self.persist_scrub(Vec::new()).map(StepDispatch::Early);
         }
         let mut effects = if !self.driver_settles_scopes
             && matches!(
@@ -12276,22 +12388,9 @@ impl Node {
         };
         effects.extend(match input {
             Input::Restore(state) => {
-                if self.online || self.pending.is_some() {
-                    return Err(StepError::InvalidInput);
-                }
-                let mut state = Snapshot::decode(state)?;
-                state.erase_expired(clock.wall, Self::ttl());
-                self.install_restored(state);
-                self.observe_contact_epoch();
-                if self.scrub_pending {
-                    return self.persist_scrub(Vec::new());
-                }
-                if let Some(install) = self.install_candidate()? {
-                    return Ok(install);
-                }
-                let mut effects = self.refresh_candidate_reads(entropy, read)?;
-                effects.extend(self.schedule_candidate_witness()?);
-                return Ok(effects);
+                return self
+                    .step_restore(state, clock, entropy, read)
+                    .map(StepDispatch::Early);
             }
             Input::Command(envelope) => self.handle_command(envelope, clock, entropy, deferred)?,
             Input::Network(envelope) => {
@@ -12349,7 +12448,16 @@ impl Node {
                 effects.extend(self.persist(AfterDurable::Effects(depth_effects))?);
             }
         }
-        effects = self.loopback_effects(effects);
+        Ok(StepDispatch::Continue(self.loopback_effects(effects)))
+    }
+
+    /// Run one parent's local-priority pass up to its next child or epilogue.
+    fn drain_step_frame(
+        &mut self,
+        effects: &mut Effects,
+        entropy: &mut dyn Entropy,
+        read: &mut ReadBoxBody<'_>,
+    ) -> Result<Option<(Input, Option<ForwardRound>)>, StepError> {
         while self.pending.is_none() && !self.poisoned {
             if let Some(install) = self.install_candidate()? {
                 effects.extend(install);
@@ -12413,13 +12521,9 @@ impl Node {
                 }
                 break;
             };
-            effects.extend(self.step_owned(queued, round, clock, entropy, read, true)?);
+            return Ok(Some((queued, round)));
         }
-        if self.pending.is_none() && !self.poisoned {
-            effects.extend(self.schedule_emission()?);
-            effects.extend(self.schedule_candidate_witness()?);
-        }
-        Ok(self.filter_current_effects(effects))
+        Ok(None)
     }
 }
 
@@ -12438,6 +12542,8 @@ mod observation_tests {
     mod receive_stall;
     mod reply_reader;
     mod request_end_ownership;
+    mod stack_depth;
+    mod step_frames;
 
     mod p2_registration_join {
         use super::*;
