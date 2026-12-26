@@ -76,10 +76,17 @@ On refusal the erase checkpoint abandons the range and keeps the FIFO
 intact. `EmissionBlocked` signals entry to that state; a lower store usage
 or explicit flush gives the stream another release attempt.
 
-The driver reports recoverable UDP send and receive faults on `poll_output`
-as owned poll warnings, independent of opt-in trace. They do not complete
-requests or replace fatal IO errors. A send warning applies only to that
-datagram; normal retries and expiry remain with the mover. The C boundary
+The driver owns local path health per connection/family. Peer advisories stay
+per-datagram warnings; local path outages emit transition warnings, with every
+send fault retained in opt-in trace. Socket-invalidating faults or sustained
+unreachable requests reopen the configured listener and retire old sessions
+and pending requests with exact completions. An unavailable explicit bind is
+retried on the monotonic clock without widening its address or stopping poll.
+Stop and Airplane suppress all recovery IO. A restored socket or successful
+IO prompts core's own-ID walk, preserving identity until a validated public
+IP change. A remote answer schedules immediate shelf pulls; a zero-answer
+walk reports NoContact even while old-wins contacts remain in the book.
+The C boundary
 owns result diagnostics per handle (or per calling thread for open or invalid
 handles). These are borrowed strings, distinct from owned poll events; the
 CLI copies diagnostics for failed calls and emits `poll_warning` JSON rows.
@@ -771,12 +778,22 @@ stripe selection retire released or changed obligations, including their
 attempt owners, without delaying calendar erasure.
 
 Chat chooses its bind and starting pointers after the transport recovers
-the store. The recovered airplane setting gates DNS and seed hostname
+the store. Automatic non-loopback starts listen on the family wildcard,
+independently of their concrete initial peer pointer. Explicit addresses and
+loopback-only starts retain their configured listener scope. BlockingNode
+also normalizes wildcard listeners to concrete initial pointers. Only
+validated remote observation establishes public reach.
+The recovered airplane setting gates DNS and seed hostname
 resolution. When an own-ID walk settles with no remote contact, chat
 resumes the DNS dial on a separate worker. A DNS candidate adds pointers
 to the running ring, and a validated join reply signals connection
 independently of LocalReady. Later starts try the core's saved pointers;
 DNS candidates are no longer written to `seeds.txt`.
+Discovery is serviced on every chat loop turn, even when warnings or trace
+rows are queued. A local path outage or loss of a connected walk discards the
+cached DNS worker so the next scan uses current resolver configuration. Chat
+shows unreachable/connected transitions and suppresses consecutive identical
+warnings without changing the single-warning rendering API or trace output.
 
 Pull scheduling is scoped to the trigger. WAKE refreshes its held shelf;
 exact publication, emission and census commits pull the covering read shelf

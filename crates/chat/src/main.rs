@@ -1655,6 +1655,68 @@ struct SessionOptions {
     discovery: Option<(discovery::StartupDiscovery, ChatNetwork)>,
 }
 
+fn warning_is_distinct(previous: Option<&str>, current: &str) -> bool {
+    previous != Some(current)
+}
+
+struct SessionNetwork {
+    discovery: Option<discovery::StartupDiscovery>,
+    previous_warning: Option<String>,
+}
+
+impl SessionNetwork {
+    fn service_output(
+        &mut self,
+        row: Option<Output>,
+        chat: &mut Chat,
+        node: &mut BlockingNode,
+        mode: Mode,
+        trace: bool,
+        lines: &mut impl Write,
+    ) -> Result<Option<Id>> {
+        let mut entry = None;
+        if let Some(row) = row {
+            if let Some(discovery) = &mut self.discovery {
+                match &row {
+                    Output::Event(event) => discovery.node_event(&event.event, mode, lines)?,
+                    Output::PollWarning(warning)
+                        if airgraph_transport::udp::classify_socket_fault(
+                            warning.operation,
+                            &warning.error,
+                        ) == airgraph_transport::path_health::FaultClass::PathUnavailable =>
+                    {
+                        discovery.note_path_unavailable(mode, lines)?;
+                    }
+                    _ => {}
+                }
+            }
+            let visible = match &row {
+                Output::PollWarning(warning) => {
+                    let current = warning.to_string();
+                    let visible = warning_is_distinct(self.previous_warning.as_deref(), &current);
+                    self.previous_warning = Some(current);
+                    visible
+                }
+                Output::Event(_) => {
+                    self.previous_warning = None;
+                    true
+                }
+                // Opt-in trace rows do not interrupt consecutive warnings.
+                _ => true,
+            };
+            if visible {
+                entry = apply_output(row, chat, node, mode, trace, lines)?;
+            }
+        }
+        // Discovery is control work, not an idle-queue activity. Poll even
+        // when every node turn produced a warning, trace row or app event.
+        if let Some(discovery) = &mut self.discovery {
+            discovery.poll(node, mode, lines)?;
+        }
+        Ok(entry)
+    }
+}
+
 fn run_chat(
     node: &mut BlockingNode,
     chat: &mut Chat,
@@ -1681,7 +1743,7 @@ fn run_chat(
             b"No established conversations. Use /card or /connect to start, /knocks and /accept to answer, or /help.\n",
         );
     }
-    let mut discovery = discovery
+    let discovery = discovery
         .map(|(mut discovery, network)| {
             if !network.airplane {
                 discovery.start(network.has_pointers, network.initial, mode, &mut lines)?;
@@ -1689,6 +1751,10 @@ fn run_chat(
             Ok::<_, io::Error>(discovery)
         })
         .transpose()?;
+    let mut network = SessionNetwork {
+        discovery,
+        previous_warning: None,
+    };
     if let Some(editor) = &editor {
         terminal.show_with_edit(&lines, chat.active_label(), Some(editor.edit()))?;
     } else {
@@ -1743,22 +1809,12 @@ fn run_chat(
         let edit = editor.as_ref().map(PromptEditor::edit);
         terminal.show_with_edit(&lines, chat.active_label(), edit)?;
         lines.clear();
-        if let Some(row) = node.poll_output(wait)? {
-            if let (Some(discovery), Output::Event(event)) = (&mut discovery, &row) {
-                discovery.node_event(&event.event, mode, &mut lines)?;
-            }
-            let entry = apply_output(row, chat, node, mode, trace, &mut lines)?;
-            terminal.show_with_edit(&lines, chat.active_label(), edit)?;
-            lines.clear();
-            if let Some(entry) = entry {
-                node.acknowledge(entry)?;
-            }
-        } else if let Some(discovery) = &mut discovery {
-            // Earlier node events are consumed before the next DNS result
-            // can put a different set of addresses on trial.
-            discovery.poll(node, mode, &mut lines)?;
-            terminal.show_with_edit(&lines, chat.active_label(), edit)?;
-            lines.clear();
+        let row = node.poll_output(wait)?;
+        let entry = network.service_output(row, chat, node, mode, trace, &mut lines)?;
+        terminal.show_with_edit(&lines, chat.active_label(), edit)?;
+        lines.clear();
+        if let Some(entry) = entry {
+            node.acknowledge(entry)?;
         }
     }
     Ok(())
@@ -2674,6 +2730,13 @@ mod tests {
             output.contains("payload conflict"),
             "chat hid payload conflicts"
         );
+    }
+
+    #[test]
+    fn warning_identity_keeps_the_first_and_all_changes() {
+        assert!(warning_is_distinct(None, "one"));
+        assert!(!warning_is_distinct(Some("one"), "one"));
+        assert!(warning_is_distinct(Some("one"), "two"));
     }
 
     #[test]
