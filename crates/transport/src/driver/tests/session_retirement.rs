@@ -163,7 +163,7 @@ async fn enqueue_expiry_survives_driver_session_sync() {
     let (_directory, mut node, peer, token) = live_join().await;
     expire_at_enqueue(&mut node, &peer, token.context);
     let before = node.step_sequence;
-    node.sync_network().unwrap();
+    node.sync_network_and_drain().unwrap();
     assert_eq!(
         node.step_sequence,
         before + 1,

@@ -53,13 +53,13 @@ async fn review_round2_airplane_resume_retries_unavailable_explicit_bind() {
             )
             .await
             .unwrap();
-            node.sync_network().unwrap();
+            node.sync_network_and_drain().unwrap();
             assert!(node.path_health[&ring].socket_closed());
         }
         node.set_airplane(true).await.unwrap();
         assert!(node.movers[&ring].local_addr().is_none());
         node.clock.origin -= Duration::from_secs(5);
-        node.sync_network().unwrap();
+        node.sync_network_and_drain().unwrap();
         assert!(
             node.movers[&ring].local_addr().is_none(),
             "airplane mode must not bind"
@@ -175,7 +175,7 @@ async fn review_recovery_closed_socket_keeps_polling_and_resumes_real_udp() {
     )
     .await
     .unwrap();
-    node.sync_network().unwrap();
+    node.sync_network_and_drain().unwrap();
     assert!(node.path_health[&ring].socket_closed());
     assert!(node.network_permitted());
 
@@ -444,7 +444,7 @@ async fn vanished_explicit_bind_is_retried_without_failing_or_widening() {
     )
     .await
     .unwrap();
-    node.sync_network().unwrap();
+    node.sync_network_and_drain().unwrap();
     assert!(node.path_health[&ring].socket_closed());
     assert!(node.movers[&ring].local_addr().is_none());
     assert_eq!(
@@ -452,18 +452,18 @@ async fn vanished_explicit_bind_is_retried_without_failing_or_widening() {
         "192.0.2.254:1702".parse().unwrap()
     );
     node.clock.origin -= Duration::from_secs(5);
-    node.sync_network().unwrap();
+    node.sync_network_and_drain().unwrap();
     assert!(node.path_health[&ring].socket_closed());
     node.movers
         .get_mut(&ring)
         .unwrap()
         .set_bind_for_test(pointer);
     node.clock.origin -= Duration::from_secs(5);
-    node.sync_network().unwrap();
+    node.sync_network_and_drain().unwrap();
     assert!(!node.path_health[&ring].socket_closed());
     assert_eq!(node.movers[&ring].local_addr(), Some(pointer));
     node.set_airplane(true).await.unwrap();
     node.clock.origin -= Duration::from_secs(10);
-    node.sync_network().unwrap();
+    node.sync_network_and_drain().unwrap();
     assert!(node.movers[&ring].local_addr().is_none());
 }
