@@ -344,12 +344,38 @@ fn node_address(ip: IpAddr, port: Option<NonZeroU16>) -> io::Result<SocketAddr> 
     }
 }
 
+fn automatic_bind_ip(explicit_ip: Option<IpAddr>, seeds: &[SocketAddr], ipv6: bool) -> IpAddr {
+    if let Some(ip) = explicit_ip {
+        return ip;
+    }
+    let local_only = !seeds.is_empty()
+        && seeds
+            .iter()
+            .all(|seed| seed.ip().to_canonical().is_loopback());
+    match (ipv6, local_only) {
+        (true, true) => Ipv6Addr::LOCALHOST.into(),
+        (true, false) => Ipv6Addr::UNSPECIFIED.into(),
+        (false, true) => Ipv4Addr::LOCALHOST.into(),
+        (false, false) => Ipv4Addr::UNSPECIFIED.into(),
+    }
+}
+
 fn startup_addresses(
     ip: Option<IpAddr>,
     seeds: &[SocketAddr],
     saved_ipv6_only: bool,
-    dns_selected: bool,
+    _dns_selected: bool,
     port: Option<NonZeroU16>,
+) -> io::Result<(SocketAddr, SocketAddr)> {
+    startup_addresses_with_route(ip, seeds, saved_ipv6_only, port, node_ip)
+}
+
+fn startup_addresses_with_route(
+    ip: Option<IpAddr>,
+    seeds: &[SocketAddr],
+    saved_ipv6_only: bool,
+    port: Option<NonZeroU16>,
+    route: impl FnOnce(Option<IpAddr>, &[SocketAddr]) -> io::Result<IpAddr>,
 ) -> io::Result<(SocketAddr, SocketAddr)> {
     let ipv6 = ip
         .or_else(|| seeds.first().map(SocketAddr::ip))
@@ -361,15 +387,11 @@ fn startup_addresses(
     };
     let configured = ip.unwrap_or(wildcard);
     let routed = if configured.is_unspecified() && !seeds.is_empty() {
-        match node_ip(None, seeds) {
-            Ok(routed) => routed,
-            Err(_) if dns_selected || ip.is_some() => wildcard,
-            Err(error) => return Err(error),
-        }
+        route(None, seeds).unwrap_or(loopback)
     } else {
         configured
     };
-    let bind = node_address(ip.unwrap_or(routed), port)?;
+    let bind = node_address(automatic_bind_ip(ip, seeds, ipv6), port)?;
     // An unconfigured listener can accept any local interface. Until a peer
     // reports its observed source address, the ring still needs a real pointer.
     let pointer = SocketAddr::new(
@@ -1633,6 +1655,68 @@ struct SessionOptions {
     discovery: Option<(discovery::StartupDiscovery, ChatNetwork)>,
 }
 
+fn warning_is_distinct(previous: Option<&str>, current: &str) -> bool {
+    previous != Some(current)
+}
+
+struct SessionNetwork {
+    discovery: Option<discovery::StartupDiscovery>,
+    previous_warning: Option<String>,
+}
+
+impl SessionNetwork {
+    fn service_output(
+        &mut self,
+        row: Option<Output>,
+        chat: &mut Chat,
+        node: &mut BlockingNode,
+        mode: Mode,
+        trace: bool,
+        lines: &mut impl Write,
+    ) -> Result<Option<Id>> {
+        let mut entry = None;
+        if let Some(row) = row {
+            if let Some(discovery) = &mut self.discovery {
+                match &row {
+                    Output::Event(event) => discovery.node_event(&event.event, mode, lines)?,
+                    Output::PollWarning(warning)
+                        if airgraph_transport::udp::classify_socket_fault(
+                            warning.operation,
+                            &warning.error,
+                        ) == airgraph_transport::path_health::FaultClass::PathUnavailable =>
+                    {
+                        discovery.note_path_unavailable(mode, lines)?;
+                    }
+                    _ => {}
+                }
+            }
+            let visible = match &row {
+                Output::PollWarning(warning) => {
+                    let current = warning.to_string();
+                    let visible = warning_is_distinct(self.previous_warning.as_deref(), &current);
+                    self.previous_warning = Some(current);
+                    visible
+                }
+                Output::Event(_) => {
+                    self.previous_warning = None;
+                    true
+                }
+                // Opt-in trace rows do not interrupt consecutive warnings.
+                _ => true,
+            };
+            if visible {
+                entry = apply_output(row, chat, node, mode, trace, lines)?;
+            }
+        }
+        // Discovery is control work, not an idle-queue activity. Poll even
+        // when every node turn produced a warning, trace row or app event.
+        if let Some(discovery) = &mut self.discovery {
+            discovery.poll(node, mode, lines)?;
+        }
+        Ok(entry)
+    }
+}
+
 fn run_chat(
     node: &mut BlockingNode,
     chat: &mut Chat,
@@ -1659,7 +1743,7 @@ fn run_chat(
             b"No established conversations. Use /card or /connect to start, /knocks and /accept to answer, or /help.\n",
         );
     }
-    let mut discovery = discovery
+    let discovery = discovery
         .map(|(mut discovery, network)| {
             if !network.airplane {
                 discovery.start(network.has_pointers, network.initial, mode, &mut lines)?;
@@ -1667,6 +1751,10 @@ fn run_chat(
             Ok::<_, io::Error>(discovery)
         })
         .transpose()?;
+    let mut network = SessionNetwork {
+        discovery,
+        previous_warning: None,
+    };
     if let Some(editor) = &editor {
         terminal.show_with_edit(&lines, chat.active_label(), Some(editor.edit()))?;
     } else {
@@ -1721,22 +1809,12 @@ fn run_chat(
         let edit = editor.as_ref().map(PromptEditor::edit);
         terminal.show_with_edit(&lines, chat.active_label(), edit)?;
         lines.clear();
-        if let Some(row) = node.poll_output(wait)? {
-            if let (Some(discovery), Output::Event(event)) = (&mut discovery, &row) {
-                discovery.node_event(&event.event, mode, &mut lines)?;
-            }
-            let entry = apply_output(row, chat, node, mode, trace, &mut lines)?;
-            terminal.show_with_edit(&lines, chat.active_label(), edit)?;
-            lines.clear();
-            if let Some(entry) = entry {
-                node.acknowledge(entry)?;
-            }
-        } else if let Some(discovery) = &mut discovery {
-            // Earlier node events are consumed before the next DNS result
-            // can put a different set of addresses on trial.
-            discovery.poll(node, mode, &mut lines)?;
-            terminal.show_with_edit(&lines, chat.active_label(), edit)?;
-            lines.clear();
+        let row = node.poll_output(wait)?;
+        let entry = network.service_output(row, chat, node, mode, trace, &mut lines)?;
+        terminal.show_with_edit(&lines, chat.active_label(), edit)?;
+        lines.clear();
+        if let Some(entry) = entry {
+            node.acknowledge(entry)?;
         }
     }
     Ok(())
@@ -2655,6 +2733,13 @@ mod tests {
     }
 
     #[test]
+    fn warning_identity_keeps_the_first_and_all_changes() {
+        assert!(warning_is_distinct(None, "one"));
+        assert!(!warning_is_distinct(Some("one"), "one"));
+        assert!(warning_is_distinct(Some("one"), "two"));
+    }
+
+    #[test]
     fn ea1_poll_output_shows_warnings_and_traces_piece_progress_only_on_request() {
         use airgraph_transport::OwnedEvent;
         use airgraph_transport::udp::{SocketError, SocketOperation};
@@ -2769,6 +2854,49 @@ mod tests {
         assert!(input("/probe 4 2").is_err());
         assert!(input("/name abc").is_err());
         assert!(input("/who").is_err());
+    }
+
+    #[test]
+    fn automatic_public_seed_binds_wildcard_with_a_concrete_pointer() {
+        let seeds = ["192.0.2.1:1702".parse().unwrap()];
+        let (bind, pointer) =
+            startup_addresses(None, &seeds, false, false, NonZeroU16::new(1702)).unwrap();
+        assert!(bind.ip().is_unspecified(), "{bind}");
+        assert!(!pointer.ip().is_unspecified(), "{pointer}");
+        assert_eq!(bind.port(), pointer.port());
+    }
+
+    #[test]
+    fn automatic_bind_honors_explicit_addresses_and_loopback_scope_in_both_families() {
+        for (seed, loopback, wildcard) in [
+            ("192.0.2.1:1702", "127.0.0.1", "0.0.0.0"),
+            ("[2001:db8::1]:1702", "::1", "::"),
+        ] {
+            let seed: SocketAddr = seed.parse().unwrap();
+            let loopback: IpAddr = loopback.parse().unwrap();
+            let wildcard: IpAddr = wildcard.parse().unwrap();
+            assert_eq!(automatic_bind_ip(None, &[seed], seed.is_ipv6()), wildcard);
+            assert_eq!(
+                automatic_bind_ip(None, &[SocketAddr::new(loopback, 1702)], seed.is_ipv6()),
+                loopback
+            );
+            for explicit in [seed.ip(), loopback, wildcard] {
+                assert_eq!(
+                    automatic_bind_ip(Some(explicit), &[seed], seed.is_ipv6()),
+                    explicit
+                );
+            }
+            let (bind, pointer) = startup_addresses_with_route(
+                None,
+                &[seed],
+                false,
+                NonZeroU16::new(1702),
+                |_, _| Err(io::ErrorKind::NetworkUnreachable.into()),
+            )
+            .unwrap();
+            assert_eq!(bind, SocketAddr::new(wildcard, 1702));
+            assert_eq!(pointer, SocketAddr::new(loopback, 1702));
+        }
     }
 
     #[test]

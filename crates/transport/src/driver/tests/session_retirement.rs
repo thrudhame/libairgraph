@@ -387,6 +387,85 @@ async fn join_lifetime_ends_once_while_active_through_a_carrier() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn review_round3_socket_replacement_settles_delivered_and_undelivered_requests() {
+    for delivered in [true, false] {
+        let (_directory, mut node, mut peer, token, open) = live_join_at(Duration::ZERO).await;
+        let ring = token.context.ring;
+        if delivered {
+            let remote = peer.local_addr().unwrap();
+            let clock = node.clock.sample().unwrap();
+            let ask =
+                admit_direct_request(node.movers.get_mut(&ring).unwrap(), &mut peer, open, clock)
+                    .metadata;
+            assert_eq!(ask.request, token);
+            let receipt = take_frame(
+                peer.finish_request(ask, true, clock.monotonic.0).unwrap(),
+                FrameKind::FinalDelivered,
+            );
+            node.ingest_received(ring, Ok(DatagramRead::Received(receipt.bytes, remote)))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            node.core.network_ownership_for_test().attempts,
+            [("FIND_NODE", 1)].into(),
+            "the real core request remains pending before replacement",
+        );
+        let mover = node.movers.get_mut(&ring).unwrap();
+        mover.reopen_socket().unwrap();
+        let events = mover.take_recovery_events();
+        let outcomes: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                MoverEvent::Completion(done) if done.metadata.request == token => {
+                    Some(done.outcome)
+                }
+                _ => None,
+            })
+            .collect();
+        node.handle_output(
+            ring,
+            Some(token.context),
+            MoverOutput {
+                datagrams: vec![],
+                events,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            node.core.network_ownership_for_test(),
+            Default::default(),
+            "socket replacement must not strand a delivered core attempt",
+        );
+        assert_eq!(
+            outcomes,
+            [if delivered {
+                NetworkOutcome::GaveUp
+            } else {
+                NetworkOutcome::DirectUnreachable
+            }]
+        );
+        assert_eq!(
+            node.events.iter().filter(|event| matches!(event,
+                Output::Event(OwnedEvent { event: NodeEvent::LocalReady { ring: ready, .. }, .. })
+                    if *ready == ring
+            )).count(),
+            1,
+            "the original own-ID walk must settle exactly once",
+        );
+        assert!(
+            node.movers
+                .get_mut(&ring)
+                .unwrap()
+                .take_recovery_events()
+                .is_empty()
+        );
+        node.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn undecodable_reply_preserves_join_until_one_lifetime_completion() {
     let (_directory, mut node, mut peer, token, open) = live_join_at(Duration::ZERO).await;
     let ring = token.context.ring;

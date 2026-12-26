@@ -1093,6 +1093,7 @@ struct RingWork {
     ring: Ring,
     join: Option<OwnIdWalk>,
     recovery_bootstrap: bool,
+    pending_path_recovery: bool,
     book_maintenance: Option<Deadline>,
     directory: Directory,
     histories: RingHistories,
@@ -3546,6 +3547,7 @@ impl Node {
                 RingWork {
                     join: None,
                     recovery_bootstrap: false,
+                    pending_path_recovery: false,
                     book_maintenance: None,
                     ring,
                     directory,
@@ -3670,6 +3672,63 @@ impl Node {
             .any(|contact| contact.peer.pointer != ring.peer().pointer)
     }
 
+    fn path_recovered(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        if !self.online || self.state.airplane || self.rejoin_pending {
+            if let Some(work) = self.rings.get_mut(&key) {
+                work.pending_path_recovery = false;
+            }
+            return Ok(Vec::new());
+        }
+        let Some(work) = self.rings.get_mut(&key) else {
+            return Ok(Vec::new());
+        };
+        if work.join.is_some() {
+            work.pending_path_recovery = true;
+            return Ok(Vec::new());
+        }
+        if work.ring.phase() != RingPhase::Ready {
+            if work.ring.phase() == RingPhase::Registering {
+                work.pending_path_recovery = true;
+            }
+            return Ok(Vec::new());
+        }
+        work.pending_path_recovery = false;
+        let own = work.ring.peer();
+        let contacts = work
+            .ring
+            .book()
+            .contacts()
+            .into_iter()
+            .filter(|contact| contact.peer.id != own.id && contact.peer.pointer != own.pointer)
+            .collect();
+        work.recovery_bootstrap = true;
+        work.join = Some(OwnIdWalk::reconnect(own, contacts, work.ring.seeds()));
+        self.advance_join(key, entropy)
+    }
+
+    fn resume_pending_path_recovery(
+        &mut self,
+        key: RingKey,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Effects, StepError> {
+        let work = self.rings.get_mut(&key).ok_or(StepError::InvalidInput)?;
+        if !self.online || self.state.airplane || self.rejoin_pending {
+            work.pending_path_recovery = false;
+            return Ok(Vec::new());
+        }
+        if work.pending_path_recovery
+            && work.join.is_none()
+            && work.ring.phase() == RingPhase::Ready
+        {
+            return self.path_recovered(key, entropy);
+        }
+        Ok(Vec::new())
+    }
+
     fn add_seeds(&mut self, pointers: &[SocketAddr]) -> Result<Effects, StepError> {
         if !self.online || self.state.airplane {
             return Err(StepError::InvalidInput);
@@ -3749,8 +3808,10 @@ impl Node {
             .map(|peer| (peer, walk.named.namer(peer, own)))
             .collect();
         let done = walk.settled();
+        let answered_remote = walk.answered_remote();
         if done {
             work.join = None;
+            work.recovery_bootstrap &= answered_remote;
         }
         let mut effects = Vec::new();
         for pointer in seeds {
@@ -3778,7 +3839,8 @@ impl Node {
         }
         if done {
             effects.extend(self.finish_join(key, entropy)?);
-            if !self.has_remote_contacts(key) {
+            effects.extend(self.resume_pending_path_recovery(key, entropy)?);
+            if !self.has_remote_contacts(key) || !answered_remote {
                 effects.push(Self::emit(NodeEvent::NoContact, None));
             }
         }
@@ -3855,6 +3917,7 @@ impl Node {
                 Task::Refresh(key),
             )?,
         );
+        effects.extend(self.resume_pending_path_recovery(key, entropy)?);
         Ok(effects)
     }
     fn reader_pull_ring(&self, key: RingKey) -> Option<ReaderPullRing> {
@@ -7010,6 +7073,9 @@ impl Node {
                 let Some(walk) = &mut work.join else {
                     return Ok(effects);
                 };
+                if origin.pointer != work.ring.peer().pointer {
+                    walk.note_remote_answer(origin.pointer);
+                }
                 walk.named.learn(&peers, namer);
                 if bootstrap {
                     walk.seed_result(attempt.metadata.recipient.pointer, &peers);
@@ -7838,11 +7904,12 @@ impl Node {
         match purpose {
             Pending::Join { bootstrap } => {
                 let work = self.rings.get_mut(&key).expect("ring");
+                let own = work.ring.peer().pointer;
                 if let Some(walk) = &mut work.join {
                     if bootstrap {
                         walk.seed_result(metadata.recipient.pointer, &[]);
                     } else {
-                        walk.named.lookup.failed(metadata.recipient.id);
+                        walk.peer_failed(own, metadata.recipient);
                     }
                 }
                 effects.extend(self.advance_join(key, entropy)?);
@@ -9457,6 +9524,7 @@ impl Node {
         self.card_read = None;
         self.asks = AskPool::new(v0::DEVICE_CONNECTIONS);
         for work in self.rings.values_mut() {
+            work.pending_path_recovery = false;
             work.ring.suspend();
             work.histories.clear_current();
             work.helper.invalidate();
@@ -9488,6 +9556,7 @@ impl Node {
             .retain(|(ctx, _, _), _| *ctx != context);
         self.discovery_pace.retire(context);
         if let Some(work) = self.rings.get_mut(&context.ring) {
+            work.pending_path_recovery = false;
             work.recovery_bootstrap = false;
             if let Some(deadline) = work.book_maintenance.take() {
                 self.deadlines.remove(&deadline.token);
@@ -12229,6 +12298,7 @@ impl Node {
                 self.network_input(envelope, forward_round, entropy, read)?
             }
             Input::NetworkCompletion(completion) => self.completion(completion, entropy)?,
+            Input::PathRecovered(key) => self.path_recovered(key, entropy)?,
             Input::Deadline(token) => self.deadline(token, entropy, read)?,
             Input::ClockAdvanced => self.book_calendar()?,
             Input::Durable(transaction) => {

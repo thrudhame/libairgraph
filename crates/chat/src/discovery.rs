@@ -279,6 +279,9 @@ impl StartupDiscovery {
         mode: Mode,
         out: &mut impl Write,
     ) -> io::Result<()> {
+        if matches!(event, NodeEvent::NoContact) && self.state == Discovery::Connected {
+            self.note_path_unavailable(mode, out)?;
+        }
         let input = match event {
             NodeEvent::NoContact => Input::NoContact,
             NodeEvent::RemoteJoined { .. } => Input::RemoteJoined,
@@ -286,6 +289,28 @@ impl StartupDiscovery {
             _ => return Ok(()),
         };
         self.handle(input, mode, out)?;
+        Ok(())
+    }
+
+    pub(super) fn note_path_unavailable(
+        &mut self,
+        mode: Mode,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        if self.state == Discovery::Idle
+            || self.displayed == Some(render::NetworkStatus::Unreachable)
+        {
+            return Ok(());
+        }
+        // The cached resolver belongs to the old network. Its replacement
+        // re-reads system DNS configuration through Resolver::new.
+        self.worker = None;
+        self.initial_scan = None;
+        self.show(render::NetworkStatus::Unreachable, mode, out)?;
+        if self.handle(Input::NoContact, mode, out)? == Action::None {
+            // A scan was already in progress when its local path disappeared.
+            self.request_scan(true, mode, out)?;
+        }
         Ok(())
     }
 
@@ -363,17 +388,19 @@ impl StartupDiscovery {
     }
 
     fn handle(&mut self, input: Input, mode: Mode, out: &mut impl Write) -> io::Result<Action> {
-        use render::NetworkStatus::{Connected, Offline, Searching};
+        use render::NetworkStatus::{Connected, Offline, Searching, Unreachable};
 
         let action = self.state.handle(input);
         match action {
             Action::Scan { fresh, announce } => {
-                if announce {
+                if announce && self.displayed != Some(Unreachable) {
                     self.show(Searching, mode, out)?;
                 }
                 self.request_scan(fresh, mode, out)?;
             }
-            Action::Wait => self.show(Searching, mode, out)?,
+            Action::Wait if self.displayed != Some(Unreachable) => {
+                self.show(Searching, mode, out)?
+            }
             Action::Connect => {
                 if self.worker.as_ref().is_some_and(|worker| worker.pending) {
                     self.worker = None;
@@ -415,6 +442,190 @@ mod tests {
     use std::net::UdpSocket;
     use std::sync::atomic::AtomicU64;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn no_contact_after_connection_discards_the_cached_resolver_worker() {
+        let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut discovery = StartupDiscovery::new(
+            Some(dns.local_addr().unwrap()),
+            vec!["example.org".into()],
+            "127.0.0.1".parse().unwrap(),
+        );
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (requests, _request) = mpsc::channel();
+        let (_result, results) = mpsc::channel();
+        discovery.worker = Some(ScanWorker {
+            cancelled: cancelled.clone(),
+            requests,
+            results,
+            pending: false,
+            started_at: dial_time().unwrap(),
+        });
+        discovery.state = Connected;
+        let mut output = Vec::new();
+        discovery
+            .node_event(&NodeEvent::NoContact, Mode::Plain, &mut output)
+            .unwrap();
+        assert!(
+            cancelled.load(Ordering::Relaxed),
+            "old resolver must not survive a network outage"
+        );
+    }
+
+    #[test]
+    fn warnings_on_every_turn_do_not_starve_ready_discovery_results() {
+        use airgraph_transport::udp::{SocketError, SocketOperation};
+        let root = tempfile::tempdir().unwrap();
+        crate::ensure_state(root.path()).unwrap();
+        let recipe = crate::profiles::load_recipe("relaxed").unwrap();
+        let mut options = crate::chat_node_options(root.path(), &recipe);
+        options.ring = Some(BlockingRing {
+            bind: UdpSocket::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap(),
+            seeds: Vec::new(),
+        });
+        let mut node = BlockingNode::open(options).unwrap();
+        node.start().unwrap();
+        let candidate = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut discovery = StartupDiscovery::new(
+            Some(candidate.local_addr().unwrap()),
+            vec!["example.org".into()],
+            "127.0.0.1".parse().unwrap(),
+        );
+        let (requests, _request) = mpsc::channel();
+        let (result, results) = mpsc::channel();
+        result
+            .send(Ok(Some(DialItem::Candidate(Candidate {
+                name: "example.org".into(),
+                addresses: vec![candidate.local_addr().unwrap()],
+            }))))
+            .unwrap();
+        discovery.state = Scanning;
+        discovery.worker = Some(ScanWorker {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            requests,
+            results,
+            pending: true,
+            started_at: dial_time().unwrap(),
+        });
+        let mut network = crate::SessionNetwork {
+            discovery: Some(discovery),
+            previous_warning: None,
+        };
+        let mut chat = crate::Chat::new(vec![], root.path().join(crate::FILE_NAME)).unwrap();
+        let mut lines = Vec::new();
+        for _ in 0..50 {
+            network
+                .service_output(
+                    Some(Output::PollWarning(SocketError {
+                        operation: SocketOperation::Receive,
+                        error: io::ErrorKind::ConnectionReset.into(),
+                    })),
+                    &mut chat,
+                    &mut node,
+                    Mode::Plain,
+                    false,
+                    &mut lines,
+                )
+                .unwrap();
+            // Trace rows must not reset warning suppression.
+            network
+                .service_output(
+                    Some(Output::Observation(Trace::State {
+                        airplane: false,
+                        conversation: None,
+                        author: None,
+                    })),
+                    &mut chat,
+                    &mut node,
+                    Mode::Plain,
+                    false,
+                    &mut lines,
+                )
+                .unwrap();
+        }
+        assert_eq!(network.discovery.as_ref().unwrap().state, Trying);
+        assert_eq!(
+            String::from_utf8(lines)
+                .unwrap()
+                .lines()
+                .filter(|line| line.starts_with("[warning]"))
+                .count(),
+            1
+        );
+        node.stop().unwrap();
+    }
+
+    #[test]
+    fn path_outage_discards_old_worker_and_reports_each_transition_once() {
+        use airgraph_core::contract::{AddressFamily, ConnectionId, Peer, RingKey};
+        for mode in [Mode::Plain, Mode::Interactive] {
+            let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut discovery = StartupDiscovery::new(
+                Some(dns.local_addr().unwrap()),
+                vec!["example.org".into()],
+                "127.0.0.1".parse().unwrap(),
+            );
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let (requests, _request) = mpsc::channel();
+            let (_result, results) = mpsc::channel();
+            discovery.worker = Some(ScanWorker {
+                cancelled: cancelled.clone(),
+                requests,
+                results,
+                pending: false,
+                started_at: dial_time().unwrap(),
+            });
+            discovery.state = Connected;
+            let mut output = Vec::new();
+            discovery.note_path_unavailable(mode, &mut output).unwrap();
+            assert!(cancelled.load(Ordering::Relaxed));
+            let fresh = discovery.worker.as_ref().unwrap().cancelled.clone();
+            assert!(!Arc::ptr_eq(&cancelled, &fresh));
+            for _ in 0..50 {
+                discovery.note_path_unavailable(mode, &mut output).unwrap();
+            }
+            assert!(Arc::ptr_eq(
+                &fresh,
+                &discovery.worker.as_ref().unwrap().cancelled
+            ));
+            let joined = NodeEvent::RemoteJoined {
+                ring: RingKey {
+                    connection: ConnectionId(1),
+                    family: AddressFamily::Ipv4,
+                },
+                peer: Peer {
+                    id: [8; 32],
+                    pointer: dns.local_addr().unwrap(),
+                },
+            };
+            discovery.node_event(&joined, mode, &mut output).unwrap();
+            discovery.node_event(&joined, mode, &mut output).unwrap();
+            let text = String::from_utf8(output).unwrap();
+            assert_eq!(
+                text,
+                if mode == Mode::Plain {
+                    "network\tunreachable\nnetwork\tconnected\n"
+                } else {
+                    "Network unreachable. Waiting to reconnect...\nConnected to the network.\n"
+                }
+            );
+            discovery
+                .node_event(
+                    &NodeEvent::Offline { airplane: true },
+                    mode,
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            discovery
+                .note_path_unavailable(mode, &mut Vec::new())
+                .unwrap();
+            assert!(discovery.worker.is_none());
+            assert_eq!(discovery.state, Idle);
+        }
+    }
 
     #[test]
     fn a_scan_is_reused_only_in_its_original_period_and_grace_window() {
@@ -546,6 +757,40 @@ mod tests {
     }
 
     #[test]
+    fn public_dns_candidate_uses_a_wildcard_listener_and_concrete_pointer() {
+        let root = tempfile::tempdir().unwrap();
+        let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+        dns.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let seed = "192.0.2.1:1702".parse().unwrap();
+        let start = crate::StartPointers {
+            file: root.path().join("seeds.txt"),
+            explicit: Vec::new(),
+            ip: None,
+            dns: Some(dns.local_addr().unwrap()),
+            domains: vec!["example.org".into()],
+        };
+        let (ring, network) = std::thread::scope(|scope| {
+            let server = scope.spawn(|| assert!(answer_apex_query(&dns, seed)));
+            let result = start
+                .ring(
+                    airgraph_transport::blocking::RecoveredNetwork {
+                        airplane: false,
+                        saved_ipv4_seeds: false,
+                        saved_ipv6_seeds: false,
+                    },
+                    std::num::NonZeroU16::new(1702),
+                )
+                .unwrap();
+            server.join().unwrap();
+            result
+        });
+        // Configuration only: never transmit mover traffic to a public address.
+        assert!(ring.bind.ip().is_unspecified());
+        assert!(!network.pointer.ip().is_unspecified());
+        assert_eq!(network.pointer.port(), ring.bind.port());
+    }
+
+    #[test]
     fn first_dial_candidate_gives_chat_a_concrete_own_pointer() {
         let root = tempfile::tempdir().unwrap();
         crate::ensure_state(root.path()).unwrap();
@@ -579,15 +824,36 @@ mod tests {
         drop(old_bind);
         let mut old = BlockingNode::open(options).unwrap();
         old.start().unwrap();
-        assert!(
-            old.status().unwrap().peers[0]
-                .1
-                .pointer
-                .ip()
-                .is_unspecified()
-        );
         old.stop().unwrap();
         drop(old);
+        // Construct the legacy on-disk state explicitly: ordinary BlockingNode
+        // callers now normalize wildcard listeners before creating core state.
+        {
+            use airgraph_core::contract::{BoundedBytes, ByteLimit, SchemaVersion, VersionedBytes};
+            use airgraph_core::recovery::Snapshot;
+            use airgraph_store::{DurableBytes, FileStore, OpenMode};
+            let mut store = FileStore::open(root.path().join("state"), OpenMode::Existing).unwrap();
+            let recovered = store.recover_current().unwrap();
+            let limit = ByteLimit(16 << 20);
+            let mut state = Snapshot::decode_reference_state(
+                VersionedBytes {
+                    version: SchemaVersion(recovered.state.schema()),
+                    bytes: BoundedBytes::new(recovered.state.as_slice().to_vec(), limit).unwrap(),
+                },
+                |_| None,
+            )
+            .unwrap();
+            state.rings[0]
+                .peer
+                .pointer
+                .set_ip(std::net::Ipv4Addr::UNSPECIFIED.into());
+            assert!(state.rings[0].peer.pointer.ip().is_unspecified());
+            state.transaction.0 += 1;
+            let image = state.encode_reference_state(limit).unwrap();
+            store
+                .replace_durable(DurableBytes::new(image.version.0, image.bytes.into_vec()))
+                .unwrap();
+        }
 
         let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
         let dns_address = dns.local_addr().unwrap();

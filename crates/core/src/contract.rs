@@ -341,6 +341,8 @@ pub enum Input {
     Restore(VersionedBytes),
     Network(NetworkEnvelope),
     NetworkCompletion(NetworkCompletion),
+    /// The local connection/family path can carry probes again.
+    PathRecovered(RingKey),
     Deadline(DeadlineToken),
     /// Opportunity to process calendar changes, including while offline.
     ClockAdvanced,
