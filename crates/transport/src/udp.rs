@@ -1209,6 +1209,7 @@ pub struct UdpMover {
     socket: Option<BoundSocket>,
     bind: SocketAddr,
     port_pinned: bool,
+    started_once: bool,
     cookies: CookieJar,
     owner: Option<(GenerationContext, Digest)>,
     sessions: HashMap<[u8; 16], Session>,
@@ -1260,6 +1261,7 @@ impl UdpMover {
             socket: None,
             bind,
             port_pinned: bind.port() != 0,
+            started_once: false,
             cookies: CookieJar::generate()?,
             owner: None,
             sessions: HashMap::new(),
@@ -1346,7 +1348,11 @@ impl UdpMover {
             direct,
             registered: socket,
         });
+        self.started_once = true;
         Ok(address)
+    }
+    pub(crate) fn was_started(&self) -> bool {
+        self.started_once
     }
     pub fn activate(
         &mut self,

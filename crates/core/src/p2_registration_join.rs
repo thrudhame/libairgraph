@@ -217,6 +217,39 @@ fn zero_answer_refresh_reports_no_contact_without_erasing_old_wins_book() {
 }
 
 #[test]
+fn review_round2_recovery_during_registration_runs_after_ready() {
+    let (mut node, mut entropy, key) = wake_node(2);
+    node.initialize_rings(node.last_clock, &mut entropy).unwrap();
+    let own = node.peer_for(key).unwrap();
+    let context = node.context_for(key).unwrap();
+    assert!(node.rings.get_mut(&key).unwrap().ring.joined(context));
+    assert_eq!(node.rings[&key].ring.phase(), RingPhase::Registering);
+    assert!(node.rings[&key].join.is_none());
+    let peer = remote(88, 3);
+    assert_ne!(peer.id, own.id);
+    wake_contact(&mut node, key, peer);
+    // Hold registration discovery open across the input. With no lookup,
+    // step() completes the empty schedule in the same turn.
+    let ladder = (Shelf::new(0, [0; 32]).unwrap(), 1);
+    node.registration_discovery(key, ladder);
+    let deferred = node.step(Input::PathRecovered(key), node.last_clock, &mut entropy).unwrap();
+    assert!(find(&deferred, own.id).is_empty(), "no reconnect probe before Ready");
+    assert_eq!(node.rings[&key].ring.phase(), RingPhase::Registering);
+    assert!(node.rings[&key].pending_path_recovery, "recovery during Registering must be retained");
+    node.registration_lookups.remove(&(key, ladder)).unwrap();
+    let ready_effects = node.finish_registration_schedule(key, &mut entropy).unwrap();
+    assert_eq!(node.rings[&key].ring.phase(), RingPhase::Ready);
+    assert!(!node.rings[&key].pending_path_recovery);
+    assert_eq!(ready_effects.iter().filter(|effect| ready(effect)).count(), 1);
+    let [probe]: [NetworkMetadata; 1] = find(&ready_effects, own.id).try_into().unwrap();
+    assert_eq!(probe.recipient, peer);
+    assert_eq!(probe.request.context, context);
+    let connected = answer(&mut node, &mut entropy, probe, peer, Response::Nodes(vec![]));
+    assert!(!connected.iter().any(no_contact));
+    assert!(node.rings[&key].join.is_none());
+}
+
+#[test]
 fn review_recovery_during_refresh_replays_then_pulls_after_remote_answer() {
     let (mut node, mut entropy, key) = wake_node(2);
     let peer = remote(4, 3);

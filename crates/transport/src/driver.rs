@@ -3440,7 +3440,12 @@ impl Node {
             if let (Some(context), Some(peer)) = (context, peer) {
                 let reopen = health.take_reopen_request();
                 let retry = !reopen && health.retry_closed_socket(now);
-                if reopen || retry {
+                let start = mover.local_addr().is_none() && !health.socket_closed();
+                if reopen || retry || start {
+                    // Socket lifetime is distinct from outage state, which
+                    // suspension resets. Initial binds still fail normally;
+                    // unavailable addresses on an established mover can retry.
+                    let resumed = mover.was_started();
                     let result = if reopen {
                         mover.reopen_socket()
                     } else {
@@ -3452,14 +3457,16 @@ impl Node {
                             health.on_reopen_result(true);
                             // A fresh bind is not proof of reachability. Ask core
                             // to probe while health waits for actual successful IO.
-                            recovered.push(*ring);
+                            if resumed {
+                                recovered.push(*ring);
+                            }
                         }
                         Err(MoverError::Socket(error))
-                            if error.operation == crate::udp::SocketOperation::Bind
+                            if resumed
+                                && error.operation == crate::udp::SocketOperation::Bind
                                 && path_unavailable(&error.error) =>
                         {
-                            health.on_reopen_result(false);
-                            if health.on_path_fault(now, &error.error).emit_warning {
+                            if health.on_bind_failed(now, &error.error) {
                                 self.events.push_back(Output::PollWarning(error));
                             }
                         }
@@ -3468,9 +3475,6 @@ impl Node {
                 }
                 if health.socket_closed() {
                     continue;
-                }
-                if mover.local_addr().is_none() {
-                    mover.start()?;
                 }
                 let previous = mover.active_context();
                 mover.activate(context, peer.id)?;

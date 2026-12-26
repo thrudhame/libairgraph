@@ -9,6 +9,129 @@ use airgraph_wire::{
 use std::io;
 
 #[tokio::test(flavor = "current_thread")]
+async fn review_round2_airplane_resume_retries_unavailable_explicit_bind() {
+    for failed_before_suspend in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let ring = context(0).ring;
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let hub_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pointer = probe.local_addr().unwrap();
+        let hub_pointer = hub_probe.local_addr().unwrap();
+        drop(probe);
+        drop(hub_probe);
+        let mut hub = network_node(
+            root.path().join("hub"),
+            RingConfig {
+                key: ring,
+                pointer: hub_pointer,
+                seeds: vec![],
+            },
+        );
+        hub.start().await.unwrap();
+        let mut node = network_node(
+            root.path().join("reader"),
+            RingConfig {
+                key: ring,
+                pointer,
+                seeds: vec![hub_pointer],
+            },
+        );
+        node.start().await.unwrap();
+        make_join_due(&mut node, ring);
+        node.advance_calendar().unwrap();
+        node.movers
+            .get_mut(&ring)
+            .unwrap()
+            .set_bind_for_test("192.0.2.254:1702".parse().unwrap());
+        if failed_before_suspend {
+            node.ingest_received(
+                ring,
+                Ok(DatagramRead::Warning(SocketError {
+                    operation: SocketOperation::Send,
+                    error: io::ErrorKind::AddrNotAvailable.into(),
+                })),
+            )
+            .await
+            .unwrap();
+            node.sync_network().unwrap();
+            assert!(node.path_health[&ring].socket_closed());
+        }
+        node.set_airplane(true).await.unwrap();
+        assert!(node.movers[&ring].local_addr().is_none());
+        node.clock.origin -= Duration::from_secs(5);
+        node.sync_network().unwrap();
+        assert!(
+            node.movers[&ring].local_addr().is_none(),
+            "airplane mode must not bind"
+        );
+        let resumed = node.set_airplane(false).await;
+        assert!(
+            resumed.is_ok(),
+            "an unavailable resumed bind must remain recoverable: {resumed:?}"
+        );
+        loop {
+            match node.poll_output(Duration::ZERO).await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(error) => panic!("resumed bind failure must not stop polling: {error}"),
+            }
+        }
+        assert!(matches!(node.poll_state, PollState::Running));
+        assert!(node.path_health[&ring].socket_closed());
+        node.movers
+            .get_mut(&ring)
+            .unwrap()
+            .set_bind_for_test(pointer);
+        node.clock.origin -= Duration::from_secs(5);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                hub.poll_output(Duration::from_millis(1)).await.unwrap();
+                if matches!(node.poll_output(Duration::from_millis(1)).await.unwrap(),
+                    Some(Output::Event(OwnedEvent {
+                        event: NodeEvent::RemoteJoined { peer, .. }, ..
+                    })) if peer.pointer == hub_pointer)
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("resumed bind must reconnect when its address returns");
+        assert_eq!(node.movers[&ring].local_addr(), Some(pointer));
+        node.stop().await.unwrap();
+        hub.stop().await.unwrap();
+    }
+
+    // Keep initial start errors, including a held explicit port, unchanged.
+    for missing in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bind = if missing {
+            "192.0.2.254:1702".parse().unwrap()
+        } else {
+            occupied.local_addr().unwrap()
+        };
+        let mut node = network_node(
+            root.path().join("initial"),
+            RingConfig {
+                key: context(0).ring,
+                pointer: bind,
+                seeds: vec![],
+            },
+        );
+        let expected = if missing {
+            io::ErrorKind::AddrNotAvailable
+        } else {
+            io::ErrorKind::AddrInUse
+        };
+        assert!(matches!(node.start().await,
+            Err(DriverError::Mover(MoverError::Socket(SocketError {
+                operation: SocketOperation::Bind, error,
+            }))) if error.kind() == expected));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn review_recovery_closed_socket_keeps_polling_and_resumes_real_udp() {
     let root = tempfile::tempdir().unwrap();
     let ring = context(0).ring;

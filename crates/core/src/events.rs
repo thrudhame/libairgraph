@@ -3691,6 +3691,9 @@ impl Node {
             return Ok(Vec::new());
         }
         if work.ring.phase() != RingPhase::Ready {
+            if work.ring.phase() == RingPhase::Registering {
+                work.pending_path_recovery = true;
+            }
             return Ok(Vec::new());
         }
         work.pending_path_recovery = false;

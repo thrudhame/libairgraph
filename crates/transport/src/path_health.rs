@@ -153,6 +153,18 @@ impl PathHealth {
         }
     }
 
+    pub(crate) fn on_bind_failed(&mut self, now: Duration, error: &io::Error) -> bool {
+        let emit_warning = self.on_path_fault(now, error).emit_warning;
+        let state = self
+            .unavailable
+            .as_mut()
+            .expect("bind failure marks the path");
+        state.socket_closed = true;
+        state.reopened_at = Some(now);
+        state.reopen_pending = false;
+        emit_warning
+    }
+
     pub(crate) fn next_deadline(&self, now: Duration) -> Option<Duration> {
         let state = self.unavailable.as_ref()?;
         if state.reopen_pending {
@@ -218,6 +230,33 @@ mod tests {
         assert!(!health.socket_closed());
         assert!(health.on_io_success());
         assert!(!health.on_request_failed_while_unavailable(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn failed_bind_records_one_paced_retry_after_resume() {
+        let mut health = PathHealth::default();
+        let missing = io::Error::from(io::ErrorKind::AddrNotAvailable);
+        assert!(health.on_bind_failed(Duration::ZERO, &missing));
+        assert!(health.socket_closed());
+        assert!(
+            !health.take_reopen_request(),
+            "the failed bind already used this turn's attempt"
+        );
+        assert!(!health.retry_closed_socket(Duration::from_secs(4)));
+        assert!(health.retry_closed_socket(Duration::from_secs(5)));
+        assert!(!health.on_bind_failed(Duration::from_secs(5), &missing));
+        assert_eq!(
+            health.next_deadline(Duration::from_secs(5)),
+            Some(Duration::from_secs(10))
+        );
+        health.on_network_suspended();
+        assert!(
+            !health.socket_closed(),
+            "explicit suspension is not an outage"
+        );
+        assert!(health.on_bind_failed(Duration::from_secs(20), &missing));
+        assert!(!health.retry_closed_socket(Duration::from_secs(24)));
+        assert!(health.retry_closed_socket(Duration::from_secs(25)));
     }
 
     #[test]
