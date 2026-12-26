@@ -41,6 +41,14 @@ queue. Callers service poll for network and calendar progress. Dropping the
 facade joins the owner and releases its resources; callers use explicit
 `stop` for orderly shutdown. This adds no wire, store or core contract.
 
+Core queued/loopback inputs and driver synchronous effect/completion feedback
+use iterative owners with heap continuation stacks. Native stack depth is
+O(1) in the number of drained inputs or feedbacks. Continuations preserve
+depth-first effect order, each core frame's local-work priority and filtered
+epilogue, and each driver frame's request-work lifetime through its final
+network synchronization. The public core step still owns one receive-deadline
+rollback boundary, and store fences still defer driver feedback.
+
 Fresh-kit provisioning writes `state.vault/seed.cbor` before stretching the
 seed and installing the runtime store in `state/`. The runtime snapshot
 keeps only the public card and current persona/device authority. Core

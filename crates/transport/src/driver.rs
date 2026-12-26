@@ -1989,6 +1989,105 @@ struct ProducedEffects {
     effects: Effects,
 }
 
+enum DriverFeedback {
+    Completion(Box<NetworkCompletion>),
+    ValidatedSession(GenerationContext, Peer, Option<[u8; 16]>),
+    // Recovered paths were appended to the deferred queue only after all
+    // synchronous session/completion facts (and their descendants) finished.
+    DeferPathRecovered(RingKey),
+}
+
+impl DriverFeedback {
+    fn from_mover(fact: MoverEvent) -> Option<Self> {
+        match fact {
+            MoverEvent::Completion(completion) => Some(Self::Completion(Box::new(completion))),
+            MoverEvent::ValidatedSession {
+                context,
+                peer,
+                session,
+            } => Some(Self::ValidatedSession(context, peer, session)),
+            _ => None,
+        }
+    }
+}
+
+struct PendingSend {
+    envelope: Box<NetworkEnvelope>,
+    origin: Producer,
+    _work: Option<RequestWork>,
+}
+
+struct DrainFailure {
+    transaction: TransactionId,
+    error: DriverError,
+    suspension_error: Option<MoverError>,
+}
+
+struct DrainFrame {
+    input: CoreInput,
+    step: u64,
+    effects: VecDeque<(usize, Effect)>,
+    // These references belong to the whole list, including its completions
+    // and final sync. A pending send also retains its own reference across sync.
+    _work: Vec<RequestWork>,
+    pending_inputs: VecDeque<DriverFeedback>,
+    end_completions: VecDeque<Box<NetworkCompletion>>,
+    pending_send: Option<PendingSend>,
+    failure: Option<DrainFailure>,
+    sync_at_end: bool,
+    prepare: bool,
+}
+
+enum DrainAction {
+    Feedback(DriverFeedback),
+    Send(PendingSend),
+    Effect(usize, Effect),
+    Fail(DrainFailure),
+    Sync,
+    Done,
+}
+
+impl DrainFrame {
+    fn feedback(pending_inputs: VecDeque<DriverFeedback>) -> Self {
+        Self {
+            input: CoreInput::ClockAdvanced,
+            step: 0,
+            effects: VecDeque::new(),
+            _work: Vec::new(),
+            pending_inputs,
+            end_completions: VecDeque::new(),
+            pending_send: None,
+            failure: None,
+            sync_at_end: false,
+            prepare: false,
+        }
+    }
+
+    /// One frame's suspended continuation. The owner pushes a child's frame
+    /// before asking its parent for another action, preserving depth first order.
+    fn next_action(&mut self) -> DrainAction {
+        if let Some(input) = self.pending_inputs.pop_front() {
+            return DrainAction::Feedback(input);
+        }
+        if let Some(failure) = self.failure.take() {
+            return DrainAction::Fail(failure);
+        }
+        if let Some(send) = self.pending_send.take() {
+            return DrainAction::Send(send);
+        }
+        if let Some((index, effect)) = self.effects.pop_front() {
+            return DrainAction::Effect(index, effect);
+        }
+        if let Some(completion) = self.end_completions.pop_front() {
+            return DrainAction::Feedback(DriverFeedback::Completion(completion));
+        }
+        if std::mem::take(&mut self.sync_at_end) {
+            return DrainAction::Sync;
+        }
+        DrainAction::Done
+    }
+}
+
 enum PollState {
     Running,
     Draining(DriverError),
@@ -2084,6 +2183,8 @@ pub struct Node {
     receive_fixture: Option<Box<dyn FnMut() -> Option<ReadyDatagram> + Send>>,
     #[cfg(test)]
     ingress_admitted: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    network_feedback_fixture: Option<Box<dyn FnMut() -> Vec<MoverEvent> + Send>>,
 }
 
 impl Node {
@@ -2412,6 +2513,8 @@ impl Node {
             receive_fixture: None,
             #[cfg(test)]
             ingress_admitted: None,
+            #[cfg(test)]
+            network_feedback_fixture: None,
         };
         if let Some(recognition) = recognition {
             node.install_recognition(recognition)?;
@@ -2476,15 +2579,25 @@ impl Node {
         self.step_at(Input::Network(envelope), origin, clock)
     }
     fn input_adapter(&mut self, input: Input, origin: CoreInput) -> Result<(), DriverError> {
+        if let Some(effects) = self.step_adapter_input(input, origin)? {
+            self.drive_effects(effects)?;
+        }
+        Ok(())
+    }
+
+    fn step_adapter_input(
+        &mut self,
+        input: Input,
+        origin: CoreInput,
+    ) -> Result<Option<ProducedEffects>, DriverError> {
         let clock = self.clock.sample()?;
         self.schedule_expiry(clock);
         if self.store_busy() {
             self.deferred
                 .push_back(DeferredInput::Input(Box::new(input), origin));
-            return Ok(());
+            return Ok(None);
         }
-        let effects = self.step_at(input, origin, clock)?;
-        self.drive_effects(effects)
+        self.step_at(input, origin, clock).map(Some)
     }
     fn step_at(
         &mut self,
@@ -2603,11 +2716,16 @@ impl Node {
     fn drain_effects(
         &mut self,
         effects: ProducedEffects,
-        mut preparation: impl FnMut(
+        preparation: impl FnMut(
             TransactionId,
             Result<PreparedArchive, StepError>,
         ) -> Result<PreparedArchive, StepError>,
     ) -> Result<(), DriverError> {
+        let frame = self.effect_frame(effects, true);
+        self.run_effect_drain(frame, preparation)
+    }
+
+    fn effect_frame(&self, effects: ProducedEffects, prepare: bool) -> DrainFrame {
         let ProducedEffects {
             input,
             step,
@@ -2615,26 +2733,102 @@ impl Node {
         } = effects;
         // The entire list is outstanding before its first effect can sync
         // the movers. Keep only exact work references through that transition.
-        let _requests: Vec<_> = effects
+        let work = effects
             .iter()
             .filter_map(|effect| match effect {
                 Effect::Send(envelope) => self.retain_request_work(envelope.metadata),
                 _ => None,
             })
             .collect();
-        let mut completions = VecDeque::new();
-        for (effect, work) in effects.into_iter().enumerate() {
+        DrainFrame {
+            input,
+            step,
+            effects: effects.into_iter().enumerate().collect(),
+            _work: work,
+            pending_inputs: VecDeque::new(),
+            end_completions: VecDeque::new(),
+            pending_send: None,
+            failure: None,
+            sync_at_end: true,
+            prepare,
+        }
+    }
+
+    fn step_feedback(
+        &mut self,
+        feedback: DriverFeedback,
+    ) -> Result<Option<ProducedEffects>, DriverError> {
+        let (input, origin) = match feedback {
+            DriverFeedback::Completion(completion) => {
+                let input = Input::NetworkCompletion(*completion);
+                let origin = CoreInput::from(&input);
+                (input, origin)
+            }
+            DriverFeedback::ValidatedSession(context, peer, session) => (
+                validated_session_input(context, peer, session)?,
+                CoreInput::ValidatedSession(context, peer.pointer, session),
+            ),
+            DriverFeedback::DeferPathRecovered(ring) => {
+                self.deferred.push_back(DeferredInput::PathRecovered(ring));
+                return Ok(None);
+            }
+        };
+        self.step_adapter_input(input, origin)
+    }
+
+    fn run_effect_drain(
+        &mut self,
+        frame: DrainFrame,
+        mut preparation: impl FnMut(
+            TransactionId,
+            Result<PreparedArchive, StepError>,
+        ) -> Result<PreparedArchive, StepError>,
+    ) -> Result<(), DriverError> {
+        let mut frames = vec![frame];
+        while let Some(frame) = frames.last_mut() {
+            let (effect, work) = match frame.next_action() {
+                DrainAction::Feedback(feedback) => {
+                    if let Some(effects) = self.step_feedback(feedback)? {
+                        // Even an empty child list has its own final sync.
+                        // Nested lists never inherited the root's test preparer.
+                        frames.push(self.effect_frame(effects, false));
+                    }
+                    continue;
+                }
+                DrainAction::Send(send) => {
+                    if let Some(completion) = self.finish_queue_send(send)? {
+                        frame.end_completions.push_back(completion);
+                    }
+                    continue;
+                }
+                DrainAction::Fail(failure) => {
+                    if let Some(error) = failure.suspension_error {
+                        return Err(error.into());
+                    }
+                    return self.finish_commit_failure(failure.transaction, failure.error);
+                }
+                DrainAction::Sync => {
+                    frame.pending_inputs = self.sync_network()?;
+                    continue;
+                }
+                DrainAction::Done => {
+                    frames.pop();
+                    continue;
+                }
+                DrainAction::Effect(effect, work) => (effect, work),
+            };
             match work {
                 Effect::Send(envelope) => {
-                    if let Some(completion) = self.queue_send(
-                        *envelope,
+                    if let Some(send) = self.begin_queue_send(
+                        envelope,
                         Producer::Core {
-                            input,
-                            step,
+                            input: frame.input,
+                            step: frame.step,
                             effect,
                         },
                     )? {
-                        completions.push_back(*completion);
+                        frame.pending_send = Some(send);
+                        frame.pending_inputs = self.sync_network()?;
                     }
                 }
                 Effect::ArmDeadline(deadline) => {
@@ -2678,14 +2872,25 @@ impl Node {
                     }
                     let transaction = persist.transaction;
                     let mut archive = self.core.take_archive_checkpoint(transaction)?;
-                    archive.prepared = preparation(transaction, archive.prepared);
+                    if frame.prepare {
+                        archive.prepared = preparation(transaction, archive.prepared);
+                    }
                     let before = Arc::clone(&self.cut);
                     let work = ArchiveWork::capture(archive, &before.journal, |hash| {
                         before.reader.read(hash).ok()
                     });
                     let work = match work {
                         Ok(work) => work,
-                        Err(error) => return self.fail_commit(transaction, error),
+                        Err(error) => {
+                            let (feedback, suspension_error) = self.suspend_network_feedback()?;
+                            frame.pending_inputs = feedback;
+                            frame.failure = Some(DrainFailure {
+                                transaction,
+                                error,
+                                suspension_error,
+                            });
+                            continue;
+                        }
                     };
                     let fence = self.fence;
                     let recognition = self.recognition_verified;
@@ -2707,10 +2912,6 @@ impl Node {
                 }
             }
         }
-        for completion in completions {
-            self.input(Input::NetworkCompletion(completion))?;
-        }
-        self.sync_network()?;
         Ok(())
     }
 
@@ -2720,6 +2921,14 @@ impl Node {
         error: DriverError,
     ) -> Result<T, DriverError> {
         self.suspend_network()?;
+        self.finish_commit_failure(transaction, error)
+    }
+
+    fn finish_commit_failure<T>(
+        &mut self,
+        transaction: TransactionId,
+        error: DriverError,
+    ) -> Result<T, DriverError> {
         let failure = persistence_failure(&error);
         let clock = self.clock.sample()?;
         let failed = self.core.step(
@@ -2761,11 +2970,24 @@ impl Node {
         }
         Ok(())
     }
+    #[cfg(test)]
     fn queue_send(
         &mut self,
-        mut envelope: NetworkEnvelope,
+        envelope: NetworkEnvelope,
         origin: Producer,
     ) -> Result<Option<Box<NetworkCompletion>>, DriverError> {
+        let Some(send) = self.begin_queue_send(Box::new(envelope), origin)? else {
+            return Ok(None);
+        };
+        self.sync_network_and_drain()?;
+        self.finish_queue_send(send)
+    }
+
+    fn begin_queue_send(
+        &mut self,
+        envelope: Box<NetworkEnvelope>,
+        origin: Producer,
+    ) -> Result<Option<PendingSend>, DriverError> {
         let original = envelope.metadata;
         let context = original.request.context;
         let _work = self.retain_request_work(original);
@@ -2802,7 +3024,25 @@ impl Node {
             }
             return Ok(None);
         }
-        self.sync_network()?;
+        Ok(Some(PendingSend {
+            envelope,
+            origin,
+            _work,
+        }))
+    }
+
+    fn finish_queue_send(
+        &mut self,
+        send: PendingSend,
+    ) -> Result<Option<Box<NetworkCompletion>>, DriverError> {
+        let PendingSend {
+            envelope,
+            origin,
+            _work,
+        } = send;
+        let mut envelope = *envelope;
+        let original = envelope.metadata;
+        let context = original.request.context;
         if self
             .path_health
             .get(&context.ring)
@@ -3416,7 +3656,12 @@ impl Node {
         }
         Ok(())
     }
-    fn sync_network(&mut self) -> Result<(), DriverError> {
+    fn sync_network_and_drain(&mut self) -> Result<(), DriverError> {
+        let feedback = self.sync_network()?;
+        self.run_effect_drain(DrainFrame::feedback(feedback), |_, prepared| prepared)
+    }
+
+    fn sync_network(&mut self) -> Result<VecDeque<DriverFeedback>, DriverError> {
         let permitted = self.network_permitted();
         let now = self.clock.monotonic().0;
         let mut facts = Vec::new();
@@ -3494,25 +3739,33 @@ impl Node {
                 collect_mover_observations(&mut self.events, *ring, mover);
             }
         }
-        self.sync_helper_scopes(self.clock.sample()?)?;
-        for fact in facts {
-            match fact {
-                MoverEvent::ValidatedSession {
-                    context,
-                    peer,
-                    session,
-                } => self.input_validated_session(context, peer, session)?,
-                MoverEvent::Completion(completion) => {
-                    self.input(Input::NetworkCompletion(completion))?
-                }
-                _ => {}
-            }
+        #[cfg(test)]
+        if let Some(fixture) = &mut self.network_feedback_fixture {
+            facts.extend(fixture());
         }
-        self.deferred
-            .extend(recovered.into_iter().map(DeferredInput::PathRecovered));
-        Ok(())
+        self.sync_helper_scopes(self.clock.sample()?)?;
+        Ok(facts
+            .into_iter()
+            .filter_map(DriverFeedback::from_mover)
+            .chain(
+                recovered
+                    .into_iter()
+                    .map(DriverFeedback::DeferPathRecovered),
+            )
+            .collect())
     }
     fn suspend_network(&mut self) -> Result<(), DriverError> {
+        let (feedback, first) = self.suspend_network_feedback()?;
+        self.run_effect_drain(DrainFrame::feedback(feedback), |_, prepared| prepared)?;
+        if let Some(error) = first {
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    fn suspend_network_feedback(
+        &mut self,
+    ) -> Result<(VecDeque<DriverFeedback>, Option<MoverError>), DriverError> {
         self.fence = self
             .fence
             .checked_add(1)
@@ -3536,20 +3789,12 @@ impl Node {
                 collect_mover_observations(&mut self.events, ring, mover);
             }
         }
-        for fact in facts {
-            if let MoverEvent::ValidatedSession {
-                context,
-                peer,
-                session,
-            } = fact
-            {
-                self.input_validated_session(context, peer, session)?;
-            }
-        }
-        if let Some(error) = first {
-            return Err(error.into());
-        }
-        Ok(())
+        let feedback = facts
+            .into_iter()
+            .filter(|fact| matches!(fact, MoverEvent::ValidatedSession { .. }))
+            .filter_map(DriverFeedback::from_mover)
+            .collect();
+        Ok((feedback, first))
     }
     pub async fn start(&mut self) -> Result<CommandId, DriverError> {
         if !self.running {
@@ -4105,7 +4350,7 @@ impl Node {
         if !self.network_permitted() {
             return Ok(());
         }
-        self.sync_network()?;
+        self.sync_network_and_drain()?;
         let clock = self.clock.sample()?;
         self.sync_helper_scopes(clock)?;
         let now = clock.monotonic.0;
@@ -4673,6 +4918,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
+    mod drain_frames;
     mod fifo_poll;
     mod group_intent;
     mod path_recovery;
@@ -4683,6 +4929,7 @@ mod tests {
     mod retired_handle;
     mod review_corrections;
     mod session_retirement;
+    mod stack_depth;
     mod store_worker;
 
     #[test]
