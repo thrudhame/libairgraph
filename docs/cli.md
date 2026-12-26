@@ -9,15 +9,20 @@ The `airgraph` node console is separate from the interactive
 Chat tries known addresses first, then discovers more via DNS. An existing
 `seeds.txt` supplies starting addresses and is never rewritten.
 
-| When | Interactive | Plain (`--plain`) |
-|---|---|---|
-| Local chat is ready | `Ready.` | `ready` |
-| Still looking for an answer | `No answer from the network yet. Still searching.` | `network<TAB>searching` |
-| A device answered | `Connected to the network.` | `network<TAB>connected` |
-| Saved airplane mode | `Offline.` | `network<TAB>offline` |
+| # | When | Interactive | Plain (`--plain`) |
+|---|---|---|---|
+| 1 | Local chat is ready | `Ready.` | `ready` |
+| 2 | Still looking for an answer | `No answer from the network yet. Still searching.` | `network<TAB>searching` |
+| 3 | A device answered | `Connected to the network.` | `network<TAB>connected` |
+| 4 | Network path unavailable | `Network unreachable. Waiting to reconnect...` | `network<TAB>unreachable` |
+| 5 | Saved airplane mode | `Offline.` | `network<TAB>offline` |
 
 `<TAB>` represents a tab character. If chat keeps searching, check DNS and
 UDP access. It retries on its own. Saved airplane mode skips DNS lookups.
+Chat recovers its socket and reconnects automatically after sleep, Wi-Fi or
+VPN changes, without repeated raw socket warnings. The default wildcard bind
+follows local address changes; `--ip` overrides it. Loopback-only seeds
+keep a loopback bind.
 
 `/history [n]` shows recent messages in each sender's original order when
 known. A late arrival is marked `(earlier message, arrived late)` in live

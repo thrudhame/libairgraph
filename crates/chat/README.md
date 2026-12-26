@@ -35,12 +35,17 @@ you pass `--seed`. It can create the file with explicit seeds for a new
 identity, but never rewrites it. DNS-discovered addresses are saved separately
 in the data directory. Chat also stores `state/`, `state.vault/`, and an
 optional `contacts.toml` there. If `--data` is omitted, the binary's directory
-is used. `--ip` overrides the address selected from the seed route.
+is used. By default chat binds to a wildcard address instead of one local IP,
+so it can follow network changes. Loopback-only seeds keep a loopback bind.
+`--ip` overrides this bind address.
 
 On startup, `Ready.` means the local chat is ready; `Connected to the network.`
 means a device answered. If you see `No answer from the network yet. Still searching.`,
 check that your network allows DNS and UDP traffic. Chat keeps trying on its
 own. In saved airplane mode it skips DNS and reports `Offline.`
+`Network unreachable. Waiting to reconnect...` means the network path is
+unavailable. Chat recovers its socket and reconnects automatically after sleep,
+Wi-Fi or VPN changes, without flooding the terminal with raw socket warnings.
 
 If there is no `KIT/port.txt`, the OS chooses a free local UDP port and chat
 saves it there for later starts. If the saved port is in use, chat reports it
@@ -94,8 +99,8 @@ This is separate from the 64 h invitation window.
 ## Plain output
 
 Plain mode writes `ready` when the local chat is ready. Network status uses
-`network<TAB>searching`, `network<TAB>connected`, or `network<TAB>offline`,
-where `<TAB>` is a tab character. Incoming chat still uses
+`network<TAB>searching`, `network<TAB>connected`, `network<TAB>unreachable`,
+or `network<TAB>offline`, where `<TAB>` is a tab character. Incoming chat still uses
 `[HH:MM] <target>: <text>` with no late-message marker. Quoted targets use
 the same grammar as `/send`. Embedded carriage returns and line feeds in
 messages are displayed as `\r` and `\n`.
