@@ -8,6 +8,7 @@ use self::ingress::Ingress;
 use crate::parts::{
     Admission, Assembly, MessageKey, Reassembler, SendWindow, part_round, retransmission_timeout,
 };
+use crate::path_health::{FaultClass, path_unavailable};
 use crate::provenance::{AdmissionOutcome, Enqueuer, Producer, TransferAdmission};
 use crate::session::{
     AuthenticatedFrame, CookieJar, Initiator, OriginProbe, ResultContext, ReversePath, Session,
@@ -102,7 +103,13 @@ fn unix_message_size_advisory(operation: SocketOperation, code: i32, emsgsize: i
     operation == SocketOperation::Send && code == emsgsize
 }
 
-fn datagram_fault(operation: SocketOperation, error: io::Error) -> Result<SocketError, MoverError> {
+pub fn classify_socket_fault(operation: SocketOperation, error: &io::Error) -> FaultClass {
+    if !matches!(operation, SocketOperation::Send | SocketOperation::Receive) {
+        return FaultClass::Fatal;
+    }
+    if path_unavailable(error) {
+        return FaultClass::PathUnavailable;
+    }
     use io::ErrorKind::*;
     let recoverable = matches!(
         error.kind(),
@@ -140,7 +147,15 @@ fn datagram_fault(operation: SocketOperation, error: io::Error) -> Result<Socket
 
     // A shared socket cannot generally identify which request an ICMP or
     // path error belongs to. Leave retries and expiry to the mover.
-    if matches!(operation, SocketOperation::Send | SocketOperation::Receive) && recoverable {
+    if recoverable {
+        FaultClass::PeerAdvisory
+    } else {
+        FaultClass::Fatal
+    }
+}
+
+fn datagram_fault(operation: SocketOperation, error: io::Error) -> Result<SocketError, MoverError> {
+    if classify_socket_fault(operation, &error) != FaultClass::Fatal {
         Ok(SocketError { operation, error })
     } else {
         Err(socket_failure(operation, error))
@@ -210,6 +225,84 @@ mod socket_tests {
     use std::cell::RefCell;
 
     #[test]
+    fn address_unavailable_is_recoverable_on_io_but_not_bind() {
+        for operation in [SocketOperation::Send, SocketOperation::Receive] {
+            assert!(datagram_fault(operation, io::ErrorKind::AddrNotAvailable.into()).is_ok());
+        }
+        assert!(
+            datagram_fault(
+                SocketOperation::Bind,
+                io::ErrorKind::AddrNotAvailable.into()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn path_faults_peer_advisories_and_configuration_failures_are_distinct() {
+        for operation in [SocketOperation::Send, SocketOperation::Receive] {
+            for kind in [
+                io::ErrorKind::NetworkUnreachable,
+                io::ErrorKind::NetworkDown,
+                io::ErrorKind::HostUnreachable,
+                io::ErrorKind::AddrNotAvailable,
+            ] {
+                assert_eq!(
+                    classify_socket_fault(operation, &kind.into()),
+                    FaultClass::PathUnavailable
+                );
+            }
+            for kind in [
+                io::ErrorKind::ConnectionRefused,
+                io::ErrorKind::ConnectionReset,
+                io::ErrorKind::Interrupted,
+            ] {
+                assert_eq!(
+                    classify_socket_fault(operation, &kind.into()),
+                    FaultClass::PeerAdvisory
+                );
+            }
+            for code in [10049, 10050, 10051, 10052, 10064, 10065] {
+                assert_eq!(
+                    classify_socket_fault(operation, &io::Error::from_raw_os_error(code)),
+                    FaultClass::PathUnavailable
+                );
+            }
+        }
+        for operation in [
+            SocketOperation::Create,
+            SocketOperation::Bind,
+            SocketOperation::Register,
+            SocketOperation::LocalAddr,
+        ] {
+            assert_eq!(
+                classify_socket_fault(operation, &io::ErrorKind::AddrNotAvailable.into()),
+                FaultClass::Fatal
+            );
+        }
+        #[cfg(target_os = "linux")]
+        for code in [112, 100, 101, 113, 99] {
+            assert_eq!(
+                classify_socket_fault(
+                    SocketOperation::Receive,
+                    &io::Error::from_raw_os_error(code)
+                ),
+                FaultClass::PathUnavailable
+            );
+        }
+        #[cfg(target_os = "macos")]
+        for code in [64, 50, 51, 65, 49] {
+            assert_eq!(
+                classify_socket_fault(
+                    SocketOperation::Receive,
+                    &io::Error::from_raw_os_error(code)
+                ),
+                FaultClass::PathUnavailable
+            );
+        }
+    }
+
+    #[test]
     fn poll_socket_faults_classify_only_known_advisories() {
         use io::ErrorKind::*;
         for kind in [
@@ -218,6 +311,7 @@ mod socket_tests {
             HostUnreachable,
             NetworkUnreachable,
             NetworkDown,
+            AddrNotAvailable,
             Interrupted,
         ] {
             for operation in [SocketOperation::Receive, SocketOperation::Send] {
@@ -230,7 +324,6 @@ mod socket_tests {
             Other,
             PermissionDenied,
             InvalidInput,
-            AddrNotAvailable,
             NotConnected,
             WriteZero,
         ] {
@@ -1115,6 +1208,7 @@ struct BoundSocket {
 pub struct UdpMover {
     socket: Option<BoundSocket>,
     bind: SocketAddr,
+    port_pinned: bool,
     cookies: CookieJar,
     owner: Option<(GenerationContext, Digest)>,
     sessions: HashMap<[u8; 16], Session>,
@@ -1155,6 +1249,8 @@ pub struct UdpMover {
     result_fixture: Option<RequestToken>,
     #[cfg(test)]
     rejected_fixture_birth: Option<Duration>,
+    #[cfg(test)]
+    injected_send_errors: std::cell::RefCell<VecDeque<io::Error>>,
 }
 
 impl UdpMover {
@@ -1163,6 +1259,7 @@ impl UdpMover {
         Ok(Self {
             socket: None,
             bind,
+            port_pinned: bind.port() != 0,
             cookies: CookieJar::generate()?,
             owner: None,
             sessions: HashMap::new(),
@@ -1197,6 +1294,8 @@ impl UdpMover {
             result_fixture: None,
             #[cfg(test)]
             rejected_fixture_birth: None,
+            #[cfg(test)]
+            injected_send_errors: std::cell::RefCell::new(VecDeque::new()),
         })
     }
 
@@ -1266,6 +1365,71 @@ impl UdpMover {
             self.owner = Some((context, local_id));
         }
         Ok(())
+    }
+    /// Replace a locally unusable socket, retaining identity but not any
+    /// pre-outage session or reply authority. Completions remain drainable
+    /// even if the configured local address cannot yet be rebound.
+    pub fn reopen_socket(&mut self) -> Result<SocketAddr, MoverError> {
+        let owner = self.owner;
+        let mut affected = HashMap::new();
+        for work in &self.queued {
+            if work.reply_path.is_none() {
+                affected.insert(work.metadata.request, work.metadata);
+            }
+        }
+        for work in self.outgoing.values().filter(|work| !work.reply) {
+            affected.insert(work.metadata.request, work.metadata);
+        }
+        for failed in self
+            .attempt_owners
+            .values()
+            .filter_map(|owner| owner.failed)
+        {
+            affected.entry(failed.request).or_insert(failed);
+        }
+        let mut completions = std::mem::take(&mut self.retired_completions);
+        let completed: HashSet<_> = completions
+            .iter()
+            .map(|completion| completion.metadata.request)
+            .collect();
+        completions.extend(
+            affected
+                .into_values()
+                .filter(|metadata| {
+                    owner.is_some_and(|(context, _)| metadata.request.context == context)
+                        && !completed.contains(&metadata.request)
+                })
+                .map(|metadata| NetworkCompletion {
+                    metadata,
+                    outcome: NetworkOutcome::DirectUnreachable,
+                }),
+        );
+        self.incoming.record_generation_retirement();
+        let retired = self.suspend_network();
+        self.owner = owner;
+        self.retired_completions = completions;
+        retired?;
+        match self.start() {
+            Err(MoverError::Socket(error))
+                if !self.port_pinned
+                    && error.operation == SocketOperation::Bind
+                    && error.error.kind() == io::ErrorKind::AddrInUse =>
+            {
+                self.bind.set_port(0);
+                self.start()
+            }
+            result => result,
+        }
+    }
+
+    pub(crate) fn take_recovery_events(&mut self) -> Vec<MoverEvent> {
+        let mut events = self.take_session_events();
+        events.extend(
+            self.retired_completions
+                .drain(..)
+                .map(MoverEvent::Completion),
+        );
+        events
     }
     pub(crate) fn retain_request_work(&self, metadata: NetworkMetadata) -> Option<RequestWork> {
         self.incoming.retain_work(metadata)
@@ -2816,6 +2980,10 @@ impl UdpMover {
     }
 
     async fn send_datagram(&self, socket: &UdpSocket, datagram: &Datagram) -> io::Result<usize> {
+        #[cfg(test)]
+        if let Some(error) = self.injected_send_errors.borrow_mut().pop_front() {
+            return Err(error);
+        }
         if !destination_in_bind_scope(Some(self.bind.ip()), datagram.to) {
             return Err(io::Error::new(
                 io::ErrorKind::NetworkUnreachable,
@@ -2823,6 +2991,40 @@ impl UdpMover {
             ));
         }
         socket.send_to(&datagram.bytes, datagram.to).await
+    }
+    #[cfg(test)]
+    pub(crate) fn inject_send_faults_for_test(&self, kind: io::ErrorKind, count: usize) {
+        *self.injected_send_errors.borrow_mut() = (0..count)
+            .map(|_| {
+                let code = match kind {
+                    io::ErrorKind::NetworkUnreachable => Some(if cfg!(windows) {
+                        10051
+                    } else if cfg!(target_os = "macos") {
+                        51
+                    } else {
+                        101
+                    }),
+                    io::ErrorKind::AddrNotAvailable => Some(if cfg!(windows) {
+                        10049
+                    } else if cfg!(target_os = "macos") {
+                        49
+                    } else {
+                        99
+                    }),
+                    _ => None,
+                };
+                code.map(io::Error::from_raw_os_error)
+                    .unwrap_or_else(|| kind.into())
+            })
+            .collect();
+    }
+    #[cfg(test)]
+    pub(crate) fn set_bind_for_test(&mut self, bind: SocketAddr) {
+        self.bind = bind;
+    }
+    #[cfg(test)]
+    pub(crate) fn configured_bind_for_test(&self) -> SocketAddr {
+        self.bind
     }
     /// Apply one datagram, including prompt send progression for standalone
     /// callers. Call `tick` separately for maintenance without inbound work.
@@ -5139,6 +5341,91 @@ pub(crate) mod tests {
     mod session_capacity;
 
     const NOW: Duration = Duration::from_secs(1);
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reopen_clears_sessions_and_completes_each_owned_attempt_once() {
+        let (mut mover, metadata, old_session) = transfer_pair();
+        let owner = mover.owner;
+        let bind = mover.local_addr().unwrap();
+        for (serial, recipient) in [
+            (41, metadata.origin),
+            (
+                42,
+                Peer {
+                    pointer: "127.0.0.2:19001".parse().unwrap(),
+                    id: [42; 32],
+                },
+            ),
+        ] {
+            mover
+                .queue(
+                    NetworkEnvelope {
+                        metadata: NetworkMetadata {
+                            request: RequestToken {
+                                id: RequestId([serial; 32]),
+                                ..metadata.request
+                            },
+                            origin: metadata.recipient,
+                            recipient,
+                            reverse_path: None,
+                            origin_validation: OriginValidation::Unvalidated,
+                            path: NetworkPath::Direct,
+                        },
+                        body: BoundedBytes::new(Verb::Ping.encode().unwrap(), ByteLimit(64))
+                            .unwrap(),
+                    },
+                    NOW,
+                )
+                .unwrap();
+        }
+        mover.tick(NOW).unwrap();
+        assert!(!mover.sessions.is_empty());
+        assert!(!mover.handshakes.is_empty());
+        assert_eq!(mover.reopen_socket().unwrap(), bind);
+        assert_eq!(mover.owner, owner);
+        assert!(
+            mover.sessions.is_empty() && mover.handshakes.is_empty() && mover.queued.is_empty()
+        );
+        assert!(mover.outgoing.is_empty() && mover.incoming.iter().next().is_none());
+        assert_eq!(
+            (
+                mover.queued_bytes,
+                mover.outgoing_bytes,
+                mover.outgoing_active
+            ),
+            (0, 0, 0)
+        );
+        let completions: Vec<_> = mover
+            .take_recovery_events()
+            .into_iter()
+            .filter_map(|event| {
+                if let MoverEvent::Completion(completion) = event {
+                    Some(completion)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(completions.len(), 2);
+        let ids: HashSet<_> = completions
+            .iter()
+            .map(|completion| completion.metadata.request.id)
+            .collect();
+        assert_eq!(
+            ids,
+            HashSet::from([RequestId([41; 32]), RequestId([42; 32])])
+        );
+        assert!(
+            completions
+                .iter()
+                .all(|completion| completion.outcome == NetworkOutcome::DirectUnreachable)
+        );
+        assert!(mover.take_recovery_events().is_empty());
+        let (_, fresh_session) = seed_reply_test(&mut mover, NOW + Duration::from_secs(1));
+        assert_ne!(fresh_session, old_session);
+        assert_eq!(mover.sessions.len(), 1);
+        assert_eq!(mover.owner, owner);
+    }
 
     fn transfer_pair() -> (UdpMover, NetworkMetadata, [u8; 16]) {
         let mut mover = UdpMover::offline("127.0.0.1:0".parse().unwrap()).unwrap();

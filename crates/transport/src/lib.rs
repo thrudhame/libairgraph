@@ -3,6 +3,7 @@
 pub mod blocking;
 pub mod driver;
 pub mod parts;
+pub mod path_health;
 pub mod provenance;
 pub mod provision;
 pub mod session;
