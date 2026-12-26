@@ -232,6 +232,7 @@ pub(crate) struct OwnIdWalk {
     seed_seen: HashSet<SocketAddr>,
     seed_pending: HashSet<SocketAddr>,
     answered_remote: bool,
+    seed_fallbacks: HashSet<SocketAddr>,
 }
 
 fn usable_seed_pointer(own: SocketAddr, pointer: SocketAddr) -> bool {
@@ -255,6 +256,7 @@ impl OwnIdWalk {
             seed_seen: HashSet::new(),
             seed_pending: HashSet::new(),
             answered_remote: false,
+            seed_fallbacks: HashSet::new(),
         }
     }
 
@@ -262,12 +264,34 @@ impl OwnIdWalk {
         let mut walk = Self::refresh(own, contacts);
         walk.seed_seen
             .extend(walk.named.lookup.members().iter().map(|peer| peer.pointer));
+        walk.seed_fallbacks
+            .extend(seeds.iter().copied().filter(|pointer| {
+                usable_seed_pointer(own.pointer, *pointer) && walk.seed_seen.contains(pointer)
+            }));
         walk.add_seeds(own.pointer, seeds);
         walk
     }
 
-    pub(crate) fn note_remote_answer(&mut self) {
+    pub(crate) fn note_remote_answer(&mut self, pointer: SocketAddr) {
         self.answered_remote = true;
+        self.seed_fallbacks.remove(&pointer);
+    }
+
+    pub(crate) fn peer_failed(&mut self, own: SocketAddr, peer: Peer) {
+        self.named.lookup.failed(peer.id);
+        // Prefer the known identity once. If every cached identity at this
+        // configured seed failed, try its pointer without claiming an old ID.
+        if !self
+            .named
+            .lookup
+            .members()
+            .iter()
+            .any(|known| known.pointer == peer.pointer)
+            && self.seed_fallbacks.remove(&peer.pointer)
+        {
+            self.seed_seen.remove(&peer.pointer);
+            self.add_seeds(own, &[peer.pointer]);
+        }
     }
 
     pub(crate) fn answered_remote(&self) -> bool {

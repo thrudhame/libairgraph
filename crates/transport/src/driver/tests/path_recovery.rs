@@ -8,6 +8,96 @@ use airgraph_wire::{
 };
 use std::io;
 
+#[tokio::test(flavor = "current_thread")]
+async fn review_recovery_closed_socket_keeps_polling_and_resumes_real_udp() {
+    let root = tempfile::tempdir().unwrap();
+    let ring = context(0).ring;
+    let local_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let hub_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let pointer = local_probe.local_addr().unwrap();
+    let hub_pointer = hub_probe.local_addr().unwrap();
+    drop(local_probe);
+    drop(hub_probe);
+    let mut hub = network_node(
+        root.path().join("hub"),
+        RingConfig {
+            key: ring,
+            pointer: hub_pointer,
+            seeds: vec![],
+        },
+    );
+    hub.start().await.unwrap();
+    let mut node = network_node(
+        root.path().join("reader"),
+        RingConfig {
+            key: ring,
+            pointer,
+            seeds: vec![hub_pointer],
+        },
+    );
+    node.start().await.unwrap();
+    make_join_due(&mut node, ring);
+    node.advance_calendar().unwrap();
+    let before = node.movers[&ring].active_context();
+    node.movers
+        .get_mut(&ring)
+        .unwrap()
+        .set_bind_for_test("192.0.2.254:1702".parse().unwrap());
+    node.ingest_received(
+        ring,
+        Ok(DatagramRead::Warning(SocketError {
+            operation: SocketOperation::Send,
+            error: io::ErrorKind::AddrNotAvailable.into(),
+        })),
+    )
+    .await
+    .unwrap();
+    node.sync_network().unwrap();
+    assert!(node.path_health[&ring].socket_closed());
+    assert!(node.network_permitted());
+
+    // A completed ingress/timer batch can still be waiting when its
+    // completion causes recovery to close the socket. Even an empty batch
+    // must not call dispatch_poll on that closed mover.
+    node.finished_ingress
+        .push_back((ring, before, MoverOutput::default()));
+    loop {
+        match node.poll_output(Duration::ZERO).await {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(error) => panic!("expected closed-for-recovery socket must not stop poll: {error}"),
+        }
+    }
+    assert!(matches!(node.poll_state, PollState::Running));
+    assert!(node.path_health[&ring].socket_closed());
+    node.service_turn(None).await.unwrap();
+    assert!(node.movers[&ring].local_addr().is_none());
+
+    node.movers
+        .get_mut(&ring)
+        .unwrap()
+        .set_bind_for_test(pointer);
+    node.clock.origin -= Duration::from_secs(5);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            hub.poll_output(Duration::from_millis(1)).await.unwrap();
+            if matches!(node.poll_output(Duration::from_millis(1)).await.unwrap(),
+                Some(Output::Event(OwnedEvent {
+                    event: NodeEvent::RemoteJoined { peer, .. }, ..
+                })) if peer.pointer == hub_pointer)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("traffic must resume once the configured bind returns");
+    assert_eq!(node.movers[&ring].local_addr(), Some(pointer));
+    assert_eq!(node.movers[&ring].active_context(), before);
+    node.stop().await.unwrap();
+    hub.stop().await.unwrap();
+}
+
 #[test]
 fn a_single_peer_advisory_does_not_change_local_path_health() {
     let mut health = PathHealth::default();

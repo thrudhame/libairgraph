@@ -4067,6 +4067,7 @@ impl Node {
             if self.network_permitted()
                 && self.core.context_for(ring) == before
                 && let Some(mover) = self.movers.get(&ring)
+                && mover.local_addr().is_some()
             {
                 let events = &mut self.events;
                 let observe = self.observe;
