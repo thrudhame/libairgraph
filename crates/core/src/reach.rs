@@ -115,6 +115,12 @@ pub(crate) fn after_direct_failure(route: Route) -> Next {
     route.namer.map_or(Next::Resolve, Next::Carry)
 }
 
+/// A carrier failure is evidence about that hop, not the final target's
+/// direct path. Keep earlier direct-target failures independently.
+pub(crate) fn failed_path_peer(target: Peer, carrier: Option<Peer>) -> Peer {
+    carrier.unwrap_or(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +191,20 @@ mod tests {
             }),
             Next::Carry(namer)
         );
+    }
+
+    #[test]
+    fn failed_path_exclusions_distinguish_direct_target_and_carrier() {
+        let target = peer(2);
+        let carrier = peer(3);
+        assert_eq!(failed_path_peer(target, None), target);
+        assert_eq!(failed_path_peer(target, Some(carrier)), carrier);
+        let mut excluded = std::collections::HashSet::new();
+        excluded.insert(failed_path_peer(target, Some(carrier)));
+        assert!(!excluded.contains(&target));
+        excluded.insert(failed_path_peer(target, None));
+        excluded.insert(failed_path_peer(target, Some(carrier)));
+        assert_eq!(excluded, std::collections::HashSet::from([target, carrier]));
     }
 
     #[test]

@@ -20,7 +20,9 @@ use crate::pull::{
     Ask, AskKind, AskPool, Pull, PullId, ReachProgress, ReaderLevers, Reservation, WaitingAsk,
     shuffle,
 };
-use crate::reach::{Next, Route, RouteEvidence, after_direct_failure, route_for, updated_route};
+use crate::reach::{
+    Next, Route, RouteEvidence, after_direct_failure, failed_path_peer, route_for, updated_route,
+};
 use crate::receive_batch::{BodyWork, ReconnectInventory};
 use crate::receiver::{
     BodyProbe, EntryAdmission, EntryPosition, EntryScanner, Installation, ProcessScanner,
@@ -11678,10 +11680,10 @@ impl Node {
                         self.retire_reader_path(token.context, recipient, true);
                     }
                 }
-                attempt.failed_paths.insert(recipient);
-                if let Some((carrier, _)) = attempt.via {
-                    attempt.failed_paths.insert(carrier);
-                }
+                attempt.failed_paths.insert(failed_path_peer(
+                    recipient,
+                    attempt.via.map(|(carrier, _)| carrier),
+                ));
             }
             if path_failed && attempt.via.is_none() {
                 attempt.route =
@@ -11808,7 +11810,7 @@ impl Node {
                 (Verb::Deposit { .. }, Pending::Carry)
             );
         let recipient = attempt.metadata.recipient;
-        let hop = attempt.via.map_or(recipient, |(peer, _)| peer);
+        let hop = failed_path_peer(recipient, attempt.via.map(|(peer, _)| peer));
         let carried_book_route = attempt.carried_book_route;
         let recover =
             reach && !attempt.delivered && fallback.is_none() && (path_failed || carrier_refused);
@@ -11837,12 +11839,12 @@ impl Node {
         } else if recover {
             if hop != recipient {
                 self.retire_carried_book_route(token.context, carried_book_route);
-                self.attempts
-                    .get_mut(&token)
-                    .expect("attempt")
-                    .failed_paths
-                    .insert(recipient);
             }
+            self.attempts
+                .get_mut(&token)
+                .expect("attempt")
+                .failed_paths
+                .insert(hop);
             self.release_attempt_foreground(token, NetworkOutcome::DirectUnreachable);
             self.attempts.get_mut(&token).expect("attempt").resolving = true;
             effects.extend(self.resolve_contact(

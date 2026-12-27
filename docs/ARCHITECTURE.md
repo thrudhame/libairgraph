@@ -276,9 +276,11 @@ introduced by this seam.
 `DirectUnreachable` is a verdict on the exact undelivered outbound path:
 the direct recipient, or the attempted carrier when metadata identifies one.
 An OPEN that is never admitted reports this verdict after its existing
-retries and any eligible reconnect. Local slot refusal and ordinary expiry
-remain terminal. Core updates a stored pointer and its namer together. A
-failed direct leg leaves the pointer's naming evidence intact. A carried
+retries and any eligible reconnect only while the request is live and an
+eligible local or relay owner can recover it; otherwise it reports `GaveUp`.
+Local slot refusal and ordinary expiry remain terminal. Core updates a
+stored pointer and its namer together. A failed direct leg leaves the
+pointer's naming evidence intact. A carried
 answer records its helper; only a direct exchange proves a first-hand
 contact. An active lookup keeps its own exact referral for dependent work.
 Core tries the namer once for the route, or resolves again with ordinary

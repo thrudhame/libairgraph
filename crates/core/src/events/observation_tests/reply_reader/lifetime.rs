@@ -96,7 +96,7 @@ fn queued_knock_sender_and_recipient() -> (Node, RingKey, Sequence, crate::ident
     (node, key, entropy, bob)
 }
 
-fn carried_copy_check(primary: bool, place: bool) {
+fn carried_copy_check(primary: bool, place: bool, carrier_failure: Option<NetworkOutcome>) {
     let (mut sender, key, mut entropy) = queued_knock_sender();
     let (mut member, mut member_entropy, _) = wake_node(130);
     let holder = member.peer_for(key).unwrap();
@@ -208,7 +208,7 @@ fn carried_copy_check(primary: bool, place: bool) {
     assert_ne!(send.metadata.request, check.request);
     let bytes = deposit.encode().unwrap();
     let len = bytes.len();
-    let network = NetworkEnvelope {
+    let mut network = NetworkEnvelope {
         metadata: NetworkMetadata {
             recipient: holder,
             path: NetworkPath::Carried { carrier: helper },
@@ -216,6 +216,40 @@ fn carried_copy_check(primary: bool, place: bool) {
         },
         body: BoundedBytes::new(bytes, ByteLimit(len)).unwrap(),
     };
+    if let Some(outcome) = carrier_failure {
+        let resolver = holder_peer(62);
+        wake_contact(&mut sender, key, resolver);
+        let token = network.metadata.request;
+        let attempt = &sender.attempts[&token];
+        assert_eq!(attempt.via.map(|(peer, _)| peer), Some(helper));
+        assert!(
+            attempt.failed_paths.is_empty(),
+            "the new deposit has not tried its target directly"
+        );
+        let resolution = b03_complete(&mut sender, &mut entropy, network.metadata, outcome);
+        let (query, _) = wake_requests(&resolution)
+            .find(|(send, verb)| {
+                send.metadata.recipient == resolver
+                    && matches!(verb, Verb::FindNode { target } if *target == holder.id)
+            })
+            .expect("resolve the deposit target through the independent contact");
+        let query = query.metadata;
+        let retried = receive_answer(&mut sender, query, b03_nodes(holder), &mut entropy);
+        let (direct, retried_deposit) = wake_requests(&retried)
+            .find(|(send, verb)| send.metadata.recipient == holder && *verb == deposit)
+            .expect("carrier-only failure must allow the target's unchanged direct pointer");
+        assert_eq!(direct.metadata.request, token);
+        assert_eq!(direct.metadata.path, NetworkPath::Direct);
+        let attempt = &sender.attempts[&token];
+        assert!(attempt.via.is_none());
+        assert!(attempt.failed_paths.contains(&helper));
+        assert!(!attempt.failed_paths.contains(&holder));
+        assert_eq!(retried_deposit, deposit);
+        network = NetworkEnvelope {
+            metadata: direct.metadata,
+            body: BoundedBytes::new(deposit.encode().unwrap(), ByteLimit(len)).unwrap(),
+        };
+    }
     let admitted = wake_deliver(&mut member, &mut member_entropy, &network);
     let clock = member.last_clock;
     member
@@ -232,12 +266,12 @@ fn carried_copy_check(primary: bool, place: bool) {
 
 #[test]
 fn ancestor_copy_seat_discovery_carries_through_its_namer() {
-    carried_copy_check(false, false);
+    carried_copy_check(false, false, None);
 }
 
 #[test]
 fn primary_knock_seat_discovery_carries_through_its_namer() {
-    carried_copy_check(true, false);
+    carried_copy_check(true, false, None);
 }
 
 #[test]
@@ -286,12 +320,33 @@ fn a2_copy_check_carries_through_the_replacement_pointers_namer() {
 
 #[test]
 fn ancestor_deposit_reuses_the_carried_check_route() {
-    carried_copy_check(false, true);
+    carried_copy_check(false, true, None);
 }
 
 #[test]
 fn primary_deposit_reuses_the_carried_check_route() {
-    carried_copy_check(true, true);
+    carried_copy_check(true, true, None);
+}
+
+#[test]
+fn ancestor_deposit_tries_direct_target_after_carrier_only_failure() {
+    carried_copy_check(false, true, Some(NetworkOutcome::DirectUnreachable));
+}
+
+#[test]
+fn primary_deposit_tries_direct_target_after_carrier_only_failure() {
+    carried_copy_check(true, true, Some(NetworkOutcome::DirectUnreachable));
+}
+
+#[test]
+fn primary_deposit_tries_direct_target_after_carrier_only_refusal() {
+    carried_copy_check(
+        true,
+        true,
+        Some(NetworkOutcome::CarrierRefused {
+            by: holder_peer(61),
+        }),
+    );
 }
 
 fn lose_knock_request(
