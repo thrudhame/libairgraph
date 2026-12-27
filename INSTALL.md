@@ -1,8 +1,8 @@
 # Installing Airgraph
 
-The [published test build](https://github.com/thrudhame/libairgraph/releases/tag/test-118a03c)
+The [published test build](https://github.com/thrudhame/libairgraph/releases/tag/test-bbec976)
 contains standalone terminal chat executables. No Rust installation is needed.
-Build: `test-118a03c`, released 2026-12-26, from source commit `118a03c`.
+Build: `test-bbec976`, released 2026-12-26, from source commit `bbec976`.
 These are experimental builds, not a stable release. Use disposable test data;
 future builds may not read existing state.
 
@@ -18,7 +18,8 @@ same release for the license texts.
 
 ## Upgrading from an earlier test build
 
-Upgrading from `test-3780ba1` or `test-7a5be63` keeps the same data format.
+Upgrading from `test-e8e4c69`, `test-118a03c`, `test-3780ba1` or
+`test-7a5be63` keeps the same data format.
 Stop the old chat with `/quit`. Follow the steps for [Linux](#linux),
 [macOS](#macos), or [Windows](#windows) to download the new executable and
 `SHA256SUMS` into a new directory and verify the download. On Linux and
@@ -34,44 +35,35 @@ guide, run the command for your system from the new download directory:
 | 2 | macOS | `./airgraph-chat-macos-arm64 --data "$HOME/airgraph-test-3780ba1/data"` |
 | 3 | Windows (PowerShell) | `.\airgraph-chat-windows-x86_64.exe --data "$HOME\airgraph-test-3780ba1\data"` |
 
-If you followed the `test-7a5be63` guide, keep `airgraph-test-7a5be63/data`
-instead (use backslashes on Windows). If you used a different path,
-substitute that path. The new build uses your existing data directory
-directly, keeping your identity, contacts,
+If you used `airgraph-test-e8e4c69/data`, `airgraph-test-118a03c/data` or
+`airgraph-test-7a5be63/data`, keep that path instead (use backslashes on
+Windows). If you used a different path, substitute that path. The new build
+uses your existing data directory directly, keeping your identity, contacts,
 conversations and history. Starting with a new empty data directory creates
 a new identity.
 
 ## What changed
 
-- Chat binds to a wildcard address by default instead of pinning one local
-  IP, so it can follow network changes. Explicit `--ip` still overrides the
-  bind address; loopback-only seeds keep a loopback bind.
-- Chat automatically recovers its socket and promptly reconnects after
-  sleep, Wi-Fi or VPN changes, without flooding the terminal with raw socket
-  warnings. While the path is unavailable, it shows
-  `Network unreachable. Waiting to reconnect...`, or `network\tunreachable`
-  with `--plain` (`\t` represents a tab character).
-- Long lines wrap as you type without repeating the prompt.
-- Messages from each sender are delivered in the order they were sent when
-  available together. A message that arrives late is still shown, and
-  `/history` places it before that sender's later messages.
-- If no known address answers, chat keeps looking up addresses in DNS and
-  trying them until a device answers. It remembers working addresses in its
-  data directory, leaves `seeds.txt` alone, and honors saved airplane mode
-  before any DNS lookup.
-- Chat seals an invitation again if it retries after your IP address changes.
-- If an intermediate development build stopped receiving messages after
-  you opened a second conversation, restarting on this build restores
-  reception; the previous published test build did not have that issue.
+| # | Change |
+|---|---|
+| 1 | `bbec976`: Network requests can fall back through helpers after a direct path fails, including discovery, message reads, deposits and wake-ups. Recovery keeps the request's original deadline; it does not guarantee delivery. |
+| 2 | `e8e4c69`: Queued core work and transport feedback are drained iteratively, fixing a stack-overflow crash caused by stack depth growing with queued work. |
+| 3 | `118a03c`: Chat binds to a wildcard address by default so it can follow network changes. Explicit `--ip` still overrides it; loopback-only seeds keep a loopback bind. |
+| 4 | `118a03c`: Chat recovers its socket and promptly reconnects after sleep, Wi-Fi or VPN changes without repeated raw socket warnings. While unavailable, it shows `Network unreachable. Waiting to reconnect...`, or `network\tunreachable` with `--plain` (`\t` is a tab). |
+| 5 | Long lines wrap as you type without repeating the prompt. |
+| 6 | Messages available together appear in each sender's original order. A late earlier message is still shown; `/history` places it before that sender's later messages when the order is known. |
+| 7 | If no known address answers, chat keeps trying DNS and remembers working addresses separately from `seeds.txt`. Saved airplane mode skips DNS. |
+| 8 | Chat seals an invitation again if it retries after your IP address changes. |
+| 9 | Restarting on this build restores reception if an intermediate development build stopped receiving after a second conversation opened. |
 
 ## Linux
 
 Open a terminal. Download into a new directory:
 
 ```sh
-mkdir -m 700 "$HOME/airgraph-test-118a03c"
-cd "$HOME/airgraph-test-118a03c"
-base=https://github.com/thrudhame/libairgraph/releases/download/test-118a03c
+mkdir -m 700 "$HOME/airgraph-test-bbec976"
+cd "$HOME/airgraph-test-bbec976"
+base=https://github.com/thrudhame/libairgraph/releases/download/test-bbec976
 curl -fLO "$base/airgraph-chat-linux-x86_64"
 curl -fLO "$base/SHA256SUMS"
 grep '  airgraph-chat-linux-x86_64$' SHA256SUMS | sha256sum --check -
@@ -82,7 +74,7 @@ Make the file executable and start it:
 
 ```sh
 chmod 700 airgraph-chat-linux-x86_64
-./airgraph-chat-linux-x86_64 --data "$HOME/airgraph-test-118a03c/data"
+./airgraph-chat-linux-x86_64 --data "$HOME/airgraph-test-bbec976/data"
 ```
 
 The app discovers distribution centres automatically using DNS.
@@ -95,9 +87,9 @@ your Linux distribution; do not replace system libraries to run this build.
 This build requires an Apple Silicon Mac. Open Terminal:
 
 ```sh
-mkdir -m 700 "$HOME/airgraph-test-118a03c"
-cd "$HOME/airgraph-test-118a03c"
-base=https://github.com/thrudhame/libairgraph/releases/download/test-118a03c
+mkdir -m 700 "$HOME/airgraph-test-bbec976"
+cd "$HOME/airgraph-test-bbec976"
+base=https://github.com/thrudhame/libairgraph/releases/download/test-bbec976
 curl -fLO "$base/airgraph-chat-macos-arm64"
 curl -fLO "$base/SHA256SUMS"
 grep '  airgraph-chat-macos-arm64$' SHA256SUMS | shasum -a 256 --check -
@@ -108,7 +100,7 @@ Then run:
 
 ```sh
 chmod 700 airgraph-chat-macos-arm64
-./airgraph-chat-macos-arm64 --data "$HOME/airgraph-test-118a03c/data"
+./airgraph-chat-macos-arm64 --data "$HOME/airgraph-test-bbec976/data"
 ```
 
 The app discovers distribution centres automatically using DNS. This test build
@@ -121,10 +113,10 @@ Security** if you choose to trust it. Do not disable Gatekeeper globally.
 Open PowerShell. Download into a new directory and verify its SHA-256:
 
 ```powershell
-$dir = Join-Path $HOME "airgraph-test-118a03c"
+$dir = Join-Path $HOME "airgraph-test-bbec976"
 New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
 Set-Location $dir
-$base = "https://github.com/thrudhame/libairgraph/releases/download/test-118a03c"
+$base = "https://github.com/thrudhame/libairgraph/releases/download/test-bbec976"
 $name = "airgraph-chat-windows-x86_64.exe"
 Invoke-WebRequest "$base/$name" -OutFile $name
 Invoke-WebRequest "$base/SHA256SUMS" -OutFile SHA256SUMS
