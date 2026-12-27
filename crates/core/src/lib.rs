@@ -18,6 +18,7 @@ pub mod kcontrol;
 pub mod opening;
 pub mod piece_history;
 pub mod pull;
+mod reach;
 mod receive_batch;
 pub mod receiver;
 pub mod recognition_history;

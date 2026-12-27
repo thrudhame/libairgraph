@@ -1,5 +1,6 @@
 //! Old-wins XOR buckets, with explicit incumbent probing and stale-probe fencing.
-use crate::contract::{AddressFamily, Peer, WallTime};
+use crate::contract::{AddressFamily, NetworkPath, Peer, WallTime};
+use crate::reach::{RouteEvidence, updated_route};
 use crate::seats::{NodeId, class_of, xor_distance};
 use std::time::Duration;
 
@@ -14,6 +15,14 @@ pub struct Contact {
 }
 
 impl Contact {
+    fn evidence(self) -> RouteEvidence {
+        match (self.first_hand, self.namer) {
+            (true, _) => RouteEvidence::Exchange(self.peer, NetworkPath::Direct),
+            (false, Some(namer)) => RouteEvidence::Named(self.peer, namer),
+            (false, None) => RouteEvidence::Replace(self),
+        }
+    }
+
     pub(crate) fn independent_namer(self, own: Peer) -> Option<Peer> {
         self.namer.filter(|namer| {
             namer.id != own.id
@@ -79,14 +88,23 @@ impl Entry {
 
     fn record_good(&mut self, at: WallTime) {
         let at = self.last_good.map_or(at, |previous| previous.max(at));
-        self.evidence = self
-            .evidence
-            .checked_add(1)
-            .expect("book evidence exhausted");
         self.last_good = Some(at);
         self.next_probe = Some(WallTime(at.0.saturating_add(T_PROBE)));
-        self.contact.first_hand = true;
-        self.contact.namer = None;
+        self.observe_route(RouteEvidence::Exchange(
+            self.contact.peer,
+            NetworkPath::Direct,
+        ));
+    }
+
+    fn observe_route(&mut self, evidence: RouteEvidence) {
+        let contact = updated_route(Some(self.contact), evidence);
+        if contact != self.contact || matches!(evidence, RouteEvidence::Exchange(..)) {
+            self.evidence = self
+                .evidence
+                .checked_add(1)
+                .expect("book evidence exhausted");
+        }
+        self.contact = contact;
     }
 
     fn next_due(&self) -> Option<WallTime> {
@@ -151,29 +169,53 @@ impl Book {
         }
     }
 
-    pub fn observe_contact(&mut self, contact: Contact) -> Observation {
-        self.observe(contact, None, None)
+    pub(crate) fn direct_failure(&mut self, peer: Peer) {
+        if let Some(index) = bucket_index(&self.own_id, &peer.id) {
+            self.buckets[index].retain_mut(|entry| {
+                if entry.contact.peer != peer {
+                    return true;
+                }
+                entry.contact =
+                    updated_route(Some(entry.contact), RouteEvidence::DirectFailure(peer));
+                // With no named route, the old pointer has no fallback left.
+                entry.contact.namer.is_some()
+            });
+        }
     }
 
-    pub(crate) fn observe_at(
-        &mut self,
-        contact: Contact,
-        now: WallTime,
-        direct: bool,
-    ) -> Observation {
+    pub(crate) fn named_route_witness(&self, peer: Peer, carrier: Peer) -> Option<ProbeWitness> {
+        let bucket = bucket_index(&self.own_id, &peer.id)?;
+        self.buckets[bucket]
+            .iter()
+            .find(|entry| entry.contact.peer == peer && entry.contact.namer == Some(carrier))
+            .map(Entry::witness)
+    }
+
+    pub(crate) fn retire_named_route(&mut self, witness: ProbeWitness) {
+        if let Some(bucket) = bucket_index(&self.own_id, &witness.peer.id) {
+            self.buckets[bucket].retain(|entry| entry.witness() != witness);
+        }
+    }
+
+    pub fn observe_contact(&mut self, contact: Contact) -> Observation {
+        self.observe(contact.evidence(), None, None)
+    }
+
+    pub(crate) fn observe_at(&mut self, evidence: RouteEvidence, now: WallTime) -> Observation {
         self.observe(
-            contact,
+            evidence,
             Some(now),
-            (direct && contact.first_hand).then_some(now),
+            matches!(evidence, RouteEvidence::Exchange(_, NetworkPath::Direct)).then_some(now),
         )
     }
 
     fn observe(
         &mut self,
-        contact: Contact,
+        evidence: RouteEvidence,
         now: Option<WallTime>,
         good: Option<WallTime>,
     ) -> Observation {
+        let contact = updated_route(None, evidence);
         let peer = contact.peer;
         let family_matches = matches!(
             (self.family, peer.pointer),
@@ -190,14 +232,12 @@ impl Book {
         let incumbent =
             if let Some(found) = bucket.iter_mut().find(|old| old.contact.peer.id == peer.id) {
                 if found.contact.peer.pointer == peer.pointer {
-                    if contact.first_hand {
-                        found.contact.first_hand = true;
-                        found.contact.namer = None;
-                    }
                     if let Some(at) = good {
                         found.record_good(at);
                         let next = found.next_due();
                         self.note_due(next);
+                    } else {
+                        found.observe_route(evidence);
                     }
                     return Observation::Refreshed;
                 }
@@ -265,7 +305,7 @@ impl Book {
     ) {
         let next_probe = now.map(|at| WallTime(at.0.saturating_add(T_PROBE)));
         self.buckets[bucket].push(Entry {
-            contact,
+            contact: updated_route(None, RouteEvidence::Replace(contact)),
             incarnation: self.next_incarnation,
             evidence: 0,
             filed_at: now,
@@ -378,6 +418,28 @@ mod tests {
             first_hand: true,
         }
     }
+
+    #[test]
+    fn a2_carrier_failure_retires_only_the_observation_the_leg_used() {
+        let mut book = Book::new([0; 32], AddressFamily::Ipv4, 2);
+        let peer = contact(32, 1700).peer;
+        let helper = contact(33, 1701).peer;
+        let now = WallTime(Duration::ZERO);
+        let learned = RouteEvidence::Named(peer, helper);
+        let carried = RouteEvidence::Exchange(peer, NetworkPath::Carried { carrier: helper });
+        book.observe_at(learned, now);
+        book.direct_failure(peer);
+        let original = book.named_route_witness(peer, helper).expect("named route");
+        book.observe_at(carried, now);
+        book.retire_named_route(original);
+        let fresh = book
+            .named_route_witness(peer, helper)
+            .expect("newer carried reply");
+        assert_ne!(original, fresh);
+        book.retire_named_route(fresh);
+        assert!(book.contacts().is_empty());
+    }
+
     #[test]
     fn sparse_second_pointer_and_full_bucket_keep_live_incumbent() {
         let mut book = Book::new([0; 32], AddressFamily::Ipv4, 2);

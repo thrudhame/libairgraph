@@ -1,7 +1,9 @@
 //! Validated-session scoped naming. No listing or bare id creates a route.
+use crate::book::Contact;
 use crate::contract::{
     GenerationContext, NetworkOutcome, OriginValidation, Peer, RequestToken, WallTime,
 };
+use crate::reach::{RouteEvidence, updated_route};
 use crate::seats::NodeId;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -411,8 +413,7 @@ pub enum ReachAction {
 pub struct Resolution {
     pub token: RequestToken,
     target: NodeId,
-    peer: Option<Peer>,
-    namer: Option<Peer>,
+    route: Option<Contact>,
     valid_until: WallTime,
     finished: bool,
 }
@@ -422,8 +423,7 @@ impl Resolution {
         Self {
             token,
             target,
-            peer: None,
-            namer: None,
+            route: None,
             valid_until,
             finished: false,
         }
@@ -432,8 +432,14 @@ impl Resolution {
         if peer.id != self.target || now >= self.valid_until || self.finished {
             return ReachAction::Ignore;
         }
-        self.peer = Some(peer);
-        self.namer = namer;
+        self.route = Some(updated_route(
+            self.route,
+            RouteEvidence::Replace(Contact {
+                peer,
+                namer,
+                first_hand: false,
+            }),
+        ));
         ReachAction::Dial(peer)
     }
     pub fn resolve_or_carry(
@@ -449,9 +455,15 @@ impl Resolution {
         match outcome {
             NetworkOutcome::RelayHopHandedOff => ReachAction::Ignore,
             NetworkOutcome::DirectUnreachable => {
-                let target = self.peer.take();
-                match (target, self.namer.take()) {
-                    (Some(target), Some(namer)) if hops_left > 0 => ReachAction::Carry {
+                let route = self.route.take().map(|route| {
+                    updated_route(Some(route), RouteEvidence::DirectFailure(route.peer))
+                });
+                match route {
+                    Some(Contact {
+                        peer: target,
+                        namer: Some(namer),
+                        ..
+                    }) if hops_left > 0 => ReachAction::Carry {
                         namer,
                         target,
                         hops_left,
@@ -463,8 +475,7 @@ impl Resolution {
                 ReachAction::AwaitReply
             }
             NetworkOutcome::CarrierRefused { .. } | NetworkOutcome::Refused => {
-                self.peer = None;
-                self.namer = None;
+                self.route = None;
                 ReachAction::Resolve(self.target)
             }
             NetworkOutcome::GaveUp => {

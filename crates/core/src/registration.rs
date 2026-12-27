@@ -1,7 +1,9 @@
 //! Registration obligations are current-context and current-destination only.
+use crate::book::Contact;
 use crate::contract::{
     AddressFamily, DeadlineToken, GenerationContext, Peer, RequestToken, RingKey,
 };
+use crate::reach::{RouteEvidence, updated_route};
 use crate::seats::{Seat, stripe_member};
 use crate::tenant::Shelf;
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,7 +39,7 @@ enum Initial {
 struct SelectedJob {
     job: RegistrationJob,
     initial: Initial,
-    namer: Option<Peer>,
+    route: Contact,
 }
 
 #[derive(Debug, Default)]
@@ -66,7 +68,11 @@ impl Registrations {
     pub(crate) fn update_local_member(&mut self, context: GenerationContext, own: Peer) {
         for entry in self.jobs.values_mut() {
             if entry.job.context == context && entry.job.member.id == own.id {
-                entry.job.member = own;
+                entry.replace_route(Contact {
+                    peer: own,
+                    namer: None,
+                    first_hand: false,
+                });
             }
         }
     }
@@ -131,6 +137,11 @@ impl Registrations {
                     && (*held != ladder || members.iter().any(|(peer, _)| *peer == job.member)))
         });
         for (member, namer) in members {
+            let route = Contact {
+                peer: member,
+                namer,
+                first_hand: false,
+            };
             let entry = self
                 .jobs
                 .entry((order, ladder, member.id))
@@ -144,10 +155,10 @@ impl Registrations {
                         state: JobState::Pending,
                     },
                     initial,
-                    namer,
+                    route: updated_route(None, RouteEvidence::Replace(route)),
                 });
             if namer.is_some() {
-                entry.namer = namer;
+                entry.replace_route(route);
             }
         }
     }
@@ -206,7 +217,7 @@ impl Registrations {
                     && entry.job.state == JobState::Pending
                     && entry.initial == gate
             })
-            .map(|entry| (entry.job, entry.namer))
+            .map(|entry| (entry.job, entry.route.namer))
             .collect()
     }
 
@@ -289,5 +300,12 @@ impl Registrations {
     }
     pub fn retire(&mut self) {
         self.jobs.clear();
+    }
+}
+
+impl SelectedJob {
+    fn replace_route(&mut self, route: Contact) {
+        self.route = updated_route(Some(self.route), RouteEvidence::Replace(route));
+        self.job.member = self.route.peer;
     }
 }

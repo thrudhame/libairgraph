@@ -8,7 +8,7 @@ use crate::recovery::same_acceptance_candidate;
 pub(in crate::events) struct KnockDeposit {
     pub(in crate::events) thread: NodeId,
     pub(in crate::events) context: GenerationContext,
-    pub(in crate::events) member: Peer,
+    pub(in crate::events) route: Route,
     pub(in crate::events) epoch: u64,
     pub(in crate::events) boxed: VerifiedBox,
 }
@@ -109,7 +109,7 @@ impl Node {
             );
             effects.push(self.send_request(
                 ring,
-                deposit.member,
+                deposit.route,
                 Verb::Deposit {
                     shelf: deposit.boxed.placement().placement(),
                     snapshot,
@@ -120,7 +120,6 @@ impl Node {
                     context: deposit.context,
                     thread: deposit.thread,
                 },
-                None,
                 entropy,
             )?);
         }
