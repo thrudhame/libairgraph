@@ -1965,7 +1965,18 @@ fn unlink_synced_with_cut(
 }
 
 fn sync_archive_directory(path: &Path, operation: &'static str) -> Result<(), StoreError> {
-    platform::sync_directory(&open_directory(path)?).map_err(|err| io_error(operation, err))
+    sync_directory_path(path, "open box directory", operation)
+}
+
+/// Retain dirty paths between mutations, not one open handle per directory.
+/// The handle is closed before the caller can announce its barrier cut.
+pub(crate) fn sync_directory_path(
+    path: &Path,
+    open_context: &'static str,
+    sync_context: &'static str,
+) -> Result<(), StoreError> {
+    let directory = platform::open_directory(path).map_err(|err| io_error(open_context, err))?;
+    platform::sync_directory(&directory).map_err(|err| io_error(sync_context, err))
 }
 
 fn remove_empty_bucket(root: &Path, path: &Path) -> Result<(), StoreError> {

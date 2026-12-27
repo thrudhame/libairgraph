@@ -464,7 +464,7 @@ fn operation(
 
 pub(super) struct Phase {
     kind: GroupPhase,
-    directories: BTreeMap<PathBuf, File>,
+    directories: BTreeSet<PathBuf>,
     #[cfg(unix)]
     created: bool,
     #[cfg(windows)]
@@ -475,7 +475,7 @@ impl Phase {
     pub(super) fn new(kind: GroupPhase) -> Self {
         Self {
             kind,
-            directories: BTreeMap::new(),
+            directories: BTreeSet::new(),
             #[cfg(unix)]
             created: false,
             #[cfg(windows)]
@@ -491,7 +491,7 @@ impl Phase {
         op: Operation,
         cut: &mut impl FnMut(GroupCut<'_>) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        if !self.directories.contains_key(dir) {
+        if !self.directories.contains(dir) {
             match platform::create_directory(dir) {
                 Ok(()) => {
                     #[cfg(unix)]
@@ -502,8 +502,8 @@ impl Phase {
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => (),
                 Err(err) => return Err(io_error("create grouped box directory", err)),
             }
-            self.directories
-                .insert(dir.to_owned(), open_directory(dir)?);
+            drop(open_directory(dir)?);
+            self.directories.insert(dir.to_owned());
         }
         let _installed = stage_and_replace(dir, name, bytes, |step, final_path| match step {
             StagedWrite::Half => operation(cut, op, Boundary::During),
@@ -526,9 +526,8 @@ impl Phase {
         cut(GroupCut::BeforeBarrier(self.kind))?;
         #[cfg(unix)]
         {
-            for (path, directory) in self.directories {
-                platform::sync_directory(&directory)
-                    .map_err(|err| io_error("sync grouped box directory", err))?;
+            for path in self.directories {
+                sync_directory_path(&path, "open box directory", "sync grouped box directory")?;
                 cut(GroupCut::DirectorySynced(self.kind, &path))?;
             }
             if self.created {
@@ -538,13 +537,74 @@ impl Phase {
         }
         #[cfg(windows)]
         for path in self.installed {
-            let directory = &self.directories[path.parent().expect("publication directory")];
+            let directory = open_directory(path.parent().expect("publication directory"))?;
             // The same-directory move used WRITE_THROUGH. Preserve the
             // installed-file flush without inventing directory fsync.
-            platform::sync_publication(directory, &path)
+            platform::sync_publication(&directory, &path)
                 .map_err(|err| io_error("sync grouped installed file", err))?;
+            drop(directory);
             cut(GroupCut::InstalledFileSynced(self.kind, &path))?;
         }
         cut(GroupCut::AfterBarrier(self.kind))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod fd_tests {
+    use super::*;
+    use crate::fd_tests::{isolated, owned_fds, sample_peak};
+
+    #[test]
+    fn publication_directory_fds_are_bounded() {
+        isolated(
+            "box_files::group::fd_tests::publication_directory_fds_are_bounded",
+            exercise_publication,
+        );
+    }
+
+    fn exercise_publication() {
+        let scratch = tempfile::tempdir().unwrap();
+        for (kind, count) in [
+            (GroupPhase::Bodies, 256),
+            (GroupPhase::References, 320),
+            (GroupPhase::Removals, 320),
+        ] {
+            let parent = scratch.path().join(format!("{kind:?}"));
+            platform::create_directory(&parent).unwrap();
+            let mut phase = Phase::new(kind);
+            let mut peak = 0;
+            let mut replaced = 0;
+            let mut cut = |step: GroupCut<'_>| {
+                sample_peak(&parent, &mut peak);
+                if matches!(step, GroupCut::Replaced(_, _)) {
+                    replaced += 1;
+                }
+                Ok(())
+            };
+            // Drive the common phase owner directly to cover every body shard
+            // deterministically, and more than 256 reference/removal buckets.
+            let paths: Vec<_> = (0..count)
+                .map(|i| {
+                    if kind == GroupPhase::Bodies {
+                        body_location(&parent, [i as u8; 32])
+                    } else {
+                        (parent.join(i.to_string()), "record".to_owned())
+                    }
+                })
+                .collect();
+            for (dir, name) in &paths {
+                phase
+                    .publish(dir, name, b"exact bytes", Operation::BoxBody, &mut cut)
+                    .unwrap();
+            }
+            phase.finish(&parent, &mut cut).unwrap();
+            assert_eq!(replaced, count);
+            assert_eq!(owned_fds(&parent), 0);
+            for (dir, name) in paths {
+                assert_eq!(fs::read(dir.join(name)).unwrap(), b"exact bytes");
+            }
+            println!("{kind:?}: {count} directories, sampled peak {peak} owned FDs");
+            assert!(peak <= 1, "publication retained {peak} descriptors");
+        }
     }
 }
