@@ -9,6 +9,8 @@
 mod box_files;
 mod cleanup;
 mod fact_files;
+#[cfg(all(test, target_os = "linux"))]
+mod fd_tests;
 pub mod file_store;
 pub mod journal;
 mod ordinal_proof;

@@ -581,7 +581,10 @@ The archive stores one exact body per BLAKE2b-256 digest under
 `boxes/refs/<expiry / 3600>/`, with its exact expiry in the record. One typed
 Persist syncs the new body files and their
 touched directories, then the references and their directories, before facts
-and the one runtime image. Grouped references become authoritative at that
+and the one runtime image. Grouped publication and unlink barriers retain
+dirty directory paths, reopening and syncing one directory at a time, so open
+directory descriptors remain O(1) regardless of shard or bucket fanout.
+Grouped references become authoritative at that
 image, not at their own rename. Reopen syncs the checked installed image
 before repairing the archive and retires validated grouped references beyond
 the physical image transaction (never the compact ACK high-water). These

@@ -98,6 +98,37 @@ fn private_store(temp: &tempfile::TempDir) -> PathBuf {
 }
 
 #[test]
+fn directory_path_sync_validates_paths_and_preserves_error_context() {
+    let scratch = tempfile::tempdir().unwrap();
+    let directory = scratch.path().join("private");
+    platform::create_directory(&directory).unwrap();
+    sync_directory_path(&directory, "test open", "test sync").unwrap();
+
+    let error =
+        sync_directory_path(&directory.join("missing"), "test open", "test sync").unwrap_err();
+    assert_eq!(error.operation(), "test open");
+    assert_eq!(error.source.unwrap().kind(), io::ErrorKind::NotFound);
+
+    let file = directory.join("file");
+    drop(platform::open_file(&file, true).unwrap());
+    assert!(sync_directory_path(&file, "test open", "test sync").is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let alias = scratch.path().join("alias");
+        symlink(&directory, &alias).unwrap();
+        assert!(sync_directory_path(&alias, "test open", "test sync").is_err());
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = sync_directory_path(&directory, "test open", "test sync").unwrap_err();
+        assert_eq!(
+            error.source.unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+}
+
+#[test]
 fn reply_pin_is_outside_the_shelf_line_until_promoted() {
     let temp = tempfile::tempdir().unwrap();
     let root = private_store(&temp);

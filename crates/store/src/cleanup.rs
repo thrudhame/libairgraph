@@ -1,20 +1,19 @@
 //! Unlinks of files already unreachable from durable authority.
 
 use std::{
-    collections::BTreeMap,
-    fs::File,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
 use crate::{
     Boundary, FaultInjector, Operation, StoreError,
-    box_files::{reach, remove_file},
+    box_files::{reach, remove_file, sync_directory_path},
     platform,
 };
 
 #[derive(Default)]
 pub(crate) struct UnlinkBatch {
-    directories: BTreeMap<PathBuf, File>,
+    directories: BTreeSet<PathBuf>,
 }
 
 impl UnlinkBatch {
@@ -34,18 +33,19 @@ impl UnlinkBatch {
 
     pub(crate) fn unlink(&mut self, path: &Path) -> Result<(), StoreError> {
         let directory = path.parent().expect("store cleanup directory");
-        if !self.directories.contains_key(directory) {
-            let handle = platform::open_directory(directory)
-                .map_err(|e| StoreError::io("open cleanup directory", e))?;
-            self.directories.insert(directory.to_owned(), handle);
+        if !self.directories.contains(directory) {
+            drop(
+                platform::open_directory(directory)
+                    .map_err(|e| StoreError::io("open cleanup directory", e))?,
+            );
+            self.directories.insert(directory.to_owned());
         }
         remove_file(path)
     }
 
     pub(crate) fn sync(self) -> Result<(), StoreError> {
-        for directory in self.directories.into_values() {
-            platform::sync_directory(&directory)
-                .map_err(|e| StoreError::io("sync cleanup directory", e))?;
+        for path in self.directories {
+            sync_directory_path(&path, "open cleanup directory", "sync cleanup directory")?;
         }
         Ok(())
     }
@@ -77,4 +77,50 @@ pub(crate) fn prune_groups<K: Ord + Copy>(
     batch.sync()?;
     reach(faults, operation, Boundary::After)?;
     Ok(count)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod fd_tests {
+    use super::*;
+    use crate::fd_tests::{isolated, owned_fds, sample_peak};
+
+    #[test]
+    fn unlink_directory_fds_are_bounded() {
+        isolated(
+            "cleanup::fd_tests::unlink_directory_fds_are_bounded",
+            exercise_unlink,
+        );
+    }
+
+    fn exercise_unlink() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let mut batch = UnlinkBatch::default();
+        let mut peak = 0;
+        for i in 0..256 {
+            let directory = root.join(format!("{i:02x}"));
+            platform::create_directory(&directory).unwrap();
+            let path = directory.join("body");
+            drop(platform::open_file(&path, true).unwrap());
+            batch.unlink(&path).unwrap();
+            assert!(!path.exists());
+            // Both an already visited directory and a wholly absent directory
+            // must keep unlink_optional's NotFound behavior.
+            batch.unlink_optional(&path).unwrap();
+            batch
+                .unlink_optional(&root.join("absent").join("body"))
+                .unwrap();
+            sample_peak(root, &mut peak);
+        }
+        // A missing file in a previously unvisited, existing directory still
+        // leaves that directory eligible for the barrier.
+        let empty = root.join("empty");
+        platform::create_directory(&empty).unwrap();
+        batch.unlink_optional(&empty.join("missing")).unwrap();
+        sample_peak(root, &mut peak);
+        batch.sync().unwrap();
+        assert_eq!(owned_fds(root), 0);
+        println!("257 unlink directories, peak {peak} owned FDs");
+        assert!(peak <= 1, "unlink batch retained {peak} descriptors");
+    }
 }
