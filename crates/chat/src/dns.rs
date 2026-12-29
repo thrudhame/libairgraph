@@ -499,14 +499,12 @@ mod windows_dns {
             }
             let mut up = Vec::new();
             let mut fallback = Vec::new();
-            let mut has_up = false;
             let mut adapter = first;
             // SAFETY: successful GetAdaptersAddresses returns linked structures
             // and sockaddr pointers inside the live aligned buffer.
             unsafe {
                 while !adapter.is_null() {
                     let current = &*adapter;
-                    has_up |= current.OperStatus == IfOperStatusUp;
                     if current.OperStatus != IfOperStatusDown {
                         let addresses = if current.OperStatus == IfOperStatusUp {
                             &mut up
@@ -522,11 +520,7 @@ mod windows_dns {
                     adapter = current.Next;
                 }
             }
-            return Ok(filter_system_dns_addresses(if has_up {
-                up
-            } else {
-                fallback
-            }));
+            return Ok(select_system_dns_addresses(up, fallback));
         }
         Err(io::Error::other("DNS adapter list kept changing"))
     }
@@ -575,9 +569,42 @@ mod windows_dns {
     }
 }
 
+#[cfg(any(windows, test))]
+fn select_system_dns_addresses(up: Vec<SocketAddr>, fallback: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let up = filter_system_dns_addresses(up);
+    if up.is_empty() {
+        filter_system_dns_addresses(fallback)
+    } else {
+        up
+    }
+}
+
 #[cfg(test)]
 mod system_dns_tests {
     use super::*;
+
+    #[test]
+    fn system_dns_selection_falls_back_when_up_has_no_usable_resolver() {
+        let fallback = vec!["192.0.2.53:53".parse().unwrap()];
+        for up in [
+            Vec::new(),
+            vec!["[fec0:0:0:ffff::1]:53".parse().unwrap()],
+            vec!["0.0.0.0:53".parse().unwrap(), "[::]:53".parse().unwrap()],
+        ] {
+            assert_eq!(select_system_dns_addresses(up, fallback.clone()), fallback);
+        }
+    }
+
+    #[test]
+    fn system_dns_selection_prefers_usable_up_resolvers_and_keeps_scopes() {
+        let up = vec![
+            "[fe80::53%7]:53".parse().unwrap(),
+            "[fe80::53%8]:53".parse().unwrap(),
+            "[fe80::53%7]:53".parse().unwrap(),
+        ];
+        let fallback = vec!["192.0.2.53:53".parse().unwrap()];
+        assert_eq!(select_system_dns_addresses(up.clone(), fallback), up[..2]);
+    }
 
     #[test]
     fn system_dns_filters_placeholders_unspecified_and_duplicates_in_order() {

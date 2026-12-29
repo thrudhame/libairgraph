@@ -62,21 +62,46 @@ pub fn at(ts_unix: u64) -> String {
         GetDynamicTimeZoneInformation(&mut dynamic) != u32::MAX
             && GetTimeZoneInformationForYear(utc.wYear, &dynamic, &mut zone) != 0
     };
-    let zone = if historical {
+    let zone_ptr = if historical {
         &zone as *const _
     } else {
         // The null pointer asks Windows for its current time-zone rules.
         std::ptr::null()
     };
     // SAFETY: zone is null or a live initialized structure; utc/local are live.
-    if unsafe { SystemTimeToTzSpecificLocalTime(zone, &utc, &mut local) } == 0 {
+    if unsafe { SystemTimeToTzSpecificLocalTime(zone_ptr, &utc, &mut local) } == 0 {
         return "--:--".into();
+    }
+    if historical && let Some(year) = local_rule_year(utc.wYear, local.wYear) {
+        // At New Year, the local calendar can belong to an adjacent year.
+        // SAFETY: the dynamic zone is initialized and all buffers stay live.
+        if unsafe { GetTimeZoneInformationForYear(year, &dynamic, &mut zone) } == 0
+            || unsafe { SystemTimeToTzSpecificLocalTime(&zone, &utc, &mut local) } == 0
+        {
+            return "--:--".into();
+        }
     }
     format!("{:02}:{:02}", local.wHour, local.wMinute)
 }
 
+#[cfg(any(windows, test))]
+fn local_rule_year(utc_year: u16, local_year: u16) -> Option<u16> {
+    if utc_year == local_year {
+        None
+    } else {
+        Some(local_year)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn annual_rules_follow_the_local_year_on_both_sides_of_new_year() {
+        assert_eq!(super::local_rule_year(2024, 2023), Some(2023));
+        assert_eq!(super::local_rule_year(2023, 2024), Some(2024));
+        assert_eq!(super::local_rule_year(2024, 2024), None);
+    }
+
     #[test]
     fn local_clock_has_hours_and_minutes() {
         for time in [
