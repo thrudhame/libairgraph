@@ -1585,7 +1585,7 @@ type ReadKeys<'a> = dyn FnMut() -> io::Result<Option<InputEvent>> + 'a;
 
 enum Console<'a> {
     Lines(Receiver<io::Result<InputEvent>>),
-    Keys(Box<ReadKeys<'a>>),
+    Keys(Box<ReadKeys<'a>>, bool),
 }
 
 impl Console<'_> {
@@ -1596,15 +1596,20 @@ impl Console<'_> {
                 Err(TryRecvError::Disconnected) => Ok(Some(InputEvent::Eof)),
                 Err(TryRecvError::Empty) => Ok(None),
             },
-            Self::Keys(read) => read(),
+            Self::Keys(read, _) => read(),
         }
+    }
+
+    fn uses_legacy_console(&self) -> bool {
+        matches!(self, Self::Keys(_, true))
     }
 }
 
 fn console(raw_input: bool) -> io::Result<Console<'static>> {
     if raw_input {
         let mut input = prompt::TerminalInput::open()?;
-        return Ok(Console::Keys(Box::new(move || input.next())));
+        let legacy = input.uses_legacy_console();
+        return Ok(Console::Keys(Box::new(move || input.next()), legacy));
     }
     let (tx, rx) = mpsc::sync_channel(1);
     thread::Builder::new()
@@ -1730,8 +1735,10 @@ fn run_chat(
         trace,
         discovery,
     } = options;
-    let mut editor = matches!(keys, Some(Console::Keys(_))).then(PromptEditor::default);
-    let mut terminal = render::Terminal::new(out, mode, Box::new(prompt::terminal_columns));
+    let mut editor = matches!(keys, Some(Console::Keys(..))).then(PromptEditor::default);
+    let legacy = keys.as_ref().is_some_and(Console::uses_legacy_console);
+    let mut terminal = render::Terminal::new(out, mode, Box::new(prompt::terminal_columns))
+        .with_legacy_console(legacy)?;
     let mut lines = Vec::new();
     chat.resume_pending(node, mode, &mut lines)?;
     if mode == Mode::Interactive {
@@ -2166,42 +2173,45 @@ mod tests {
             .chain("/help".chars().map(Key::Char))
             .chain([Key::Enter, Key::Char('d'), Key::Up, Key::Down, Key::CtrlC]);
         let deadline = Instant::now() + Duration::from_secs(60);
-        let keys = Console::Keys(Box::new(|| {
-            if let Some(key) = first.take() {
-                return Ok(Some(InputEvent::Key(key)));
-            }
-            let frames = frames.borrow();
-            let frame = frames.last().expect("prompt was shown");
-            if !saw_ready {
-                let Some(ready_row) = frame
-                    .rows
-                    .iter()
-                    .position(|line| line.trim_end() == "Ready.")
-                else {
-                    assert!(Instant::now() < deadline, "no visible Ready notice");
-                    return Ok(None);
-                };
-                assert_eq!(frame.cursor_row, ready_row + 1);
-                assert_eq!(frame.active_line(), "> x");
-                saw_ready = true;
-            }
-            let key = tail.next().expect("last key interrupts chat");
-            match key {
-                Key::Char('d') => assert!(
-                    frames.iter().any(|frame| {
-                        frame.cursor_row > 0
-                            && frame.active_line().is_empty()
-                            && frame.rows[frame.cursor_row - 1].trim_end() == "> /help"
-                    }),
-                    "the submitted command remained visible above the next row"
-                ),
-                Key::Up => assert_eq!(frame.active_line(), "> d"),
-                Key::Down => assert_eq!(frame.active_line(), "> /help"),
-                Key::CtrlC => assert_eq!(frame.active_line(), "> d"),
-                _ => {}
-            }
-            Ok(Some(InputEvent::Key(key)))
-        }));
+        let keys = Console::Keys(
+            Box::new(|| {
+                if let Some(key) = first.take() {
+                    return Ok(Some(InputEvent::Key(key)));
+                }
+                let frames = frames.borrow();
+                let frame = frames.last().expect("prompt was shown");
+                if !saw_ready {
+                    let Some(ready_row) = frame
+                        .rows
+                        .iter()
+                        .position(|line| line.trim_end() == "Ready.")
+                    else {
+                        assert!(Instant::now() < deadline, "no visible Ready notice");
+                        return Ok(None);
+                    };
+                    assert_eq!(frame.cursor_row, ready_row + 1);
+                    assert_eq!(frame.active_line(), "> x");
+                    saw_ready = true;
+                }
+                let key = tail.next().expect("last key interrupts chat");
+                match key {
+                    Key::Char('d') => assert!(
+                        frames.iter().any(|frame| {
+                            frame.cursor_row > 0
+                                && frame.active_line().is_empty()
+                                && frame.rows[frame.cursor_row - 1].trim_end() == "> /help"
+                        }),
+                        "the submitted command remained visible above the next row"
+                    ),
+                    Key::Up => assert_eq!(frame.active_line(), "> d"),
+                    Key::Down => assert_eq!(frame.active_line(), "> /help"),
+                    Key::CtrlC => assert_eq!(frame.active_line(), "> d"),
+                    _ => {}
+                }
+                Ok(Some(InputEvent::Key(key)))
+            }),
+            false,
+        );
         run_chat(
             &mut node,
             &mut chat,

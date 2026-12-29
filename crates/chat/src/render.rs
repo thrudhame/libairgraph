@@ -553,8 +553,35 @@ impl Drawn {
     }
 }
 
+enum Output<W> {
+    Vt(W),
+    #[cfg(windows)]
+    LegacyWin32(legacy::LegacyConsole),
+}
+
+impl<W: Write> Write for Output<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Vt(out) => out.write(bytes),
+            #[cfg(windows)]
+            Self::LegacyWin32(out) => {
+                out.write_text(std::str::from_utf8(bytes).map_err(io::Error::other)?)?;
+                Ok(bytes.len())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Vt(out) => out.flush(),
+            #[cfg(windows)]
+            Self::LegacyWin32(_) => Ok(()),
+        }
+    }
+}
+
 pub struct Terminal<W> {
-    out: W,
+    out: Output<W>,
     mode: Mode,
     columns: Box<dyn FnMut() -> Option<usize>>,
     drawn: Option<Drawn>,
@@ -563,11 +590,22 @@ pub struct Terminal<W> {
 impl<W: Write> Terminal<W> {
     pub fn new(out: W, mode: Mode, columns: Box<dyn FnMut() -> Option<usize>>) -> Self {
         Self {
-            out,
+            out: Output::Vt(out),
             mode,
             columns,
             drawn: None,
         }
+    }
+
+    pub fn with_legacy_console(self, _legacy: bool) -> io::Result<Self> {
+        #[cfg(windows)]
+        if _legacy {
+            return Ok(Self {
+                out: Output::LegacyWin32(legacy::LegacyConsole::stdout()?),
+                ..self
+            });
+        }
+        Ok(self)
     }
 
     fn columns(&mut self) -> usize {
@@ -581,6 +619,11 @@ impl<W: Write> Terminal<W> {
     }
 
     pub fn commit_input(&mut self) -> io::Result<()> {
+        #[cfg(windows)]
+        if let Output::LegacyWin32(out) = &mut self.out {
+            out.commit(self.drawn.take().as_ref())?;
+            return Ok(());
+        }
         let newline: &[u8] = if self.mode == Mode::Interactive {
             let columns = self.columns();
             let mut newline = b"\r\n".as_slice();
@@ -626,7 +669,7 @@ impl<W: Write> Terminal<W> {
         }
         if !lines.is_empty() {
             self.clear_prompt()?;
-            if edit.is_some() {
+            if edit.is_some() || self.is_legacy_console() {
                 self.write_editor_lines(lines)?;
             } else {
                 self.out.write_all(lines)?;
@@ -636,6 +679,14 @@ impl<W: Write> Terminal<W> {
             self.draw_prompt(active, edit.unwrap_or(("", 0)))?;
         }
         Ok(())
+    }
+
+    fn is_legacy_console(&self) -> bool {
+        match &self.out {
+            Output::Vt(_) => false,
+            #[cfg(windows)]
+            Output::LegacyWin32(_) => true,
+        }
     }
 
     fn write_editor_lines(&mut self, lines: &[u8]) -> io::Result<()> {
@@ -659,6 +710,17 @@ impl<W: Write> Terminal<W> {
         (text, cursor): (&str, usize),
     ) -> io::Result<()> {
         let prompt = active.map_or_else(|| "> ".to_owned(), |label| format!("[{label}]> "));
+        #[cfg(windows)]
+        if let Output::LegacyWin32(out) = &mut self.out {
+            let drawn = Drawn {
+                prompt,
+                text: text.to_owned(),
+                cursor,
+            };
+            out.draw(&drawn)?;
+            self.drawn = Some(drawn);
+            return Ok(());
+        }
         let layout = prompt_layout(&prompt, text, cursor, self.columns());
         self.out.write_all(prompt.as_bytes())?;
         self.out.write_all(text.as_bytes())?;
@@ -677,11 +739,305 @@ impl<W: Write> Terminal<W> {
 
     fn clear_prompt(&mut self) -> io::Result<()> {
         if let Some(drawn) = self.drawn.take() {
+            #[cfg(windows)]
+            if let Output::LegacyWin32(out) = &mut self.out {
+                return out.clear(&drawn);
+            }
             let layout = drawn.layout(self.columns());
             Position::default().move_from(&mut self.out, layout.cursor())?;
             self.out.write_all(b"\x1b[J")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(any(windows, test))]
+fn legacy_prompt_origin(cursor_y: i16, layout_cursor_row: usize) -> i16 {
+    cursor_y
+        .saturating_sub(i16::try_from(layout_cursor_row).unwrap_or(i16::MAX))
+        .max(0)
+}
+
+#[cfg(any(windows, test))]
+fn legacy_clear_cells(origin_y: i16, rows: usize, width: i16, height: i16) -> u32 {
+    let available = height.saturating_sub(origin_y.max(0)).max(0) as usize;
+    rows.min(available).saturating_mul(width.max(0) as usize) as u32
+}
+
+#[cfg(any(windows, test))]
+fn legacy_cursor_after_draw(
+    end_y: i16,
+    rows: usize,
+    cursor_row: usize,
+    cursor_col: usize,
+    ends_at_margin: bool,
+) -> (i16, i16) {
+    // Layout includes the extra blank row when immediate console wrapping has
+    // already moved past an exact-margin end. Never advance it a second time.
+    let end_row = rows.max(1 + usize::from(ends_at_margin)) - 1;
+    let distance = end_row.saturating_sub(cursor_row);
+    (
+        i16::try_from(cursor_col).unwrap_or(i16::MAX),
+        legacy_prompt_origin(end_y, distance),
+    )
+}
+
+#[cfg(windows)]
+mod legacy {
+    use super::*;
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, INVALID_HANDLE_VALUE},
+        System::Console::{
+            CONSOLE_SCREEN_BUFFER_INFO, COORD, FillConsoleOutputAttribute,
+            FillConsoleOutputCharacterW, GetConsoleScreenBufferInfo, GetStdHandle,
+            STD_OUTPUT_HANDLE, SetConsoleCursorPosition, WriteConsoleW,
+        },
+    };
+
+    fn checked(result: i32) -> io::Result<()> {
+        if result == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) struct LegacyConsole {
+        handle: HANDLE,
+    }
+
+    impl LegacyConsole {
+        pub(super) fn stdout() -> io::Result<Self> {
+            // SAFETY: standard output is borrowed; info validates the console.
+            let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let console = Self { handle };
+            console.info()?;
+            Ok(console)
+        }
+
+        fn info(&self) -> io::Result<CONSOLE_SCREEN_BUFFER_INFO> {
+            let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+            // SAFETY: borrowed console handle and writable output structure.
+            checked(unsafe { GetConsoleScreenBufferInfo(self.handle, &mut info) })?;
+            Ok(info)
+        }
+
+        fn position(&self, x: i16, y: i16) -> io::Result<()> {
+            // SAFETY: coordinates are derived from this buffer's current size.
+            checked(unsafe { SetConsoleCursorPosition(self.handle, COORD { X: x, Y: y }) })
+        }
+
+        pub(super) fn write_text(&mut self, text: &str) -> io::Result<()> {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let mut rest = units.as_slice();
+            while !rest.is_empty() {
+                let length = u32::try_from(rest.len()).map_err(io::Error::other)?;
+                let mut written = 0;
+                // SAFETY: UTF-16 input and writable count live across the call.
+                checked(unsafe {
+                    WriteConsoleW(
+                        self.handle,
+                        rest.as_ptr(),
+                        length,
+                        &mut written,
+                        std::ptr::null(),
+                    )
+                })?;
+                if written == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "console wrote no text",
+                    ));
+                }
+                rest = &rest[written as usize..];
+            }
+            Ok(())
+        }
+
+        pub(super) fn clear(&mut self, drawn: &Drawn) -> io::Result<()> {
+            let info = self.info()?;
+            let layout = drawn.layout(info.dwSize.X as usize);
+            let origin = legacy_prompt_origin(info.dwCursorPosition.Y, layout.cursor_row);
+            let cells = legacy_clear_cells(origin, layout.rows, info.dwSize.X, info.dwSize.Y);
+            let coord = COORD { X: 0, Y: origin };
+            self.position(0, origin)?;
+            let mut written = 0;
+            // SAFETY: the fill range is bounded by the live console buffer.
+            checked(unsafe {
+                FillConsoleOutputCharacterW(
+                    self.handle,
+                    u16::from(b' '),
+                    cells,
+                    coord,
+                    &mut written,
+                )
+            })?;
+            checked(unsafe {
+                FillConsoleOutputAttribute(
+                    self.handle,
+                    info.wAttributes,
+                    cells,
+                    coord,
+                    &mut written,
+                )
+            })?;
+            self.position(0, origin)
+        }
+
+        pub(super) fn draw(&mut self, drawn: &Drawn) -> io::Result<()> {
+            let layout = drawn.layout(self.info()?.dwSize.X as usize);
+            self.write_text(&drawn.prompt)?;
+            self.write_text(&drawn.text)?;
+            let end = self.info()?.dwCursorPosition;
+            let (x, y) = legacy_cursor_after_draw(
+                end.Y,
+                layout.rows,
+                layout.cursor_row,
+                layout.cursor_col,
+                layout.ends_at_margin,
+            );
+            self.position(x, y)
+        }
+
+        pub(super) fn commit(&mut self, drawn: Option<&Drawn>) -> io::Result<()> {
+            if let Some(drawn) = drawn {
+                let info = self.info()?;
+                let layout = drawn.layout(info.dwSize.X as usize);
+                let origin = legacy_prompt_origin(info.dwCursorPosition.Y, layout.cursor_row);
+                let end_y = (usize::from(origin as u16) + layout.rows - 1)
+                    .min(info.dwSize.Y.saturating_sub(1) as usize)
+                    as i16;
+                self.position(layout.end_col as i16, end_y)?;
+                if layout.ends_at_margin {
+                    return Ok(());
+                }
+            }
+            self.write_text("\r\n")
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::{
+            Foundation::{GENERIC_READ, GENERIC_WRITE},
+            Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE},
+            System::Console::{
+                AllocConsole, CONSOLE_TEXTMODE_BUFFER, CreateConsoleScreenBuffer,
+                ENABLE_PROCESSED_OUTPUT, ENABLE_WRAP_AT_EOL_OUTPUT, FreeConsole,
+                ReadConsoleOutputCharacterW, STD_ERROR_HANDLE, STD_INPUT_HANDLE, SetConsoleMode,
+                SetStdHandle,
+            },
+        };
+
+        struct Attachment(bool);
+        impl Drop for Attachment {
+            fn drop(&mut self) {
+                if self.0 {
+                    // SAFETY: only detach the console this test process allocated.
+                    unsafe { FreeConsole() };
+                }
+            }
+        }
+
+        #[test]
+        fn native_legacy_buffer_preserves_unicode_drafts_clear_wrap_and_scroll() {
+            // The inactive screen buffer never replaces the desktop's active
+            // buffer or changes another process's console modes.
+            let handles = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+                .map(|kind| (kind, unsafe { GetStdHandle(kind) }));
+            let _attachment = Attachment(unsafe { AllocConsole() } != 0);
+            for (kind, handle) in handles {
+                checked(unsafe { SetStdHandle(kind, handle) }).unwrap();
+            }
+            let handle = unsafe {
+                CreateConsoleScreenBuffer(
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    CONSOLE_TEXTMODE_BUFFER,
+                    std::ptr::null(),
+                )
+            };
+            assert_ne!(
+                handle,
+                INVALID_HANDLE_VALUE,
+                "{}",
+                io::Error::last_os_error()
+            );
+            let _owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+            checked(unsafe {
+                SetConsoleMode(handle, ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT)
+            })
+            .unwrap();
+            let console = LegacyConsole { handle };
+            let info = console.info().unwrap();
+            let width = info.dwSize.X as usize;
+            let height = info.dwSize.Y;
+            assert!(width > 4 && height > 4);
+            console.position(0, height - 2).unwrap();
+            let mut terminal = Terminal {
+                out: Output::<Vec<u8>>::LegacyWin32(console),
+                mode: Mode::Interactive,
+                columns: Box::new(move || Some(width)),
+                drawn: None,
+            };
+            let text = "\u{42f}".repeat(width * 2 + 3);
+            terminal.redraw_prompt(None, (&text, 4)).unwrap();
+            let read = || {
+                let mut buffer = vec![0u16; width * height as usize];
+                let mut count = 0;
+                checked(unsafe {
+                    ReadConsoleOutputCharacterW(
+                        handle,
+                        buffer.as_mut_ptr(),
+                        buffer.len() as u32,
+                        COORD { X: 0, Y: 0 },
+                        &mut count,
+                    )
+                })
+                .unwrap();
+                String::from_utf16(&buffer[..count as usize]).unwrap()
+            };
+            assert!(read().contains(&format!("> {text}")));
+            terminal
+                .show_with_edit(b"Incoming\n", None, Some((&text, 4)))
+                .unwrap();
+            let buffer = read();
+            assert_eq!(buffer.matches(&format!("> {text}")).count(), 1);
+            assert!(buffer.contains("Incoming"));
+            let Output::LegacyWin32(console) = &terminal.out else {
+                unreachable!()
+            };
+            let cursor = console.info().unwrap().dwCursorPosition;
+            assert_eq!((cursor.X, cursor.Y), (4, height - 3));
+            terminal.redraw_prompt(None, ("\u{42f}", 2)).unwrap();
+            let buffer = read();
+            assert_eq!(
+                buffer.matches("\u{42f}").count(),
+                1,
+                "old wrapped text must be erased"
+            );
+            terminal.commit_input().unwrap();
+            let margin = "x".repeat(width - 2);
+            terminal.redraw_prompt(None, (&margin, 0)).unwrap();
+            let Output::LegacyWin32(console) = &terminal.out else {
+                unreachable!()
+            };
+            let before = console.info().unwrap().dwCursorPosition;
+            terminal.commit_input().unwrap();
+            let Output::LegacyWin32(console) = &terminal.out else {
+                unreachable!()
+            };
+            let after = console.info().unwrap().dwCursorPosition;
+            assert_eq!(after.X, 0);
+            assert_eq!(after.Y, (before.Y + 1).min(height - 1));
+            assert!(read().contains(&format!("> {margin}")));
+        }
     }
 }
 
@@ -840,7 +1196,11 @@ mod tests {
         сохраняя введённый текст и показывая курсор в том месте, где продолжается правка.";
 
     fn replay(terminal: &mut Terminal<Vec<u8>>, screen: &mut Screen) {
-        screen.apply(&std::mem::take(&mut terminal.out));
+        match &mut terminal.out {
+            Output::Vt(out) => screen.apply(&std::mem::take(out)),
+            #[cfg(windows)]
+            Output::LegacyWin32(_) => unreachable!(),
+        }
     }
 
     fn terminal_at(columns: usize) -> Terminal<Vec<u8>> {
@@ -849,6 +1209,47 @@ mod tests {
             Mode::Interactive,
             Box::new(move || Some(columns)),
         )
+    }
+
+    #[test]
+    fn legacy_origin_and_clear_ranges_stay_inside_the_buffer() {
+        assert_eq!(legacy_prompt_origin(10, 0), 10);
+        assert_eq!(legacy_prompt_origin(10, 3), 7);
+        assert_eq!(legacy_prompt_origin(1, 3), 0);
+        assert_eq!(legacy_prompt_origin(20, usize::MAX), 0);
+        assert_eq!(legacy_clear_cells(7, 3, 80, 25), 240);
+        assert_eq!(legacy_clear_cells(23, 3, 80, 25), 160);
+        assert_eq!(legacy_clear_cells(25, 3, 80, 25), 0);
+        assert_eq!(legacy_clear_cells(0, usize::MAX, 80, 25), 2000);
+    }
+
+    #[test]
+    fn legacy_cursor_uses_real_end_position_after_wrap_and_scroll() {
+        for (text, cursor, width, end_y, expected) in [
+            ("abc", 1, 20, 10, (3, 10)),
+            (
+                "\u{42f}\u{42f}\u{42f}\u{42f}\u{42f}\u{42f}\u{42f}\u{42f}\u{42f}\u{42f}\u{42f}",
+                18,
+                10,
+                11,
+                (1, 11),
+            ),
+            ("12345678", 0, 10, 11, (2, 10)),
+            ("12345678", 8, 10, 11, (0, 11)),
+            ("123456789012345678901", 4, 10, 24, (6, 22)),
+        ] {
+            let layout = prompt_layout("> ", text, cursor, width);
+            assert_eq!(
+                legacy_cursor_after_draw(
+                    end_y,
+                    layout.rows,
+                    layout.cursor_row,
+                    layout.cursor_col,
+                    layout.ends_at_margin
+                ),
+                expected
+            );
+        }
     }
 
     fn type_key(
@@ -1196,9 +1597,17 @@ mod tests {
         );
         terminal.show(b"", Some("Friend")).unwrap();
         terminal.show(&lines, Some("Friend")).unwrap();
-        assert_eq!(terminal.out.flushes, 1);
+        #[cfg(not(windows))]
+        let Output::Vt(out) = &terminal.out;
+        #[cfg(windows)]
+        let out = match &terminal.out {
+            Output::Vt(out) => out,
+            #[cfg(windows)]
+            Output::LegacyWin32(_) => unreachable!(),
+        };
+        assert_eq!(out.flushes, 1);
         assert_eq!(
-            terminal.out.bytes,
+            out.bytes,
             b"[12:00] \"Friend: A\": hello\n[12:00] Friend: A: hello\\r\\n \n"
         );
     }

@@ -349,6 +349,10 @@ mod unix {
     }
 
     impl TerminalInput {
+        pub fn uses_legacy_console(&self) -> bool {
+            false
+        }
+
         pub fn open() -> io::Result<Self> {
             Ok(Self {
                 _raw_mode: RawMode::enter()?,
@@ -416,10 +420,11 @@ mod windows {
     use windows_sys::Win32::System::Console::{
         CONSOLE_SCREEN_BUFFER_INFO, DISABLE_NEWLINE_AUTO_RETURN, ENABLE_ECHO_INPUT,
         ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT,
-        ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode,
-        GetConsoleScreenBufferInfo, GetNumberOfConsoleInputEvents, GetStdHandle, INPUT_RECORD,
-        KEY_EVENT, KEY_EVENT_RECORD, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED,
-        RIGHT_CTRL_PRESSED, ReadConsoleInputW, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+        ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        ENABLE_WRAP_AT_EOL_OUTPUT, GetConsoleMode, GetConsoleScreenBufferInfo,
+        GetNumberOfConsoleInputEvents, GetStdHandle, INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD,
+        LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED,
+        ReadConsoleInputW, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
     };
 
     pub fn terminal_columns() -> Option<usize> {
@@ -481,6 +486,7 @@ mod windows {
     pub struct TerminalInput {
         input: ConsoleMode,
         _output: ConsoleMode,
+        vt_output: bool,
         repeated: Option<(Key, u16)>,
         high_surrogate: Option<u16>,
     }
@@ -494,20 +500,40 @@ mod windows {
                     | ENABLE_ECHO_INPUT
                     | ENABLE_PROCESSED_INPUT
                     | ENABLE_VIRTUAL_TERMINAL_INPUT,
-            )?;
+            )
+            .or_else(|_| {
+                ConsoleMode::change(
+                    STD_INPUT_HANDLE,
+                    0,
+                    ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT,
+                )
+            })?;
             let output = ConsoleMode::change(
                 STD_OUTPUT_HANDLE,
                 ENABLE_PROCESSED_OUTPUT
                     | ENABLE_VIRTUAL_TERMINAL_PROCESSING
                     | DISABLE_NEWLINE_AUTO_RETURN,
                 0,
-            )?;
+            );
+            let vt_output = output.is_ok();
+            let output = output.or_else(|_| {
+                ConsoleMode::change(
+                    STD_OUTPUT_HANDLE,
+                    ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT,
+                    ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN,
+                )
+            })?;
             Ok(Self {
                 input,
                 _output: output,
+                vt_output,
                 repeated: None,
                 high_surrogate: None,
             })
+        }
+
+        pub fn uses_legacy_console(&self) -> bool {
+            !self.vt_output
         }
 
         pub fn next(&mut self) -> io::Result<Option<InputEvent>> {
