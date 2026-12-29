@@ -34,7 +34,8 @@ pub fn now() -> String {
 pub fn at(ts_unix: u64) -> String {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{
-        FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx,
+        DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation,
+        GetTimeZoneInformationForYear, SystemTimeToTzSpecificLocalTime, TIME_ZONE_INFORMATION,
     };
 
     let Some(ticks) = ts_unix
@@ -49,10 +50,26 @@ pub fn at(ts_unix: u64) -> String {
     };
     let mut utc = SYSTEMTIME::default();
     let mut local = SYSTEMTIME::default();
-    // The null time-zone pointer selects the current system's time zone.
-    if unsafe { FileTimeToSystemTime(&file, &mut utc) } == 0
-        || unsafe { SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, &mut local) } == 0
-    {
+    // SAFETY: both structures are live, correctly sized output/input buffers.
+    if unsafe { FileTimeToSystemTime(&file, &mut utc) } == 0 {
+        return "--:--".into();
+    }
+    let mut dynamic = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    let mut zone = TIME_ZONE_INFORMATION::default();
+    // Resolve the historical year's DST rules, not today's UTC offset.
+    // SAFETY: writable zone buffers remain live through the conversion.
+    let historical = unsafe {
+        GetDynamicTimeZoneInformation(&mut dynamic) != u32::MAX
+            && GetTimeZoneInformationForYear(utc.wYear, &dynamic, &mut zone) != 0
+    };
+    let zone = if historical {
+        &zone as *const _
+    } else {
+        // The null pointer asks Windows for its current time-zone rules.
+        std::ptr::null()
+    };
+    // SAFETY: zone is null or a live initialized structure; utc/local are live.
+    if unsafe { SystemTimeToTzSpecificLocalTime(zone, &utc, &mut local) } == 0 {
         return "--:--".into();
     }
     format!("{:02}:{:02}", local.wHour, local.wMinute)
@@ -62,11 +79,27 @@ pub fn at(ts_unix: u64) -> String {
 mod tests {
     #[test]
     fn local_clock_has_hours_and_minutes() {
-        for time in [super::now(), super::at(1_700_000_000)] {
+        for time in [
+            super::now(),
+            super::at(1_704_067_200),
+            super::at(1_720_000_000),
+        ] {
             assert_eq!(time.len(), 5);
             let (hour, minute) = time.split_once(':').unwrap();
             assert!(hour.parse::<u32>().unwrap() < 24);
             assert!(minute.parse::<u32>().unwrap() < 60);
         }
+    }
+
+    #[test]
+    fn unrepresentable_timestamp_has_no_clock() {
+        assert_eq!(super::at(u64::MAX), "--:--");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn filetime_out_of_range_has_no_clock() {
+        // Multiplication fits u64, but FILETIME rejects its high bit.
+        assert_eq!(super::at(1_000_000_000_000), "--:--");
     }
 }
