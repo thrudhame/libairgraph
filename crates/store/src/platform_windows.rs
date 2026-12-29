@@ -11,14 +11,14 @@ use std::{
     },
 };
 use windows_sys::Win32::{
-    Foundation::{HANDLE, INVALID_HANDLE_VALUE},
+    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
     Security::{
         ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAceEx, DACL_SECURITY_INFORMATION,
         EqualSid, GetAce, GetKernelObjectSecurity, GetSecurityDescriptorControl,
         GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, InitializeAcl,
         InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED,
         SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
-        SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_USER, TokenUser,
+        SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
@@ -28,6 +28,7 @@ use windows_sys::Win32::{
         GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
         OPEN_EXISTING,
     },
+    System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
 fn bool_result(result: i32) -> io::Result<()> {
@@ -73,19 +74,34 @@ pub fn available_bytes(path: &Path) -> io::Result<u64> {
     Ok(bytes)
 }
 
+struct ProcessToken(HANDLE);
+
+impl ProcessToken {
+    fn open() -> io::Result<Self> {
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: the current process handle is valid and the output is writable.
+        bool_result(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) })?;
+        Ok(Self(handle))
+    }
+}
+
+impl Drop for ProcessToken {
+    fn drop(&mut self) {
+        // SAFETY: OpenProcessToken gave this guard sole ownership of the handle.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
 /// Aligned fixed buffers exceed TOKEN_USER plus SECURITY_MAX_SID_SIZE. Failure
 /// (including a larger future structure) is propagated, never truncated.
 fn with_user<T>(action: impl FnOnce(PSID) -> io::Result<T>) -> io::Result<T> {
     let mut token = [0u64; 128];
     let mut needed = 0;
-    // GetCurrentProcessToken is the Windows 8+ SDK pseudo-handle macro ((HANDLE)-4).
-    // It requires only TOKEN_QUERY and is not owned/closed. Microsoft documents
-    // pseudo-token handles as valid anywhere a query token handle is required.
-    let process_token = -4isize as HANDLE;
-    // SAFETY: aligned writable buffer of the declared size; query-only pseudo handle.
+    let process_token = ProcessToken::open()?;
+    // SAFETY: aligned writable buffer and a live, owned query token handle.
     unsafe {
         bool_result(GetTokenInformation(
-            process_token,
+            process_token.0,
             TokenUser,
             token.as_mut_ptr().cast(),
             size_of_val(&token) as u32,
@@ -310,6 +326,22 @@ pub fn sync_publication(_directory: &File, current: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_token_queries_current_user() {
+        let token = ProcessToken::open().unwrap();
+        let mut flags = 0;
+        // SAFETY: the guard owns a live handle and flags is writable.
+        assert_ne!(
+            unsafe { windows_sys::Win32::Foundation::GetHandleInformation(token.0, &mut flags) },
+            0
+        );
+        with_user(|sid| {
+            assert!(!sid.is_null());
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn windows_paths_reject_nul_and_preserve_unicode() {

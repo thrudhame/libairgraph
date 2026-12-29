@@ -365,6 +365,7 @@ fn answer_data(kind: Kind, mut data: &[u8]) -> Option<Answer> {
     }
 }
 
+#[cfg(not(windows))]
 fn resolver_address(text: &str) -> Option<SocketAddr> {
     if let Some((ip, zone)) = text.split_once('%') {
         return Some(SocketAddrV6::new(ip.parse().ok()?, DNS_PORT, 0, zone.parse().ok()?).into());
@@ -387,47 +388,259 @@ fn system_servers() -> io::Result<Vec<SocketAddr>> {
 
 #[cfg(windows)]
 fn system_servers() -> io::Result<Vec<SocketAddr>> {
-    use std::process::Command;
+    windows_dns::system_servers()
+}
 
-    let mut servers = Vec::new();
-    if let Ok(output) = Command::new("ipconfig").arg("/all").output()
-        && output.status.success()
-    {
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut in_servers = false;
-        for line in text.lines().map(str::trim) {
-            if let Some(value) = line
-                .strip_prefix("DNS Servers")
-                .and_then(|line| line.split_once(':').map(|(_, value)| value))
-            {
-                in_servers = true;
-                servers.extend(resolver_address(value.trim()));
-            } else if in_servers {
-                let address = resolver_address(line);
-                in_servers = address.is_some();
-                servers.extend(address);
+#[cfg(any(windows, test))]
+fn filter_system_dns_ips(ips: impl IntoIterator<Item = IpAddr>) -> Vec<SocketAddr> {
+    let mut seen = BTreeSet::new();
+    ips.into_iter()
+        .filter(|ip| {
+            !ip.to_canonical().is_unspecified()
+                && !matches!(
+                    ip,
+                    IpAddr::V6(ip)
+                        if matches!(ip.segments(), [0xfec0, 0, 0, 0xffff, 0, 0, 0, 1..=3])
+                )
+                && seen.insert(*ip)
+        })
+        .map(|ip| SocketAddr::new(ip, DNS_PORT))
+        .collect()
+}
+
+#[cfg(any(windows, test))]
+fn filter_system_dns_addresses(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let allowed: BTreeSet<_> = filter_system_dns_ips(addresses.iter().map(SocketAddr::ip))
+        .into_iter()
+        .map(|address| address.ip())
+        .collect();
+    let mut seen = BTreeSet::new();
+    addresses
+        .into_iter()
+        // Keep IPv6 scope IDs from the adapter, including distinct scopes of
+        // the same link-local resolver. IpAddr alone cannot represent them.
+        .filter(|address| allowed.contains(&address.ip()) && seen.insert(*address))
+        .collect()
+}
+
+#[cfg(windows)]
+mod windows_dns {
+    use super::*;
+    use std::mem::size_of;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, NO_ERROR},
+        NetworkManagement::{
+            IpHelper::{
+                GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST,
+                GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+            },
+            Ndis::{IfOperStatusDown, IfOperStatusUp},
+        },
+        Networking::WinSock::{
+            AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6, SOCKET_ADDRESS,
+        },
+    };
+
+    // SAFETY: callers supply a SOCKET_ADDRESS backed by the live API buffer
+    // (or a test-owned sockaddr). Read lengths before interpreting either form.
+    unsafe fn dns_address(address: SOCKET_ADDRESS) -> Option<SocketAddr> {
+        if address.lpSockaddr.is_null() || address.iSockaddrLength < size_of::<u16>() as i32 {
+            return None;
+        }
+        let family = unsafe { std::ptr::read_unaligned(address.lpSockaddr.cast::<u16>()) };
+        match family {
+            AF_INET if address.iSockaddrLength >= size_of::<SOCKADDR_IN>() as i32 => {
+                let socket =
+                    unsafe { std::ptr::read_unaligned(address.lpSockaddr.cast::<SOCKADDR_IN>()) };
+                let ip = Ipv4Addr::from(unsafe { socket.sin_addr.S_un.S_addr }.to_ne_bytes());
+                Some(SocketAddr::new(ip.into(), DNS_PORT))
             }
+            AF_INET6 if address.iSockaddrLength >= size_of::<SOCKADDR_IN6>() as i32 => {
+                let socket =
+                    unsafe { std::ptr::read_unaligned(address.lpSockaddr.cast::<SOCKADDR_IN6>()) };
+                let ip = Ipv6Addr::from(unsafe { socket.sin6_addr.u.Byte });
+                let scope = unsafe { socket.Anonymous.sin6_scope_id };
+                Some(SocketAddrV6::new(ip, DNS_PORT, 0, scope).into())
+            }
+            _ => None,
         }
     }
-    if servers.is_empty() {
-        // The ipconfig field label is localized. This cmdlet emits address
-        // values directly, without relying on any localized field labels.
-        let output = Command::new("powershell.exe")
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "(Get-DnsClientServerAddress).ServerAddresses",
-            ])
-            .output()?;
-        if output.status.success() {
-            servers.extend(
-                String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .filter_map(|line| resolver_address(line.trim())),
+
+    pub(super) fn system_servers() -> io::Result<Vec<SocketAddr>> {
+        let mut bytes = 16 * 1024u32;
+        for _ in 0..3 {
+            // u64 storage supplies the alignment required by the linked adapter
+            // structures. Keep the buffer alive until all addresses are copied.
+            let mut buffer = vec![0u64; (bytes as usize).div_ceil(size_of::<u64>())];
+            let first = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+            let capacity = buffer.len() * size_of::<u64>();
+            bytes = u32::try_from(capacity).map_err(io::Error::other)?;
+            // SAFETY: aligned, writable buffer with the declared capacity.
+            let status = unsafe {
+                GetAdaptersAddresses(
+                    u32::from(AF_UNSPEC),
+                    GAA_FLAG_SKIP_UNICAST
+                        | GAA_FLAG_SKIP_ANYCAST
+                        | GAA_FLAG_SKIP_MULTICAST
+                        | GAA_FLAG_SKIP_FRIENDLY_NAME,
+                    std::ptr::null(),
+                    first,
+                    &mut bytes,
+                )
+            };
+            if status == ERROR_BUFFER_OVERFLOW {
+                continue;
+            }
+            if status == ERROR_NO_DATA {
+                return Ok(Vec::new());
+            }
+            if status != NO_ERROR {
+                return Err(io::Error::from_raw_os_error(status as i32));
+            }
+            let mut up = Vec::new();
+            let mut fallback = Vec::new();
+            let mut adapter = first;
+            // SAFETY: successful GetAdaptersAddresses returns linked structures
+            // and sockaddr pointers inside the live aligned buffer.
+            unsafe {
+                while !adapter.is_null() {
+                    let current = &*adapter;
+                    if current.OperStatus != IfOperStatusDown {
+                        let addresses = if current.OperStatus == IfOperStatusUp {
+                            &mut up
+                        } else {
+                            &mut fallback
+                        };
+                        let mut dns = current.FirstDnsServerAddress;
+                        while !dns.is_null() {
+                            addresses.extend(dns_address((*dns).Address));
+                            dns = (*dns).Next;
+                        }
+                    }
+                    adapter = current.Next;
+                }
+            }
+            return Ok(select_system_dns_addresses(up, fallback));
+        }
+        Err(io::Error::other("DNS adapter list kept changing"))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn native_dns_enumeration_returns_usable_resolvers() {
+            let servers = system_servers().unwrap();
+            assert!(
+                !servers.is_empty(),
+                "test guest must have a configured resolver"
             );
+            assert!(
+                servers
+                    .iter()
+                    .all(|server| server.port() == 53 && !server.ip().is_unspecified())
+            );
+            eprintln!("Native DNS resolvers: {servers:?}");
+        }
+
+        #[test]
+        fn sockaddr_decoding_checks_lengths_and_preserves_scope() {
+            let mut socket = SOCKADDR_IN6::default();
+            socket.sin6_family = AF_INET6;
+            socket.sin6_addr.u.Byte = "fe80::53".parse::<Ipv6Addr>().unwrap().octets();
+            socket.Anonymous.sin6_scope_id = 7;
+            let mut address = SOCKET_ADDRESS {
+                lpSockaddr: (&mut socket as *mut SOCKADDR_IN6).cast(),
+                iSockaddrLength: size_of::<SOCKADDR_IN6>() as i32,
+            };
+            // SAFETY: address points to the initialized test-owned sockaddr.
+            assert_eq!(
+                unsafe { dns_address(address) },
+                Some("[fe80::53%7]:53".parse().unwrap())
+            );
+            address.iSockaddrLength -= 1;
+            assert_eq!(unsafe { dns_address(address) }, None);
+            address.iSockaddrLength = 1;
+            assert_eq!(unsafe { dns_address(address) }, None);
+            address.lpSockaddr = std::ptr::null_mut();
+            assert_eq!(unsafe { dns_address(address) }, None);
         }
     }
-    Ok(servers)
+}
+
+#[cfg(any(windows, test))]
+fn select_system_dns_addresses(up: Vec<SocketAddr>, fallback: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let up = filter_system_dns_addresses(up);
+    if up.is_empty() {
+        filter_system_dns_addresses(fallback)
+    } else {
+        up
+    }
+}
+
+#[cfg(test)]
+mod system_dns_tests {
+    use super::*;
+
+    #[test]
+    fn system_dns_selection_falls_back_when_up_has_no_usable_resolver() {
+        let fallback = vec!["192.0.2.53:53".parse().unwrap()];
+        for up in [
+            Vec::new(),
+            vec!["[fec0:0:0:ffff::1]:53".parse().unwrap()],
+            vec!["0.0.0.0:53".parse().unwrap(), "[::]:53".parse().unwrap()],
+        ] {
+            assert_eq!(select_system_dns_addresses(up, fallback.clone()), fallback);
+        }
+    }
+
+    #[test]
+    fn system_dns_selection_prefers_usable_up_resolvers_and_keeps_scopes() {
+        let up = vec![
+            "[fe80::53%7]:53".parse().unwrap(),
+            "[fe80::53%8]:53".parse().unwrap(),
+            "[fe80::53%7]:53".parse().unwrap(),
+        ];
+        let fallback = vec!["192.0.2.53:53".parse().unwrap()];
+        assert_eq!(select_system_dns_addresses(up.clone(), fallback), up[..2]);
+    }
+
+    #[test]
+    fn system_dns_filters_placeholders_unspecified_and_duplicates_in_order() {
+        let input = [
+            "0.0.0.0",
+            "::",
+            "fec0:0:0:ffff::1",
+            "fec0:0:0:ffff::2",
+            "fec0:0:0:ffff::3",
+            "192.0.2.53",
+            "2001:db8::53",
+            "192.0.2.53",
+            "fec0:0:0:ffff::4",
+        ];
+        assert_eq!(
+            filter_system_dns_ips(input.map(|ip| ip.parse().unwrap())),
+            [
+                "192.0.2.53:53",
+                "[2001:db8::53]:53",
+                "[fec0:0:0:ffff::4]:53"
+            ]
+            .map(|address| address.parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn system_dns_keeps_distinct_ipv6_scopes() {
+        let input = [
+            "[fe80::53%7]:53",
+            "[fe80::53%8]:53",
+            "[fe80::53%7]:53",
+            "[::]:53",
+        ];
+        assert_eq!(
+            filter_system_dns_addresses(input.map(|address| address.parse().unwrap()).to_vec()),
+            ["[fe80::53%7]:53", "[fe80::53%8]:53"].map(|address| address.parse().unwrap())
+        );
+    }
 }

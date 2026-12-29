@@ -62,7 +62,7 @@ rand_core_10 = { package = "rand_core", version = "0.10", default-features = fal
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
 socket2 = { version = "0.6", default-features = false }
 libc = { version = "0.2", default-features = false, features = ["std"] }
-windows-sys = { version = "0.61", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+windows-sys = { version = "0.61", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }

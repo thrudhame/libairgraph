@@ -15,7 +15,62 @@ The working ABI and artifacts are unpublished; no release signing or packaging.
 Toolchain, artifact and route receipts are kept under
 `~/TemporaryFiles/airgraph/plans/libairgraph/evidence/s5/`.
 
-## Windows cross-build
+## Windows 7 SP1 baseline cross-build
+
+The Windows baseline is Windows 7 SP1 or newer. One Win7-baseline binary
+per architecture covers that architecture through Windows 11. The current
+build is x86-64; i686 runtime qualification remains separate. Vista and XP
+are not supported by this target.
+
+Run Linux tests and cross-builds only in the dedicated project LXC
+CT 813 (`libairgraph-dev-build`, `10.4.10.220`) on agora, as `tester` in
+`/home/tester/libairgraph/work/win7-compat/`. Use its Rust 1.95.0 toolchain
+with matching `rust-src` and Debian 13's `x86_64-w64-mingw32-gcc`, whose
+runtime targets the inbox `msvcrt.dll`, not UCRT. No packages are needed
+on the physical host.
+
+Inside that container:
+
+```sh
+export CARGO_HOME=/home/tester/libairgraph/cargo
+export RUSTUP_HOME=/home/tester/libairgraph/rustup
+export PATH="$CARGO_HOME/bin:$PATH"
+export TMPDIR=/home/tester/libairgraph/tmp
+export CARGO_TARGET_DIR="$PWD/target"
+export CARGO_BUILD_JOBS=6
+RUSTC_BOOTSTRAP=1 CARGO_TARGET_X86_64_WIN7_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+  cargo +1.95.0 build --release --locked --offline -Z build-std=std,panic_unwind \
+  --target x86_64-win7-windows-gnu -p airgraph-chat
+EXE="$CARGO_TARGET_DIR/x86_64-win7-windows-gnu/release/airgraph-chat.exe"
+bash scripts/check-win-artifact.sh --win7 "$EXE"
+sha256sum "$EXE"
+```
+
+The Win7 targets are Tier 3: `rustup target add` does not provide their
+standard library. This route deliberately opts the pinned stable compiler
+into unstable `build-std` using `RUSTC_BOOTSTRAP=1`; it is not a claim of
+stable Cargo support. Provision the matching std-build dependencies in the
+container's Cargo cache before the offline command. Keep `Cargo.lock`
+unchanged, and audit the final executable after every toolchain change.
+
+`PASS windows7 cross-build (not executed)` checks x86-64 PE32+ or i386 PE32,
+baseline system DLLs, no UCRT or external GNU runtime DLLs, and no hard
+imports of `ProcessPrng`, address waits/wakes, precise system time,
+`GetHostNameW`, or `SystemTimeToTzSpecificLocalTimeEx`. This is an import
+regression gate, not complete OS compatibility certification or execution
+evidence. The default checker invocation remains available for modern
+Windows builds.
+
+Native store/chat tests and execution of the cross-built EXE use VM 815
+(`tester@10.4.10.165`) through the pinned project SSH route. Preserve the
+LAN ring on UDP 1710 and soak agent on UDP 1718, keep C: above 1.5 GiB
+free, and remove only the task-owned workspace afterwards. The Win7
+backend uses real process tokens, annual time-zone rules, native adapter
+DNS discovery, and native Unicode console output when VT is unavailable.
+Modern-Windows tests do not establish real Windows 7 SP1 execution;
+qualification on a real Win7 SP1 machine is still required.
+
+## Historical modern Windows cross-build
 
 In the owned `libairgraph-s5-integration` VM on Ark, set disk-backed
 `TMPDIR` and `CARGO_TARGET_DIR`, use Rust 1.95.0, and install the guest's
