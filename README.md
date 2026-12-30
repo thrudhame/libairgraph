@@ -1,7 +1,8 @@
 # libairgraph
 
 Rust implementation of the Airgraph peer-to-peer messaging protocol, with a
-C API, a terminal chat client, and a low-level node CLI.
+C API, a terminal chat client, a [Qt desktop pilot](desktop/README.md)
+with contact QR scanning, and a low-level node CLI.
 
 **Experimental:** the implementation follows draft-10 with provisional wire
 formats, a working C API, and evolving storage formats. Package version

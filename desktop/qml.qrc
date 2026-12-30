@@ -1,0 +1,1 @@
+<RCC><qresource prefix="/"><file alias="Main.qml">qml/Main.qml</file><file alias="PlainLabel.qml">qml/PlainLabel.qml</file><file alias="Startup.qml">qml/Startup.qml</file></qresource></RCC>
