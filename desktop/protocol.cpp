@@ -36,8 +36,45 @@ QString command(const QString &verb, const QStringList &arguments)
     return "/" + verb + (arguments.isEmpty() ? QString() : " " + arguments.join(' '));
 }
 
+QStringList normalizedLines(const QStringList &lines)
+{
+    QStringList result;
+    for (const auto &line : lines) {
+        const auto value = line.trimmed();
+        if (!value.isEmpty())
+            result << value;
+    }
+    return result;
+}
+
+QString recentTail(const QString &text)
+{
+    constexpr int limit = 64 * 1024;
+    int cut = qMax(0, text.size() - limit);
+    if (cut > 0 && text[cut].isLowSurrogate() && text[cut - 1].isHighSurrogate())
+        ++cut;
+    return text.mid(cut);
+}
+
+ProbeOutput probeOutput(const QString &line)
+{
+    static const QRegularExpression timestamp(QStringLiteral("^\\[(?:[0-9]{2}:[0-9]{2}|--:--)\\]"));
+    // Labels may contain brackets. Match the complete participant format, not
+    // a marker somewhere in a label or message, and reject live timestamps first.
+    static const QRegularExpression status(QStringLiteral(
+        R"(^\[[^\r\n]+\] Probe (?:summary: [0-9]+/[0-9]+ replies\.|[0-9]+ submitted \(send_ms=-?[0-9]+\)\.|[0-9]+ timed out after 10 minutes\.|[0-9]+: there=-?[0-9]+ms back=-?[0-9]+ms rtt=-?[0-9]+ms \(one-way uncorrected; send_ms=-?[0-9]+ bot_recv_ms=-?[0-9]+ bot_send_ms=-?[0-9]+ recv_ms=-?[0-9]+ reply_entry=[0-9a-f]{64}\))$)"));
+    static const QRegularExpression metric(QStringLiteral(
+        R"(^\[[^\r\n]+\] (?:there \(uncorrected\)|back \(uncorrected\)|round trip) ms: min=-?[0-9]+ median=-?[0-9]+ p90=-?[0-9]+ max=-?[0-9]+$)"));
+    if (timestamp.match(line).hasMatch())
+        return ProbeOutput::None;
+    if (status.match(line).hasMatch())
+        return ProbeOutput::Status;
+    return metric.match(line).hasMatch() ? ProbeOutput::Metric : ProbeOutput::None;
+}
+
 QStringList arguments(const QString &kit, const QVariantMap &options, QString *error)
 {
+    error->clear();
     QStringList result = {"--plain", "--data", kit};
     if (kit.isEmpty() || !singleLine(kit)) {
         *error = "Choose a data folder without line breaks.";
@@ -54,7 +91,7 @@ QStringList arguments(const QString &kit, const QVariantMap &options, QString *e
             result << "--" + key << value;
     }
     for (const auto &key : {QStringLiteral("seed"), QStringLiteral("domain")}) {
-        for (const auto &value : options.value(key).toStringList()) {
+        for (const auto &value : normalizedLines(options.value(key).toStringList())) {
             if (value.isEmpty() || !singleLine(value)) {
                 *error = "Each seed or domain must be a nonempty single line.";
                 return {};

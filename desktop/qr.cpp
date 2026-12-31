@@ -79,9 +79,18 @@ bool CardTools::reviewText(const QString &text)
 }
 bool CardTools::openImage(const QUrl &url)
 {
-    if (!url.isLocalFile())
-        return reviewText({});
+    clearReview();
+    if (!url.isLocalFile()) {
+        m_error = "Choose a local QR image file.";
+        emit changed();
+        return false;
+    }
     const QImage image(url.toLocalFile());
+    if (image.isNull()) {
+        m_error = "Could not read the QR image. Choose a readable image file.";
+        emit changed();
+        return false;
+    }
     return reviewText(CardQr::decode(image));
 }
 bool CardTools::saveImage(const QUrl &url)
@@ -106,11 +115,12 @@ public:
     explicit ScannerRunnable(CardScanner *owner) : m_owner(owner) {}
     QVideoFrame run(QVideoFrame *input, const QVideoSurfaceFormat &, RunFlags) override
     {
-        if (!input || !input->isValid() || !m_owner->isActive())
+        const auto epoch = m_owner->scanEpoch();
+        if (!input || !input->isValid() || !(epoch & 1))
             return input ? *input : QVideoFrame();
         QVideoFrame frame(*input);
         if (!frame.map(QAbstractVideoBuffer::ReadOnly)) {
-            m_owner->failed("Cannot read camera frames. Try a QR image or paste the card.");
+            m_owner->failed("Cannot read camera frames. Try a QR image or paste the card.", epoch);
             return *input;
         }
         QImage image;
@@ -130,11 +140,11 @@ public:
         if (image.isNull())
             image = frame.image();
         if (image.isNull()) {
-            m_owner->failed("Unsupported camera frame format. Try a QR image or paste the card.");
+            m_owner->failed("Unsupported camera frame format. Try a QR image or paste the card.", epoch);
         } else {
             const auto text = CardQr::decode(image);
             if (!text.isEmpty())
-                m_owner->decoded(text);
+                m_owner->decoded(text, epoch);
         }
         return *input;
     }
@@ -142,17 +152,34 @@ private:
     CardScanner *m_owner;
 };
 QVideoFilterRunnable *CardScanner::createFilterRunnable() { return new ScannerRunnable(this); }
+CardScanner::CardScanner(QObject *parent) : QAbstractVideoFilter(parent)
+{
+    m_epoch.store(isActive() ? 1 : 0);
+    connect(this, &QAbstractVideoFilter::activeChanged, this, &CardScanner::activationChanged);
+}
+void CardScanner::activationChanged()
+{
+    m_epoch.store(((m_epoch.load() + 2) & ~quint64(1)) | quint64(isActive()));
+}
 void CardScanner::decoded(const QString &text)
 {
-    QMetaObject::invokeMethod(this, [this, text] {
-        if (isActive())
+    decoded(text, scanEpoch());
+}
+void CardScanner::decoded(const QString &text, quint64 epoch)
+{
+    QMetaObject::invokeMethod(this, [this, text, epoch] {
+        if ((epoch & 1) && scanEpoch() == epoch)
             emit found(text);
     }, Qt::QueuedConnection);
 }
 void CardScanner::failed(const QString &message)
 {
-    QMetaObject::invokeMethod(this, [this, message] {
-        if (isActive())
+    failed(message, scanEpoch());
+}
+void CardScanner::failed(const QString &message, quint64 epoch)
+{
+    QMetaObject::invokeMethod(this, [this, message, epoch] {
+        if ((epoch & 1) && scanEpoch() == epoch)
             emit error(message);
     }, Qt::QueuedConnection);
 }

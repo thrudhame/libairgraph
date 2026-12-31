@@ -6,6 +6,7 @@ import QtQuick.Dialogs 1.3 as Native
 ScrollView {
     id: setup
     property var backend
+    Component.onCompleted: kit.text = backend.lastKit
     clip: true
     contentWidth: availableWidth
     function openKit() {
@@ -38,7 +39,7 @@ ScrollView {
             Button { text: "Default private folder"; onClicked: kit.text = backend.defaultKit }
             Button { text: "Existing CLI folder..."; onClicked: folder.open() }
         }
-        TextField { id: kit; objectName: "kitPath"; text: backend.lastKit; placeholderText: "Data folder"; Layout.fillWidth: true; selectByMouse: true }
+        TextField { id: kit; objectName: "kitPath"; placeholderText: "Data folder"; Layout.fillWidth: true; selectByMouse: true }
         Button { objectName: "openKit"; text: backend.running ? "Starting..." : "Open kit"; enabled: !backend.running; highlighted: true; onClicked: setup.openKit() }
         CheckBox { id: advanced; objectName: "advanced"; text: "Network and serving options" }
         GridLayout {

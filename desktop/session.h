@@ -43,7 +43,7 @@ public:
     bool stopping() const { return m_stopping; }
     bool serveOnly() const { return m_serveOnly; }
     QString network() const { return m_network; }
-    QString diagnostic() const { return m_diagnostic; }
+    QString diagnostic() const;
     QString card() const { return m_card; }
     QString fingerprint() const { return m_fingerprint; }
     QString activeId() const { return m_active; }
@@ -56,7 +56,7 @@ public:
     void setDraft(const QString &text);
     QString defaultKit() const;
     QString lastKit() const;
-    QString dialOutput() const { return m_dialOutput; }
+    QString dialOutput() const;
     QVariantList conversations() const { return m_conversations; }
     QVariantList knocks() const { return m_knocks; }
     QVariantList messages() const { return m_messages; }
@@ -101,6 +101,11 @@ private:
     void enqueue(const QString &kind, const QString &command, const QString &id = {});
     void fail(const QString &detail);
     void processFinished(int code, QProcess::ExitStatus status);
+    void processStopped();
+    bool targetCurrent(const Batch &batch) const;
+    bool pendingComposer(const QString &id, const QString &text) const;
+    void appendDiagnostic(const QString &text);
+    void appendDialOutput(const QString &text);
     QVariantMap activeRow() const;
     QString draftKey(const QString &id) const;
     void submit(const QString &id, const QString &text, bool fromComposer);

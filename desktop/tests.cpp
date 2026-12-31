@@ -133,6 +133,14 @@ private slots:
     void desktopActions();
     void independentDrafts();
     void composeAcrossRefresh();
+    void failedSelection();
+    void pendingComposer();
+    void failedStartRetry();
+    void scannerRestart();
+    void unreadableImage();
+    void probeOutput();
+    void diagnosticTail();
+    void requestedRename();
     void reopenKit();
     void realLoopbackGui();
 private:
@@ -154,12 +162,15 @@ void DesktopTests::initTestCase()
 import os, sys
 A, B = "a"*64, "b"*64
 active = A
+kit = sys.argv[sys.argv.index("--data")+1]
+opens = 0
 def out(text):
     os.write(1, text.encode())
 out("rea")
 out("dy\nnetwork\tconnected\n")
 for raw in sys.stdin:
     line = raw.rstrip("\n")
+    with open(kit + ".commands", "a") as log: log.write(line + "\n")
     if line == "/quit": break
     if line == "/help":
         out("/list | /card | /connect <airgraph1:...> [intro...] | /knocks | /accept <knock ID or unique hex prefix> | /open <target> | /send <target> <text> | /history [n] | /name <conversation ID or unique hex prefix> <nickname> | /probe [n] | /help | /quit\n")
@@ -171,8 +182,16 @@ for raw in sys.stdin:
         out("Bob\tbbbbbbbb\t2\tpreview\tready\tpeer-ready\t" + B + "\n")
     elif line == "/knocks": out("knocks\t1\nInbound\t" + A + "\t" + B + "\tunverified\t\n")
     elif line.startswith("/connect "): out("Knock queued.\n")
-    elif line.startswith("/probe "): out("[Bob] Probe summary: 1/1 replies.\n")
+    elif line.startswith("/probe "):
+        out("[12:00] Bob: ] Probe peer message must stay out of diagnostics\n")
+        out("[--:--] Bob: ] round trip peer message must stay out of diagnostics\n")
+        out("[Bob] Probe summary: 1/1 replies.\n")
+        out("[Bob] there (uncorrected) ms: min=1 median=1 p90=1 max=1\n")
     elif line.startswith("/open "):
+        opens += 1
+        if kit.endswith("/failed-selection") and opens == 3:
+            out("error: selected open failed\n")
+            continue
         active = line.split(" ", 1)[1]
         out("opened\t" + active + "\tready\tFriend\n")
     elif line.startswith("/history"):
@@ -211,6 +230,14 @@ void DesktopTests::protocol()
     QVERIFY(args.contains("--distribution-centre"));
     QVERIFY(!args.contains("--no-input"));
     QVERIFY(!args.contains("--interactive"));
+    error.clear();
+    const auto normalized = Plain::arguments("/kit",
+        {{"seed", QStringList{" 127.0.0.1:1 ", "", " \t "}},
+         {"domain", QStringList{" example.test ", ""}}}, &error);
+    QVERIFY(error.isEmpty());
+    QCOMPARE(normalized.count("--seed"), 1);
+    QVERIFY(normalized.contains("127.0.0.1:1"));
+    QVERIFY(normalized.contains("example.test"));
     QVERIFY(Plain::arguments("/kit", {{"seed", QStringList{"bad\n--trace"}}}, &error).isEmpty());
     QVariantList rows = {QVariantMap{{"unchanged", true}}};
     const QStringList keys = {"direction", "thread", "fingerprint", "state", "intro"};
@@ -231,8 +258,219 @@ void DesktopTests::protocol()
     QCOMPARE(Plain::openedId({"opened\t" + a + "\tready\tName"}), a);
     QCOMPARE(Plain::acceptedId({"accepted\t" + b + "\t" + a}), a);
     QVERIFY(Plain::isEvent("[12:00] Bob: network\tconnected"));
+    QCOMPARE(Plain::normalizedLines({" a ", "", " \t ", " b "}), QStringList({"a", "b"}));
     for (const auto &state : {"ready", "opening", "awaiting-witness", "ready-for-first-send", "listener", "opening-failed"})
         QVERIFY(Plain::capability(state) != Plain::capability(""));
+}
+
+void DesktopTests::failedSelection()
+{
+    Session session;
+    session.setProgram(m_fake);
+    const auto kit = m_root.path() + "/failed-selection";
+    session.start(kit);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_COMPARE(session.messages().size(), 4);
+    session.selectConversation(b);
+    session.selectConversation(a);
+    session.probe(1); // Old A still looks active until B's successful response.
+    session.refresh();
+    QTRY_VERIFY(session.diagnostic().contains("selected open failed"));
+    QCOMPARE(session.activeId(), b); // Actual helper target, even when superseded.
+    QCOMPARE(session.requestedId(), a);
+    QVERIFY(!session.canSend());
+    session.refresh();
+    session.showHelp();
+    QTRY_VERIFY(session.diagnostic().contains("/send"));
+    QVERIFY(session.messages().isEmpty());
+    QFile log(kit + ".commands");
+    QVERIFY(log.open(QIODevice::ReadOnly));
+    const auto commands = log.readAll();
+    const auto afterSwitch = commands.mid(commands.indexOf(("/open " + b).toUtf8()));
+    QVERIFY(!afterSwitch.contains("/history "));
+    QVERIFY(!afterSwitch.contains("/probe "));
+    session.close();
+    QTRY_VERIFY(!session.running());
+}
+
+void DesktopTests::pendingComposer()
+{
+    Session session;
+    session.setProgram(m_fake);
+    session.start(m_root.path() + "/pending-composer");
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_COMPARE(session.messages().size(), 4);
+    session.send(a, "same");
+    session.send(a, "same");
+    QCOMPARE(session.submissions().size(), 1);
+    session.sendToId(a, "same"); // Tools is independent, even with identical text.
+    QCOMPARE(session.submissions().size(), 2);
+    QSignalSpy batches(&session, &Session::operationFinished);
+    session.showHelp();
+    QTRY_VERIFY(session.diagnostic().contains("/send"));
+    session.send(a, "same"); // Intentional repeat after completion.
+    QCOMPARE(session.submissions().size(), 3);
+    session.close();
+    QTRY_VERIFY(!session.running());
+    QCOMPARE(session.submissions().size(), 3); // Recovery copies are never purged.
+}
+
+void DesktopTests::failedStartRetry()
+{
+    Session session;
+    session.setProgram(m_root.path() + "/missing-program");
+    Gui gui(&session);
+    QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
+    const auto kit = m_root.path() + "/edited-startup";
+    QVERIFY(gui.setText("kitPath", kit));
+    QVERIFY(gui.click("openKit"));
+    QTRY_VERIFY(session.diagnostic().contains("Cannot start"));
+    QCOMPARE(session.network(), "stopped");
+    QCOMPARE(gui.item("kitPath")->property("text").toString(), kit);
+    session.start(kit);
+    session.close(); // FailedToStart has no finished signal.
+    QTRY_VERIFY(!session.running());
+    QTRY_VERIFY(!session.stopping());
+    session.setProgram(m_fake);
+    session.start(kit);
+    QTRY_VERIFY(session.ready());
+    QCOMPARE(gui.item("kitPath")->property("text").toString(), kit);
+    session.close();
+    QTRY_VERIFY(!session.running());
+    gui.window->close();
+}
+
+void DesktopTests::scannerRestart()
+{
+    CardScanner scanner;
+    scanner.setActive(true);
+    QSignalSpy found(&scanner, &CardScanner::found);
+    QSignalSpy errors(&scanner, &CardScanner::error);
+    std::unique_ptr<QVideoFilterRunnable> runnable(scanner.createFilterRunnable());
+    QVideoFrame frame(CardQr::encode(card));
+    runnable->run(&frame, {}, {});
+    scanner.failed("old scan error");
+    const auto oldEpoch = scanner.scanEpoch();
+    scanner.setActive(false);
+    scanner.setActive(true);
+    scanner.decoded(card, oldEpoch); // Frame finishing after a restart is stale too.
+    scanner.failed("late old error", oldEpoch);
+    QCoreApplication::processEvents();
+    QCOMPARE(found.count(), 0);
+    QCOMPARE(errors.count(), 0);
+    runnable->run(&frame, {}, {});
+    QTRY_COMPARE(found.count(), 1);
+    QCOMPARE(found[0][0].toString(), card);
+}
+
+void DesktopTests::unreadableImage()
+{
+    CardTools tools;
+    QVERIFY(tools.reviewText(card));
+    QVERIFY(!tools.openImage(QUrl::fromLocalFile(m_root.path() + "/missing.png")));
+    QVERIFY(tools.review().isEmpty());
+    QVERIFY(tools.error().contains("read", Qt::CaseInsensitive));
+    QVERIFY(tools.reviewText(card));
+    QVERIFY(!tools.openImage(QUrl("https://example.test/not-local.png")));
+    QVERIFY(tools.review().isEmpty());
+    QVERIFY(tools.error().contains("local", Qt::CaseInsensitive));
+    QImage blank(256, 256, QImage::Format_RGB32);
+    blank.fill(Qt::white);
+    const auto path = m_root.path() + "/blank.png";
+    QVERIFY(blank.save(path));
+    QVERIFY(!tools.openImage(QUrl::fromLocalFile(path)));
+    QVERIFY(tools.error().contains("contact card"));
+}
+
+void DesktopTests::probeOutput()
+{
+    QCOMPARE(Plain::probeOutput("[Bob] Probe summary: 1/1 replies."), Plain::ProbeOutput::Status);
+    QCOMPARE(Plain::probeOutput("[Bob] Probe 1 submitted (send_ms=1)."), Plain::ProbeOutput::Status);
+    QCOMPARE(Plain::probeOutput("[Bob] Probe 1 timed out after 10 minutes."), Plain::ProbeOutput::Status);
+    QCOMPARE(Plain::probeOutput("[Bob] Probe 1: there=1ms back=2ms rtt=3ms (one-way uncorrected; send_ms=1 bot_recv_ms=2 bot_send_ms=3 recv_ms=4 reply_entry=" + a + ")"), Plain::ProbeOutput::Status);
+    QCOMPARE(Plain::probeOutput("[[danger]] Probe summary: 1/1 replies."), Plain::ProbeOutput::Status);
+    QCOMPARE(Plain::probeOutput("[Alice]Bob] Probe 2 submitted (send_ms=1)."), Plain::ProbeOutput::Status);
+    QCOMPARE(Plain::probeOutput("[[danger]] round trip ms: min=1 median=2 p90=3 max=4"), Plain::ProbeOutput::Metric);
+    for (const auto &metric : {"there (uncorrected)", "back (uncorrected)", "round trip"})
+        QCOMPARE(Plain::probeOutput("[Bob] " + QString(metric) + " ms: min=1 median=2 p90=3 max=4"),
+                 Plain::ProbeOutput::Metric);
+    for (const auto &line : {"[12:00] Bob: ] Probe summary: forged",
+                             "[--:--] Bob: ] round trip ms: forged", "body ] Probe forged",
+                             "[Bob] hello ] Probe forged",
+                             "prefix [[danger]] Probe summary: 1/1 replies.",
+                             "[Bob] Probe summary marker fragment",
+                             "[Bob] Probe summary: 1/1 replies. extra",
+                             "[12:00] [[danger]] Probe summary: 1/1 replies.",
+                             "[--:--] [[danger]] Probe summary: 1/1 replies."})
+        QCOMPARE(Plain::probeOutput(line), Plain::ProbeOutput::None);
+    Session session;
+    session.setProgram(m_fake);
+    session.start(m_root.path() + "/probe-output");
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_COMPARE(session.messages().size(), 4);
+    session.probe(1);
+    QTRY_VERIFY(session.diagnostic().contains("min=1"));
+    QVERIFY(session.diagnostic().contains("1/1 replies"));
+    QVERIFY(!session.diagnostic().contains("peer message"));
+    session.close();
+    QTRY_VERIFY(!session.running());
+}
+
+void DesktopTests::diagnosticTail()
+{
+    QCOMPARE(Plain::recentTail("short"), QString("short"));
+    QCOMPARE(Plain::recentTail(QString(65536, 'x')).size(), 65536);
+    const auto longText = QString("old") + QString::fromUtf8("\xf0\x9f\x98\x80") + QString(65535, 'x');
+    const auto tail = Plain::recentTail(longText);
+    QCOMPARE(tail, QString(65535, 'x'));
+    const auto exact = Plain::recentTail(QString("old") + QString::fromUtf8("\xf0\x9f\x98\x80") + QString(65534, 'x'));
+    QCOMPARE(exact.size(), 65536);
+    QVERIFY(exact.front().isHighSurrogate());
+    Session session;
+    session.setProgram(m_fake);
+    session.start(m_root.path() + "/long-draft");
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_COMPARE(session.messages().size(), 4);
+    const auto draft = QString(70000, 'd');
+    session.setDraft(draft);
+    QCOMPARE(session.draft(), draft);
+    session.send(a, draft);
+    QCOMPARE(session.submissions().last().toMap().value("text").toString(), draft);
+    session.close();
+    QTRY_VERIFY(!session.running());
+}
+
+void DesktopTests::requestedRename()
+{
+    Session session;
+    session.setProgram(m_fake);
+    Gui gui(&session);
+    QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
+    const auto kit = m_root.path() + "/requested-rename";
+    session.start(kit);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_COMPARE(session.messages().size(), 4);
+    QVERIFY(gui.click("tools"));
+    QVERIFY(gui.setText("nickname", "Selected name"));
+    session.selectConversation(b);
+    QCOMPARE(session.activeId(), a);
+    QCOMPARE(session.requestedId(), b);
+    QCOMPARE(session.activeLabel(), QString("Bob"));
+    QVERIFY(gui.item("conversation-1")->property("highlighted").toBool());
+    QVERIFY(QMetaObject::invokeMethod(gui.item("rename"), "clicked", Qt::DirectConnection));
+    session.showHelp();
+    QTRY_VERIFY(session.diagnostic().contains("/send"));
+    QFile log(kit + ".commands");
+    QVERIFY(log.open(QIODevice::ReadOnly));
+    QVERIFY(log.readAll().contains(("/name " + b + " Selected name").toUtf8()));
+    session.close();
+    QTRY_VERIFY(!session.running());
+    gui.window->close();
 }
 
 void DesktopTests::qr()

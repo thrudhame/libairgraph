@@ -4,6 +4,7 @@
 #include <QImage>
 #include <QQuickImageProvider>
 #include <QUrl>
+#include <atomic>
 
 namespace CardQr {
 QImage encode(const QString &text, int modulePixels = 3);
@@ -51,11 +52,17 @@ class CardScanner : public QAbstractVideoFilter
 {
     Q_OBJECT
 public:
-    explicit CardScanner(QObject *parent = nullptr) : QAbstractVideoFilter(parent) {}
+    explicit CardScanner(QObject *parent = nullptr);
     QVideoFilterRunnable *createFilterRunnable() override;
+    quint64 scanEpoch() const { return m_epoch.load(); }
     void decoded(const QString &text);
+    void decoded(const QString &text, quint64 epoch);
     void failed(const QString &error);
+    void failed(const QString &error, quint64 epoch);
 signals:
     void found(const QString &text);
     void error(const QString &message);
+private:
+    void activationChanged();
+    std::atomic<quint64> m_epoch{1};
 };

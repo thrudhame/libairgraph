@@ -45,6 +45,12 @@ beginning with `/`. The pilot keeps drafts and a recovery list of submitted
 text in this user's local Qt settings, separate from kit history. Use test
 data and a private desktop account.
 
+Recovery copies are retained, including after successful submissions and kit
+restarts. The pilot does not automatically delete them or provide a management
+control; manual recovery-copy management is separate follow-up work. Diagnostic
+and dial-information displays show only the most recent 64 Ki UTF-16 code units.
+This display limit does not truncate drafts or recovery copies.
+
 ## Build and test
 
 Use CMake 3.16+, C++17, Qt 5.15 (Core, GUI, Widgets, Quick, Quick Controls 2,
@@ -59,6 +65,13 @@ cmake --build build/desktop
 qmllint desktop/qml/*.qml
 QT_QUICK_BACKEND=software xvfb-run -a ctest --test-dir build/desktop -V
 ```
+
+CMake produces `airgraph-desktop` (`airgraph-desktop.exe` on Windows, or
+`airgraph-desktop.app` on macOS). Pilot packaging explicitly renames this to
+`Airgraph`, `Airgraph.exe`, or `Airgraph.app`; these are archive names, not
+CMake output names. The default build and an explicit `--target
+airgraph-desktop` build both copy the current `AIRGRAPH_CHAT` input, even when
+only that helper changed and no GUI source needs rebuilding.
 
 The Linux tests use Python 3 for the scripted participant and Xvfb with
 xauth. They also run a real loopback distribution centre and two fresh

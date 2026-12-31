@@ -19,13 +19,13 @@ Session::Session(QObject *parent) : QObject(parent)
         ;
     connect(&m_process, &QProcess::readyReadStandardOutput, this, &Session::readOutput);
     connect(&m_process, &QProcess::readyReadStandardError, this, [this] {
-        m_diagnostic += QString::fromUtf8(m_process.readAllStandardError());
+        appendDiagnostic(QString::fromUtf8(m_process.readAllStandardError()));
         emit changed();
     });
     connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart) {
             fail("Cannot start bundled participant: " + m_process.errorString());
-            emit stopped();
+            processStopped();
         }
     });
     connect(&m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
@@ -40,15 +40,15 @@ Session::Session(QObject *parent) : QObject(parent)
 #endif
     connect(&m_refresh, &QTimer::timeout, this, &Session::refresh);
     connect(&m_dial, &QProcess::readyReadStandardOutput, this, [this] {
-        m_dialOutput += QString::fromUtf8(m_dial.readAllStandardOutput());
+        appendDialOutput(QString::fromUtf8(m_dial.readAllStandardOutput()));
         emit changed();
     });
     connect(&m_dial, &QProcess::readyReadStandardError, this, [this] {
-        m_dialOutput += QString::fromUtf8(m_dial.readAllStandardError());
+        appendDialOutput(QString::fromUtf8(m_dial.readAllStandardError()));
         emit changed();
     });
     connect(&m_dial, &QProcess::errorOccurred, this, [this] {
-        m_dialOutput += m_dial.errorString();
+        appendDialOutput(m_dial.errorString());
         emit changed();
     });
 }
@@ -70,6 +70,16 @@ QString Session::defaultKit() const
     return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/kit";
 }
 QString Session::lastKit() const { return m_lastKit; }
+QString Session::diagnostic() const { return Plain::recentTail(m_diagnostic); }
+QString Session::dialOutput() const { return Plain::recentTail(m_dialOutput); }
+void Session::appendDiagnostic(const QString &text)
+{
+    m_diagnostic = Plain::recentTail(m_diagnostic + text);
+}
+void Session::appendDialOutput(const QString &text)
+{
+    m_dialOutput = Plain::recentTail(m_dialOutput + text);
+}
 QVariantMap Session::activeRow() const
 {
     for (const auto &value : m_conversations)
@@ -104,7 +114,7 @@ void Session::setDraft(const QString &text)
 }
 void Session::fail(const QString &detail)
 {
-    m_diagnostic = detail;
+    m_diagnostic = Plain::recentTail(detail);
     emit changed();
 }
 bool Session::userAction() const { return m_ready && !m_stopping && !m_serveOnly; }
@@ -158,13 +168,21 @@ void Session::processFinished(int code, QProcess::ExitStatus status)
 {
     readOutput();
     const bool expected = m_stopping && code == 0 && status == QProcess::NormalExit;
+    if (!expected)
+        appendDiagnostic(QString("\nParticipant stopped (%1). Drafts and submissions remain recoverable. Reopen the same kit.").arg(code));
+    processStopped();
+}
+
+void Session::processStopped()
+{
     m_refresh.stop();
     m_ready = m_stopping = false;
     m_network = "stopped";
-    if (!expected)
-        m_diagnostic += QString("\nParticipant stopped (%1). Drafts and submissions remain recoverable. Reopen the same kit.").arg(code);
     m_queue.clear();
-    m_busy = m_refreshQueued = false;
+    m_batch = {};
+    m_busy = m_refreshQueued = m_fence = false;
+    m_tableRows = 0;
+    m_active.clear();
     emit changed();
     emit stopped();
 }
@@ -180,12 +198,23 @@ void Session::pump()
 {
     if (m_busy || m_queue.isEmpty() || !running() || m_stopping)
         return;
-    m_batch = m_queue.dequeue();
+    do {
+        m_batch = m_queue.dequeue();
+        if (targetCurrent(m_batch))
+            break;
+        if (m_queue.isEmpty())
+            return;
+    } while (true);
     m_busy = true;
     m_fence = false;
     const QString input = (m_batch.command.isEmpty() ? QString() : m_batch.command + "\n") + "/help\n";
     if (m_process.write(input.toUtf8()) < 0)
         fail("Cannot write to participant. Input is retained.");
+}
+bool Session::targetCurrent(const Batch &batch) const
+{
+    return (batch.kind != "history" && batch.kind != "probe")
+        || (!batch.id.isEmpty() && batch.id == m_active && batch.id == m_requested);
 }
 void Session::readOutput()
 {
@@ -237,21 +266,20 @@ void Session::handleLine(const QString &line)
         emit changed();
         return;
     }
+    if (Plain::probeOutput(line) != Plain::ProbeOutput::None) {
+        if (!m_busy || targetCurrent(m_batch))
+            appendDiagnostic("\n" + line);
+        emit changed();
+        return;
+    }
     if (Plain::isEvent(line)) {
         // Live output is only an invalidation. The authoritative transcript
         // comes from /history, retaining repeats and late insertions in order.
         if (line.startsWith("send-submitted\t"))
             m_diagnostic = "First message submitted. Check local history for a commit.";
-        if (line.contains("] Probe ") || line.contains("] there (uncorrected)")
-            || line.contains("] back (uncorrected)") || line.contains("] round trip"))
-            m_diagnostic += "\n" + line;
         refresh();
         emit changed();
         return;
-    }
-    if (line.startsWith("Probe ") || line.startsWith("probe ") || line.startsWith("  ")) {
-        m_diagnostic += "\n" + line;
-        emit changed();
     }
     if (m_busy)
         m_batch.lines << line;
@@ -291,13 +319,14 @@ void Session::finishBatch()
             emit knocksChanged();
     } else if (ok && batch.kind == "open") {
         const auto opened = Plain::openedId(batch.lines);
+        if (!opened.isEmpty())
+            m_active = opened; // The helper changed target even if selection moved on.
         ok = opened == batch.id;
-        if (ok && m_requested == batch.id) {
-            m_active = batch.id;
+        if (ok && m_active == m_requested) {
             enqueue("history", "/history " + QString::number(m_historyCount), batch.id);
         }
     } else if (ok && batch.kind == "history") {
-        if (m_active == batch.id && m_requested == batch.id) {
+        if (targetCurrent(batch)) {
             const auto history = Plain::history(batch.lines);
             if (history != m_messages) {
                 m_messages = history;
@@ -382,6 +411,8 @@ void Session::submit(const QString &id, const QString &text, bool fromComposer)
     const auto command = Plain::command("send", {id, text});
     if (command.isEmpty())
         return fail("Messages must be one line. Your draft is unchanged.");
+    if (fromComposer && pendingComposer(id, text))
+        return;
     // A pending send must survive a closed pipe without borrowing a draft slot.
     if (fromComposer)
         setDraft(text);
@@ -391,6 +422,18 @@ void Session::submit(const QString &id, const QString &text, bool fromComposer)
     saveSubmissions();
     m_queue.enqueue({"send", command, id, text, {}, index, fromComposer});
     pump();
+}
+bool Session::pendingComposer(const QString &id, const QString &text) const
+{
+    const auto matches = [&id, &text](const Batch &batch) {
+        return batch.kind == "send" && batch.fromComposer && batch.id == id && batch.text == text;
+    };
+    if (m_busy && matches(m_batch))
+        return true;
+    for (const auto &batch : m_queue)
+        if (matches(batch))
+            return true;
+    return false;
 }
 void Session::rename(const QString &id, const QString &name)
 {

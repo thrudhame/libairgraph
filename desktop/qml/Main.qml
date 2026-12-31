@@ -303,7 +303,7 @@ ApplicationWindow {
                         PlainLabel { text: "Rename selected conversation"; font.bold: true }
                         RowLayout {
                             TextField { id: nickname; objectName: "nickname"; placeholderText: "Local name"; Layout.fillWidth: true }
-                            Button { objectName: "rename"; text: "Rename"; onClicked: session.rename(session.activeId, nickname.text) }
+                            Button { objectName: "rename"; text: "Rename"; onClicked: session.rename(session.requestedId, nickname.text) }
                         }
                         RowLayout {
                             PlainLabel { text: "History count" }

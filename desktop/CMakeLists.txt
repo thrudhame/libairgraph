@@ -25,8 +25,21 @@ target_link_libraries(airgraph-desktop PRIVATE desktop_bridge Qt5::Widgets Qt5::
 if(APPLE)
     set_target_properties(airgraph-desktop PROPERTIES MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist")
 endif()
-add_custom_command(TARGET airgraph-desktop POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AIRGRAPH_CHAT}" "$<TARGET_FILE_DIR:airgraph-desktop>/${CHAT_NAME}")
+# Avoid a target-directory generator expression here: on older CMake versions
+# that can add a reverse dependency on the executable and create a cycle.
+set(CHAT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+if(CMAKE_CONFIGURATION_TYPES)
+    string(APPEND CHAT_DIRECTORY "/$<CONFIG>")
+endif()
+if(APPLE)
+    string(APPEND CHAT_DIRECTORY "/airgraph-desktop.app/Contents/MacOS")
+endif()
+add_custom_target(copy_participant ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CHAT_DIRECTORY}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AIRGRAPH_CHAT}" "${CHAT_DIRECTORY}/${CHAT_NAME}"
+    DEPENDS "${AIRGRAPH_CHAT}"
+    VERBATIM)
+add_dependencies(airgraph-desktop copy_participant)
 install(TARGETS airgraph-desktop BUNDLE DESTINATION . RUNTIME DESTINATION .)
 if(NOT APPLE)
     install(PROGRAMS "${AIRGRAPH_CHAT}" DESTINATION . RENAME "${CHAT_NAME}")
