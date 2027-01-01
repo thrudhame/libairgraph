@@ -13,9 +13,15 @@ pub(in crate::events) struct KnockDeposit {
     pub(in crate::events) boxed: VerifiedBox,
 }
 
+impl KnockDeposit {
+    pub(in crate::events) fn post(&self) -> PrimaryPost {
+        sealed_knock_key(self.context, self.epoch, self.thread)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::events) struct ReplyOwner {
-    thread: NodeId,
+    pub(super) thread: NodeId,
     epoch: u64,
 }
 
@@ -29,9 +35,7 @@ impl Node {
     }
 
     fn live_knock_deposit(&self, deposit: &KnockDeposit) -> bool {
-        self.reader_pull_ring(deposit.context.ring)
-            .is_some_and(|ring| ring.context == deposit.context && ring.epoch == deposit.epoch)
-            && self.knock_post_is_live(deposit.thread, deposit.epoch)
+        self.primary_post_is_live(deposit.post())
     }
 
     pub(in crate::events) fn advance_knock_deposits(
@@ -93,6 +97,10 @@ impl Node {
         deposits: Vec<KnockDeposit>,
         entropy: &mut dyn Entropy,
     ) -> Result<Effects, StepError> {
+        if self.pending.is_some() || self.contact_gate.completed().is_some() {
+            self.knock_deposits.extend(deposits);
+            return Ok(Vec::new());
+        }
         let mut effects = Vec::new();
         let mut rings = Vec::new();
         for deposit in deposits {
@@ -116,10 +124,7 @@ impl Node {
                     epoch: deposit.epoch,
                     boxes: vec![deposit.boxed.bytes().to_vec()],
                 },
-                Pending::KnockDeposit {
-                    context: deposit.context,
-                    thread: deposit.thread,
-                },
+                Pending::PrimaryDeposit(deposit.post()),
                 entropy,
             )?);
         }
@@ -282,6 +287,12 @@ impl Node {
                 let Ok(accepted) = open_acceptance(local, &row.thread, epoch, boxed) else {
                     continue;
                 };
+                if !row.path.accepts(&accepted) {
+                    continue;
+                }
+                if let Some(facts) = &mut self.activity {
+                    facts.push(ActivityFact::Recognized(boxed.body_hash()));
+                }
                 let candidate = AcceptanceCandidate {
                     thread_id: owner.thread,
                     found_epoch: epoch,

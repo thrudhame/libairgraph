@@ -20,6 +20,47 @@ fn raw_shareable(card: Card, key: &[u8]) -> String {
 }
 
 #[test]
+fn compact_and_bundled_forms_have_distinct_canonical_payloads() {
+    let (card, key) = card_and_key();
+    let compact = encode_compact_card(&card).unwrap();
+    assert_eq!(card.encode().len(), 103);
+    assert_eq!(
+        compact,
+        format!(
+            "airgraph1:{}",
+            Base64UrlUnpadded::encode_string(&card.encode())
+        )
+    );
+    assert_eq!(decode_contact_card(&compact), Ok((card, None)));
+    assert_eq!(decode_shareable_card(&compact), Err(IdentityError::Wire));
+    let bundled = encode_shareable_card(&card, &key).unwrap();
+    assert_eq!(decode_contact_card(&bundled), Ok((card, Some(key))));
+}
+
+#[test]
+fn compact_input_checks_point_exact_cbor_and_base64_tail() {
+    let (card, _) = card_and_key();
+    let weak = Card {
+        persona_pub: [0; 32],
+        ..card
+    };
+    assert!(encode_compact_card(&weak).is_err());
+    assert!(decode_contact_card(&card_text(&weak.encode())).is_err());
+    let mut bytes = card.encode();
+    bytes.push(0);
+    assert!(decode_contact_card(&card_text(&bytes)).is_err());
+    bytes.pop();
+    bytes.splice(..1, [0x98, 3]);
+    assert!(decode_contact_card(&card_text(&bytes)).is_err());
+    let mut text = encode_compact_card(&card).unwrap();
+    assert!(decode_contact_card(&format!("{text}=")).is_err());
+    assert!(decode_contact_card(&format!(" {text}")).is_err());
+    text.pop();
+    text.push('B');
+    assert!(decode_contact_card(&text).is_err());
+}
+
+#[test]
 fn shareable_card_round_trips_the_spec_fingerprint_preimage() {
     let (card, key) = card_and_key();
     let expected = hash_canonical(&Value::Array(vec![

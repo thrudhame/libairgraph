@@ -1,5 +1,6 @@
 //! Mover mechanics and effect execution, not membership or reader policy.
 
+pub mod activity;
 pub mod blocking;
 pub mod driver;
 pub mod parts;
@@ -11,7 +12,8 @@ pub mod trace;
 pub mod udp;
 
 pub use airgraph_core::events::{
-    ContactOriginInfo, ContactRole, ConversationCapability, ConversationState, KnockInfo, Knocks,
+    ContactLink, ContactOriginInfo, ContactRole, ContactStatus, ConversationCapability,
+    ConversationState, KnockDisposition, KnockInfo, Knocks, WaitingContact,
 };
 pub use airgraph_core::first_contact::KnockTerms;
 pub use driver::{

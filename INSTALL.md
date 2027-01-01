@@ -1,177 +1,132 @@
-# Installing Airgraph
+# Installing Airgraph Desktop
 
-The [published test build](https://github.com/thrudhame/libairgraph/releases/tag/test-3c1aec2)
-contains standalone terminal chat executables. No Rust installation is needed.
-Build: `test-3c1aec2`, released 2026-12-29, from source commit `3c1aec2`.
-These are experimental builds, not a stable release. Use disposable test data;
-future builds may not read existing state.
+Compact handshake pilot: `test-compact-20270101`, 2027-01-01.
+This is an experimental pre-release. Use test messages, not important data.
+The sources and guides are pinned to this tag.
 
-| # | System | Download |
+## Downloads
+
+| # | Computer | Direct download | Open after extracting |
+|---|---|---|---|
+| 1 | Linux x86-64 | [airgraph-compact-linux-x86_64.tar.gz](https://github.com/thrudhame/libairgraph/releases/download/test-compact-20270101/airgraph-compact-linux-x86_64.tar.gz) | `Airgraph/Airgraph` |
+| 2 | Windows x64 | [airgraph-compact-windows-x86_64.zip](https://github.com/thrudhame/libairgraph/releases/download/test-compact-20270101/airgraph-compact-windows-x86_64.zip) | `Airgraph/Airgraph.exe` |
+| 3 | Mac with Apple Silicon | [airgraph-compact-macos-arm64.zip](https://github.com/thrudhame/libairgraph/releases/download/test-compact-20270101/airgraph-compact-macos-arm64.zip) | `Airgraph.app` |
+| 4 | Mac with an Intel processor | [airgraph-compact-macos-x86_64.zip](https://github.com/thrudhame/libairgraph/releases/download/test-compact-20270101/airgraph-compact-macos-x86_64.zip) | `Airgraph.app` |
+
+Optional download check: [SHA256SUMS](https://github.com/thrudhame/libairgraph/releases/download/test-compact-20270101/SHA256SUMS).
+The archives include Qt, the QR reader and the chat participant. You do not
+need Rust or a terminal to chat. Keep all extracted files together.
+
+## Before you start
+
+Both people need this compact build, a fresh private folder (kit) each,
+and new QR codes. Let the app create the kits. Do not open older kits or
+import old codes. Keep older installations and their folders separate.
+
+For an older terminal build, use the
+[original installation guide at test-3c1aec2](https://github.com/thrudhame/libairgraph/blob/test-3c1aec2/INSTALL.md)
+and its [terminal guide](https://github.com/thrudhame/libairgraph/blob/test-3c1aec2/crates/chat/README.md).
+The old upgrade instructions do not apply to this desktop pilot.
+
+## Extract and open
+
+Download to a new folder instead of replacing an older build.
+
+### Windows
+
+Right-click the ZIP in File Explorer and choose **Extract All**. Open the
+extracted `Airgraph` folder, then double-click **Airgraph.exe**. Do not run
+it from inside the ZIP. Administrator rights are not needed.
+
+Windows x64, 7 SP1 onward, is the build target, not a verified minimum.
+This archive passed build and packaging checks only; native Windows tests
+are still pending. If SmartScreen warns, check the source and checksum
+before deciding whether to run it. Do not disable SmartScreen or the
+firewall globally.
+
+### macOS
+
+Choose **Apple menu > About This Mac**. If it lists an Apple chip, download
+the ARM64 ZIP. If it lists an Intel processor, download the x86_64 ZIP.
+Open the ZIP in Finder, then open the extracted **Airgraph.app**.
+
+These apps are ad-hoc signed, not notarized. If macOS blocks the app,
+check the download first. If you trust it, use the individual app approval
+in **System Settings > Privacy & Security**, then try opening it again.
+Do not disable Gatekeeper globally.
+
+The build targets are macOS 11 onward for Apple Silicon and 10.13 onward
+for Intel. These are not verified minimum versions. Apple Silicon passed
+runtime checks on macOS 27.2.1. Intel passed build and packaging checks
+only; native tests are pending. The compiler warned that its C++ library
+no longer supports the 10.13 target.
+
+### Linux
+
+Use an x86-64 desktop with glibc 2.38 or newer and X11 or Wayland. The Linux
+build passed runtime checks on Debian 13. Camera scanning also needs
+GStreamer with `camerabin` and `v4l2src`. Image exchange needs no camera.
+
+Extract the archive with your archive manager. Open the extracted
+`Airgraph` folder and run **Airgraph**. Or, in a terminal in the download
+folder:
+
+```sh
+tar -xzf airgraph-compact-linux-x86_64.tar.gz
+./Airgraph/Airgraph
+```
+
+Run as your desktop user, without sudo. If a library or glibc is missing,
+report the exact error and your distribution. Do not replace system
+libraries to run this pilot.
+
+## Optional checksum check
+
+Download `SHA256SUMS` to the same folder as the archive. Before extracting,
+run the matching command in that folder:
+
+| # | System | Command |
 |---|---|---|
-| 1 | Linux x86-64 | `airgraph-chat-linux-x86_64` |
-| 2 | macOS Apple Silicon (ARM64) | `airgraph-chat-macos-arm64` |
-| 3 | Windows 7 SP1 or newer, x86-64 | `airgraph-chat-windows-x86_64.exe` |
+| 1 | Linux | `sha256sum airgraph-compact-linux-x86_64.tar.gz` |
+| 2 | Apple Silicon Mac | `shasum -a 256 airgraph-compact-macos-arm64.zip` |
+| 3 | Intel Mac | `shasum -a 256 airgraph-compact-macos-x86_64.zip` |
+| 4 | Windows PowerShell | `Get-FileHash .\airgraph-compact-windows-x86_64.zip -Algorithm SHA256` |
 
-There is no Intel Mac, Linux ARM64 or Windows ARM64 build in this set.
-Download `LICENSE`, `COPYING.LESSER` and `COPYING` from the
-same release for the license texts.
+Compare the full hash with the line for that exact filename in `SHA256SUMS`.
+Letter case does not matter. If it differs, do not open the archive.
+`Get-FileHash` is not available in Windows 7's default PowerShell.
+A matching checksum confirms the bytes match the manifest, not a security audit.
 
-## Upgrading from an earlier test build
+## First conversation
 
-Upgrading from `test-e25e425`, `test-bbec976`, `test-e8e4c69`, `test-118a03c`,
-`test-3780ba1` or `test-7a5be63` keeps the same data format.
-Stop the old chat with `/quit`. Follow the steps for [Linux](#linux),
-[macOS](#macos), or [Windows](#windows) to download the new executable and
-`SHA256SUMS` into a new directory and verify the download. On Linux and
-macOS, also run the `chmod` command.
-
-Replace the fresh-install launch command with one that uses **the same
-`--data` path you used before**. If you followed the `test-3780ba1` install
-guide, run the command for your system from the new download directory:
-
-| # | System | Upgrade command |
-|---|---|---|
-| 1 | Linux | `./airgraph-chat-linux-x86_64 --data "$HOME/airgraph-test-3780ba1/data"` |
-| 2 | macOS | `./airgraph-chat-macos-arm64 --data "$HOME/airgraph-test-3780ba1/data"` |
-| 3 | Windows (PowerShell) | `.\airgraph-chat-windows-x86_64.exe --data "$HOME\airgraph-test-3780ba1\data"` |
-
-If you used `airgraph-test-e25e425/data`, `airgraph-test-bbec976/data`, `airgraph-test-e8e4c69/data`,
-`airgraph-test-118a03c/data` or `airgraph-test-7a5be63/data`, keep that path
-instead (use backslashes on Windows). If you used a different path,
-substitute that path. The new build uses your existing data directory
-directly, keeping your identity, contacts,
-conversations and history. Starting with a new empty data directory creates
-a new identity.
-
-## What changed
-
-| # | Change |
+| # | Action |
 |---|---|
-| 1 | `3c1aec2`: Windows 7 SP1 x86-64 baseline with zero post-Win7 or UCRT imports, native DNS adapter discovery for localized Windows, real process tokens for store ACLs, and native Win32 console output fallback for pre-Win10 consoles. |
-| 2 | `e25e425`: Grouped store directory syncs now use O(1) open file descriptors, fixing `Too many open files` on macOS during large store writes. |
-| 3 | `bbec976`: Network requests can fall back through helpers after a direct path fails, including discovery, message reads, deposits and wake-ups. Recovery keeps the request's original deadline; it does not guarantee delivery. |
-| 4 | `e8e4c69`: Queued core work and transport feedback are drained iteratively, fixing a stack-overflow crash caused by stack depth growing with queued work. |
-| 5 | `118a03c`: Chat binds to a wildcard address by default so it can follow network changes. Explicit `--ip` still overrides it; loopback-only seeds keep a loopback bind. |
-| 6 | `118a03c`: Chat recovers its socket and promptly reconnects after sleep, Wi-Fi or VPN changes without repeated raw socket warnings. While unavailable, it shows `Network unreachable. Waiting to reconnect...`, or `network\tunreachable` with `--plain` (`\t` is a tab). |
-| 7 | Long lines wrap as you type without repeating the prompt. |
-| 8 | Messages available together appear in each sender's original order. A late earlier message is still shown; `/history` places it before that sender's later messages when the order is known. |
-| 9 | If no known address answers, chat keeps trying DNS and remembers working addresses separately from `seeds.txt`. Saved airplane mode skips DNS. |
-| 10 | Chat seals an invitation again if it retries after your IP address changes. |
-| 11 | Restarting on this build restores reception if an intermediate development build stopped receiving after a second conversation opened. |
+| 1 | Alice chooses **Show my code**. Bob chooses **Use a friend's code**. The app creates a private kit for each person. |
+| 2 | Alice chooses **Copy QR image** and pastes it into another app to send to Bob. Bob copies that image, then chooses **Paste QR image** in Airgraph (Ctrl+V, or Cmd+V on Mac). In person, Bob can use **Scan with camera** on Alice's screen. |
+| 3 | Bob checks that the code came from Alice. His nickname for Alice stays on his computer. The optional introduction goes to Alice. He chooses **Send invitation**. Scanning or pasting alone sends nothing. |
+| 4 | Both stay online. Airgraph checks forwarding notices and fetches the public key matching the code's fingerprint. If the key is unavailable, the request waits and retries. Bob can choose **Cancel request** while it is pending, but cannot recall a sent invitation. |
+| 5 | Alice opens **View invitations** from My code, or **More > Invitations** from Chats. She opens Bob's request and chooses **Accept invitation** only if she expects it. An introduction is not proof of identity. She can save a local nickname for Bob. No second scan is needed. |
+| 6 | Bob opens the chat and sends the first message when enabled. Alice replies once her end is ready. Delivery can take several minutes, even after both connect. Check the message on the other screen before retrying. |
+| 7 | Both close the app and let it finish saving. Reopen the same build. It reopens the last successful kit at **Chats**. Check the same chat, nickname and both messages in order. Use **My code** or **Add a friend** to contact someone else. |
 
-## Linux
+If another app copies a link instead of the image, save the PNG and use
+**Open an image**. Or use **Copy card text**, **Paste card text** and
+**Review pasted card** with the complete 148-character `airgraph1:` line.
 
-Open a terminal. Download into a new directory:
+**More** is the three-dot button. **Connected** means a network peer
+answered, not that a message arrived. If searching continues, check DNS
+and UDP access. **Network activity** also does not prove delivery or reading.
 
-```sh
-mkdir -m 700 "$HOME/airgraph-test-3c1aec2"
-cd "$HOME/airgraph-test-3c1aec2"
-base=https://github.com/thrudhame/libairgraph/releases/download/test-3c1aec2
-curl -fLO "$base/airgraph-chat-linux-x86_64"
-curl -fLO "$base/SHA256SUMS"
-grep '  airgraph-chat-linux-x86_64$' SHA256SUMS | sha256sum --check -
-```
+## Private data and other guides
 
-Continue only if the checksum command prints `airgraph-chat-linux-x86_64: OK`.
-Make the file executable and start it:
+Share only your public code, never the kit. The kit contains your identity
+and chat history. Drafts and recovery copies of submissions also remain
+in your desktop account's Qt settings, including after successful sends.
+Keep that account private. Do not run two participants on the same kit.
 
-```sh
-chmod 700 airgraph-chat-linux-x86_64
-./airgraph-chat-linux-x86_64 --data "$HOME/airgraph-test-3c1aec2/data"
-```
-
-The app discovers distribution centres automatically using DNS.
-No root access or system-wide installation is required. If the loader reports
-a missing library or incompatible glibc version, report the exact error and
-your Linux distribution; do not replace system libraries to run this build.
-
-## macOS
-
-This build requires an Apple Silicon Mac. Open Terminal:
-
-```sh
-mkdir -m 700 "$HOME/airgraph-test-3c1aec2"
-cd "$HOME/airgraph-test-3c1aec2"
-base=https://github.com/thrudhame/libairgraph/releases/download/test-3c1aec2
-curl -fLO "$base/airgraph-chat-macos-arm64"
-curl -fLO "$base/SHA256SUMS"
-grep '  airgraph-chat-macos-arm64$' SHA256SUMS | shasum -a 256 --check -
-```
-
-Continue only if the checksum command prints `airgraph-chat-macos-arm64: OK`.
-Then run:
-
-```sh
-chmod 700 airgraph-chat-macos-arm64
-./airgraph-chat-macos-arm64 --data "$HOME/airgraph-test-3c1aec2/data"
-```
-
-The app discovers distribution centres automatically using DNS. This test build
-is not distributed as a notarized installer. If macOS blocks it, verify the
-download and use the individual app approval in **System Settings > Privacy &
-Security** if you choose to trust it. Do not disable Gatekeeper globally.
-
-## Windows
-
-Requires Windows 7 SP1 or newer, x86-64 (through Windows 11).
-On Windows 10/11, open PowerShell. Download into a new directory and verify its SHA-256:
-
-```powershell
-$dir = Join-Path $HOME "airgraph-test-3c1aec2"
-New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
-Set-Location $dir
-$base = "https://github.com/thrudhame/libairgraph/releases/download/test-3c1aec2"
-$name = "airgraph-chat-windows-x86_64.exe"
-Invoke-WebRequest "$base/$name" -OutFile $name
-Invoke-WebRequest "$base/SHA256SUMS" -OutFile SHA256SUMS
-$line = Get-Content SHA256SUMS | Where-Object { $_ -match '  airgraph-chat-windows-x86_64\.exe$' }
-if (@($line).Count -ne 1) { throw "Missing or ambiguous checksum" }
-$expected = ($line -split '\s+')[0]
-if ((Get-FileHash $name -Algorithm SHA256).Hash -ine $expected) { throw "Checksum mismatch" }
-Write-Host "Checksum OK"
-```
-
-Continue only after `Checksum OK`. Start the chat from PowerShell:
-
-```powershell
-.\airgraph-chat-windows-x86_64.exe --data "$dir\data"
-```
-
-Windows 7 SP1: download the executable using the release link above; PowerShell 2.0 lacks `Get-FileHash`.
-From its download directory, run `.\airgraph-chat-windows-x86_64.exe --data .\data` in `cmd.exe` or PowerShell; `Get-FileHash` is not needed to launch it.
-
-The app discovers distribution centres automatically using DNS. If Windows shows
-a SmartScreen warning, verify the download before deciding whether to run it.
-Administrator rights are not required; do not disable SmartScreen or the firewall
-globally.
-
-## First conversation and later starts
-
-Each person must use their own private data directory.
-Do not share or run copies of another person's state.
-
-At startup, `Ready.` means the local chat is ready. `Connected to the network.`
-means a device answered. If you see `No answer from the network yet. Still searching.`,
-check that your network allows DNS and UDP traffic. Chat keeps trying on its
-own. It tries saved addresses first and falls back to DNS. An existing
-`seeds.txt` supplies starting addresses and is never rewritten; addresses
-learned from DNS are stored separately. In saved airplane mode, chat prints
-`Offline.` and skips network discovery. If the network becomes unavailable,
-chat prints `Network unreachable. Waiting to reconnect...` and reconnects
-automatically when access returns, including after sleep, Wi-Fi or VPN changes.
-
-Bob runs `/card` and shares that line with Alice. Alice runs
-`/connect <Bob's card> hello`. Bob runs `/knocks`, then `/accept <knock ID>`.
-Use `/list` and `/open <conversation ID>` to select the conversation. Alice
-can send at **Ready for first message**; Bob can reply at **Ready to chat**.
-An earlier message that arrives late is marked `(earlier message, arrived late)`
-as it appears. `/history` shows recent messages in each sender's original order
-when that order is known.
-
-Use `/quit` to exit. To restart, repeat the launch command with the same
-`--data` path. Keep that entire data directory private: it contains
-your identity and local chat history.
-
-See the [terminal chat guide](crates/chat/README.md) for the full command set
-and distribution-centre options. A checksum verifies the downloaded bytes
-against the release manifest; it is not an independent security audit.
+See the [desktop guide at this tag](https://github.com/thrudhame/libairgraph/blob/test-compact-20270101/desktop/README.md)
+for settings and the
+[bundled participant guide at this tag](https://github.com/thrudhame/libairgraph/blob/test-compact-20270101/crates/chat/README.md)
+for terminal use. To reuse a terminal kit from this same build, quit that
+participant first. Before opening a kit in the app, choose
+**More > Use existing chats > Existing CLI folder...**.

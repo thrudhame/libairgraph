@@ -134,6 +134,7 @@ fn encode_event(event: OwnedEvent, ring_family: u8) -> Result<(AgEvent, Vec<u8>)
         NodeEvent::Conversations(_) => unreachable!("the driver owns list command replies"),
         NodeEvent::NoContact => unreachable!("the C poll loop skips Rust-only discovery events"),
         NodeEvent::Knocks(_)
+        | NodeEvent::KnockQueued { .. }
         | NodeEvent::ConversationChanged(_)
         | NodeEvent::ConversationStates(_)
         | NodeEvent::KnockReceived { .. }
@@ -340,6 +341,9 @@ pub(crate) fn own_event(event: OwnedEvent, ring_family: u8) -> Result<*const AgE
 fn encode_policy(fact: PolicyObservation, view: &mut AgEvent) -> Vec<u8> {
     match fact {
         PolicyObservation::AskPath(fact) => return encode_ask_path(fact, view),
+        PolicyObservation::PrimaryAccepted { .. } | PolicyObservation::PrimaryHeld { .. } => {
+            unreachable!("Rust-only observation")
+        }
         PolicyObservation::JoinAccepted { token, peer } => {
             view.kind = AG_TRACE_JOIN;
             view.request = token.id.0;

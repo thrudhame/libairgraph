@@ -628,12 +628,19 @@ impl Snapshot {
                     && row.accepted.binding.ephemeral_public == e_b
                     && matches!(row.root, CandidateRoot::Settled { epoch0, .. } if epoch0 == opening.epoch0)
                 ).ok_or(BAD)?;
-                let outbound = self
+                let offer = self
                     .outbound_knocks
                     .iter()
                     .find(|thread| thread.thread.keys.thread_id == thread_id)
+                    .map(|live| &live.thread.offer)
+                    .or_else(|| {
+                        self.terminal_knocks
+                            .iter()
+                            .find(|terminal| terminal.thread_id == thread_id)?
+                            .offer()
+                    })
                     .ok_or(BAD)?;
-                Ok((&outbound.thread.offer, &row.accepted))
+                Ok((offer, &row.accepted))
             }
         }
     }

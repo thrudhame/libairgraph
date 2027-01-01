@@ -17,7 +17,9 @@ use crate::session::{
 use crate::trace::RequestObservation;
 use crate::{IoDetail, MoverError};
 use airgraph_core::contract::*;
-use airgraph_core::events::ForwardRound;
+use airgraph_core::events::{BoxReference, ForwardRound};
+use airgraph_core::tenant::Shelf;
+use airgraph_crypto::digest::body_hash;
 use airgraph_crypto::digest::{LocalHashPurpose, hash_carried_result, hash_local};
 use airgraph_wire::codec::{Value, decode_strict, encode_canonical};
 use airgraph_wire::mover_frame::{
@@ -654,8 +656,23 @@ pub enum SessionSlotState {
     },
 }
 
+fn served_boxes(response: &Response) -> Vec<BoxReference> {
+    let Response::Data(Verb::Data { shelf, boxes, .. }) = response else {
+        return Vec::new();
+    };
+    let shelf = Shelf::from_placement(*shelf);
+    boxes
+        .iter()
+        .map(|bytes| BoxReference {
+            shelf,
+            body: body_hash(bytes),
+        })
+        .collect()
+}
+
 #[derive(Debug)]
 struct Queued {
+    served: Vec<BoxReference>,
     metadata: NetworkMetadata,
     body: BoundedBytes,
     wire: PendingKey,
@@ -811,6 +828,7 @@ impl Queued {
 
 #[derive(Debug)]
 struct Outbound {
+    served: Vec<BoxReference>,
     metadata: NetworkMetadata,
     open: MessageOpen,
     target: SocketAddr,
@@ -1272,6 +1290,7 @@ pub struct UdpMover {
     // Session-fact sync must not take the terminal events of retired requests.
     retired_completions: Vec<NetworkCompletion>,
     observations: Option<Vec<RequestObservation>>,
+    served: Option<Vec<BoxReference>>,
     slot_refusal_snapshot: Option<SessionSlotsSnapshot>,
     traced_full_slots: bool,
     #[cfg(test)]
@@ -1318,6 +1337,7 @@ impl UdpMover {
             invalidations: Vec::new(),
             retired_completions: Vec::new(),
             observations: None,
+            served: None,
             slot_refusal_snapshot: None,
             traced_full_slots: false,
             #[cfg(test)]
@@ -1346,6 +1366,14 @@ impl UdpMover {
             .find(|owner| !owner.reply && owner.metadata.request == request)?;
         Some((audited, retained.born))
     }
+    pub(crate) fn enable_activity(&mut self) {
+        self.served.get_or_insert_with(Vec::new);
+    }
+
+    pub(crate) fn take_served(&mut self) -> Vec<BoxReference> {
+        self.served.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
     pub(crate) fn enable_observations(&mut self) {
         self.observations.get_or_insert_with(Vec::new);
     }
@@ -2154,13 +2182,16 @@ impl UdpMover {
             return Err(MoverError::Expired);
         }
         let verb = decode_verb(envelope.body.as_slice()).ok();
-        let (reply, verb_name) = if let Some(verb) = &verb {
-            (false, request_verb(verb))
+        let (reply, verb_name, served) = if let Some(verb) = &verb {
+            (false, request_verb(verb), Vec::new())
         } else {
-            (
-                true,
-                reply_verb(&Response::decode(envelope.body.as_slice())?),
-            )
+            let response = Response::decode(envelope.body.as_slice())?;
+            let served = if self.served.is_some() {
+                served_boxes(&response)
+            } else {
+                Vec::new()
+            };
+            (true, reply_verb(&response), served)
         };
         let mut metadata = envelope.metadata;
         let mut track_owner = false;
@@ -2350,6 +2381,12 @@ impl UdpMover {
             return Err(MoverError::Limit);
         }
         let candidate = Queued {
+            // A forwarded result is not DATA served from our holdings.
+            served: if close_ingress.is_none() {
+                served
+            } else {
+                Vec::new()
+            },
             metadata,
             body: envelope.body,
             wire: PendingKey {
@@ -4521,6 +4558,7 @@ impl UdpMover {
         self.mark_session_route_stale(key.session, outgoing.target);
         self.queued_bytes += body.len();
         self.queued.push_back(Queued {
+            served: std::mem::take(&mut outgoing.served),
             metadata: outgoing.metadata,
             open: outgoing.open.clone(),
             body,
@@ -4917,6 +4955,7 @@ impl UdpMover {
             self.outgoing.insert(
                 key,
                 Outbound {
+                    served: queued.served,
                     metadata: queued.metadata,
                     open: queued.open,
                     target,
@@ -5153,6 +5192,12 @@ impl UdpMover {
         output: &mut MoverOutput,
     ) {
         if let Some(outgoing) = self.remove_outgoing(key) {
+            if outgoing.reply
+                && outgoing.ack_retirement().is_some()
+                && let Some(served) = &mut self.served
+            {
+                served.extend(outgoing.served.iter().copied());
+            }
             if let (Some(events), Some(reason)) = (&mut self.observations, reason) {
                 events.push(outgoing.observe(key, "mover_retired", reason));
             }

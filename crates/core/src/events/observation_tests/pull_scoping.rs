@@ -192,15 +192,11 @@ fn new_knocks_require_an_answerable_epoch() {
         StepError::CommandRejected(CommandRejection::KnockRejected)
     );
     assert!(node.state.outbound_knocks.is_empty());
+    assert!(node.state.pending_contacts.is_empty());
     let write = node.step(command(64), clock, &mut entropy).unwrap();
-    assert_eq!(
-        phase2_checkpoint(&write).outbound_knocks[0]
-            .thread
-            .offer
-            .terms
-            .epoch_hours,
-        64
-    );
+    let saved = phase2_checkpoint(&write);
+    assert!(saved.outbound_knocks.is_empty());
+    assert_eq!(saved.pending_contacts[0].terms.epoch_hours, 64);
 }
 
 #[test]

@@ -2165,6 +2165,7 @@ pub struct Node {
     calendar_sample_pending: bool,
     events: VecDeque<Output>,
     observe: bool,
+    activity: Option<crate::activity::Activity>,
     entropy: Box<dyn Entropy + Send>,
     clock: SystemClock,
     next_command: u64,
@@ -2495,6 +2496,7 @@ impl Node {
             calendar_sample_pending: false,
             events: VecDeque::new(),
             observe: false,
+            activity: None,
             entropy,
             clock,
             next_command: 0,
@@ -2664,6 +2666,29 @@ impl Node {
             effects: effects?,
         })
     }
+    pub fn enable_activity(&mut self) {
+        if self.activity.is_none() {
+            let mut activity = crate::activity::Activity::default();
+            activity.restored(self.core.activity_holdings());
+            self.activity = Some(activity);
+            self.core.enable_activity();
+            for mover in self.movers.values_mut() {
+                mover.enable_activity();
+            }
+        }
+    }
+
+    pub async fn activity(&mut self) -> Result<Option<crate::activity::Snapshot>, DriverError> {
+        if self.activity.is_none() {
+            return Ok(None);
+        }
+        self.wait_foreground().await?;
+        Ok(self
+            .activity
+            .as_mut()
+            .map(|activity| activity.snapshot(self.core.activity_holdings())))
+    }
+
     pub fn enable_observations(&mut self) {
         self.observe = true;
         self.core.enable_request_observations();
@@ -2672,6 +2697,14 @@ impl Node {
         }
     }
     fn collect_policy(&mut self, successful: bool) {
+        if let Some(activity) = &mut self.activity {
+            let facts = self.core.take_activity();
+            if successful {
+                for fact in facts {
+                    activity.record(fact);
+                }
+            }
+        }
         if self.observe {
             let observations = self.core.take_observations();
             if successful {
@@ -3531,6 +3564,12 @@ impl Node {
         }
         self.fail_ready_cleanup()?;
         self.replay_deferred()?;
+        if !self.store_busy()
+            && let Some(activity) = &mut self.activity
+            && activity.needs_pruning()
+        {
+            activity.prune(self.core.activity_holdings());
+        }
         Ok(foreground_reaped)
     }
 
@@ -3959,12 +3998,45 @@ impl Node {
         Ok(self.core.export_card()?)
     }
 
+    pub fn export_compact_card(&self) -> Result<Option<String>, DriverError> {
+        Ok(self.core.export_compact_card()?)
+    }
+
     pub async fn send_knock(
         &mut self,
         card: String,
         terms: KnockTerms,
     ) -> Result<CommandId, DriverError> {
-        self.command_boundary(Command::SendKnock { card, terms }, true)
+        self.request_knock(card, terms)
+            .await
+            .map(|(command, _)| command)
+    }
+
+    /// Return both the command and its durable local request, before placement.
+    pub async fn request_knock(
+        &mut self,
+        card: String,
+        terms: KnockTerms,
+    ) -> Result<(CommandId, [u8; 32]), DriverError> {
+        let id = self
+            .command_boundary(Command::SendKnock { card, terms }, true)
+            .await?;
+        let index = self.events.iter().position(|event| matches!(
+            event,
+            Output::Event(OwnedEvent { command: Some(command), event: NodeEvent::KnockQueued { .. } })
+                if *command == id
+        )).ok_or(DriverError::PersistenceProtocol)?;
+        match self.events.remove(index) {
+            Some(Output::Event(OwnedEvent {
+                event: NodeEvent::KnockQueued { request_id },
+                ..
+            })) => Ok((id, request_id)),
+            _ => Err(DriverError::PersistenceProtocol),
+        }
+    }
+
+    pub async fn cancel_knock(&mut self, request_id: [u8; 32]) -> Result<CommandId, DriverError> {
+        self.command_boundary(Command::CancelKnock { request_id }, true)
             .await
     }
 
@@ -4198,6 +4270,13 @@ impl Node {
             },
         )) = outputs.pop_front()
         {
+            if let Some(activity) = &mut self.activity
+                && let Some(mover) = self.movers.get_mut(&ring)
+            {
+                for reference in mover.take_served() {
+                    activity.record(airgraph_core::events::ActivityFact::Sent(reference));
+                }
+            }
             if self.observe {
                 self.events.extend(
                     datagrams

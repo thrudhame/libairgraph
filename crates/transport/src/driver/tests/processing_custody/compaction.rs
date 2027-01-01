@@ -389,12 +389,14 @@ fn deposit_on_worker(node: &mut Node, boxes: &[VerifiedBox], sequence: u64) -> R
 
 #[tokio::test(flavor = "current_thread")]
 async fn disk_shelf_admits_orphan_deposits_past_default_and_refuses_when_staging_will_not_fit() {
+    use crate::activity::{Kind, Ownership};
     use crate::driver::tests::recognition_reopen::start_history_node;
 
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("node");
     let free = Arc::new(AtomicU64::new(64 * 1024 * 1024));
     let mut node = open_disk(path, true, Arc::clone(&free));
+    node.enable_activity();
     start_history_node(&mut node, &[context(0).ring]).await;
     let first = compaction_box(1, 0);
     let box_bytes = first.bytes().len() as u64;
@@ -418,6 +420,21 @@ async fn disk_shelf_admits_orphan_deposits_past_default_and_refuses_when_staging
     });
 
     let next = compaction_box(1, 0);
+    let inventory = node.activity().await.unwrap().unwrap();
+    assert_eq!(
+        inventory
+            .rows
+            .iter()
+            .filter(|row| row.kind == Kind::Held)
+            .count(),
+        count
+    );
+    assert!(
+        inventory
+            .rows
+            .iter()
+            .all(|row| row.ownership == Ownership::Unknown)
+    );
     let available = box_bytes + reference_bytes + before.image_bytes + before.journal_bytes;
     free.store(available, Ordering::Relaxed);
     assert_eq!(
@@ -428,6 +445,7 @@ async fn disk_shelf_admits_orphan_deposits_past_default_and_refuses_when_staging
     assert_eq!(after.available_bytes, Some(available));
     assert_eq!(after.usage, before);
     assert!(node.cut.reader.read(next.body_hash()).is_err());
+    assert_eq!(node.activity().await.unwrap().unwrap(), inventory);
     free.store(64 * 1024 * 1024, Ordering::Relaxed);
     assert_eq!(
         deposit_on_worker(&mut node, &[next], u64::MAX),
@@ -437,6 +455,18 @@ async fn disk_shelf_admits_orphan_deposits_past_default_and_refuses_when_staging
         node.store_status().unwrap().usage.reference_count,
         count as u64 + 1
     );
+    let after = node.activity().await.unwrap().unwrap();
+    assert_eq!(
+        after
+            .rows
+            .iter()
+            .filter(|row| row.kind == Kind::Held)
+            .count(),
+        count + 1
+    );
+    let received = after.rows[count + 1];
+    assert_eq!(received.kind, Kind::Received);
+    assert_eq!(received.number, after.rows[count].number);
     node.stop().await.unwrap();
 }
 

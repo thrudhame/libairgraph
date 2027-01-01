@@ -1,4 +1,5 @@
 use super::*;
+use airgraph_transport::{ContactLink, ContactStatus, KnockDisposition, WaitingContact};
 
 fn state(id: Id, capability: ConversationCapability, role: ContactRole) -> ConversationState {
     ConversationState {
@@ -23,6 +24,252 @@ fn knock(thread_id: Id) -> KnockInfo {
         thread_id,
         persona_fingerprint: [9; 32],
         intro: Some(b"hello".to_vec()),
+        disposition: KnockDisposition::Normal,
+    }
+}
+
+fn pending(request_id: Id, status: ContactStatus) -> WaitingContact {
+    WaitingContact {
+        request_id,
+        persona_fingerprint: [9; 32],
+        intro: Some("hi\tthere\r\n\u{1b}\u{202e}!".as_bytes().to_vec()),
+        status,
+    }
+}
+
+#[test]
+fn pending_rows_escape_intros_and_only_unique_pending_requests_can_cancel() {
+    assert_eq!(input(" /cancel AbC "), Ok(Input::Cancel("AbC")));
+    for value in ["", "fg", "a b", &"a".repeat(65)] {
+        assert!(input(&format!("/cancel {value}")).is_err());
+    }
+    let root = tempfile::tempdir().unwrap();
+    let chat = chat(root.path(), vec![]);
+    let rows = Knocks {
+        waiting: vec![
+            pending([0xab; 32], ContactStatus::Checking),
+            pending([0xac; 32], ContactStatus::Unavailable),
+            pending([0xbd; 32], ContactStatus::Conflict),
+        ],
+        links: vec![ContactLink {
+            request_id: [0xbe; 32],
+            thread_id: [1; 32],
+        }],
+        inbound: vec![],
+        outbound: vec![knock([1; 32])],
+    };
+    let mut out = Vec::new();
+    chat.knocks(&rows, Mode::Plain, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some("knocks\t4"));
+    for (row, status) in rows
+        .waiting
+        .iter()
+        .zip(["checking", "pq-key-unavailable", "conflict"])
+    {
+        assert_eq!(
+            lines.next().unwrap(),
+            format!(
+                "Pending\t{}\t{}\t{status}\thi there\\r\\n  !",
+                hex(&row.request_id),
+                hex(&row.persona_fingerprint)
+            )
+        );
+    }
+    assert!(lines.next().unwrap().starts_with("Outbound\t"));
+    assert_eq!(
+        lines.next().unwrap(),
+        format!("contact-link\t{}\t{}\t-", hex(&[0xbe; 32]), hex(&[1; 32]))
+    );
+    assert!(lines.next().is_none());
+    let mut out = Vec::new();
+    chat.knocks(&rows, Mode::Interactive, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(text.lines().count(), 4);
+    assert!(!text.contains(['\r', '\t', '\u{1b}', '\u{202e}']));
+    for detail in [
+        "Checking",
+        "unavailable",
+        "Conflicting verified successions",
+    ] {
+        assert!(text.contains(detail));
+    }
+    assert!(chat.resolve_knock(&rows, "ab").is_err());
+    for (selector, code) in [
+        ("a", "ambiguous-request"),
+        ("b", "ambiguous-request"),
+        ("be", "unknown-request"),
+        ("01", "unknown-request"),
+        ("ff", "unknown-request"),
+    ] {
+        let mut out = Vec::new();
+        cancel_contact(&rows, selector, Mode::Plain, &mut out, |_| {
+            panic!("not pending or ambiguous")
+        })
+        .unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .starts_with(&format!("error: {code} "))
+        );
+    }
+    let mut out = Vec::new();
+    cancel_contact(&rows, "AC", Mode::Plain, &mut out, |id| {
+        assert_eq!(id, [0xac; 32]);
+        Err(BlockingError::CommandRejected(
+            CommandRejection::KnockRejected,
+        ))
+    })
+    .unwrap();
+    assert!(out.starts_with(b"error: unknown-request "));
+    out.clear();
+    cancel_contact(&rows, "AC", Mode::Plain, &mut out, |id| {
+        assert_eq!(id, [0xac; 32]);
+        Ok(1)
+    })
+    .unwrap();
+    assert_eq!(out, format!("cancelled\t{}\n", "ac".repeat(32)).as_bytes());
+}
+
+#[test]
+fn knock_outcomes_keep_installed_links_and_disable_wrong_side_actions() {
+    use KnockDisposition::{Conflict, Expired};
+    let root = tempfile::tempdir().unwrap();
+    let requester = state(
+        [1; 32],
+        ConversationCapability::Writable,
+        ContactRole::Requester,
+    );
+    let mut accepter = state(
+        [2; 32],
+        ConversationCapability::Writable,
+        ContactRole::Accepter,
+    );
+    accepter.contact_origin.as_mut().unwrap().thread_id = [7; 32];
+    let chat = chat(root.path(), vec![requester, accepter]);
+    let window = Expired { retired: false };
+    let mut rows = Knocks {
+        waiting: vec![],
+        links: vec![ContactLink {
+            request_id: [3; 32],
+            thread_id: [8; 32],
+        }],
+        outbound: vec![knock([8; 32]), knock([4; 32])],
+        inbound: vec![knock([7; 32]), knock([5; 32])],
+    };
+    for row in rows.outbound.iter_mut().chain(&mut rows.inbound) {
+        row.disposition = window;
+    }
+    for (disposition, status) in [
+        (window, "reply-received"),
+        (Expired { retired: true }, "expired"),
+        (Conflict, "conflict"),
+    ] {
+        rows.outbound[0].disposition = disposition;
+        if disposition != window {
+            rows.outbound[0].intro = None;
+        }
+        let mut out = Vec::new();
+        chat.knocks(&rows, Mode::Plain, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("knocks\t4"));
+        for (direction, id, expected, intro) in [
+            (
+                "Outbound",
+                8,
+                status,
+                if disposition == window { "hello" } else { "" },
+            ),
+            ("Outbound", 4, "expired", "hello"),
+            ("Inbound", 7, "accepted", "hello"),
+            ("Inbound", 5, "expired", "hello"),
+        ] {
+            assert_eq!(
+                lines.next().unwrap(),
+                format!(
+                    "{direction}\t{}\t{}\t{expected}\t{intro}",
+                    hex(&[id; 32]),
+                    hex(&[9; 32])
+                )
+            );
+        }
+        assert_eq!(
+            lines.next().unwrap(),
+            format!(
+                "contact-link\t{}\t{}\t{}",
+                hex(&[3; 32]),
+                hex(&[8; 32]),
+                hex(&requester.conv_id)
+            )
+        );
+        assert!(lines.next().is_none());
+        let mut out = Vec::new();
+        chat.knocks(&rows, Mode::Interactive, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 4);
+        for (line, state) in text.lines().zip([status, "expired", "accepted", "expired"]) {
+            assert!(line.ends_with(&format!("[{state}]")));
+        }
+        assert!(!text.contains("/accept") && !text.contains("/cancel"));
+        assert!(chat.resolve_knock(&rows, "08").is_err());
+        assert!(chat.resolve_knock(&rows, "03").is_err());
+        for selector in ["03", "08", "05"] {
+            let mut out = Vec::new();
+            cancel_contact(&rows, selector, Mode::Plain, &mut out, |_| {
+                panic!("not pending")
+            })
+            .unwrap();
+            assert!(out.starts_with(b"error: unknown-request "));
+        }
+    }
+}
+
+#[test]
+fn contact_links_require_unique_installed_requester_origins_after_reopen() {
+    use ConversationCapability::*;
+    let root = tempfile::tempdir().unwrap();
+    let first = state([4; 32], Writable, ContactRole::Requester);
+    let mut second = state([3; 32], Undesignated, ContactRole::Requester);
+    second.contact_origin.as_mut().unwrap().thread_id = [7; 32];
+    let wrong_role = state([5; 32], Writable, ContactRole::Accepter);
+    let candidate = state(first.conv_id, WaitingForRoot, ContactRole::Requester);
+    let duplicate = state([6; 32], Writable, ContactRole::Requester);
+    let rows = Knocks {
+        waiting: vec![],
+        inbound: vec![],
+        outbound: vec![],
+        links: vec![
+            ContactLink {
+                request_id: [1; 32],
+                thread_id: [8; 32],
+            },
+            ContactLink {
+                request_id: [2; 32],
+                thread_id: [7; 32],
+            },
+        ],
+    };
+    for (installed, expected) in [
+        (vec![second, candidate, wrong_role], "-".to_owned()),
+        (vec![second, first, wrong_role], hex(&first.conv_id)),
+        (vec![second, first, duplicate], "-".to_owned()),
+    ] {
+        let chat = chat(root.path(), installed);
+        let mut out = Vec::new();
+        chat.knocks(&rows, Mode::Plain, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(
+                "knocks\t0\ncontact-link\t{}\t{}\t{expected}\ncontact-link\t{}\t{}\t{}\n",
+                hex(&[1; 32]),
+                hex(&[8; 32]),
+                hex(&[2; 32]),
+                hex(&[7; 32]),
+                hex(&second.conv_id)
+            )
+        );
     }
 }
 
@@ -52,6 +299,8 @@ fn knock_selection_uses_exact_or_unique_inbound_threads() {
     second[4] = 0xcd;
     let outbound = [0x20; 32];
     let rows = Knocks {
+        waiting: vec![],
+        links: vec![],
         inbound: vec![knock(first), knock(second), knock(first)],
         outbound: vec![knock(outbound)],
     };
@@ -82,6 +331,8 @@ fn accept_reports_expiry_and_only_confirms_a_durable_local_row() {
     );
     let thread = accepted.contact_origin.unwrap().thread_id;
     let knocks = Knocks {
+        waiting: vec![],
+        links: vec![],
         inbound: vec![knock(thread)],
         outbound: vec![],
     };
@@ -116,6 +367,8 @@ fn accept_reports_expiry_and_only_confirms_a_durable_local_row() {
 
     let mut reopened = Chat::new(vec![accepted], root.path().join(FILE_NAME)).unwrap();
     let empty = Knocks {
+        waiting: vec![],
+        links: vec![],
         inbound: vec![],
         outbound: vec![],
     };
@@ -446,9 +699,11 @@ fn full_ids_win_over_nicknames_and_plain_incoming_targets_still_resolve() {
     let list = String::from_utf8(output).unwrap();
     assert_eq!(list.lines().next(), Some("conversations\t2"));
     let lines: Vec<_> = list.lines().skip(1).collect();
-    for (line, id) in lines.into_iter().zip([a, b]) {
+    assert_eq!(lines.len(), 2);
+    for (line, (id, origin)) in lines.into_iter().zip([(a, "named"), (b, "unnamed")]) {
         let fields: Vec<_> = line.split('\t').collect();
-        assert_eq!(fields.len(), 7);
+        assert_eq!(fields.len(), 8);
         assert_eq!(fields[6], hex(&id));
+        assert_eq!(fields[7], origin);
     }
 }

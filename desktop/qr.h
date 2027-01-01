@@ -7,7 +7,7 @@
 #include <atomic>
 
 namespace CardQr {
-QImage encode(const QString &text, int modulePixels = 3);
+QImage encode(const QString &text, int modulePixels = 12);
 QString decode(const QImage &image);
 }
 
@@ -25,15 +25,20 @@ public:
     int imageSize() const { return m_image.width(); }
     int revision() const { return m_revision; }
     QImage image() const { return m_image; }
+    Q_INVOKABLE int displaySize(int available) const;
     Q_INVOKABLE bool setCard(const QString &text);
+    Q_INVOKABLE void reset();
     Q_INVOKABLE bool reviewText(const QString &text);
     Q_INVOKABLE void clearReview();
     Q_INVOKABLE bool openImage(const QUrl &url);
     Q_INVOKABLE bool saveImage(const QUrl &url);
+    Q_INVOKABLE bool copyImage();
+    Q_INVOKABLE bool pasteImage();
     Q_INVOKABLE void copy(const QString &text);
 signals:
     void changed();
 private:
+    bool rejectReview(const QString &message);
     QString m_review, m_error;
     QImage m_image;
     int m_revision = 0;

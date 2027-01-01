@@ -6,7 +6,23 @@ import QtQuick.Dialogs 1.3 as Native
 ScrollView {
     id: setup
     property var backend
-    Component.onCompleted: kit.text = backend.lastKit
+    Component.onCompleted: {
+        kit.text = backend.lastKit
+        const options = backend.lastOptions
+        seeds.text = (options.seed || []).join("\n")
+        domains.text = (options.domain || []).join("\n")
+        dns.text = options.dns || ""
+        ip.text = options.ip || ""
+        port.text = options.port || ""
+        profile.currentIndex = options.profile === "paranoid" ? 1 : 0
+        shelf.text = options["shelf-limit"] || ""
+        trace.checked = !!options.trace
+        hub.checked = !!options["distribution-centre"]
+        serve.checked = !!options["serve-only"]
+    }
+    function showOptions() { advanced.checked = true }
+    function remember(path) { kit.text = path }
+    onVisibleChanged: if (visible) contentItem.contentY = 0
     clip: true
     contentWidth: availableWidth
     function openKit() {
@@ -25,14 +41,26 @@ ScrollView {
         selectFolder: true
         onAccepted: kit.text = backend.folderPath(fileUrl)
     }
+    component Option: CheckBox {
+        id: option
+        Layout.fillWidth: true
+        contentItem: PlainLabel {
+            text: option.text
+            font: option.font
+            leftPadding: option.mirrored ? 0 : option.indicator.width + option.spacing
+            rightPadding: option.mirrored ? option.indicator.width + option.spacing : 0
+            verticalAlignment: Text.AlignVCenter
+        }
+    }
     ColumnLayout {
         width: setup.availableWidth
         spacing: 12
-        PlainLabel { text: "Open your Airgraph identity"; font.pixelSize: 25; font.bold: true; Layout.fillWidth: true }
+        PlainLabel { text: "Open a kit"; font.pixelSize: 25; font.bold: true; Layout.fillWidth: true }
         PlainLabel {
-            text: "Use a new private app folder, or the kit you already use with the terminal. Close any other participant using that kit first. No second owner is started."
+            text: "Use the private app folder or a kit from this build. Close any other participant using that kit first."
             Layout.fillWidth: true
         }
+        PlainLabel { text: setup.backend.diagnostic; visible: !!text; Layout.fillWidth: true; color: "#982c2c" }
         Flow {
             Layout.fillWidth: true
             spacing: 8
@@ -40,16 +68,16 @@ ScrollView {
             Button { text: "Existing CLI folder..."; onClicked: folder.open() }
         }
         TextField { id: kit; objectName: "kitPath"; placeholderText: "Data folder"; Layout.fillWidth: true; selectByMouse: true }
-        Button { objectName: "openKit"; text: backend.running ? "Starting..." : "Open kit"; enabled: !backend.running; highlighted: true; onClicked: setup.openKit() }
-        CheckBox { id: advanced; objectName: "advanced"; text: "Network and serving options" }
+        ActionButton { objectName: "openKit"; text: setup.backend.running ? "Starting..." : "Open kit"; enabled: !setup.backend.running; onClicked: setup.openKit() }
+        Option { id: advanced; objectName: "advanced"; text: "Network and serving options" }
         GridLayout {
             visible: advanced.checked
             columns: setup.availableWidth > 530 ? 2 : 1
             Layout.fillWidth: true
             PlainLabel { text: "Seeds, one HOST:PORT per line" }
-            TextArea { id: seeds; objectName: "seeds"; textFormat: TextEdit.PlainText; Layout.fillWidth: true; selectByMouse: true; placeholderText: "Automatic discovery when blank" }
+            TextArea { id: seeds; objectName: "seeds"; textFormat: TextEdit.PlainText; Layout.fillWidth: true; implicitWidth: 0; wrapMode: TextEdit.Wrap; selectByMouse: true; placeholderText: "Automatic discovery when blank" }
             PlainLabel { text: "Sticker domains, one per line" }
-            TextArea { id: domains; textFormat: TextEdit.PlainText; Layout.fillWidth: true; selectByMouse: true }
+            TextArea { id: domains; textFormat: TextEdit.PlainText; Layout.fillWidth: true; implicitWidth: 0; wrapMode: TextEdit.Wrap; selectByMouse: true }
             PlainLabel { text: "DNS server IP:PORT" }
             TextField { id: dns; Layout.fillWidth: true; selectByMouse: true }
             PlainLabel { text: "Bind IP / UDP port" }
@@ -62,8 +90,8 @@ ScrollView {
             PlainLabel { text: "Shelf limit" }
             TextField { id: shelf; placeholderText: "Default, positive bytes, or disk"; Layout.fillWidth: true }
         }
-        CheckBox { id: trace; visible: advanced.checked; text: "Trace diagnostics" }
-        CheckBox { id: hub; visible: advanced.checked; text: "Distribution centre (extra storage)" }
-        CheckBox { id: serve; visible: advanced.checked; text: "Serve only (disable chat commands)" }
+        Option { id: trace; visible: advanced.checked; text: "Trace diagnostics" }
+        Option { id: hub; visible: advanced.checked; text: "Distribution centre (extra storage)" }
+        Option { id: serve; objectName: "serveOnly"; visible: advanced.checked; text: "Serve only (disable chat commands)" }
     }
 }

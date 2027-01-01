@@ -472,6 +472,7 @@ impl Node {
             if merged.new_boxes != 1 || merged.rejected != 0 {
                 return Err(StepError::InvalidInput);
             }
+            activity::created(&mut self.activity, shelf, &boxed);
             self.hold_box((shelf, boxed, received));
             self.withhold_merge(shelf, &[id], entropy)?;
             effects.extend(self.cascade_merge(shelf, merged.new_boxes, true, entropy)?);

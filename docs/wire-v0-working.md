@@ -135,6 +135,17 @@ with 16384 KiB, 2 passes, 1 lane and 32 bytes of output, of which the leading
 Argon2 password and the 8-byte proof nonce is the salt. The solver walks
 big-endian nonce values from a fresh random start.
 
+The pilot exchanges the canonical 103-byte Card, or `airgraph1:` followed
+by its 138 unpadded base64url characters. The card carries the required
+KEM fingerprint. The library also supports `[Card, public_key]`; neither
+profile skips the completed current-epoch forwarding check.
+PQ_KEY and FORWARD use the corresponding card-family wrap key for a
+single padded object seal with empty AAD. Each `[PreFrag, null, chunk]`
+is sealed independently with a fresh nonce and canonical `[TYPE_PQ_KEY]`
+or `[TYPE_FORWARD]` AAD. An unsigned generation is not authority. The
+key must match the card fingerprint and succession requires verified
+signatures and committed next keys.
+
 A KNOCK uses its full 103-byte canonical card as a byte-string shelf input
 and nests that card shape where the transcript requires a Card array. The
 M1 intro budget is the largest intro whose payload fits the measured one-box
@@ -153,13 +164,16 @@ nonce and tag. Only the inner plaintext is padded.
 The prototype uses a fixed 12-bit card shelf rung and the current Network Epoch
 for both placement and reads. `airgraph-chat` authors a 2-hour conversation
 clock and uses `CONTACT_WINDOW_HOURS` for the knock retry window. Private
-runtime schema 30 records the knock queues, acceptance cache, reply
-candidates, first-contact opening state, and depth samples in box counts.
-Earlier stores require re-provisioning. The fresh single-device generation-1 profile authors B's
+runtime schema 31 records pending requests, live and retired threads,
+acceptance cache, reply candidates, first-contact opening state and depth
+samples in box counts. Request IDs are local only. Use fresh stores.
+The single-device profile authors locally at generation 1 and checks
+remote generations against authenticated evidence. B authors its
 genesis PREKEY after reply placement and A's DESIGNATE and genesis PREKEY
 before its first text. First contact uses aligned family clocks of at most
-64 hours and requires an explicit local prekey policy. Multi-epoch root
-selection and recurring prekeys are outside this profile.
+64 hours and requires an explicit local prekey policy. Crossed epochs
+require a signed stream witness for root selection. Recurring prekeys
+and local persona rotation are outside this profile.
 
 The bootstrap dial uses the SPEC 2.1 BIP-39 English alphabet and hash recipes.
 M1 lowercases ASCII DNS labels (including existing A-labels), strips one final

@@ -62,6 +62,7 @@ impl Fixture {
         mover.outgoing.insert(
             request,
             Outbound {
+                served: Vec::new(),
                 metadata,
                 open: MessageOpen {
                     sender_id: origin.id,

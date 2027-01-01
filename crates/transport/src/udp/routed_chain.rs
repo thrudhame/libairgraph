@@ -310,6 +310,9 @@ fn routed_chain(cut: ChainCut) {
     let (b, second) = fixture_mover(3);
     let (f, final_peer) = fixture_mover(4);
     let mut nodes = [r, a, b, f];
+    for node in &mut nodes {
+        node.enable_activity();
+    }
     let ask = NetworkMetadata {
         request: RequestToken {
             context: nodes[0].active_context().unwrap(),
@@ -568,7 +571,12 @@ fn routed_chain(cut: ChainCut) {
         ChainCut::AdmittedRelayLoss | ChainCut::RequesterOpenLoss => Response::Data(Verb::Data {
             shelf,
             snapshot: fingerprint,
-            boxes: vec![],
+            boxes: vec![vec![
+                42;
+                airgraph_wire::schema::derive_box_geometry()
+                    .unwrap()
+                    .box_bytes
+            ]],
         }),
         _ => Response::Nodes(vec![]),
     };
@@ -655,6 +663,15 @@ fn routed_chain(cut: ChainCut) {
         NetworkPath::Carried { carrier: first }
     );
     assert_eq!(result.body.as_slice(), bytes);
+    if matches!(
+        cut,
+        ChainCut::AdmittedRelayLoss | ChainCut::RequesterOpenLoss
+    ) {
+        assert_eq!(nodes[3].take_served().len(), 1);
+        for relay in &mut nodes[1..3] {
+            assert!(relay.take_served().is_empty());
+        }
+    }
     let [(3, 2, proof)] = proof.as_slice() else {
         panic!("final result did not use its validated carrier")
     };

@@ -10,6 +10,7 @@ use airgraph_wire::{
     schema::{Response, Verb, decode_verb},
     v0,
 };
+use std::sync::mpsc;
 
 fn send(metadata: NetworkMetadata, body: Vec<u8>) -> NetworkEnvelope {
     let limit = ByteLimit(body.len());
@@ -133,6 +134,32 @@ async fn exchange_until(
         tokio::task::yield_now().await;
     }
     panic!("ordinary loopback exchange did not reach its selected consumer");
+}
+
+const EXPIRY_WATCHDOG: Duration = Duration::from_secs(5);
+
+fn hold_first_expiry_write(node: &Node) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+    node.store_fixture(|durable| {
+        let (reached, entered) = mpsc::channel();
+        let (release, released) = mpsc::sync_channel(0);
+        let mut cut = Some((reached, released));
+        durable.store.set_test_faults(Box::new(move |point| {
+            if point
+                == (CutPoint {
+                    operation: Operation::ExpiryMaterialize,
+                    boundary: Boundary::Before,
+                })
+                && let Some((reached, released)) = cut.take()
+                && reached.send(()).is_ok()
+            {
+                // Disconnect frees the worker on unwind. A timeout drops the
+                // receiver, so the test's rendezvous send must then fail.
+                let _ = released.recv_timeout(EXPIRY_WATCHDOG * 3);
+            }
+            Ok(())
+        }));
+        (entered, release)
+    })
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -271,6 +298,7 @@ async fn r2_cleanup_expiry_serves_real_get_and_publishes_before_body_sweep_finis
     peers[0]
         .queue(send(ask, get.encode().unwrap()), hub.clock.monotonic().0)
         .unwrap();
+    let (entered, release) = hold_first_expiry_write(&hub);
     eprintln!("R2 BEGIN EXPIRY");
     wall.store(now + 1, Ordering::Relaxed);
     let reply = exchange(&mut hub, &mut peers, 0, ask.request.id).await;
@@ -283,6 +311,9 @@ async fn r2_cleanup_expiry_serves_real_get_and_publishes_before_body_sweep_finis
         })
     );
     eprintln!("R2 GET RECEIVED");
+    entered
+        .recv_timeout(EXPIRY_WATCHDOG)
+        .expect("expiry cleanup never reached the first reference write");
     let references_pending = || {
         reference_bytes
             .iter()
@@ -311,6 +342,7 @@ async fn r2_cleanup_expiry_serves_real_get_and_publishes_before_body_sweep_finis
     );
     let pending = || expiring.iter().filter(|p| p.is_file()).count();
     let at_reply = pending();
+    release.send(()).expect("expiry cleanup left the cut early");
 
     eprintln!("R2 CLEANUP SLICE BEGIN");
     hub.service_turn(None).await.unwrap();

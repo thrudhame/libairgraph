@@ -251,6 +251,60 @@ impl Chat {
 }
 
 #[tokio::test]
+async fn activity_reports_only_complete_acknowledged_data() {
+    for (enabled, complete) in [(false, true), (true, false), (true, true)] {
+        let mut chat = Chat::new();
+        if enabled {
+            chat.movers[1].enable_activity();
+        }
+        let shelf = Placement::new([0; 32], 0).unwrap();
+        let bytes = vec![
+            42;
+            airgraph_wire::schema::derive_box_geometry()
+                .unwrap()
+                .box_bytes
+        ];
+        chat.bodies[1] = Response::Data(Verb::Data {
+            shelf,
+            snapshot: [2; FINGERPRINT_BYTES],
+            boxes: vec![bytes.clone()],
+        })
+        .encode()
+        .unwrap();
+        chat.get(1).unwrap();
+        let mut delayed = vec![];
+        chat.scripted_pump(VecDeque::new(), &mut delayed, |_, _, frame| {
+            frame.kind == FrameKind::ReplyPart && frame.part_index == 1
+        });
+        assert_eq!(delayed.len(), 1);
+        let reply = chat.movers[1].outgoing.values().find(|o| o.reply).unwrap();
+        let send = reply.send.as_ref().unwrap();
+        assert!(send.admitted && !send.window.complete());
+        assert!(chat.movers[1].take_served().is_empty());
+        if complete {
+            chat.scripted_pump(delayed.into(), &mut Vec::new(), |_, _, _| false);
+        } else {
+            chat.now += Duration::from_secs(REQUEST_LIFETIME_SECS + 1);
+            chat.movers[1].tick(chat.now).unwrap();
+        }
+        assert!(!chat.movers[1].outgoing.values().any(|o| o.reply));
+        let served = chat.movers[1].take_served();
+        if enabled && complete {
+            assert_eq!(
+                served,
+                [BoxReference {
+                    shelf: Shelf::from_placement(shelf),
+                    body: body_hash(&bytes)
+                }]
+            );
+        } else {
+            assert!(served.is_empty());
+        }
+        assert!(chat.movers[1].take_served().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn sequential_exchanges_reuse_one_session_beyond_64_messages() {
     let mut chat = Chat::new();
     let mut session = None;

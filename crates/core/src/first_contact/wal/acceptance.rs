@@ -323,14 +323,14 @@ impl CandidateRoot {
         }
     }
 
-    fn restore(value: &Value, thread: &OutboundKnock) -> Result<Self, WireError> {
+    fn restore(value: &Value, owner: &PostedOffer<'_>) -> Result<Self, WireError> {
         if *value == Value::Null {
             return Ok(Self::Pending);
         }
         let fields = tuple(value, 2)?;
         let epoch0 = fields[0].uint()?;
-        let hours = thread.thread.offer.terms.epoch_hours;
-        if !thread
+        let hours = owner.offer.terms.epoch_hours;
+        if !owner
             .posted_epochs
             .iter()
             .any(|&posted| crate::opening::first_contact_epoch(posted, hours) == Some(epoch0))
@@ -347,6 +347,27 @@ impl CandidateRoot {
             Some(witness)
         };
         Ok(Self::Settled { epoch0, witness })
+    }
+}
+
+pub(super) struct PostedOffer<'a> {
+    pub path: &'a ContactPath,
+    pub offer: &'a KnockOffer,
+    pub first_drop: WallTime,
+    pub posted_epochs: &'a BTreeSet<u64>,
+}
+
+impl ContactPath {
+    // Only signed succession events anchor a generation. For a bare card
+    // the authenticated active row supplies it, never the mailbox posting.
+    pub(crate) fn accepts(&self, accepted: &OpenedAcceptance) -> bool {
+        matches!(accepted.roster.as_slice(), [row]
+            if row.card == self.card()
+                && row.generation != 0
+                && self.generation().is_none_or(|g| g == row.generation)
+                && row.status == 0
+                && row.cert == accepted.cert
+                && row.stream_index == accepted.stream_index)
     }
 }
 
@@ -379,16 +400,55 @@ impl AcceptanceCandidate {
         local: &SelfIdentity,
         thread: &OutboundKnock,
     ) -> Result<Self, WireError> {
+        let candidate = Self::parse(
+            value,
+            PostedOffer {
+                path: &thread.path,
+                offer: &thread.thread.offer,
+                first_drop: thread.first_drop.ok_or(BAD)?,
+                posted_epochs: &thread.posted_epochs,
+            },
+        )?;
+        candidate.check_live(local, thread)?;
+        Ok(candidate)
+    }
+
+    pub(super) fn parse(value: &Value, owner: PostedOffer<'_>) -> Result<Self, WireError> {
         let a = tuple(value, 4)?;
-        let accepted = parse_output(&a[2], &thread.thread.recipient)?;
-        let first = thread.first_drop.ok_or(BAD)?;
+        let accepted = parse_output(&a[2], &owner.path.card())?;
+        let first = owner.first_drop;
         let found_epoch = a[1].uint()?;
-        if found_epoch < wall_epoch(first)
+        if !owner.path.accepts(&accepted)
+            || found_epoch < wall_epoch(first)
             || found_epoch.saturating_mul(airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600)
                 >= first
                     .0
                     .as_secs()
-                    .saturating_add(thread.thread.offer.terms.window_hours.saturating_mul(3600))
+                    .saturating_add(owner.offer.terms.window_hours.saturating_mul(3600))
+            || !secret_eq(
+                accepted.binding.reply_entropy.as_bytes(),
+                owner.offer.reply_entropy.as_bytes(),
+            )
+        {
+            return Err(BAD);
+        }
+        Ok(Self {
+            thread_id: a[0].fixed()?,
+            found_epoch,
+            accepted,
+            root: CandidateRoot::restore(&a[3], &owner)?,
+        })
+    }
+
+    pub(super) fn check_live(
+        &self,
+        local: &SelfIdentity,
+        thread: &OutboundKnock,
+    ) -> Result<(), WireError> {
+        let accepted = &self.accepted;
+        if self.thread_id != thread.thread.keys.thread_id
+            || thread.path.card() != thread.thread.recipient
+            || !thread.path.accepts(accepted)
             || !secret_eq(
                 accepted.binding.reply_entropy.as_bytes(),
                 thread.thread.offer.reply_entropy.as_bytes(),
@@ -410,13 +470,7 @@ impl AcceptanceCandidate {
                 Ok(())
             },
         )
-        .map_err(|_| BAD)?;
-        Ok(Self {
-            thread_id: a[0].fixed()?,
-            found_epoch,
-            accepted,
-            root: CandidateRoot::restore(&a[3], thread)?,
-        })
+        .map_err(|_| BAD)
     }
 }
 

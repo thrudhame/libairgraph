@@ -68,11 +68,12 @@ fn list_conversation(
     });
     assert_eq!(peer.transcript()[header], "conversations\t1");
     let (_, row) = peer.wait_since(hub, header + 1, DELIVERY_WAIT, |line| {
-        line.split('\t').count() == 7 && !line.starts_with("conversation-changed\t")
+        line.split('\t').count() == 8 && !line.starts_with("conversation-changed\t")
     });
     let fields: Vec<_> = row.split('\t').collect();
     assert_eq!(fields[1], &id[..8]);
     assert_eq!(fields[6], id);
+    assert_eq!(fields[7], "unnamed");
     if let Some(state) = state {
         assert_eq!(fields[4], state);
     }
@@ -237,8 +238,8 @@ fn fresh_chat_accepts_a_live_knock_and_exchanges_messages_across_restart() {
     }
     let alice_card = card(&mut alice, &mut hub.0);
     let bob_card = card(&mut bob, &mut hub.0);
-    let (alice_identity, _) = decode_shareable_card(&alice_card).unwrap();
-    let (bob_identity, _) = decode_shareable_card(&bob_card).unwrap();
+    let alice_identity = compact_card(&alice_card);
+    let bob_identity = compact_card(&bob_card);
     assert_ne!(alice_identity.persona_pub, bob_identity.persona_pub);
     let alice_fingerprint = hex(&author_fingerprint(&alice_identity.persona_pub).unwrap());
     assert!(!alice_data.join("contacts.toml").exists() && !bob_data.join("contacts.toml").exists());

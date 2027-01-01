@@ -10,10 +10,15 @@ formats, a working C API, and evolving storage formats. Package version
 
 ## Install a test build
 
-Prebuilt chat binaries are available for Linux x86-64, macOS Apple Silicon
-and Windows x86-64. See [installation instructions](INSTALL.md) for downloads,
-checksum verification, first launch and upgrades that keep your existing
-identity and conversations. No Rust installation is needed.
+Download the [compact desktop pilot for Linux, Windows or Mac](INSTALL.md#downloads)
+(`test-compact-20270101`). The [installation instructions](INSTALL.md) cover
+extraction, launch and the first conversation. Both people need fresh kits
+and new QR codes; keep old kits separate. See the
+[legacy terminal installation guide](https://github.com/thrudhame/libairgraph/blob/test-3c1aec2/INSTALL.md)
+for old builds, or the
+[bundled participant guide](https://github.com/thrudhame/libairgraph/blob/test-compact-20270101/crates/chat/README.md)
+for terminal use with this pilot. Linux and Apple Silicon passed runtime
+checks; Windows and Intel Mac have packaging checks only, with native tests pending.
 
 ## Build
 
@@ -52,8 +57,12 @@ means the network path is unavailable (`network\tunreachable` with `--plain`,
 where `\t` is a tab). Chat recovers its socket and reconnects automatically
 after sleep, Wi-Fi or VPN changes, without repeated raw socket warnings.
 
-Bob shares his `/card` output with Alice. Alice runs
-`/connect <Bob's card> hello`; Bob checks `/knocks` and runs
+Use this build on both ends with fresh data directories (runtime schema 31).
+Keep older data separate. Bob shares the new 148-character `airgraph1:`
+line from `/card`. Alice runs `/connect <Bob's card> hello`. This saves a
+local request. Chat checks for a current key and signed forwarding notices
+before sending. Check `/knocks` for progress or `/cancel <request ID>` to
+cancel while pending. Bob checks the inbound invitation in `/knocks` and runs
 `/accept <knock ID>`. Use `/list` and `/open <conversation ID>` to select the
 conversation. Alice can send at **Ready for first message**; Bob can reply
 at **Ready to chat**. `/quit` exits; reopen with the same `--data` directory.

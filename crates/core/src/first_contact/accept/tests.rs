@@ -198,13 +198,10 @@ fn acceptance_records_round_trip_exact_body_and_rederive_the_candidate() {
             SelfIdentity::restore(f.alice.card(), f.alice.local().clone()).unwrap(),
         ),
         outbound_knocks: vec![OutboundKnock {
-            started: clock(EPOCH),
             first_drop: Some(clock(EPOCH)),
             posted_epochs: [EPOCH].into(),
             observed_epoch: Some(EPOCH),
-            crossed_epoch: false,
-            window_closed: false,
-            thread,
+            ..OutboundKnock::queued(clock(EPOCH), thread)
         }],
         acceptance_candidates: vec![AcceptanceCandidate {
             thread_id,

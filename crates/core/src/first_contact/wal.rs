@@ -1,18 +1,53 @@
 //! Private snapshot rows. Rebuild the derived keys from their stable inputs.
+use super::card_mailbox::ContactPath;
 use super::*;
 use crate::contract::WallTime;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 mod acceptance;
+mod intent;
+mod terminal;
 pub use acceptance::{AcceptanceCandidate, AcceptedKnock, CandidateRoot, ReplyDrop};
+pub use intent::{ContactStatus, PendingContact};
+pub use terminal::{TerminalKnock, TerminalReason};
 
 pub(crate) fn wall_epoch(wall: WallTime) -> u64 {
     wall.0.as_secs() / (airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600)
 }
 
+fn restore_posting_history(
+    value: &Value,
+    first: Option<WallTime>,
+    terms: &KnockTerms,
+) -> Result<BTreeSet<u64>, WireError> {
+    let mut posted = BTreeSet::new();
+    for epoch in value.array()? {
+        let epoch = epoch.uint()?;
+        if posted.last().is_some_and(|&last| last >= epoch) {
+            return Err(WireError::Schema("posted knock order"));
+        }
+        posted.insert(epoch);
+    }
+    if posted.first().copied() != first.map(wall_epoch) {
+        return Err(WireError::Schema("first knock post"));
+    }
+    if let (Some(first), Some(last)) = (first, posted.last()) {
+        let end = first
+            .0
+            .as_secs()
+            .saturating_add(terms.window_hours.saturating_mul(3600));
+        if last.saturating_mul(airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600) >= end {
+            return Err(WireError::Schema("posted knock lifetime"));
+        }
+    }
+    Ok(posted)
+}
+
 #[derive(Debug)]
 pub struct OutboundKnock {
+    pub request_id: Option<[u8; 32]>,
+    pub path: ContactPath,
     pub started: WallTime,
     pub first_drop: Option<WallTime>,
     pub posted_epochs: BTreeSet<u64>,
@@ -24,7 +59,14 @@ pub struct OutboundKnock {
 
 impl OutboundKnock {
     pub fn queued(started: WallTime, thread: KnockThread) -> Self {
+        let path = ContactPath::from_checked_card(thread.recipient);
+        Self::with_path(started, thread, path)
+    }
+
+    fn with_path(started: WallTime, thread: KnockThread, path: ContactPath) -> Self {
         Self {
+            request_id: None,
+            path,
             started,
             first_drop: None,
             posted_epochs: BTreeSet::new(),
@@ -109,19 +151,27 @@ impl OutboundKnock {
             Value::Bool(self.window_closed),
             self.observed_epoch.map_or(Value::Null, Value::Uint),
             Value::Bool(self.crossed_epoch),
+            self.path.value(),
+            self.request_id.as_ref().map_or(Value::Null, |id| b(id)),
         ])
     }
 
     pub(crate) fn restore(value: &Value, local: &SelfIdentity) -> Result<Self, WireError> {
-        let a = tuple(value, 12)?;
+        let a = tuple(value, 14)?;
         let bad = |_| WireError::Schema("outbound knock authority");
         let recipient = Card::from_value(&a[1])?;
+        let path = ContactPath::from_value(&a[12]).map_err(bad)?;
+        if path.card() != recipient || path.contains_persona(&local.card().persona_pub) {
+            return Err(WireError::Schema("outbound contact path"));
+        }
         let offer = KnockOffer::from_fields(tuple(&a[2], 10)?)?;
         validate_offer(&offer, recipient).map_err(bad)?;
+        check_offer_size(&offer).map_err(bad)?;
         let ephemeral = EphemeralSecret::from_bytes(Secret::new(a[3].fixed()?));
         let pq_seed = Secret::<64>::new(a[4].fixed()?);
         let pq = PqCompanion::from_seed(Secret::new(*pq_seed.as_bytes()));
-        if offer.sender != local.card()
+        if offer.generation != 1
+            || offer.sender != local.card()
             || offer.cert != local.local().cert
             || ephemeral.public_key().as_bytes() != &offer.ephemeral_public
             || pq.public_key() != &offer.pq_public
@@ -145,14 +195,7 @@ impl OutboundKnock {
             Value::Null => None,
             wall => Some(WallTime(Duration::from_secs(wall.uint()?))),
         };
-        let mut posted_epochs = BTreeSet::new();
-        for epoch in a[8].array()? {
-            let epoch = epoch.uint()?;
-            if posted_epochs.last().is_some_and(|&last| last >= epoch) {
-                return Err(WireError::Schema("posted knock order"));
-            }
-            posted_epochs.insert(epoch);
-        }
+        let posted_epochs = restore_posting_history(&a[8], first_drop, &offer.terms)?;
         let Value::Bool(window_closed) = a[9] else {
             return Err(WireError::Schema("posted knock lifetime"));
         };
@@ -163,29 +206,22 @@ impl OutboundKnock {
         let Value::Bool(crossed_epoch) = a[11] else {
             return Err(WireError::Schema("observed invitation epoch"));
         };
-        let window_seconds = offer.terms.window_hours.saturating_mul(3600);
         let valid = match first_drop {
-            None => {
-                posted_epochs.is_empty()
-                    && observed_epoch.is_none()
-                    && !crossed_epoch
-                    && !window_closed
-            }
+            None => observed_epoch.is_none() && !crossed_epoch && !window_closed,
             Some(first) => {
-                let end = first.0.saturating_add(Duration::from_secs(window_seconds));
-                posted_epochs.first() == Some(&wall_epoch(first))
-                    && (crossed_epoch || observed_epoch == Some(wall_epoch(first)))
-                    && posted_epochs.last().is_some_and(|epoch| {
-                        observed_epoch.is_some_and(|observed| observed >= *epoch)
-                            && epoch.saturating_mul(airgraph_wire::v0::NETWORK_EPOCH_HOURS * 3600)
-                                < end.as_secs()
-                    })
+                (crossed_epoch || observed_epoch == Some(wall_epoch(first)))
+                    && posted_epochs.last().copied() <= observed_epoch
             }
         };
         if !valid {
             return Err(WireError::Schema("posted knock lifetime"));
         }
         Ok(Self {
+            request_id: match &a[13] {
+                Value::Null => None,
+                id => Some(id.fixed()?),
+            },
+            path,
             started,
             first_drop,
             posted_epochs,
