@@ -26,6 +26,10 @@ struct Chat {
 
 impl Chat {
     fn start(data: &Path, seed: &UdpSocket, port: Option<u16>) -> Self {
+        Self::start_mode(data, seed, port, false)
+    }
+
+    fn start_mode(data: &Path, seed: &UdpSocket, port: Option<u16>, local_first: bool) -> Self {
         let mut command = chat_command(None);
         command.args(["--plain", "--data"]).arg(data).args([
             "--ip",
@@ -36,19 +40,23 @@ impl Chat {
         if let Some(port) = port {
             command.args(["--port", &port.to_string()]);
         }
+        if local_first {
+            command.arg("--local-first");
+        }
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let stdout = BufReader::new(child.stdout.take().unwrap());
         let (sender, first_line) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut first = String::new();
-            let result = stdout.read_line(&mut first).map(|_| first);
-            let _ = sender.send(result);
-            std::io::copy(&mut stdout, &mut std::io::sink()).unwrap();
+            for line in stdout.lines() {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
         });
         Self {
             child: Some(child),
@@ -72,6 +80,36 @@ impl Chat {
         let error = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
         port
+    }
+
+    fn local_bound_port(&self, data: &Path) -> u16 {
+        let mut local_ready = false;
+        loop {
+            let line = self
+                .first_line
+                .recv_timeout(WAIT)
+                .expect("late ring ready")
+                .unwrap();
+            if line == "kit-ready" {
+                assert!(!local_ready, "local marker emitted twice");
+                local_ready = true;
+            }
+            if line == "ready" {
+                assert!(local_ready, "ring readiness cannot open local state");
+                let port: u16 = fs::read_to_string(data.join("port.txt"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                assert_eq!(
+                    UdpSocket::bind((Ipv4Addr::LOCALHOST, port))
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::AddrInUse
+                );
+                return port;
+            }
+        }
     }
 
     fn stop(mut self) -> String {
@@ -180,4 +218,81 @@ fn help_describes_automatic_port_selection_and_hub_override() {
         "{text}"
     );
     assert!(!text.contains("1701"), "{text}");
+}
+
+#[test]
+fn local_first_retries_occupied_remembered_port_and_reuses_the_new_port() {
+    let root = tempfile::tempdir().unwrap();
+    let seed = local_socket(0);
+    let occupied = local_socket(0);
+    let previous = occupied.local_addr().unwrap().port();
+    fs::write(root.path().join("port.txt"), format!("{previous}\n")).unwrap();
+    let first = Chat::start_mode(root.path(), &seed, None, true);
+    let port = first.local_bound_port(root.path());
+    assert_ne!(port, previous);
+    assert!(
+        first
+            .stop()
+            .contains(&format!("remembered UDP port {previous}"))
+    );
+    drop(wait_for_udp_port((Ipv4Addr::LOCALHOST, port).into(), WAIT));
+    #[cfg(unix)]
+    let port_inode = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(root.path().join("port.txt")).unwrap().ino()
+    };
+    let reopened = Chat::start_mode(root.path(), &seed, None, true);
+    assert_eq!(reopened.local_bound_port(root.path()), port);
+    assert!(reopened.stop().is_empty());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            fs::metadata(root.path().join("port.txt")).unwrap().ino(),
+            port_inode,
+            "unchanged remembered port must not be atomically rewritten"
+        );
+    }
+}
+
+#[test]
+fn local_first_explicit_port_collision_is_a_network_error_not_a_kit_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let seed = local_socket(0);
+    let occupied = local_socket(0);
+    let explicit = occupied.local_addr().unwrap().port();
+    let mut chat = Chat::start_mode(root.path(), &seed, Some(explicit), true);
+    let mut local_ready = false;
+    loop {
+        let line = chat
+            .first_line
+            .recv_timeout(WAIT)
+            .expect("network diagnostic")
+            .unwrap();
+        local_ready |= line == "kit-ready";
+        if line == "network\toffline" {
+            break;
+        }
+    }
+    assert!(local_ready);
+    assert!(!root.path().join("port.txt").exists());
+    writeln!(
+        chat.child.as_mut().unwrap().stdin.as_mut().unwrap(),
+        "/card\n/help"
+    )
+    .unwrap();
+    let mut card = false;
+    loop {
+        let line = chat
+            .first_line
+            .recv_timeout(WAIT)
+            .expect("local card after collision")
+            .unwrap();
+        card |= line.starts_with("airgraph1:");
+        if line.starts_with("Startup options:") {
+            break;
+        }
+    }
+    assert!(card);
+    assert!(chat.stop().is_empty());
 }

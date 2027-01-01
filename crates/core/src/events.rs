@@ -2360,6 +2360,7 @@ pub struct Node {
     emission_deadline: Option<Deadline>,
     emission_store_usage: u64,
     online: bool,
+    initial_configuration_open: bool,
     poisoned: bool,
     next_deadline: u64,
     next_pull: u64,
@@ -2484,6 +2485,7 @@ impl Node {
             emission_deadline: None,
             emission_store_usage: 0,
             online: false,
+            initial_configuration_open: true,
             poisoned: false,
             next_deadline: 0,
             next_pull: 0,
@@ -2550,6 +2552,31 @@ impl Node {
     }
     pub fn enable_observations(&mut self) {
         self.observations.get_or_insert_with(Vec::new);
+    }
+    /// Attach the first configured ring to an inactive, recovered local node.
+    /// Saved ring history and reader state remain owned by this node.
+    pub fn configure_initial_ring(&mut self, ring: RingConfig) -> Result<(), StepError> {
+        if !self.initial_configuration_open
+            || self.online
+            || self.pending.is_some()
+            || !self.config.rings.is_empty()
+            || !self.rings.is_empty()
+            || ring.pointer.is_ipv4() != (ring.key.family == AddressFamily::Ipv4)
+            || ring.pointer.ip().to_canonical().is_unspecified()
+            || ring.pointer.port() == 0
+            || ring.seeds.iter().any(|seed| {
+                seed.is_ipv4() != ring.pointer.is_ipv4()
+                    || seed.port() == 0
+                    || seed.ip().to_canonical().is_unspecified()
+            })
+        {
+            return Err(StepError::InvalidInput);
+        }
+        for writer in self.restored_writers.values_mut() {
+            writer.rings.insert(ring.key, InitialOwnPulls::default());
+        }
+        self.config.rings.push(ring);
+        Ok(())
     }
     pub fn enable_request_observations(&mut self) {
         self.enable_observations();
@@ -10183,6 +10210,7 @@ impl Node {
         let command = Command::decode(&envelope)?;
         match command {
             Command::Start => {
+                self.initial_configuration_open = false;
                 if self.online {
                     return Ok(Vec::new());
                 }
@@ -10196,6 +10224,7 @@ impl Node {
                 if on {
                     self.suspend_network()
                 } else {
+                    self.initial_configuration_open = false;
                     self.initialize_rings(clock, entropy)?;
                     self.persist(AfterDurable::Start)
                 }
@@ -12905,6 +12934,76 @@ mod observation_tests {
     mod request_end_ownership;
     mod stack_depth;
     mod step_frames;
+
+    #[test]
+    fn late_initial_ring_preserves_recovery_and_tracks_restored_writers() {
+        let (configured, mut entropy, _, _) = pull_input();
+        let mut config = configured.config;
+        let ring = config.rings.pop().unwrap();
+        let mut node = Node::new(config).unwrap();
+        let knowledge = private_receive_fixture();
+        let id = knowledge.conv_id;
+        let author = fixture_stream_author(&knowledge, 10);
+        let mut snapshot = Snapshot::with_conversation(knowledge, Some(author));
+        let saved = SavedRing {
+            context: GenerationContext {
+                ring: ring.key,
+                generation: Generation(7),
+            },
+            peer: holder_peer(5),
+            epoch: Node::network_epoch(node.last_clock),
+            seeds: vec![holder_peer(6).pointer],
+        };
+        let restored_context = saved.context;
+        let restored_peer = saved.peer;
+        snapshot.rings.push(saved);
+        node.install_restored(snapshot);
+        let before = node.state.encode(ByteLimit(usize::MAX)).unwrap();
+        assert!(!node.restored_writers.is_empty());
+        assert!(node.restored_writers[&id].rings.is_empty());
+        node.configure_initial_ring(ring.clone()).unwrap();
+        let after = node.state.encode(ByteLimit(usize::MAX)).unwrap();
+        assert_eq!(before.bytes.as_slice(), after.bytes.as_slice());
+        for writer in node.restored_writers.values() {
+            let pass = &writer.rings[&ring.key];
+            assert!(pass.context.is_none());
+            assert!(pass.pending.is_empty());
+            assert!(!writer.pulls_terminal());
+        }
+        assert!(node.configure_initial_ring(ring.clone()).is_err());
+        let effects = node
+            .step(
+                Command::Start.encode(CommandId(0)).unwrap(),
+                node.last_clock,
+                &mut entropy,
+            )
+            .unwrap();
+        node.step(persistence_receipt(effects), node.last_clock, &mut entropy)
+            .unwrap();
+        assert_eq!(node.context_for(ring.key), Some(restored_context));
+        assert_eq!(node.peer_for(ring.key), Some(restored_peer));
+    }
+
+    #[test]
+    fn initial_configuration_rejects_invalid_ring_and_start_even_offline() {
+        let (configured, mut entropy, _, _) = pull_input();
+        let mut config = configured.config;
+        let ring = config.rings.pop().unwrap();
+        let mut node = Node::new(config).unwrap();
+        let mut wrong = ring.clone();
+        wrong.pointer = "[::1]:1700".parse().unwrap();
+        assert!(node.configure_initial_ring(wrong).is_err());
+        assert!(node.config.rings.is_empty());
+        node.state.airplane = true;
+        let _ = node
+            .step(
+                Command::Start.encode(CommandId(0)).unwrap(),
+                node.last_clock,
+                &mut entropy,
+            )
+            .unwrap();
+        assert!(node.configure_initial_ring(ring).is_err());
+    }
 
     mod p2_registration_join {
         use super::*;

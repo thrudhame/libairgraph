@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -204,6 +204,72 @@ impl Drop for MockDns {
     }
 }
 
+// Receive real resolver queries but hold their answers until the test releases
+// them. The socket keeps servicing requests, so close is independent of DNS.
+struct HeldDns {
+    addr: SocketAddr,
+    entered: Receiver<Query>,
+    released: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl HeldDns {
+    fn start(candidate: SocketAddr) -> Self {
+        let socket = loopback();
+        let addr = socket.local_addr().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let allow = released.clone();
+        let (entered, queries) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut pending: Vec<(Vec<u8>, SocketAddr)> = Vec::new();
+            let mut packet = [0; 512];
+            loop {
+                if allow.load(Ordering::Relaxed) {
+                    for (request, remote) in pending.drain(..) {
+                        let query = Query::decode(&request);
+                        let reply = if query == Query::new(DOMAIN, TXT) {
+                            Reply::answer(vec![Record::txt(&[&format!("airgraph1 {candidate}")])])
+                        } else {
+                            Reply::missing()
+                        };
+                        socket.send_to(&reply.encode(&request), remote).unwrap();
+                    }
+                }
+                match socket.recv_from(&mut packet) {
+                    Ok((0, _)) => break,
+                    Ok((length, remote)) => {
+                        let request = packet[..length].to_vec();
+                        let _ = entered.send(Query::decode(&request));
+                        pending.push((request, remote));
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(error) => panic!("held DNS receive: {error}"),
+                }
+            }
+        });
+        Self {
+            addr,
+            entered: queries,
+            released,
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for HeldDns {
+    fn drop(&mut self) {
+        loopback().send_to(&[], self.addr).unwrap();
+        self.worker.take().unwrap().join().unwrap();
+    }
+}
+
 fn loopback() -> UdpSocket {
     UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
 }
@@ -275,6 +341,22 @@ struct DialClient {
 }
 
 impl DialClient {
+    fn local_command(&mut self, command: &str) -> Vec<String> {
+        writeln!(self.child.stdin.as_mut().unwrap(), "{command}\n/help").unwrap();
+        let mut rows = Vec::new();
+        loop {
+            let line = self
+                .output
+                .recv_timeout(WAIT)
+                .expect("local command response");
+            let fence = line.starts_with("Startup options:");
+            self.seen.push(line.clone());
+            rows.push(line);
+            if fence {
+                return rows;
+            }
+        }
+    }
     fn start(data: &Path, dns: SocketAddr, extra: &[&str]) -> Self {
         Self::start_at(data, dns, extra, Ipv4Addr::LOCALHOST.into())
     }
@@ -309,20 +391,22 @@ impl DialClient {
     fn wait_for(&mut self, expected: &str, mut hub: Option<&mut BlockingNode>) {
         let deadline = Instant::now() + WAIT;
         if self.seen.is_empty() {
-            // Startup saves the actual port before it prints any stdout.
+            // Ordinary startup saves the port before output; local-first can
+            // announce the recovered kit before selecting any socket.
             let first = self
                 .output
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("waiting for chat startup output");
             self.seen.push(first);
         }
-        let pointer = hub.as_ref().map(|_| {
-            let port = fs::read_to_string(self.data.join("port.txt")).unwrap();
-            SocketAddr::new(self.ip, port.trim().parse().unwrap())
-        });
         while !self.seen.iter().any(|line| line == expected)
             || (expected == "network\tconnected" && hub.is_some() && !self.hub_answered)
         {
+            let pointer = hub.as_ref().and_then(|_| {
+                fs::read_to_string(self.data.join("port.txt"))
+                    .ok()
+                    .map(|port| SocketAddr::new(self.ip, port.trim().parse().unwrap()))
+            });
             if let Some(hub) = &mut hub
                 && let Some(NodeOutput::Observation(Trace::UdpSent {
                     reply: true, to, ..
@@ -1068,10 +1152,20 @@ fn loopback_scan_uses_the_derived_pointer_instead_of_an_off_host_apex() {
 
 #[test]
 fn fresh_sticker_without_ip_joins_an_ipv6_only_hook() {
+    assert_ipv6_sticker_scan_continuation(false);
+}
+
+#[test]
+fn local_first_ipv6_selection_continues_the_same_scan_to_a_live_hook() {
+    assert_ipv6_sticker_scan_continuation(true);
+}
+
+fn assert_ipv6_sticker_scan_continuation(local_first: bool) {
     use std::io::ErrorKind;
 
     let probe = match UdpSocket::bind("[::1]:0") {
         Ok(socket) => socket,
+        Err(error) if local_first => panic!("local-first VM gate requires IPv6 loopback: {error}"),
         Err(error)
             if matches!(
                 error.kind(),
@@ -1109,19 +1203,18 @@ fn fresh_sticker_without_ip_joins_an_ipv6_only_hook() {
             Reply::missing()
         }
     });
-    let mut client = DialClient::start_at(
-        &temp.path().join("client"),
-        dns.addr,
-        &[
-            "--domain",
-            "dead.example",
-            "--domain",
-            "wrong.example",
-            "--domain",
-            DOMAIN,
-        ],
-        live.ip(),
-    );
+    let mut extra = vec![
+        "--domain",
+        "dead.example",
+        "--domain",
+        "wrong.example",
+        "--domain",
+        DOMAIN,
+    ];
+    if local_first {
+        extra.push("--local-first");
+    }
+    let mut client = DialClient::start_at(&temp.path().join("client"), dns.addr, &extra, live.ip());
     client.wait_for("network\tsearching", Some(&mut hub));
     assert_join(&mut client, &mut hub);
     let queries = dns.queries();
@@ -1144,6 +1237,198 @@ fn fresh_sticker_without_ip_joins_an_ipv6_only_hook() {
         ["network\tunusable\twrong.example\tIPv6"],
     );
     hub.stop().unwrap();
+}
+
+#[test]
+fn local_first_held_dns_allows_local_commands_close_reopen_and_late_ipv6_join() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("local");
+    let socket = UdpSocket::bind("[::1]:0").expect("IPv6 loopback is required by this VM gate");
+    let pointer = socket.local_addr().unwrap();
+    drop(socket);
+    let mut hub = open_test_node(&root.path().join("hub"), pointer, true);
+    hub.enable_observations().unwrap();
+    hub.start().unwrap();
+    let dns = HeldDns::start(pointer);
+    let extra = ["--local-first", "--activity", "--domain", DOMAIN];
+    let mut first = DialClient::start_at(&data, dns.addr, &extra, pointer.ip());
+    first.wait_for("kit-ready", None);
+    dns.entered
+        .recv_timeout(WAIT)
+        .expect("real initial DNS query in flight");
+    let card = first
+        .local_command("/card")
+        .into_iter()
+        .find(|line| line.starts_with("airgraph1:"))
+        .unwrap();
+    assert!(
+        first
+            .local_command("/list")
+            .iter()
+            .any(|line| line == "conversations\t0")
+    );
+    assert!(
+        first
+            .local_command("/knocks")
+            .iter()
+            .any(|line| line == "knocks\t0")
+    );
+    assert!(
+        first
+            .local_command("/activity")
+            .iter()
+            .any(|line| line == "activity\t0")
+    );
+    for command in ["/probe", "/send a early text", "early active text"] {
+        assert!(
+            first
+                .local_command(command)
+                .iter()
+                .any(|line| line.starts_with("error: network-starting"))
+        );
+    }
+    assert!(
+        !first
+            .seen
+            .iter()
+            .any(|line| line == "ready" || line == "network\tconnected")
+    );
+    assert!(
+        !data.join("port.txt").exists(),
+        "selection has not configured a ring"
+    );
+    first.stop(); // DNS is still held; this must not wait for its result.
+    while dns.entered.try_recv().is_ok() {}
+    let mut reopened = DialClient::start_at(&data, dns.addr, &extra, pointer.ip());
+    reopened.wait_for("kit-ready", None);
+    let resumed_card = reopened
+        .local_command("/card")
+        .into_iter()
+        .find(|line| line.starts_with("airgraph1:"))
+        .unwrap();
+    assert_eq!(resumed_card, card);
+    dns.entered
+        .recv_timeout(WAIT)
+        .expect("reopened resolver query in flight");
+    dns.released.store(true, Ordering::Relaxed);
+    reopened.wait_for("ready", None);
+    assert_join(&mut reopened, &mut hub);
+    assert_eq!(
+        reopened
+            .seen
+            .iter()
+            .filter(|line| *line == "kit-ready")
+            .count(),
+        1
+    );
+    assert_eq!(
+        reopened.seen.iter().filter(|line| *line == "ready").count(),
+        1
+    );
+    hub.stop().unwrap();
+}
+
+#[test]
+fn local_first_airplane_and_bad_network_configuration_stay_locally_usable() {
+    let root = tempfile::tempdir().unwrap();
+    let offline = root.path().join("offline");
+    fs::create_dir(&offline).unwrap();
+    airgraph_transport::provision::provision_fresh_kit(
+        &offline,
+        SystemClock::default().sample().unwrap().wall,
+    )
+    .unwrap();
+    let mut node = open_test_node(
+        &offline.join("state"),
+        loopback().local_addr().unwrap(),
+        false,
+    );
+    node.set_airplane(true).unwrap();
+    drop(node);
+    let dns = MockDns::start(|_| panic!("saved airplane must not query DNS"));
+    let mut client = DialClient::start(
+        &offline,
+        dns.addr,
+        &[
+            "--local-first",
+            "--seed",
+            "invalid hostname",
+            "--domain",
+            DOMAIN,
+        ],
+    );
+    client.wait_for("kit-ready", None);
+    client.wait_for("network\toffline", None);
+    assert!(
+        client
+            .local_command("/card")
+            .iter()
+            .any(|line| line.starts_with("airgraph1:"))
+    );
+    assert!(!client.seen.iter().any(|line| line == "ready"));
+    assert!(!offline.join("port.txt").exists());
+    client.stop();
+    assert!(dns.queries().is_empty());
+
+    let bad = root.path().join("bad-network");
+    let mut client = DialClient::start(
+        &bad,
+        dns.addr,
+        &["--local-first", "--seed", "invalid hostname"],
+    );
+    client.wait_for("kit-ready", None);
+    client.wait_for("network\toffline", None);
+    assert!(
+        client
+            .seen
+            .iter()
+            .any(|line| line.starts_with("diagnostic\tnetwork-configuration"))
+    );
+    assert!(
+        client
+            .local_command("/card")
+            .iter()
+            .any(|line| line.starts_with("airgraph1:"))
+    );
+    client.stop();
+}
+
+#[test]
+fn local_first_lock_or_corrupt_pending_never_reports_local_success() {
+    let root = tempfile::tempdir().unwrap();
+    let dns = MockDns::start(|_| Reply::missing());
+    success(session(
+        root.path(),
+        dns.addr,
+        &["--local-first", "--ip", "127.0.0.1"],
+    ));
+    let locked = open_test_node(
+        &root.path().join("state"),
+        loopback().local_addr().unwrap(),
+        false,
+    );
+    let refused = session(root.path(), dns.addr, &["--local-first"]);
+    assert!(!refused.status.success());
+    assert!(
+        !String::from_utf8_lossy(&refused.stdout)
+            .lines()
+            .any(|line| line == "kit-ready")
+    );
+    drop(locked);
+    let pending = root.path().join("history/pending.json");
+    fs::write(&pending, b"not a pending file").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let corrupt = session(root.path(), dns.addr, &["--local-first"]);
+    assert!(!corrupt.status.success());
+    assert!(
+        !String::from_utf8_lossy(&corrupt.stdout)
+            .lines()
+            .any(|line| line == "kit-ready")
+    );
 }
 
 #[test]

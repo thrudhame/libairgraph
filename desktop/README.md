@@ -31,6 +31,12 @@ and select its data directory. Never share the kit.
 
 Local readiness means the kit is open. Network status shows whether a peer
 has answered. History shows local commits, including late arrivals in order.
+Your selected QR or saved chats open after local recovery, without waiting
+for DNS or a peer. The header reports Connecting..., Searching..., Offline,
+Reconnecting... or Connected independently. A network configuration error
+does not close the kit; its detail is available under Advanced. Sending and
+probes stay held until the participant's ring-ready boundary, and drafts
+remain unchanged while it connects.
 Submitting text is not a delivery receipt. Check history before retrying.
 Close the window and let the participant finish saving. On the next launch,
 the app reopens the last successful kit at **Chats**. Use **My code** or
@@ -113,11 +119,17 @@ exercise a camera driver.
 
 ## How it works
 
-`Session` runs one sibling `airgraph-chat --plain --activity` per open kit. It passes
+`Session` runs one sibling `airgraph-chat --plain --local-first --activity` per open kit. It passes
 arguments directly to QProcess and serializes commands using the two `/help`
 lines as a response boundary, including empty history. `protocol.cpp`
 validates single-line input and parses counted snapshots and ordered history.
 Live events trigger refreshes. Periodic reads pick up silent commits.
+Only the exact complete `kit-ready` line opens the kit and remembers its
+options. The later `ready` line permits sends/probes, not another navigation.
+`network` records describe actual connection state; candidate-family notices
+are diagnostics only. Asynchronous `diagnostic<TAB>detail` records do not
+invalidate an unrelated counted snapshot or command response. Partial CRLF
+markers, duplicates and output after close cannot reopen a kit.
 `CardTools` and `CardScanner` share the QR decoder and review path. The QR
 holds the 103 canonical bytes in byte mode (version 6, ECC M), with a
 four-module white border. Image copy and export use the full resolution,

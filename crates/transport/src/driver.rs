@@ -2307,14 +2307,20 @@ impl Node {
         let movers = config
             .rings
             .iter()
-            .map(|ring| {
-                Ok((
-                    ring.key,
-                    UdpMover::offline(provided_bind.unwrap_or(ring.pointer))?,
-                ))
-            })
-            .collect::<Result<HashMap<_, _>, MoverError>>()?;
+            .map(|ring| Ok((ring.key, Self::prepare_mover(ring, provided_bind)?)))
+            .collect::<Result<HashMap<_, _>, DriverError>>()?;
         Ok((CoreNode::new(config)?, movers))
+    }
+
+    fn prepare_mover(
+        ring: &RingConfig,
+        provided_bind: Option<std::net::SocketAddr>,
+    ) -> Result<UdpMover, DriverError> {
+        let bind = provided_bind.unwrap_or(ring.pointer);
+        if bind.is_ipv4() != ring.pointer.is_ipv4() || bind.port() != ring.pointer.port() {
+            return Err(StepError::InvalidInput.into());
+        }
+        Ok(UdpMover::offline(bind)?)
     }
 
     fn open_with_recovery(
@@ -3842,6 +3848,30 @@ impl Node {
         }
         self.command_boundary(Command::Start, true).await
     }
+    pub(super) async fn configure_initial_ring(
+        &mut self,
+        ring: RingConfig,
+        bind: std::net::SocketAddr,
+    ) -> Result<(), DriverError> {
+        self.wait_foreground().await?;
+        if self.running || !self.movers.is_empty() {
+            return Err(StepError::InvalidInput.into());
+        }
+        let mut mover = Self::prepare_mover(&ring, Some(bind))?;
+        if self.observe {
+            mover.enable_observations();
+        }
+        if self.activity.is_some() {
+            mover.enable_activity();
+        }
+        if !self.durable_airplane {
+            mover.reserve_bind()?;
+        }
+        let key = ring.key;
+        self.core.configure_initial_ring(ring)?;
+        self.movers.insert(key, mover);
+        Ok(())
+    }
     pub async fn stop(&mut self) -> Result<CommandId, DriverError> {
         self.running = false;
         self.suspend_network()?;
@@ -5010,6 +5040,22 @@ mod tests {
     mod session_retirement;
     mod stack_depth;
     mod store_worker;
+
+    #[test]
+    fn mover_preparation_shares_socket_family_and_pointer_port_validation() {
+        let ring = RingConfig {
+            key: context(0).ring,
+            pointer: "127.0.0.1:1700".parse().unwrap(),
+            seeds: Vec::new(),
+        };
+        assert!(Node::prepare_mover(&ring, Some("0.0.0.0:1700".parse().unwrap())).is_ok());
+        for bind in ["[::]:1700", "0.0.0.0:1701"] {
+            assert!(matches!(
+                Node::prepare_mover(&ring, Some(bind.parse().unwrap())),
+                Err(DriverError::Core(StepError::InvalidInput))
+            ));
+        }
+    }
 
     #[test]
     fn send_enqueue_classifier_only_recovers_request_and_route_disagreements() {

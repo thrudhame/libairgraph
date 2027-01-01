@@ -226,6 +226,28 @@ mod socket_tests {
     use super::*;
     use std::cell::RefCell;
 
+    #[tokio::test]
+    async fn reserved_bind_is_inactive_until_start_and_suspension_releases_it() {
+        let mut mover = UdpMover::offline("127.0.0.1:0".parse().unwrap()).unwrap();
+        let bind = mover.reserve_bind().unwrap();
+        assert!(mover.local_addr().is_none());
+        assert!(mover.active_context().is_none());
+        assert!(!mover.was_started());
+        assert_eq!(mover.outbound_transfers(), 0);
+        assert_eq!(
+            StdUdpSocket::bind(bind).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert_eq!(mover.start().unwrap(), bind);
+        assert_eq!(mover.local_addr(), Some(bind));
+        mover.suspend_network().unwrap();
+        drop(StdUdpSocket::bind(bind).unwrap());
+
+        let mut mover = UdpMover::offline(bind).unwrap();
+        mover.reserve_bind().unwrap();
+        mover.suspend_network().unwrap();
+        drop(StdUdpSocket::bind(bind).unwrap());
+    }
     #[test]
     fn address_unavailable_is_recoverable_on_io_but_not_bind() {
         for operation in [SocketOperation::Send, SocketOperation::Receive] {
@@ -1253,6 +1275,7 @@ struct BoundSocket {
 #[derive(Debug)]
 pub struct UdpMover {
     socket: Option<BoundSocket>,
+    reserved: Option<StdUdpSocket>,
     bind: SocketAddr,
     port_pinned: bool,
     started_once: bool,
@@ -1306,6 +1329,7 @@ impl UdpMover {
     pub fn offline(bind: SocketAddr) -> Result<Self, MoverError> {
         Ok(Self {
             socket: None,
+            reserved: None,
             bind,
             port_pinned: bind.port() != 0,
             started_once: false,
@@ -1386,11 +1410,29 @@ impl UdpMover {
     pub(crate) fn take_slot_refusal_snapshot(&mut self) -> Option<SessionSlotsSnapshot> {
         self.slot_refusal_snapshot.take()
     }
+    /// Reserve the real family-specific bind without admitting any network IO.
+    /// Only start registers it with the runtime and makes it visible to polling.
+    pub(crate) fn reserve_bind(&mut self) -> Result<SocketAddr, MoverError> {
+        if self.socket.is_some() || self.reserved.is_some() || self.started_once {
+            return Err(MoverError::InvalidState);
+        }
+        let socket = bind_std_family(self.bind)?;
+        let address = socket
+            .local_addr()
+            .map_err(|error| socket_failure(SocketOperation::LocalAddr, error))?;
+        self.bind = address;
+        self.reserved = Some(socket);
+        Ok(address)
+    }
+
     pub fn start(&mut self) -> Result<SocketAddr, MoverError> {
         if self.socket.is_some() {
             return Err(MoverError::InvalidState);
         }
-        let direct = bind_std_family(self.bind)?;
+        let direct = match self.reserved.take() {
+            Some(socket) => socket,
+            None => bind_std_family(self.bind)?,
+        };
         let socket = register_socket(
             direct
                 .try_clone()
@@ -1667,6 +1709,7 @@ impl UdpMover {
         self.queued_bytes = REASSEMBLY_BYTES;
     }
     pub fn suspend_network(&mut self) -> Result<(), MoverError> {
+        self.reserved = None;
         self.socket.take();
         self.owner = None;
         self.retire_requests();

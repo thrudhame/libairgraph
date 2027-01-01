@@ -98,7 +98,7 @@ ProbeOutput probeOutput(const QString &line)
 QStringList arguments(const QString &kit, const QVariantMap &options, QString *error)
 {
     error->clear();
-    QStringList result = {"--plain", "--activity", "--data", kit};
+    QStringList result = {"--plain", "--local-first", "--activity", "--data", kit};
     if (kit.isEmpty() || !singleLine(kit)) {
         *error = "Choose a data folder without line breaks.";
         return {};

@@ -8,6 +8,45 @@ use airgraph_transport::{
 use std::borrow::Cow;
 use std::io::{self, Write};
 
+pub(super) fn kit_ready(out: &mut impl Write) -> io::Result<()> {
+    writeln!(out, "kit-ready")
+}
+
+pub(super) fn asynchronous_diagnostic(
+    out: &mut impl Write,
+    mode: Mode,
+    detail: impl std::fmt::Display,
+) -> io::Result<()> {
+    match mode {
+        Mode::Plain => writeln!(out, "diagnostic\t{}", one_line(&detail.to_string())),
+        Mode::Interactive => error(out, mode, detail),
+    }
+}
+
+/// This boundary is used only for asynchronous producer output, never for a
+/// counted command response. Ordinary CLI output keeps its existing spelling.
+pub(super) fn background_output(
+    out: &mut impl Write,
+    local_first: bool,
+    lines: &[u8],
+) -> io::Result<()> {
+    if !local_first {
+        return out.write_all(lines);
+    }
+    for line in lines.split_inclusive(|byte| *byte == b'\n') {
+        let detail = line
+            .strip_prefix(b"error: ")
+            .or_else(|| line.strip_prefix(b"[warning] "));
+        if let Some(detail) = detail {
+            let detail = String::from_utf8_lossy(detail);
+            asynchronous_diagnostic(out, Mode::Plain, detail.trim_end_matches('\n'))?;
+        } else {
+            out.write_all(line)?;
+        }
+    }
+    Ok(())
+}
+
 fn bare_target_char(ch: char) -> bool {
     !ch.is_ascii_whitespace() && !matches!(ch, '"' | '\\' | ':')
 }
@@ -1232,6 +1271,40 @@ mod tests {
     use crate::prompt::{EditAction, Key, PromptEditor};
     use std::cell::Cell;
     use std::rc::Rc;
+
+    #[test]
+    fn local_markers_and_background_diagnostics_keep_command_errors_distinct() {
+        let mut marker = Vec::new();
+        kit_ready(&mut marker).unwrap();
+        assert_eq!(marker, b"kit-ready\n");
+        let background = b"ready\nerror: publish-rejected retained text\n[warning] local path\n";
+        let mut desktop = Vec::new();
+        background_output(&mut desktop, true, background).unwrap();
+        assert_eq!(
+            desktop,
+            b"ready\ndiagnostic\tpublish-rejected retained text\ndiagnostic\tlocal path\n"
+        );
+        let mut ordinary = Vec::new();
+        background_output(&mut ordinary, false, background).unwrap();
+        assert_eq!(ordinary, background);
+        let mut immediate = Vec::new();
+        command_error(
+            &mut immediate,
+            Mode::Plain,
+            "network-starting",
+            "Text retained.",
+        )
+        .unwrap();
+        assert_eq!(immediate, b"error: network-starting Text retained.\n");
+        let mut escaped = Vec::new();
+        asynchronous_diagnostic(
+            &mut escaped,
+            Mode::Plain,
+            "network-configuration bad\nready",
+        )
+        .unwrap();
+        assert_eq!(escaped, b"diagnostic\tnetwork-configuration bad\\nready\n");
+    }
 
     const LABEL: &str = "747eb2ab";
     const PROMPT: &str = "[747eb2ab]> ";

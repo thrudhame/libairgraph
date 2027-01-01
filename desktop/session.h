@@ -19,6 +19,7 @@ class Session : public QObject
     Q_PROPERTY(bool stopping READ stopping NOTIFY changed)
     Q_PROPERTY(bool serveOnly READ serveOnly NOTIFY changed)
     Q_PROPERTY(QString network READ network NOTIFY changed)
+    Q_PROPERTY(QString networkLabel READ networkLabel NOTIFY changed)
     Q_PROPERTY(QString diagnostic READ diagnostic NOTIFY changed)
     Q_PROPERTY(QString card READ card NOTIFY changed)
     Q_PROPERTY(QString fingerprint READ fingerprint NOTIFY changed)
@@ -48,6 +49,7 @@ public:
     bool stopping() const { return m_stopping; }
     bool serveOnly() const { return m_serveOnly; }
     QString network() const { return m_network; }
+    QString networkLabel() const;
     QString diagnostic() const;
     QString card() const { return m_card; }
     QString fingerprint() const { return m_fingerprint; }
@@ -149,6 +151,7 @@ private:
     bool m_busy = false;
     bool m_fence = false;
     bool m_ready = false;
+    bool m_ringReady = false;
     bool m_stopping = false;
     bool m_serveOnly = false;
     bool m_refreshQueued = false;

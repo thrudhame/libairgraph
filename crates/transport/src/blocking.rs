@@ -157,6 +157,26 @@ fn node_options(options: BlockingOptions) -> Result<OpenOptions, BlockingError> 
     })
 }
 
+fn provided_ring(
+    socket: BlockingRing,
+    pointer: SocketAddr,
+) -> io::Result<(RingConfig, SocketAddr)> {
+    let bind = socket.bind;
+    if pointer.ip().to_canonical().is_unspecified()
+        || pointer.is_ipv4() != bind.is_ipv4()
+        || pointer.port() != bind.port()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "initial pointer must be concrete and match the socket family and port",
+        ));
+    }
+    let mut rings = ring_config(Some(socket)).map_err(io::Error::other)?;
+    let mut ring = rings.pop().expect("one provided ring");
+    ring.pointer = pointer;
+    Ok((ring, bind))
+}
+
 type Job = Box<dyn FnOnce(&Runtime, &mut Node) + Send>;
 
 fn run_worker(
@@ -275,20 +295,7 @@ impl BlockingNode {
                 let Some((socket, pointer)) = provider(state)? else {
                     return Ok(None);
                 };
-                let bind = socket.bind;
-                if pointer.ip().to_canonical().is_unspecified()
-                    || pointer.is_ipv4() != bind.is_ipv4()
-                    || pointer.port() != bind.port()
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "initial pointer must be concrete and match the socket family and port",
-                    ));
-                }
-                let mut rings = ring_config(Some(socket)).map_err(io::Error::other)?;
-                let mut ring = rings.pop().expect("one provided ring");
-                ring.pointer = pointer;
-                Ok(Some((ring, bind)))
+                provided_ring(socket, pointer).map(Some)
             })
         })
     }
@@ -345,6 +352,17 @@ impl BlockingNode {
 
     pub fn start(&mut self) -> Result<u64, BlockingError> {
         self.call(|rt, node| rt.block_on(node.start()).map(|id| id.0))
+    }
+
+    /// Install the first ring on this same recovered owner, before Start.
+    /// A non-airplane node reserves its actual socket before configuration.
+    pub fn configure_initial_ring(
+        &mut self,
+        socket: BlockingRing,
+        pointer: SocketAddr,
+    ) -> Result<(), BlockingError> {
+        let (ring, bind) = provided_ring(socket, pointer).map_err(BlockingError::WorkerIo)?;
+        self.call(move |rt, node| rt.block_on(node.configure_initial_ring(ring, bind)))
     }
 
     pub fn stop(&mut self) -> Result<u64, BlockingError> {
@@ -677,6 +695,122 @@ mod tests {
         let status = reopened.status().unwrap();
         assert!(!status.distribution_centre);
         assert_eq!(status.distribution_centre_shelves, 0);
+    }
+
+    #[test]
+    fn late_ring_collision_keeps_the_same_locked_owner_and_reserves_until_start() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state");
+        let mut open = options(path.clone(), true);
+        open.ring = None;
+        let mut node = BlockingNode::open(open).unwrap();
+        node.enable_activity().unwrap();
+        node.enable_observations().unwrap();
+        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bind = occupied.local_addr().unwrap();
+        assert!(matches!(
+            node.configure_initial_ring(
+                BlockingRing {
+                    bind,
+                    seeds: vec![]
+                },
+                bind
+            ),
+            Err(BlockingError::Node(DriverError::Mover(
+                crate::MoverError::Socket(_)
+            )))
+        ));
+        assert!(node.status().unwrap().peers.is_empty());
+        assert!(
+            BlockingNode::open(options(path, false)).is_err(),
+            "same owner keeps the lock"
+        );
+        drop(occupied);
+        node.configure_initial_ring(
+            BlockingRing {
+                bind,
+                seeds: vec![],
+            },
+            bind,
+        )
+        .unwrap();
+        assert!(
+            node.status().unwrap().bound.is_empty(),
+            "reservation is not activation"
+        );
+        assert_eq!(
+            std::net::UdpSocket::bind(bind).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        for _ in 0..3 {
+            node.poll_output(Duration::ZERO).unwrap();
+            assert!(node.status().unwrap().bound.is_empty());
+        }
+        node.start().unwrap();
+        assert_eq!(node.status().unwrap().bound[0].1, bind);
+        assert!(node.activity().unwrap().is_some());
+        node.stop().unwrap();
+        drop(std::net::UdpSocket::bind(bind).unwrap());
+    }
+
+    #[test]
+    fn late_ring_in_airplane_never_reserves_and_stop_before_start_releases() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state");
+        let mut open = options(path.clone(), true);
+        open.ring = None;
+        let mut first = BlockingNode::open(open).unwrap();
+        first.set_airplane(true).unwrap();
+        drop(first);
+        let mut node = BlockingNode::open_with_ring_provider(
+            options(path, false),
+            ShelfLimit::default(),
+            false,
+            |_| Ok(None),
+        )
+        .unwrap();
+        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bind = occupied.local_addr().unwrap();
+        node.configure_initial_ring(
+            BlockingRing {
+                bind,
+                seeds: vec![],
+            },
+            bind,
+        )
+        .unwrap();
+        node.start().unwrap();
+        assert!(node.status().unwrap().bound.is_empty());
+        assert!(
+            node.configure_initial_ring(
+                BlockingRing {
+                    bind,
+                    seeds: vec![]
+                },
+                bind
+            )
+            .is_err()
+        );
+        node.stop().unwrap();
+
+        let mut open = options(root.path().join("unstarted"), true);
+        open.ring = None;
+        let mut unstarted = BlockingNode::open(open).unwrap();
+        let bind = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        unstarted
+            .configure_initial_ring(
+                BlockingRing {
+                    bind,
+                    seeds: vec![],
+                },
+                bind,
+            )
+            .unwrap();
+        unstarted.stop().unwrap();
+        drop(std::net::UdpSocket::bind(bind).unwrap());
     }
 
     #[test]

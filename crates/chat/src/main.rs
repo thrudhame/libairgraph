@@ -48,6 +48,7 @@ mod probe;
 mod profiles;
 mod prompt;
 mod render;
+mod startup;
 
 const POLL: Duration = Duration::from_millis(25);
 const DEFAULT_HISTORY_COUNT: usize = 20;
@@ -97,6 +98,9 @@ struct Args {
     /// Use line-oriented input and output, even on a terminal.
     #[arg(long, conflicts_with = "interactive")]
     plain: bool,
+    /// Open recovered local state before selecting a network (desktop protocol).
+    #[arg(long, requires = "plain", conflicts_with = "no_input")]
+    local_first: bool,
     /// Show the terminal prompt, even when input or output is redirected.
     #[arg(long)]
     interactive: bool,
@@ -239,9 +243,36 @@ fn seed_addrs<'a>(
     seeds: impl IntoIterator<Item = &'a str>,
     bind_ip: Option<IpAddr>,
 ) -> Result<Vec<SocketAddr>> {
+    seed_addrs_cancellable(seeds, bind_ip, None)
+}
+
+fn seed_addrs_cancellable<'a>(
+    seeds: impl IntoIterator<Item = &'a str>,
+    bind_ip: Option<IpAddr>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Vec<SocketAddr>> {
+    seed_addrs_with_resolver(seeds, bind_ip, cancelled, resolve_seed)
+}
+
+fn initial_selection_cancelled(cancelled: Option<&AtomicBool>) -> bool {
+    cancelled
+        .is_some_and(|flag| flag.load(Ordering::Relaxed) || STOP_REQUESTED.load(Ordering::Relaxed))
+}
+
+fn seed_addrs_with_resolver<'a>(
+    seeds: impl IntoIterator<Item = &'a str>,
+    bind_ip: Option<IpAddr>,
+    cancelled: Option<&AtomicBool>,
+    mut resolve: impl FnMut(&str) -> Result<Vec<SocketAddr>>,
+) -> Result<Vec<SocketAddr>> {
     let resolved = seeds
         .into_iter()
-        .map(resolve_seed)
+        .map(|seed| {
+            if initial_selection_cancelled(cancelled) {
+                return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+            }
+            resolve(seed)
+        })
         .collect::<Result<Vec<_>>>()?;
     let first = resolved
         .first()
@@ -442,17 +473,34 @@ struct StartPointers {
 
 impl StartPointers {
     fn resolve(&self, airplane: bool) -> Result<Vec<SocketAddr>> {
+        self.resolve_cancellable(airplane, None)
+    }
+
+    fn resolve_cancellable(
+        &self,
+        airplane: bool,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Vec<SocketAddr>> {
         if airplane {
             return Ok(Vec::new());
         }
         if !self.explicit.is_empty() {
-            return seed_addrs(self.explicit.iter().map(String::as_str), self.ip);
+            let seeds = self.explicit.iter().map(String::as_str);
+            return if cancelled.is_some() {
+                seed_addrs_cancellable(seeds, self.ip, cancelled)
+            } else {
+                seed_addrs(seeds, self.ip)
+            };
         }
         match fs::read_to_string(&self.file) {
-            Ok(text) => seed_addrs(
-                text.lines().map(str::trim).filter(|line| !line.is_empty()),
-                self.ip,
-            ),
+            Ok(text) => {
+                let seeds = text.lines().map(str::trim).filter(|line| !line.is_empty());
+                if cancelled.is_some() {
+                    seed_addrs_cancellable(seeds, self.ip, cancelled)
+                } else {
+                    seed_addrs(seeds, self.ip)
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(format!("{}: {error}", self.file.display()).into()),
         }
@@ -463,19 +511,40 @@ impl StartPointers {
         recovered: RecoveredNetwork,
         port: Option<NonZeroU16>,
     ) -> io::Result<(BlockingRing, ChatNetwork)> {
-        let mut seeds = self
-            .resolve(recovered.airplane)
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        self.ring_cancellable(recovered, port, None)
+    }
+
+    fn ring_cancellable(
+        &self,
+        recovered: RecoveredNetwork,
+        port: Option<NonZeroU16>,
+        cancelled: Option<std::sync::Arc<AtomicBool>>,
+    ) -> io::Result<(BlockingRing, ChatNetwork)> {
+        let mut seeds = match &cancelled {
+            Some(flag) => self.resolve_cancellable(recovered.airplane, Some(flag)),
+            None => self.resolve(recovered.airplane),
+        }
+        .map_err(|error| io::Error::other(error.to_string()))?;
+        if initial_selection_cancelled(cancelled.as_deref()) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let saved_v6_only = recovered.saved_ipv6_seeds && !recovered.saved_ipv4_seeds;
         let select_from_dns = !recovered.airplane
             && self.ip.is_none()
             && seeds.is_empty()
             && !recovered.saved_ipv4_seeds
             && !recovered.saved_ipv6_seeds;
-        let mut initial =
-            select_from_dns.then(|| discovery::first_candidate(self.dns, self.domains.clone()));
+        let mut initial = select_from_dns.then(|| match cancelled.clone() {
+            Some(cancelled) => {
+                discovery::first_candidate_cancellable(self.dns, self.domains.clone(), cancelled)
+            }
+            None => discovery::first_candidate(self.dns, self.domains.clone()),
+        });
         if let Some(Ok(Some(initial))) = &initial {
             seeds.extend_from_slice(&initial.candidate.addresses);
+        }
+        if initial_selection_cancelled(cancelled.as_deref()) {
+            return Err(io::ErrorKind::Interrupted.into());
         }
         let (bind, pointer) =
             startup_addresses(self.ip, &seeds, saved_v6_only, select_from_dns, port)?;
@@ -697,6 +766,7 @@ struct Chat {
     pending: PendingSends,
     active: Option<Id>,
     ready: bool,
+    local_first: bool,
 }
 
 #[derive(Debug)]
@@ -773,6 +843,7 @@ impl Chat {
             pending,
             active: None,
             ready: false,
+            local_first: false,
         };
         chat.reconcile(rows)?;
         Ok(chat)
@@ -940,6 +1011,14 @@ impl Chat {
         out: &mut impl Write,
         query: impl FnOnce() -> std::result::Result<Vec<ConversationState>, BlockingError>,
     ) -> Result<Option<ConversationState>> {
+        if self.local_first && !self.ready {
+            CommandIssue::new(
+                "network-starting",
+                "Message not queued; retry when the network is ready. Text is unchanged.",
+            )
+            .render(out, mode)?;
+            return Ok(None);
+        }
         if let Ok(state) = self.check_send(target) {
             return Ok(Some(state));
         }
@@ -1134,9 +1213,11 @@ impl Chat {
     ) -> Result<()> {
         // Reconcile exact keys before applying the gate for new sends.
         let keys: Vec<_> = self.pending.items.keys().copied().collect();
+        let mut lines = Vec::new();
         for key in keys {
-            self.submit_pending(node, key, mode, out)?;
+            self.submit_pending(node, key, mode, &mut lines)?;
         }
+        render::background_output(out, self.local_first, &lines)?;
         Ok(())
     }
 
@@ -1616,12 +1697,15 @@ fn apply_output(
     trace: bool,
     lines: &mut impl Write,
 ) -> Result<Option<Id>> {
-    let Some(row) = chat_output(row, trace, lines, &mut io::stderr().lock())? else {
-        return Ok(None);
+    let mut background = Vec::new();
+    let entry = match chat_output(row, trace, &mut background, &mut io::stderr().lock())? {
+        Some(row) => chat.event(row, Instant::now(), mode, &mut background, || {
+            node.list_conversation_states()
+        })?,
+        None => None,
     };
-    chat.event(row, Instant::now(), mode, lines, || {
-        node.list_conversation_states()
-    })
+    render::background_output(lines, chat.local_first, &background)?;
+    Ok(entry)
 }
 
 type ReadKeys<'a> = dyn FnMut() -> io::Result<Option<InputEvent>> + 'a;
@@ -1701,6 +1785,7 @@ struct SessionOptions {
     mode: Mode,
     trace: bool,
     discovery: Option<(discovery::StartupDiscovery, ChatNetwork)>,
+    initial: Option<startup::LocalStartup>,
 }
 
 fn warning_is_distinct(previous: Option<&str>, current: &str) -> bool {
@@ -1710,6 +1795,7 @@ fn warning_is_distinct(previous: Option<&str>, current: &str) -> bool {
 struct SessionNetwork {
     discovery: Option<discovery::StartupDiscovery>,
     previous_warning: Option<String>,
+    initial: Option<startup::LocalStartup>,
 }
 
 impl SessionNetwork {
@@ -1758,6 +1844,12 @@ impl SessionNetwork {
         }
         // Discovery is control work, not an idle-queue activity. Poll even
         // when every node turn produced a warning, trace row or app event.
+        if let Some(initial) = &mut self.initial
+            && let Some(discovery) = initial.poll(node, chat, mode, lines)?
+        {
+            self.discovery = Some(discovery);
+            self.initial = None;
+        }
         if let Some(discovery) = &mut self.discovery {
             discovery.poll(node, mode, lines)?;
         }
@@ -1777,13 +1869,17 @@ fn run_chat(
         mode,
         trace,
         discovery,
+        mut initial,
     } = options;
     let mut editor = matches!(keys, Some(Console::Keys(..))).then(PromptEditor::default);
     let legacy = keys.as_ref().is_some_and(Console::uses_legacy_console);
     let mut terminal = render::Terminal::new(out, mode, Box::new(prompt::terminal_columns))
         .with_legacy_console(legacy)?;
     let mut lines = Vec::new();
-    chat.resume_pending(node, mode, &mut lines)?;
+    chat.local_first = initial.is_some();
+    if !chat.local_first {
+        chat.resume_pending(node, mode, &mut lines)?;
+    }
     if mode == Mode::Interactive {
         lines.extend_from_slice(b"Connecting...\n");
         chat.history(DEFAULT_HISTORY_COUNT, &mut lines)?;
@@ -1804,7 +1900,17 @@ fn run_chat(
     let mut network = SessionNetwork {
         discovery,
         previous_warning: None,
+        initial: None,
     };
+    if let Some(startup) = &mut initial {
+        // Chat, histories, pending keys and stdin are all attached now. Flush
+        // local readiness before starting any optional address selection.
+        render::kit_ready(&mut lines)?;
+        terminal.show(&lines, chat.active_label())?;
+        lines.clear();
+        startup.begin(node, chat, mode, &mut lines)?;
+    }
+    network.initial = initial;
     if let Some(editor) = &editor {
         terminal.show_with_edit(&lines, chat.active_label(), Some(editor.edit()))?;
     } else {
@@ -1855,7 +1961,9 @@ fn run_chat(
                 Err(detail) => render::error(&mut lines, mode, detail)?,
             }
         }
-        chat.advance_probes(node, mode, &mut lines)?;
+        let mut background = Vec::new();
+        chat.advance_probes(node, mode, &mut background)?;
+        render::background_output(&mut lines, chat.local_first, &background)?;
         let edit = editor.as_ref().map(PromptEditor::edit);
         terminal.show_with_edit(&lines, chat.active_label(), edit)?;
         lines.clear();
@@ -2168,8 +2276,14 @@ fn run(args: Args) -> Result<()> {
     let recipe = profiles::load_recipe(&args.profile)?;
     let fresh = ensure_state(&data).map_err(|error| format!("{}: {error}", data.display()))?;
     install_stop_handlers(args.no_input || raw_input)?;
-    let (mut node, network) = start_chat_node(&args, &data, &recipe)
-        .map_err(|error| format!("{}: {error}", data.join("state").display()))?;
+    let (mut node, network, initial) = if args.local_first {
+        let (node, initial) = startup::open_local(&args, &data, &recipe, fresh)?;
+        (node, None, Some(initial))
+    } else {
+        let (node, network) = start_chat_node(&args, &data, &recipe)
+            .map_err(|error| format!("{}: {error}", data.join("state").display()))?;
+        (node, Some(network), None)
+    };
     if args.distribution_centre {
         let status = node.status()?;
         eprintln!(
@@ -2177,11 +2291,14 @@ fn run(args: Args) -> Result<()> {
             status.distribution_centre_shelves
         );
     }
-    if fresh {
+    if fresh && !args.local_first {
         save_supplied_seeds(&data, &args.seed)?;
     }
     let domains = sticker_domains(&args);
-    let discovery = discovery::StartupDiscovery::new(args.dns, domains, network.bind.ip());
+    let discovery = network.map(|network| {
+        let discovery = discovery::StartupDiscovery::new(args.dns, domains, network.bind.ip());
+        (discovery, network)
+    });
     let mut chat = Chat::new(node.list_conversation_states()?, data.join(FILE_NAME))?;
     let result = (|| {
         run_chat(
@@ -2192,7 +2309,8 @@ fn run(args: Args) -> Result<()> {
             SessionOptions {
                 mode,
                 trace: args.trace,
-                discovery: Some((discovery, network)),
+                discovery,
+                initial,
             },
             io::stdout().lock(),
         )
@@ -2218,6 +2336,25 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_between_hostname_seeds_never_starts_the_next_resolution() {
+        let cancelled = AtomicBool::new(false);
+        let mut calls = 0;
+        let result = seed_addrs_with_resolver(
+            ["first.example:1700", "second.example:1700"],
+            None,
+            Some(&cancelled),
+            |_| {
+                calls += 1;
+                assert_eq!(calls, 1, "cancelled selection started another resolver");
+                cancelled.store(true, Ordering::Relaxed);
+                Ok(vec!["127.0.0.1:1700".parse().unwrap()])
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("interrupted"));
+        assert_eq!(calls, 1);
+    }
 
     fn listener(conv_id: Id) -> ConversationState {
         ConversationState {
@@ -2365,6 +2502,7 @@ mod tests {
                 mode: Mode::Interactive,
                 trace: false,
                 discovery: None,
+                initial: None,
             },
             TerminalDisplay {
                 screen: Screen::new(80),

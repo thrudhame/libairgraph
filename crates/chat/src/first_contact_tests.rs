@@ -627,6 +627,50 @@ fn failed_opening_retains_the_matched_text_and_never_creates_history() {
 }
 
 #[test]
+fn local_first_send_gate_preserves_pending_keys_until_ring_ready() {
+    let root = tempfile::tempdir().unwrap();
+    let id = [1; 32];
+    let writer = state(
+        id,
+        ConversationCapability::Undesignated,
+        ContactRole::Requester,
+    );
+    let mut chat = chat(root.path(), vec![writer]);
+    let key = chat
+        .pending
+        .stage(&chat.history_directory, id, "previous send".into())
+        .unwrap();
+    chat.local_first = true;
+    let mut out = Vec::new();
+    assert!(
+        chat.admit_send(SendTarget::Id(id), Mode::Plain, &mut out, || {
+            panic!("startup fence must precede writer lookup")
+        })
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .starts_with("error: network-starting ")
+    );
+    assert_eq!(chat.pending.items.len(), 1);
+    assert_eq!(chat.pending.items[&key].text, "previous send");
+    assert!(chat.pending.items[&key].command.is_none());
+    chat.ready = true;
+    assert_eq!(
+        chat.admit_send(SendTarget::Id(id), Mode::Plain, &mut Vec::new(), || panic!(
+            "cached writer"
+        ))
+        .unwrap(),
+        Some(writer)
+    );
+    let reopened = PendingSends::load(&chat.history_directory).unwrap();
+    assert_eq!(reopened.items.len(), 1);
+    assert!(reopened.items.contains_key(&key));
+}
+
+#[test]
 fn commit_waiting_for_root_refreshes_before_attaching_exact_history() {
     let root = tempfile::tempdir().unwrap();
     let id = [1; 32];

@@ -127,12 +127,20 @@ pub(super) fn first_candidate(
     dns: Option<SocketAddr>,
     domains: Vec<String>,
 ) -> io::Result<Option<InitialScan>> {
+    first_candidate_cancellable(dns, domains, Arc::new(AtomicBool::new(false)))
+}
+
+pub(super) fn first_candidate_cancellable(
+    dns: Option<SocketAddr>,
+    domains: Vec<String>,
+    cancelled: Arc<AtomicBool>,
+) -> io::Result<Option<InitialScan>> {
     let options = ScanOptions {
         dns,
         domains,
         bind_ip: None,
     };
-    let mut scan = options.open(dial_time()?, Arc::new(AtomicBool::new(false)))?;
+    let mut scan = options.open(dial_time()?, cancelled)?;
     scan.watch_stop(&crate::STOP_REQUESTED);
     let Some(DialItem::Candidate(mut candidate)) = scan.next()? else {
         return Ok(None);
@@ -513,6 +521,7 @@ mod tests {
         let mut network = crate::SessionNetwork {
             discovery: Some(discovery),
             previous_warning: None,
+            initial: None,
         };
         let mut chat = crate::Chat::new(vec![], root.path().join(crate::FILE_NAME)).unwrap();
         let mut lines = Vec::new();
