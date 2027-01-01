@@ -132,7 +132,7 @@ ApplicationWindow {
         anchors.fill: parent
         visible: window.locked
         heading: session.stopping ? "Closing kit..." : "Opening kit..."
-        description: session.stopping ? "Waiting for the participant to release the kit." : "Preparing your local participant."
+        description: session.stopping ? "Waiting for the participant to release the kit." : session.diagnostic || "Preparing your local participant."
         ActionButton { visible: !session.stopping; text: "Close kit"; secondary: true; onClicked: session.close() }
     }
     ColumnLayout {
@@ -160,13 +160,27 @@ ApplicationWindow {
                 implicitWidth: 42
                 nickname: window.selectedChat.named ? window.selectedChat.label : ""
             }
-            PlainLabel {
-                text: window.titles[window.page]
-                font.bold: true
-                font.pixelSize: window.home ? 22 : 20
+            ColumnLayout {
                 Layout.fillWidth: true
-                maximumLineCount: 1
-                elide: Text.ElideRight
+                spacing: 2
+                PlainLabel {
+                    text: window.titles[window.page]
+                    font.bold: true
+                    font.pixelSize: window.home ? 22 : 20
+                    Layout.fillWidth: true
+                    maximumLineCount: 1
+                    elide: Text.ElideRight
+                }
+                PlainLabel {
+                    objectName: "connectionStatus"
+                    visible: session.ready
+                    text: session.networkLabel
+                    color: "#576575"
+                    font.pixelSize: 13
+                    Layout.fillWidth: true
+                    maximumLineCount: 1
+                    elide: Text.ElideRight
+                }
             }
             ActionButton {
                 objectName: "pulse"

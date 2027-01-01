@@ -75,6 +75,18 @@ QString Session::defaultKit() const
 QString Session::lastKit() const { return m_lastKit; }
 QString Session::diagnostic() const { return Plain::recentTail(m_diagnostic); }
 QString Session::dialOutput() const { return Plain::recentTail(m_dialOutput); }
+QString Session::networkLabel() const
+{
+    if (m_network == "connected")
+        return "Connected";
+    if (m_network == "offline" || m_network == "stopped")
+        return "Offline";
+    if (m_network == "unreachable")
+        return "Reconnecting...";
+    if (m_network == "searching")
+        return "Searching...";
+    return "Connecting...";
+}
 void Session::appendDiagnostic(const QString &text)
 {
     m_diagnostic = Plain::recentTail(m_diagnostic + text);
@@ -93,16 +105,25 @@ QVariantMap Session::activeRow() const
 QString Session::activeLabel() const { return activeRow().value("label", "No conversation").toString(); }
 QString Session::capability() const
 {
-    return m_active == m_requested ? Plain::capability(activeRow().value("status").toString())
-                                   : "Opening selected conversation...";
+    if (m_active != m_requested)
+        return "Opening selected conversation...";
+    if (writableConversation() && !m_ringReady)
+        return m_network == "offline" ? "Offline. You can still type a draft."
+                                     : "You can type a draft while Airgraph connects.";
+    return Plain::capability(activeRow().value("status").toString());
 }
 QString Session::peerStatus() const { return activeRow().value("peer").toString(); }
-bool Session::canSend() const
+bool Session::canUseNetwork() const { return userAction() && m_ringReady; }
+bool Session::canProbe() const
+{
+    return canUseNetwork() && !m_active.isEmpty() && m_active == m_requested;
+}
+bool Session::writableConversation() const
 {
     const auto state = activeRow().value("status").toString();
-    return userAction() && !m_active.isEmpty() && m_active == m_requested
-        && (state == "ready" || state == "ready-for-first-send");
+    return state == "ready" || state == "ready-for-first-send";
 }
+bool Session::canSend() const { return canProbe() && writableConversation(); }
 QString Session::kitKey(const QString &group) const
 {
     return group + "/" + QString::fromLatin1(m_kit.toUtf8().toHex());
@@ -140,7 +161,7 @@ void Session::start(const QString &kit, const QVariantMap &options)
     m_kit = QDir::cleanPath(kit);
     m_options = options;
     m_serveOnly = options.value("serve-only").toBool();
-    m_ready = false;
+    m_ready = m_ringReady = false;
     m_network = "starting";
     m_diagnostic.clear();
     m_output.clear();
@@ -194,7 +215,7 @@ void Session::processStopped()
 {
     m_refresh.stop();
     watchActivity(false);
-    m_ready = m_stopping = false;
+    m_ready = m_ringReady = m_stopping = false;
     m_acting = false;
     m_network = "stopped";
     m_queue.clear();
@@ -275,8 +296,20 @@ void Session::handleLine(const QString &line)
         m_batch.lines << line;
         return;
     }
-    if (line == "ready" && !m_ready) {
-        if (m_stopping)
+    if (line.startsWith("diagnostic\t")) {
+        appendDiagnostic("\n" + line.mid(QStringLiteral("diagnostic\t").size()));
+        emit changed();
+        return;
+    }
+    if (line == "ready") {
+        if (!m_stopping) {
+            m_ringReady = true;
+            emit changed();
+        }
+        return;
+    }
+    if (line == "kit-ready") {
+        if (m_stopping || m_ready)
             return;
         m_ready = true;
         m_lastKit = m_kit;
@@ -292,7 +325,12 @@ void Session::handleLine(const QString &line)
         return;
     }
     if (line.startsWith("network\t")) {
-        m_network = line.section('\t', 1, 1);
+        const auto state = line.section('\t', 1, 1);
+        if (state == "unusable")
+            appendDiagnostic("\n" + line);
+        else if (!m_stopping && (state == "connected" || state == "offline"
+                                 || state == "unreachable" || state == "searching"))
+            m_network = state;
         emit changed();
         return;
     }
@@ -523,6 +561,8 @@ void Session::submit(const QString &id, const QString &text, bool fromComposer)
 {
     if (!userAction() || text.trimmed().isEmpty())
         return;
+    if (!canUseNetwork())
+        return fail("Network is still starting. Your text is unchanged; retry when ready.");
     if (!Plain::fullId(id))
         return fail("Choose a conversation or enter its full 64-character ID.");
     const auto command = Plain::command("send", {id, text});
@@ -697,7 +737,7 @@ void Session::historyCount(int count)
 }
 void Session::probe(int count)
 {
-    if (userAction() && count > 0 && m_active == m_requested && !m_active.isEmpty())
+    if (canProbe() && count > 0)
         enqueue("probe", Plain::command("probe", {QString::number(count)}), m_active);
 }
 void Session::showHelp()

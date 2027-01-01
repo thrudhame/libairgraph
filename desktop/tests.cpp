@@ -110,6 +110,18 @@ QQuickItem *findItem(QQuickItem *item, const QString &name)
     return nullptr;
 }
 
+QQuickItem *findTextItem(QQuickItem *item, const QString &text)
+{
+    if (!item->isVisible())
+        return nullptr;
+    if (item->property("text").toString() == text)
+        return item;
+    for (auto *child : item->childItems())
+        if (auto *found = findTextItem(child, text))
+            return found;
+    return nullptr;
+}
+
 QVariantMap loopbackOptions(quint16 port, bool hub = false)
 {
     return {{"ip", "127.0.0.1"}, {"seed", QStringList{"127.0.0.1:" + QString::number(port)}},
@@ -280,6 +292,11 @@ private slots:
     void qrReview();
     void packedCameraFrames();
     void lifecycle();
+    void localOpening();
+    void startupControls_data();
+    void startupControls();
+    void missingLocalMarker();
+    void delayedLocalMarker();
     void coldLoad();
     void firstLaunch();
     void launchOptions();
@@ -316,7 +333,7 @@ void DesktopTests::initTestCase()
     QFile file(m_fake);
     QVERIFY(file.open(QIODevice::WriteOnly));
     QByteArray script = R"PY(#!/usr/bin/env python3
-import json, os, sys
+import json, os, select, sys
 A, B = "a"*64, "b"*64
 C, D, E, F = (v*64 for v in "cdef")
 I = "1"*64
@@ -336,14 +353,41 @@ accepted = False
 opens = 0
 def out(text):
     os.write(1, text.encode())
-out("rea")
-out("dy\nnetwork\tconnected\n")
+local_opening = kit.endswith("/local-opening")
+missing_marker = kit.endswith("/missing-marker")
+delayed_marker = kit.endswith("/delayed-marker")
+if delayed_marker:
+    out("ready\nerror: local marker withheld\nkit-rea")
+    while load(".phase", "") != "release":
+        if select.select([sys.stdin], [], [], 0.01)[0]:
+            if sys.stdin.readline().rstrip("\n") == "/quit": sys.exit(0)
+    out("dy\r")
+    save(".split", "")
+    while load(".phase", "") != "complete":
+        if select.select([sys.stdin], [], [], 0.01)[0]:
+            if sys.stdin.readline().rstrip("\n") == "/quit": sys.exit(0)
+    out("\n")
+elif missing_marker:
+    out("ready\nerror: waiting-for-local-marker\n")
+else:
+    out("kit-rea")
+    out("dy\r")
+    out("\n")
+    if not local_opening: out("ready\nnetwork\tconnected\n")
+reported_phase = ""
 for raw in sys.stdin:
     line = raw.rstrip("\n")
     phase = load(".phase", "")
     with open(kit + ".commands", "a") as log: log.write(line + "\n")
-    if line == "/quit": break
+    if line == "/quit":
+        if missing_marker: out("kit-ready\nready\n")
+        break
     if line == "/help":
+        if local_opening and phase != reported_phase:
+            reported_phase = phase
+            if phase == "joined": out("ready\nready\nkit-ready\nnetwork\tconnected\n")
+            elif phase in ("searching", "offline", "unreachable", "connected"): out("network\t" + phase + "\n")
+            elif phase == "candidate": out("network\tunusable\texample.org\tIPv4\n")
         out("/list | /card | /connect <airgraph1:...> [intro...] | /knocks | /cancel <request ID or unique hex prefix> | /accept <knock ID or unique hex prefix> | /open <target> | /send <target> <text> | /history [n] | /name <conversation ID or unique hex prefix> <nickname> | /probe [n] | /activity | /help | /quit\n")
         out("Startup options: --distribution-centre (tenant every floor shelf) | --shelf-limit <BYTES|disk> | --no-input (plain output until interrupted) | --activity (local box activity)\n")
     elif line == "/activity":
@@ -357,7 +401,11 @@ for raw in sys.stdin:
                 rows += ["sent\t2\t2\tlocal\t14", "received\t3\t9\tunknown\t13",
                          "received\t1\t4\tincoming\t12", "created\t1\t2\tlocal\t11"]
             out("activity\t%d\n" % len(rows) + "\n".join(rows) + "\n")
-    elif line == "/card": out("Persona fingerprint: 1234abcd\n@CARD@\n")
+    elif line == "/card":
+        out("Persona fingerprint: 1234abcd\n@CARD@\n")
+        if local_opening:
+            out("diagnostic\tnetwork-configuration selected network unavailable\n")
+            out("diagnostic\tpublish-rejected resumed-send retained text\n")
     elif line == "/list" and fixture:
         labels = {}
         if phase in ("second", "both"): labels[B] = B[:8]
@@ -370,7 +418,9 @@ for raw in sys.stdin:
             out(names.get(id, label) + "\t" + id[:8] + "\t0\t-\tready-for-first-send\tpeer-ready\t" + id + "\t" + origin + "\n")
     elif line == "/list":
         out("conversations\t2\n")
-        out("[danger]\taaaaaaaa\t0\t<b>literal</b>\tready\tpeer-ready\t" + A + "\tnamed\n")
+        state = load(".capability", "ready") if local_opening else "ready"
+        label = names.get(A, "diagnostic") if local_opening else "[danger]"
+        out(label + "\taaaaaaaa\t0\t<b>literal</b>\t" + state + "\tpeer-ready\t" + A + "\tnamed\n")
         out("Bob\tbbbbbbbb\t2\tpreview\tready\tpeer-ready\t" + B + "\tnamed\n")
     elif line == "/knocks":
         if kit.endswith("/prefix") and phase == "both" and A not in names:
@@ -490,6 +540,7 @@ void DesktopTests::protocol()
     QCOMPARE(args.count("--seed"), 2);
     QCOMPARE(args.count("--domain"), 2);
     QVERIFY(args.contains("--plain"));
+    QVERIFY(args.contains("--local-first"));
     QVERIFY(args.contains("--activity"));
     QCOMPARE(Plain::command("activity", {}), "/activity");
     QVERIFY(args.contains("--distribution-centre"));
@@ -1440,6 +1491,314 @@ void DesktopTests::lifecycle()
     missing.start(m_root.path() + "/missing");
     QTRY_VERIFY(missing.diagnostic().contains("Cannot start"));
     QVERIFY(!missing.running());
+}
+
+void DesktopTests::localOpening()
+{
+    const auto kit = m_root.path() + "/local-opening";
+    QFile::remove(kit + ".phase");
+    Session session;
+    session.setProgram(m_fake);
+    QSignalSpy opened(&session, &Session::opened);
+    QSignalSpy operations(&session, &Session::operationFinished);
+    Gui gui(&session);
+    QVERIFY(gui.window);
+    QVERIFY(QTest::qWaitForWindowExposed(gui.window));
+    // Preserve the user's first-launch destination, not the eventual join.
+    gui.window->setProperty("destination", "code");
+    session.start(kit);
+    QTRY_COMPARE(opened.size(), 1);
+    QTRY_COMPARE(gui.page(), "code");
+    QTRY_COMPARE(session.card(), card);
+    QTRY_VERIFY(session.diagnostic().contains("network-configuration"));
+    QVERIFY(session.diagnostic().contains("resumed-send"));
+    QTRY_COMPARE(session.conversations().size(), 2);
+    QCOMPARE(session.conversations().first().toMap().value("label").toString(), "diagnostic");
+    const auto qr = CardQr::encode(card, 6);
+    QTRY_COMPARE(gui.renderedQr(), qr);
+    QCOMPARE(session.networkLabel(), "Connecting...");
+    QVERIFY(gui.inBounds("connectionStatus"));
+    QCOMPARE(gui.item("connectionStatus")->property("text").toString(), "Connecting...");
+    session.selectConversation(a);
+    session.setDraft("held draft");
+    QTRY_COMPARE(session.activeId(), a);
+    QTRY_COMPARE(session.messages().size(), 4);
+    const auto transcript = texts(session);
+    QVERIFY(!session.canSend());
+    session.send(a, "not submitted");
+    session.sendToId(a, "also not submitted");
+    session.probe(1);
+    QVERIFY(session.submissions().isEmpty());
+    QCOMPARE(session.draft(), "held draft");
+    const auto phase = [&](const QByteArray &state) {
+        QFile file(kit + ".phase");
+        if (!file.open(QIODevice::WriteOnly))
+            return false;
+        return file.write(state) == state.size();
+    };
+    QVERIFY(phase("searching"));
+    session.refresh();
+    QTRY_COMPARE(session.networkLabel(), "Searching...");
+    QVERIFY(phase("offline"));
+    session.refresh();
+    QTRY_COMPARE(session.networkLabel(), "Offline");
+    QVERIFY(phase("joined"));
+    session.refresh();
+    QTRY_COMPARE(session.networkLabel(), "Connected");
+    QTRY_VERIFY(session.canSend());
+    QCOMPARE(opened.size(), 1);
+    QCOMPARE(gui.page(), "code");
+    QCOMPARE(session.card(), card);
+    QTRY_COMPARE(gui.renderedQr(), qr);
+    QCOMPARE(session.draft(), "held draft");
+    QCOMPARE(texts(session), transcript);
+    QVERIFY(phase("candidate"));
+    session.refresh();
+    QTRY_VERIFY(session.diagnostic().contains("unusable"));
+    QCOMPARE(session.networkLabel(), "Connected");
+    QVERIFY(phase("unreachable"));
+    session.refresh();
+    QTRY_COMPARE(session.networkLabel(), "Reconnecting...");
+    QVERIFY(phase("joined"));
+    session.refresh();
+    QTRY_COMPARE(session.networkLabel(), "Connected");
+    QCOMPARE(session.draft(), "held draft");
+    QCOMPARE(texts(session), transcript);
+    QTRY_COMPARE(gui.renderedQr(), qr);
+    QCOMPARE(opened.size(), 1);
+    for (const auto &operation : operations)
+        QVERIFY2(operation.at(1).toBool(), qPrintable(operation.at(0).toString()));
+    session.close();
+    QTRY_VERIFY(!session.running());
+    QFile::remove(kit + ".phase");
+    session.start(kit);
+    QTRY_COMPARE(opened.size(), 2);
+    session.selectConversation(a);
+    QTRY_COMPARE(session.activeId(), a);
+    QVERIFY(!session.canSend());
+    QCOMPARE(session.networkLabel(), "Connecting...");
+    QCOMPARE(session.draft(), "held draft");
+    session.close();
+    QTRY_VERIFY(!session.running());
+}
+
+void DesktopTests::startupControls_data()
+{
+    QTest::addColumn<QString>("capabilityState");
+    QTest::newRow("ready") << QString("ready");
+    QTest::newRow("first-send") << QString("ready-for-first-send");
+    QTest::newRow("listener") << QString("listener");
+}
+
+void DesktopTests::startupControls()
+{
+    QFETCH(QString, capabilityState);
+    // Each data row owns its phase, command log, drafts and fake-helper files.
+    QTemporaryDir fixture(m_root.path() + "/startup-controls-XXXXXX");
+    QVERIFY(fixture.isValid());
+    const auto kit = fixture.path() + "/local-opening";
+    QVERIFY(!QFile::exists(kit + ".phase"));
+    QFile capabilityFile(kit + ".capability");
+    QVERIFY(capabilityFile.open(QIODevice::WriteOnly));
+    const auto capabilityBytes = capabilityState.toUtf8();
+    QCOMPARE(capabilityFile.write(capabilityBytes), qint64(capabilityBytes.size()));
+    capabilityFile.close();
+
+    const bool writable = capabilityState != "listener";
+    const QString connecting = "You can type a draft while Airgraph connects.";
+    const QString offline = "Offline. You can still type a draft.";
+    const auto normalCapability = Plain::capability(capabilityState);
+    Session session;
+    session.setProgram(m_fake);
+    QSignalSpy opened(&session, &Session::opened);
+    Gui gui(&session);
+    QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
+    gui.window->requestActivate();
+    QVERIFY(QTest::qWaitForWindowActive(gui.window));
+    session.start(kit);
+    QTRY_COMPARE(gui.page(), "chats");
+    QTRY_COMPARE(session.conversations().size(), 2);
+    QVERIFY(gui.click("conversation-0"));
+    QTRY_COMPARE(session.activeId(), a);
+    QTRY_COMPARE(session.messages().size(), 4);
+    QCOMPARE(status(session), capabilityState);
+    QVERIFY(gui.typeMessage("keep this startup draft"));
+    const auto transcript = texts(session);
+
+    // Connectivity is independent of the ready marker: neither an Offline
+    // notice nor a Connected notice may admit a network command yet.
+    for (const auto &phase : {QByteArray(), QByteArray("offline"), QByteArray("connected")}) {
+        if (!phase.isEmpty()) {
+            QVERIFY(setPhase(kit, phase));
+            session.refresh();
+        }
+        const QString networkLabel = phase.isEmpty() ? "Connecting..."
+            : phase == "offline" ? "Offline" : "Connected";
+        QTRY_COMPARE(session.networkLabel(), networkLabel);
+        QCOMPARE(gui.text("connectionStatus"), networkLabel);
+        QCOMPARE(gui.page(), "talk");
+        QVERIFY(gui.item("composer")->isEnabled());
+        QVERIFY(!session.canSend());
+        QVERIFY(!gui.item("send")->isEnabled());
+        QCOMPARE(gui.text("composer"), "keep this startup draft");
+        QCOMPARE(session.draft(), "keep this startup draft");
+        QCOMPARE(texts(session), transcript);
+        QCOMPARE(gui.item("transcript")->property("count").toInt(), transcript.size());
+        QTRY_COMPARE(gui.text("bubble-0"), transcript.first());
+        QTRY_COMPARE(gui.text("bubble-3"), transcript.last());
+        if (phase.isEmpty())
+            QVERIFY(gui.capture("startup-controls-" + capabilityState + "-held"));
+        const auto explanation = writable ? (phase == "offline" ? offline : connecting)
+                                          : normalCapability;
+        // This is the first expected red assertion on the reviewed candidate.
+        // No product objectName or not-yet-added Session API is required.
+        QCOMPARE(session.capability(), explanation);
+        QVERIFY(findTextItem(gui.window->contentItem(), explanation));
+
+        QVERIFY(gui.click("more"));
+        QVERIFY(gui.click("tools"));
+        QCOMPARE(gui.page(), "tools");
+        QVERIFY(gui.item("probe"));
+        QVERIFY(gui.item("sendToId"));
+        QVERIFY(!gui.item("probe")->isEnabled());
+        QVERIFY(!gui.item("sendToId")->isEnabled());
+        QVERIFY(gui.item("refresh")->isEnabled());
+        QVERIFY(gui.item("help")->isEnabled());
+        QVERIFY(gui.item("closeKit")->isEnabled());
+        QVERIFY(gui.item("nickname")->isEnabled());
+        QVERIFY(gui.item("rename")->isEnabled());
+        QVERIFY(gui.setText("otherId", b));
+        QVERIFY(gui.setText("otherText", "Advanced message"));
+        session.send(a, "must not replace the draft");
+        session.sendToId(b, "must not be submitted");
+        session.probe(1);
+        QVERIFY(session.submissions().isEmpty());
+        QVERIFY(session.diagnostic().contains("Network is still starting"));
+        QVERIFY(gui.click("help"));
+        QTRY_VERIFY(session.diagnostic().contains("/send"));
+        QVERIFY(!commands(kit).contains("/send "));
+        QVERIFY(!commands(kit).contains("/probe "));
+        if (phase.isEmpty()) {
+            QVERIFY(gui.setText("nickname", "Local friend"));
+            QVERIFY(gui.click("rename"));
+            QTRY_COMPARE(session.activeLabel(), "Local friend");
+            session.historyCount(7);
+            QVERIFY(gui.click("refresh"));
+            QTRY_VERIFY(commands(kit).contains("/history 7\n"));
+            QCOMPARE(texts(session), transcript);
+        }
+        QVERIFY(gui.click("back"));
+        QVERIFY(gui.click("back"));
+        QCOMPARE(gui.page(), "talk");
+    }
+
+    // Local QR and invitation flows must remain reachable during the hold.
+    QVERIFY(gui.click("more"));
+    QVERIFY(gui.click("moreCode"));
+    QTRY_COMPARE(gui.renderedQr(), CardQr::encode(card, 6));
+    QVERIFY(gui.click("copyCard"));
+    QCOMPARE(QGuiApplication::clipboard()->text(), card);
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("addContact"));
+    QVERIFY(gui.click("pasteText"));
+    QVERIFY(gui.setText("cardInput", card));
+    QVERIFY(gui.click("reviewCard"));
+    QVERIFY(gui.item("sendInvitation")->isEnabled());
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("conversation-0"));
+    QTRY_COMPARE(session.activeId(), a);
+    QTRY_COMPARE(session.messages().size(), 4);
+    QCOMPARE(gui.text("composer"), "keep this startup draft");
+    QCOMPARE(texts(session), transcript);
+    QCOMPARE(opened.size(), 1);
+
+    QVERIFY(setPhase(kit, "joined"));
+    session.refresh();
+    QVERIFY(gui.click("more"));
+    QVERIFY(gui.click("tools"));
+    QTRY_VERIFY(gui.item("probe")->isEnabled());
+    QTRY_VERIFY(gui.item("sendToId")->isEnabled());
+    QCOMPARE(session.networkLabel(), "Connected");
+    QCOMPARE(session.capability(), normalCapability);
+    QVERIFY(gui.click("probe"));
+    QTRY_VERIFY(commands(kit).contains("/probe "));
+    QTRY_VERIFY(session.diagnostic().contains("1/1 replies"));
+    QVERIFY(gui.click("sendToId"));
+    QTRY_COMPARE(session.submissions().size(), 1);
+    QTRY_VERIFY(commands(kit).contains(("/send " + b + " Advanced message\n").toUtf8()));
+    QCOMPARE(session.submissions().first().toMap().value("id").toString(), b);
+    QCOMPARE(session.submissions().first().toMap().value("text").toString(), "Advanced message");
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("back"));
+    QCOMPARE(gui.page(), "talk");
+    QCOMPARE(session.canSend(), writable);
+    QCOMPARE(gui.item("send")->isEnabled(), writable);
+    QVERIFY(gui.item("composer")->isEnabled());
+    QCOMPARE(session.capability(), normalCapability);
+    QVERIFY(!findTextItem(gui.window->contentItem(), connecting));
+    QVERIFY(!findTextItem(gui.window->contentItem(), offline));
+    if (!writable)
+        QVERIFY(findTextItem(gui.window->contentItem(), normalCapability));
+    QCOMPARE(gui.text("composer"), "keep this startup draft");
+    QCOMPARE(session.draft(), "keep this startup draft");
+    QCOMPARE(texts(session), transcript);
+    QCOMPARE(gui.item("transcript")->property("count").toInt(), transcript.size());
+    QTRY_COMPARE(gui.text("bubble-0"), transcript.first());
+    QTRY_COMPARE(gui.text("bubble-3"), transcript.last());
+    QCOMPARE(opened.size(), 1);
+    QVERIFY(gui.capture("startup-controls-" + capabilityState + "-ready"));
+    session.close();
+    QTRY_VERIFY(!session.running());
+    gui.window->close();
+}
+
+void DesktopTests::missingLocalMarker()
+{
+    Session session;
+    session.setProgram(m_fake);
+    QSignalSpy opened(&session, &Session::opened);
+    QSignalSpy stopped(&session, &Session::stopped);
+    session.start(m_root.path() + "/missing-marker");
+    // Observe child output without a timer deciding that the kit is open.
+    QTRY_VERIFY(session.diagnostic().contains("waiting-for-local-marker"));
+    QVERIFY(session.running());
+    QVERIFY(!session.ready());
+    session.close();
+    QTRY_COMPARE(stopped.size(), 1);
+    QCOMPARE(opened.size(), 0);
+    QVERIFY(!session.ready());
+    Session returning;
+    returning.setProgram(m_fake);
+    returning.resume();
+    QVERIFY(!returning.running());
+}
+
+void DesktopTests::delayedLocalMarker()
+{
+    const auto kit = m_root.path() + "/delayed-marker";
+    QFile::remove(kit + ".phase");
+    QFile::remove(kit + ".split");
+    Session session;
+    session.setProgram(m_fake);
+    QSignalSpy opened(&session, &Session::opened);
+    session.start(kit);
+    QTRY_VERIFY(session.diagnostic().contains("local marker withheld"));
+    QVERIFY(!session.ready());
+    const auto phase = [&](const QByteArray &state) {
+        QFile file(kit + ".phase");
+        if (!file.open(QIODevice::WriteOnly))
+            return false;
+        return file.write(state) == state.size();
+    };
+    QVERIFY(phase("release"));
+    QTRY_VERIFY(QFile::exists(kit + ".split"));
+    QVERIFY(!session.ready()); // Even kit-ready plus CR is not a complete line.
+    QVERIFY(phase("complete"));
+    QTRY_COMPARE(opened.size(), 1);
+    QTRY_COMPARE(session.card(), card);
+    session.close();
+    QTRY_VERIFY(!session.running());
 }
 
 void DesktopTests::coldLoad()

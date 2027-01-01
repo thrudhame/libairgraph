@@ -19,6 +19,7 @@ class Session : public QObject
     Q_PROPERTY(bool stopping READ stopping NOTIFY changed)
     Q_PROPERTY(bool serveOnly READ serveOnly NOTIFY changed)
     Q_PROPERTY(QString network READ network NOTIFY changed)
+    Q_PROPERTY(QString networkLabel READ networkLabel NOTIFY changed)
     Q_PROPERTY(QString diagnostic READ diagnostic NOTIFY changed)
     Q_PROPERTY(QString card READ card NOTIFY changed)
     Q_PROPERTY(QString fingerprint READ fingerprint NOTIFY changed)
@@ -27,6 +28,8 @@ class Session : public QObject
     Q_PROPERTY(QString activeLabel READ activeLabel NOTIFY changed)
     Q_PROPERTY(QString capability READ capability NOTIFY changed)
     Q_PROPERTY(QString peerStatus READ peerStatus NOTIFY changed)
+    Q_PROPERTY(bool canUseNetwork READ canUseNetwork NOTIFY changed)
+    Q_PROPERTY(bool canProbe READ canProbe NOTIFY changed)
     Q_PROPERTY(bool canSend READ canSend NOTIFY changed)
     Q_PROPERTY(QString draft READ draft WRITE setDraft NOTIFY changed)
     Q_PROPERTY(QString defaultKit READ defaultKit CONSTANT)
@@ -48,6 +51,7 @@ public:
     bool stopping() const { return m_stopping; }
     bool serveOnly() const { return m_serveOnly; }
     QString network() const { return m_network; }
+    QString networkLabel() const;
     QString diagnostic() const;
     QString card() const { return m_card; }
     QString fingerprint() const { return m_fingerprint; }
@@ -56,6 +60,8 @@ public:
     QString activeLabel() const;
     QString capability() const;
     QString peerStatus() const;
+    bool canUseNetwork() const;
+    bool canProbe() const;
     bool canSend() const;
     QString draft() const;
     void setDraft(const QString &text);
@@ -126,6 +132,7 @@ private:
     void appendDiagnostic(const QString &text);
     void appendDialOutput(const QString &text);
     QVariantMap activeRow() const;
+    bool writableConversation() const;
     QString draftKey(const QString &id) const;
     void submit(const QString &id, const QString &text, bool fromComposer);
     void saveSubmissions();
@@ -149,6 +156,7 @@ private:
     bool m_busy = false;
     bool m_fence = false;
     bool m_ready = false;
+    bool m_ringReady = false;
     bool m_stopping = false;
     bool m_serveOnly = false;
     bool m_refreshQueued = false;

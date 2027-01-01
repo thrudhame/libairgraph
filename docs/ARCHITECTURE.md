@@ -837,6 +837,47 @@ resumes the DNS dial on a separate worker. A DNS candidate adds pointers
 to the running ring, and a validated join reply signals connection
 independently of LocalReady. Later starts try the core's saved pointers;
 DNS candidates are no longer written to `seeds.txt`.
+
+The desktop opts into `--plain --local-first`. Its recovered ring provider
+returns without selecting an address. Chat first loads contacts, histories
+and keyed pending work and attaches stdin, then emits and flushes exactly one
+`kit-ready` line. This is local kit availability, not `LocalReady`, a join or
+connectivity. Ordinary CLI, blocking callers and the C ABI retain their
+existing startup contracts.
+
+The optional initial selection worker owns copied options, a cancellation
+flag and one result channel, never a node or store. It performs explicit/file
+hostname resolution and the same first usable DNS-family selection after
+recovery. Every chat turn consumes its result nonblocking, including turns
+with warnings or trace. Quit, EOF, interrupt and drop cancel without joining
+DNS; cancellation is checked between hostnames and before route/port probes.
+An in-flight platform hostname lookup may finish, but cannot touch the node
+or attach a late result. The selected scan transfers its cancellation flag
+and continuation to the existing discovery owner. Saved airplane skips all
+selection and socket work and reports offline while the local kit stays open.
+
+Late initial ring configuration runs on the same blocking owner before Start,
+after foreground durability. Core owns the one initial configuration and adds
+its `InitialOwnPulls` to each restored writer without reinstalling or clearing
+the recovered image. The driver prepares its mover with the current observer
+settings and reserves the actual family-specific UDP socket before changing
+core configuration. That socket is neither registered for polling nor active
+until the existing durable Start fence permits networking. An implicit bind
+collision gets the existing single new-port retry on the same owner; an
+explicit port is never replaced. No store close/reopen or second recovery is
+part of this transition. Unchanged remembered ports are not rewritten.
+
+Local commands, contact actions and calendar/store service remain available
+during selection. Keyed pending sends resume once after Start, before new
+sends are admitted. Local-first send/probe admission retains the previous
+`ready` boundary and the existing per-conversation writer checks.
+In this mode asynchronous errors and warnings, including resumed-send and
+network-configuration diagnostics, use `diagnostic<TAB>detail`. They never
+belong to a command response; immediate command rejections retain `error:`.
+The desktop consumes these records only outside counted snapshot rows.
+It opens and persists a kit on `kit-ready` once, consumes later `ready`
+without navigation, and derives connectivity only from network state records.
+
 Discovery is serviced on every chat loop turn, even when warnings or trace
 rows are queued. A local path outage or loss of a connected walk discards the
 cached DNS worker so the next scan uses current resolver configuration. Chat
