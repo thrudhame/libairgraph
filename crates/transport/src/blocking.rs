@@ -442,13 +442,34 @@ impl BlockingNode {
         self.call(|_, node| node.export_card())
     }
 
-    /// Return after the outbound thread is durable. UDP placement is asynchronous.
+    /// Export the checked public card without its companion key.
+    pub fn export_compact_card(&mut self) -> Result<Option<String>, BlockingError> {
+        self.call(|_, node| node.export_compact_card())
+    }
+
+    /// Return the command ID after the request is durable. Placement is asynchronous.
     pub fn send_knock(
         &mut self,
         card: String,
         terms: crate::KnockTerms,
     ) -> Result<u64, BlockingError> {
         self.call(move |rt, node| rt.block_on(node.send_knock(card, terms)).map(|id| id.0))
+    }
+
+    /// Return the stable request ID for cancellation and local conversation binding.
+    pub fn request_knock(
+        &mut self,
+        card: String,
+        terms: crate::KnockTerms,
+    ) -> Result<[u8; 32], BlockingError> {
+        self.call(move |rt, node| {
+            rt.block_on(node.request_knock(card, terms))
+                .map(|(_, id)| id)
+        })
+    }
+
+    pub fn cancel_knock(&mut self, request_id: [u8; 32]) -> Result<u64, BlockingError> {
+        self.call(move |rt, node| rt.block_on(node.cancel_knock(request_id)).map(|id| id.0))
     }
 
     pub fn list_knocks(&mut self) -> Result<crate::Knocks, BlockingError> {
@@ -482,6 +503,17 @@ impl BlockingNode {
 
     pub fn poll_event(&mut self, wait: Duration) -> Result<Option<OwnedEvent>, BlockingError> {
         self.call(move |rt, node| rt.block_on(node.poll_event(wait)))
+    }
+
+    pub fn enable_activity(&mut self) -> Result<(), BlockingError> {
+        self.call(|_, node| {
+            node.enable_activity();
+            Ok(())
+        })
+    }
+
+    pub fn activity(&mut self) -> Result<Option<crate::activity::Snapshot>, BlockingError> {
+        self.call(|rt, node| rt.block_on(node.activity()))
     }
 
     pub fn enable_observations(&mut self) -> Result<(), BlockingError> {
@@ -648,6 +680,19 @@ mod tests {
     }
 
     #[test]
+    fn activity_is_opt_in_and_queries_produce_no_traffic_or_trace() {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = BlockingNode::open(options(root.path().join("participant"), true)).unwrap();
+        assert_eq!(node.activity().unwrap(), None);
+        node.enable_activity().unwrap();
+        for _ in 0..2 {
+            assert!(node.activity().unwrap().unwrap().rows.is_empty());
+            assert!(node.poll_output(Duration::ZERO).unwrap().is_none());
+            assert!(node.status().unwrap().bound.is_empty());
+        }
+    }
+
+    #[test]
     fn trace_observes_durable_state_in_event_order_without_changing_status() {
         let root = tempfile::tempdir().unwrap();
         for (name, trace) in [("plain", false), ("observed", true)] {
@@ -683,6 +728,55 @@ mod tests {
                 assert!(after.is_none());
             }
         }
+    }
+
+    #[test]
+    fn contact_request_replies_are_consumed_and_cancellation_survives_reopen() {
+        use airgraph_core::identity::{decode_contact_card, provision_fresh_identity};
+        use airgraph_crypto::Secret;
+        let dir = tempfile::tempdir().unwrap();
+        crate::provision::provision_fresh_kit(
+            dir.path(),
+            airgraph_core::contract::WallTime(Duration::ZERO),
+        )
+        .unwrap();
+        let open = || BlockingNode::open(options(dir.path().join("state"), false)).unwrap();
+        let mut node = open();
+        let compact = node.export_compact_card().unwrap().unwrap();
+        let bundled = node.export_card().unwrap().unwrap();
+        let (own, key) = decode_contact_card(&bundled).unwrap();
+        assert!(key.is_some());
+        assert_eq!(decode_contact_card(&compact).unwrap(), (own, None));
+        let peer = provision_fresh_identity(&Secret::new([1; 32]), Secret::new([2; 32])).unwrap();
+        let terms = crate::KnockTerms {
+            epoch_hours: 2,
+            window_hours: 64,
+            intro: None,
+        };
+        let id = node
+            .request_knock(
+                airgraph_core::identity::encode_compact_card(&peer.card()).unwrap(),
+                terms.clone(),
+            )
+            .unwrap();
+        node.send_knock(peer.export_card().unwrap(), terms).unwrap();
+        let rows = node.list_knocks().unwrap();
+        assert_eq!(rows.waiting.len(), 2);
+        assert_eq!(rows.waiting[0].request_id, id);
+        assert!(rows.links.is_empty());
+        assert!(node.poll_event(Duration::ZERO).unwrap().is_none());
+        drop(node);
+        let mut node = open();
+        assert_eq!(node.list_knocks().unwrap(), rows);
+        node.cancel_knock(id).unwrap();
+        assert!(matches!(
+            node.cancel_knock(id),
+            Err(BlockingError::CommandRejected(_))
+        ));
+        drop(node);
+        let mut node = open();
+        assert_eq!(node.list_knocks().unwrap().waiting, rows.waiting[1..]);
+        assert!(node.poll_event(Duration::ZERO).unwrap().is_none());
     }
 
     #[test]

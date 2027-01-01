@@ -13,6 +13,7 @@ use airgraph_transport::blocking::{
     BlockingError, BlockingNode, BlockingOptions, BlockingRing, EmissionPolicy, ReaderLevers,
 };
 use airgraph_transport::driver::Output;
+use airgraph_transport::trace::{PolicyObservation, Trace};
 use airgraph_transport::{DriverError, NodeStatus};
 use std::ffi::c_char;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -681,10 +682,20 @@ pub unsafe extern "C" fn ag_poll_event(
             let start = std::time::Instant::now();
             let event = loop {
                 let event = node.poll_output(budget.saturating_sub(start.elapsed()))?;
+                if matches!(
+                    &event,
+                    Some(Output::Observation(Trace::Policy(
+                        PolicyObservation::PrimaryAccepted { .. }
+                            | PolicyObservation::PrimaryHeld { .. }
+                    )))
+                ) {
+                    continue;
+                }
                 if !matches!(
                     &event,
                     Some(Output::Event(row))
                         if matches!(&row.event, airgraph_transport::NodeEvent::KnockReceived { .. }
+                            | airgraph_transport::NodeEvent::KnockQueued { .. }
                             | airgraph_transport::NodeEvent::AcceptanceCandidate { .. }
                             | airgraph_transport::NodeEvent::ConversationChanged(_)
                             | airgraph_transport::NodeEvent::ConversationStates(_)

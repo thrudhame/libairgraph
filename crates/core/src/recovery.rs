@@ -3,7 +3,9 @@ use crate::author::{Author, CommittedEntry, LocalIdentity, WriterIdentity};
 use crate::compact::{SortedMap, sorted_unique};
 use crate::contract::*;
 use crate::emission::EmissionQueue;
-use crate::first_contact::{AcceptanceCandidate, AcceptedKnock, InboundKnock, OutboundKnock};
+use crate::first_contact::{
+    AcceptanceCandidate, AcceptedKnock, InboundKnock, OutboundKnock, PendingContact, TerminalKnock,
+};
 use crate::identity::{Knowledge, SelfIdentity, cert_digest};
 use crate::piece_history::PieceHistory;
 use crate::receiver::Reader;
@@ -203,8 +205,8 @@ impl ArchivedDeposit {
     }
 }
 
-pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(30);
-const SNAPSHOT_FIELDS: usize = 25;
+pub const STATE_SCHEMA: SchemaVersion = SchemaVersion(31);
+const SNAPSHOT_FIELDS: usize = 26;
 pub const PERSIST_SCHEMA: SchemaVersion = SchemaVersion(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1285,7 +1287,9 @@ pub struct Snapshot {
     pub transaction: TransactionId,
     pub airplane: bool,
     pub self_identity: Option<SelfIdentity>,
+    pub pending_contacts: Vec<PendingContact>,
     pub outbound_knocks: Vec<OutboundKnock>,
+    pub terminal_knocks: Vec<TerminalKnock>,
     pub inbound_knocks: Vec<InboundKnock>,
     pub accepted_knocks: Vec<AcceptedKnock>,
     pub acceptance_candidates: Vec<AcceptanceCandidate>,
@@ -1319,7 +1323,9 @@ impl Default for Snapshot {
             transaction: TransactionId(0),
             airplane: false,
             self_identity: None,
+            pending_contacts: Vec::new(),
             outbound_knocks: Vec::new(),
+            terminal_knocks: Vec::new(),
             inbound_knocks: Vec::new(),
             accepted_knocks: Vec::new(),
             acceptance_candidates: Vec::new(),
@@ -1848,7 +1854,12 @@ impl Snapshot {
             Value::Array(
                 self.outbound_knocks
                     .iter()
-                    .map(OutboundKnock::value)
+                    .map(|row| Value::Array(vec![Value::Uint(0), row.value()]))
+                    .chain(
+                        self.terminal_knocks
+                            .iter()
+                            .map(|row| Value::Array(vec![Value::Uint(1), row.value()])),
+                    )
                     .collect(),
             ),
             Value::Array(
@@ -1867,6 +1878,12 @@ impl Snapshot {
                 self.acceptance_candidates
                     .iter()
                     .map(AcceptanceCandidate::value)
+                    .collect(),
+            ),
+            Value::Array(
+                self.pending_contacts
+                    .iter()
+                    .map(PendingContact::value)
                     .collect(),
             ),
             Value::Array(Vec::new()),
@@ -2572,31 +2589,53 @@ fn parse_snapshot(
             .as_ref()
             .ok_or(WireError::Schema("knock identity"))
     };
-    let outbound_knocks: Vec<OutboundKnock> = fields[20]
-        .array()?
-        .iter()
-        .map(|row| OutboundKnock::restore(row, required_identity()?))
-        .collect::<Result<_, _>>()?;
+    let mut outbound_knocks = Vec::new();
+    let mut terminal_knocks = Vec::new();
+    for row in fields[20].array()? {
+        let fields = tuple(row, 2)?;
+        match fields[0].uint()? {
+            0 => outbound_knocks.push(OutboundKnock::restore(&fields[1], required_identity()?)?),
+            1 => terminal_knocks.push(TerminalKnock::restore(&fields[1], required_identity()?)?),
+            _ => return Err(WireError::Schema("outbound knock owner")),
+        }
+    }
     let inbound_knocks: Vec<InboundKnock> = fields[21]
         .array()?
         .iter()
         .map(|row| InboundKnock::restore(row, required_identity()?))
         .collect::<Result<_, _>>()?;
-    let outbound_ids: BTreeSet<_> = outbound_knocks
+    let mut contact_ids = BTreeSet::new();
+    let ids = outbound_knocks
         .iter()
         .map(|row| row.thread.keys.thread_id)
-        .collect();
-    let inbound_ids: BTreeSet<_> = inbound_knocks
-        .iter()
-        .map(|row| row.opened.keys.thread_id)
-        .collect();
-    if outbound_ids.len() != outbound_knocks.len() || inbound_ids.len() != inbound_knocks.len() {
-        return Err(WireError::Schema("duplicate knock thread"));
+        .chain(terminal_knocks.iter().map(|row| row.thread_id))
+        .chain(inbound_knocks.iter().map(|row| row.opened.keys.thread_id))
+        .chain(outbound_knocks.iter().filter_map(|row| row.request_id))
+        .chain(terminal_knocks.iter().filter_map(|row| row.request_id));
+    for id in ids {
+        if !contact_ids.insert(id) {
+            return Err(WireError::Schema("duplicate contact identifier"));
+        }
     }
     let accepted_knocks =
         restore_accepted_knocks(&fields[22], &inbound_knocks, self_identity.as_ref())?;
-    let acceptance_candidates =
-        restore_acceptance_candidates(&fields[23], &outbound_knocks, self_identity.as_ref())?;
+    let acceptance_candidates = restore_acceptance_candidates(
+        &fields[23],
+        &outbound_knocks,
+        &terminal_knocks,
+        self_identity.as_ref(),
+    )?;
+    for row in &terminal_knocks {
+        row.check_binding(&acceptance_candidates)?;
+    }
+    let mut pending_contacts = Vec::new();
+    for row in fields[24].array()? {
+        let request = PendingContact::restore(row, required_identity()?)?;
+        if !contact_ids.insert(request.request_id) {
+            return Err(WireError::Schema("duplicate contact request"));
+        }
+        pending_contacts.push(request);
+    }
     let mut conversations = BTreeMap::new();
     for value in fields[3].array()? {
         let conversation = Conversation::restore(value, local.as_ref())?;
@@ -2758,13 +2797,15 @@ fn parse_snapshot(
         airplane,
         self_identity,
         outbound_knocks,
+        terminal_knocks,
         inbound_knocks,
         accepted_knocks,
         acceptance_candidates,
+        pending_contacts,
         conversations,
         rings,
         held,
-        dropped_boxes: DroppedBoxes::restore(&fields[24])?,
+        dropped_boxes: DroppedBoxes::restore(&fields[25])?,
         outbox,
         acknowledged: fields[7]
             .array()?
@@ -2833,17 +2874,25 @@ fn restore_accepted_knocks(
 fn restore_acceptance_candidates(
     value: &Value,
     threads: &[OutboundKnock],
+    terminal: &[TerminalKnock],
     identity: Option<&SelfIdentity>,
 ) -> Result<Vec<AcceptanceCandidate>, WireError> {
     let mut candidates: Vec<AcceptanceCandidate> = Vec::new();
     for row in value.array()? {
         let id = tuple(row, 4)?[0].fixed()?;
         let bad = WireError::Schema("candidate knock owner");
-        let thread = threads
+        let candidate = if let Some(thread) = threads
             .iter()
             .find(|thread| thread.thread.keys.thread_id == id)
-            .ok_or(bad)?;
-        let candidate = AcceptanceCandidate::restore(row, identity.ok_or(bad)?, thread)?;
+        {
+            AcceptanceCandidate::restore(row, identity.ok_or(bad)?, thread)?
+        } else {
+            terminal
+                .iter()
+                .find(|owner| owner.thread_id == id)
+                .ok_or(bad)?
+                .restore_candidate(row)?
+        };
         if candidates
             .iter()
             .any(|old| same_acceptance_candidate(old, &candidate))
@@ -2867,7 +2916,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn opening_uses_schema_30_and_refuses_schema_29() {
+    fn opening_uses_schema_31_and_refuses_earlier_schemas() {
         let limit = ByteLimit(4096);
         let empty = Snapshot::default();
         for image in [
@@ -2877,23 +2926,25 @@ mod tests {
             // Include the old encoder's actual bytes in the red-run output.
             assert_eq!(
                 image.version,
-                SchemaVersion(30),
+                SchemaVersion(31),
                 "{:02x?}",
                 image.bytes.as_slice()
             );
             let value = decode_strict(image.bytes.as_slice()).unwrap();
-            let rows = tuple(&value, 25).unwrap();
-            assert_eq!(rows[0], Value::Uint(30));
+            let rows = tuple(&value, 26).unwrap();
+            assert_eq!(rows[0], Value::Uint(31));
             for row in &rows[22..] {
                 assert_eq!(row, &Value::Array(Vec::new()));
             }
         }
-        let mut old = empty.encode(limit).unwrap();
-        old.version = SchemaVersion(29);
-        assert!(matches!(
-            Snapshot::decode(old),
-            Err(StepError::UnsupportedStoreSchema)
-        ));
+        for version in [29, 30] {
+            let mut old = empty.encode(limit).unwrap();
+            old.version = SchemaVersion(version);
+            assert!(matches!(
+                Snapshot::decode(old),
+                Err(StepError::UnsupportedStoreSchema)
+            ));
+        }
     }
 
     #[test]

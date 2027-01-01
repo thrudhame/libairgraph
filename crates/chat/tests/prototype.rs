@@ -1,5 +1,5 @@
 use airgraph_chat_contacts::hex;
-use airgraph_core::identity::{author_fingerprint, decode_shareable_card};
+use airgraph_core::identity::{author_fingerprint, decode_contact_card};
 use std::fs;
 use std::io::Write;
 use std::net::{Ipv4Addr, UdpSocket};
@@ -55,13 +55,21 @@ fn successful_text(output: Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn compact_card(text: &str) -> airgraph_wire::schema::Card {
+    assert_eq!(text.len(), 148);
+    let (card, key) = decode_contact_card(text).unwrap();
+    assert_eq!(card.encode().len(), 103);
+    assert!(key.is_none());
+    card
+}
+
 fn printed_card(text: &str) -> &str {
     let lines: Vec<_> = text
         .lines()
         .filter(|line| line.starts_with("airgraph1:"))
         .collect();
     assert_eq!(lines.len(), 1, "{text}");
-    let (card, _) = decode_shareable_card(lines[0]).unwrap();
+    let card = compact_card(lines[0]);
     let fingerprint = hex(&author_fingerprint(&card.persona_pub).unwrap());
     assert!(text.contains(&format!("Persona fingerprint: {}", &fingerprint[..8])));
     lines[0]

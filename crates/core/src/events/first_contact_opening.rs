@@ -78,6 +78,9 @@ fn candidate_read<'a>(
         .outbound_knocks
         .iter()
         .find(|thread| thread.thread.keys.thread_id == candidate.thread_id)?;
+    if !thread.path.accepts(&candidate.accepted) {
+        return None;
+    }
     let offer = &thread.thread.offer;
     let oldest = first_contact_epoch(*thread.posted_epochs.first()?, offer.terms.epoch_hours)?;
     let origin = ContactOrigin::Requester {
@@ -604,6 +607,9 @@ impl Node {
     }
 
     pub(super) fn install_candidate(&mut self) -> Result<Option<Effects>, StepError> {
+        if self.contact_gate.completed().is_some() {
+            return Ok(None);
+        }
         let Some(local) = &self.state.self_identity else {
             return Ok(None);
         };
@@ -626,7 +632,8 @@ impl Node {
                 continue;
             };
             let posted = candidate.found_epoch;
-            if outbound.crossed_epoch
+            if !outbound.path.accepts(&candidate.accepted)
+                || outbound.crossed_epoch
                 || outbound.posted_epochs.len() != 1
                 || !outbound.posted_epochs.contains(&posted)
                 || now != posted

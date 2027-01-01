@@ -5,42 +5,62 @@ on Windows, or **Airgraph.app** on macOS. Keep the bundled files together.
 
 ## Start chatting
 
-1. Choose **Open kit** to use the default private folder. To keep using an
-   existing terminal identity, quit that participant first, choose **Existing
-   CLI folder**, select its data directory and open it. If you used the CLI
-   without `--data`, select the folder containing that CLI executable.
-   Each person needs their own folder. Keep it private.
-2. One person opens **My card**. Show the QR at full size, save it as a
-   PNG, or copy the public card text. Share only this public card.
-3. The other person chooses **Add contact**. Scan the screen with a camera,
-   open the image, or paste the text and select **Review pasted card**.
-   Check the card, optionally add an introduction, and choose **Send
-   invitation**. Scanning alone sends nothing.
-4. The first person checks **Invitations** and chooses **Accept invitation**.
-   The incoming fingerprint is unverified. No second scan is required.
-5. The requester selects the conversation and sends the first message at
-   **Ready for first message**. The recipient can reply at **Ready to chat**.
-   Delivery can take several minutes, even after both devices connect.
+Both people need this build and fresh codes. Let the app create a private
+folder (kit) for each person. It uses separate `AirgraphCompact` settings.
+Leave earlier test folders alone. To reuse a terminal kit created by this
+build, quit the terminal participant first. Before starting, open **More**
+(three dots), choose **Use existing chats**, then **Existing CLI folder...**
+and select its data directory. Never share the kit.
+
+1. Alice chooses **Show my code**. Bob can scan her screen, or Alice can
+   choose **Copy QR image** and paste it into another app to send to Bob.
+2. Bob copies the received image, chooses **Use a friend's code**, then
+   **Paste QR image** (Ctrl+V, or Cmd+V on Mac). A saved PNG or the complete
+   148-character `airgraph1:` card text works too.
+3. Bob reviews the card. A nickname is for Bob's device only. An introduction
+   goes to Alice. Only **Send invitation** starts the request.
+4. Both stay online. Airgraph checks for signed forwarding notices and
+   retrieves the current public key over the network. The code contains its
+   fingerprint. If the key isn't available yet, Airgraph retries. Bob can
+   cancel a pending request, but cannot recall a sent invitation.
+5. Alice opens **View invitations** from My code, or **More > Invitations**.
+   She chooses **Accept invitation** only for the request she expects.
+   An introduction is not proof of identity. She does not scan Bob's code.
+6. Bob sends the first message when enabled. Alice can reply once her end
+   is ready. Delivery can take several minutes, even after both connect.
 
 Local readiness means the kit is open. Network status shows whether a peer
 has answered. History shows local commits, including late arrivals in order.
 Submitting text is not a delivery receipt. Check history before retrying.
-Close the window or choose **Tools and settings > Close kit / reopen** to
-let the participant finish saving. Reopen the same folder to continue.
+Close the window and let the participant finish saving. On the next launch,
+the app reopens the last successful kit at **Chats**. Use **My code** or
+**Add a friend** to repeat the exchange with another person. Choose
+**More > Advanced > Close kit** to switch folders or edit network settings.
+
+## Network activity
+
+Open the pulse button in Chats or a conversation, or choose **Network
+activity** under More. Select a box on a shelf or a recent event to inspect
+it. A box can be stored on more than one shelf. The labels are local to this
+run. A box can be created here, recognized as incoming, or unclassified.
+Sending a copy leaves the original in place. It does not tell you whether
+the other person received or read a message.
 
 ## Other terminal features
 
-**Network and serving options** exposes seeds and sticker domains (one per
+Before opening a kit, **More > Advanced** shows **Network and serving
+options**. You can set seeds and sticker domains (one per
 line), DNS server, bind IP and UDP port, reader profile, trace, distribution
 centre and shelf limit. Leave these blank or at their defaults for automatic
 discovery. Serve only disables chat actions but retains a managed input pipe
 for orderly shutdown. For unattended `--no-input`, bots, or `--interactive`,
 use the included [terminal participant](../crates/chat/README.md) separately.
 
-**Tools and settings** includes refresh, command help, local renaming, history
+With a kit open, **More > Advanced** opens **Tools and settings**. It
+includes refresh, command help, local renaming, history
 count, probes, sending to a full conversation ID without switching, and DNS
 dial information with an optional namespace. Copy the conversation ID from
-the chat header. The composer accepts a single line, including literal text
+the field under **Selected chat** in Tools. The composer accepts a single line, including literal text
 beginning with `/`. The pilot keeps drafts and a recovery list of submitted
 text in this user's local Qt settings, separate from kit history. Use test
 data and a private desktop account.
@@ -93,10 +113,13 @@ exercise a camera driver.
 
 ## How it works
 
-`Session` runs one sibling `airgraph-chat --plain` per open kit. It passes
+`Session` runs one sibling `airgraph-chat --plain --activity` per open kit. It passes
 arguments directly to QProcess and serializes commands using the two `/help`
 lines as a response boundary, including empty history. `protocol.cpp`
 validates single-line input and parses counted snapshots and ordered history.
 Live events trigger refreshes. Periodic reads pick up silent commits.
-`CardTools` and `CardScanner` share the QR decoder and review path. Only the
-participant validates the full public card and owns protocol state.
+`CardTools` and `CardScanner` share the QR decoder and review path. The QR
+holds the 103 canonical bytes in byte mode (version 6, ECC M), with a
+four-module white border. Image copy and export use the full resolution,
+independent of display scale. Only the participant validates the full
+public card and owns protocol state.

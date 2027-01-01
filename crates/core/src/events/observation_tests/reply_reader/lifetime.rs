@@ -1,6 +1,8 @@
 use super::*;
 use crate::events::knocks::sealed_knock_key;
 
+mod posting;
+
 fn reopen_knock_sender(
     saved: Snapshot,
     clock: ClockSample,
@@ -89,15 +91,19 @@ fn queued_knock_sender_and_recipient() -> (Node, RingKey, Sequence, crate::ident
     let (mut node, mut entropy, _, bob, _) = contacts();
     node.online = false;
     let clock = node.last_clock;
-    let queued = node
-        .queue_knock(&bob.export_card().unwrap(), terms(), &mut entropy)
-        .unwrap();
+    let queued = intent::promoted_knock(
+        &mut node,
+        &bob.export_card().unwrap(),
+        terms(),
+        &mut entropy,
+    );
     let (node, key) = reopen_knock_sender(phase2_checkpoint(&queued), clock, &mut entropy);
     (node, key, entropy, bob)
 }
 
 fn carried_copy_check(primary: bool, place: bool, carrier_failure: Option<NetworkOutcome>) {
     let (mut sender, key, mut entropy) = queued_knock_sender();
+    sender.enable_activity();
     let (mut member, mut member_entropy, _) = wake_node(130);
     let holder = member.peer_for(key).unwrap();
     let member_epoch = member.rings[&key].ring.epoch();
@@ -262,6 +268,23 @@ fn carried_copy_check(primary: bool, place: bool, carrier_failure: Option<Networ
             .iter()
             .any(|boxed| boxed.id() == box_id)
     );
+    assert!(
+        !sender
+            .take_activity()
+            .iter()
+            .any(|fact| matches!(fact, ActivityFact::Sent(_)))
+    );
+    let body = member.rings[&key].directory.held_deposits(shelf)[0].body_hash();
+    receive_answer(
+        &mut sender,
+        network.metadata,
+        Response::Accepted,
+        &mut entropy,
+    );
+    assert_eq!(
+        sender.take_activity(),
+        [ActivityFact::Sent(BoxReference { shelf, body })]
+    );
 }
 
 #[test]
@@ -290,7 +313,16 @@ fn a2_copy_check_carries_through_the_replacement_pointers_namer() {
         stale,
         NetworkOutcome::DirectUnreachable,
     );
-    let query = holder_query(&resolution, namer, replacement);
+    // The restored live invitation also sweeps its card shelf. Distinguish
+    // that independent query from the replacement pointer lookup.
+    let reader = fixture_directory_query(&resolution, shelf, namer)
+        .metadata
+        .request;
+    let queries: Vec<_> = resolution
+        .into_iter()
+        .filter(|effect| !matches!(effect, Effect::Send(send) if send.metadata.request == reader))
+        .collect();
+    let query = holder_query(&queries, namer, replacement);
     let retried = receive_answer(&mut sender, query, b03_nodes(replacement), &mut entropy);
     let find = fixture_directory_query(&retried, shelf, replacement).metadata;
     assert_eq!(find.request, stale.request);
@@ -447,11 +479,59 @@ fn knock_post_retry_after_deposit_give_up() {
 }
 
 #[test]
+fn activity_tracks_only_the_exact_accepted_primary_not_delivery_or_failure() {
+    for accepted in [false, true] {
+        let (mut node, key, mut entropy) = queued_knock_sender();
+        node.enable_activity();
+        node.enable_request_observations();
+        let (deposit, boxed) = first_knock_deposit(&mut node, key, &mut entropy);
+        let reference = BoxReference {
+            shelf: boxed.placement(),
+            body: boxed.body_hash(),
+        };
+        assert_eq!(node.take_activity(), [ActivityFact::Created(reference)]);
+        assert!(!node.activity_holdings().any(|r| r == reference));
+        b03_complete(
+            &mut node,
+            &mut entropy,
+            deposit,
+            NetworkOutcome::FinalDelivered,
+        );
+        assert!(node.take_activity().is_empty());
+        let answer = if accepted {
+            Response::Accepted
+        } else {
+            Response::Refused { closer: vec![] }
+        };
+        receive_answer(&mut node, deposit, answer, &mut entropy);
+        let diagnostic = PolicyObservation::PrimaryAccepted {
+            id: boxed.id(),
+            shelf: boxed.placement(),
+            peer: deposit.recipient.id,
+            epoch: Node::network_epoch(node.last_clock),
+            kind: PrimaryKind::Invitation,
+        };
+        assert_eq!(node.take_observations().contains(&diagnostic), accepted);
+        assert_eq!(
+            node.take_activity(),
+            accepted
+                .then_some(ActivityFact::Sent(reference))
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
 fn knock_post_retry_waits_for_the_active_attempt_then_stops_on_acceptance() {
     let (mut node, key, mut entropy) = queued_knock_sender();
     let thread = node.state.outbound_knocks[0].thread.keys.thread_id;
     let (find, shelf) = start_primary_knock_lookup(&mut node, key, &mut entropy);
-    let owner = (find.request.context, thread);
+    let owner = sealed_knock_key(
+        find.request.context,
+        Node::network_epoch(node.last_clock),
+        thread,
+    );
     assert!(
         node.schedule_knock_posts(key, &mut entropy)
             .unwrap()
@@ -491,13 +571,13 @@ fn knock_post_retry_waits_for_the_active_attempt_then_stops_on_acceptance() {
             .is_empty()
     );
     assert!(
-        !node.knock_posts.contains(&owner),
+        !node.confirmed_posts.contains(&owner),
         "no semantic acceptance yet"
     );
 
     receive_answer(&mut node, deposit, Response::Accepted, &mut entropy);
     assert!(
-        node.knock_posts.contains(&owner),
+        node.confirmed_posts.contains(&owner),
         "acceptance confirms delivery"
     );
     assert!(
@@ -510,6 +590,8 @@ fn knock_post_retry_waits_for_the_active_attempt_then_stops_on_acceptance() {
 #[test]
 fn knock_post_retry_stops_when_the_check_finds_the_knock() {
     let (mut node, key, mut entropy) = queued_knock_sender();
+    node.enable_activity();
+    node.enable_request_observations();
     let thread = node.state.outbound_knocks[0].thread.keys.thread_id;
     let (find, shelf) = start_primary_knock_lookup(&mut node, key, &mut entropy);
     let boxed = &node.copy_work.values().next().unwrap().boxed;
@@ -517,8 +599,15 @@ fn knock_post_retry_stops_when_the_check_finds_the_knock() {
         fingerprint_from_digest(hash_canonical(&set_fingerprint_preimage([boxed.id()])).unwrap());
     let boxes = vec![boxed.bytes().to_vec()];
     let get = start_primary_knock_check(&mut node, find, shelf, &mut entropy);
-    let owner = (find.request.context, thread);
-    assert!(!node.knock_posts.contains(&owner), "check is still pending");
+    let owner = sealed_knock_key(
+        find.request.context,
+        Node::network_epoch(node.last_clock),
+        thread,
+    );
+    assert!(
+        !node.confirmed_posts.contains(&owner),
+        "check is still pending"
+    );
 
     let checked = receive_answer(
         &mut node,
@@ -536,14 +625,214 @@ fn knock_post_retry_stops_when_the_check_finds_the_knock() {
     ));
     assert!(node.copy_work.is_empty());
     assert!(
-        node.knock_posts.contains(&owner),
+        node.confirmed_posts.contains(&owner),
         "the member already held the knock"
+    );
+    assert!(
+        !node
+            .take_activity()
+            .iter()
+            .any(|fact| matches!(fact, ActivityFact::Sent(_)))
+    );
+    assert!(
+        !node
+            .take_observations()
+            .iter()
+            .any(|fact| matches!(fact, PolicyObservation::PrimaryAccepted { .. }))
     );
     assert!(
         node.schedule_knock_posts(key, &mut entropy)
             .unwrap()
             .is_empty()
     );
+}
+
+fn primary_observations(node: &mut Node) -> Vec<PolicyObservation> {
+    node.take_observations()
+        .into_iter()
+        .filter(|fact| {
+            matches!(
+                fact,
+                PolicyObservation::PrimaryAccepted { .. } | PolicyObservation::PrimaryHeld { .. }
+            )
+        })
+        .collect()
+}
+
+fn check_at_holder(
+    sender: &mut Node,
+    entropy: &mut Sequence,
+    holder: &mut Node,
+    holder_entropy: &mut Sequence,
+    key: RingKey,
+    expected: Vec<Vec<u8>>,
+) -> Effects {
+    let (find, shelf) = start_primary_knock_lookup(sender, key, entropy);
+    let asks = receive_answer(sender, find, Response::Nodes(vec![]), entropy);
+    let (get, _) = wake_requests(&asks)
+        .find(|(send, verb)| {
+            send.metadata.recipient == holder.peer_for(key).unwrap()
+                && matches!(verb, Verb::Get { shelf: asked, .. } if *asked == shelf.placement())
+        })
+        .expect("copy GET to the holder");
+    let reply = wake_deliver(holder, holder_entropy, get);
+    let data = only_send(&reply);
+    assert_eq!(data.metadata.request.id, get.metadata.request.id);
+    let Response::Data(Verb::Data { boxes, .. }) = Response::decode(data.body.as_slice()).unwrap()
+    else {
+        panic!("expected holder DATA");
+    };
+    assert_eq!(boxes, expected);
+    wake_deliver(sender, entropy, data)
+}
+
+#[test]
+fn lost_deposit_response_then_verified_get_proves_invitation_custody() {
+    let (mut sender, key, mut entropy) = queued_knock_sender();
+    sender.enable_activity();
+    sender.enable_request_observations();
+    let epoch = Node::network_epoch(sender.last_clock);
+    let mut config = pull_input().0.config;
+    let peer = holder_peer(61);
+    config.rings[0].pointer = peer.pointer;
+    config.deposit_capacity = airgraph_wire::schema::derive_box_geometry()
+        .unwrap()
+        .box_bytes;
+    let mut holder = Node::new(config).unwrap();
+    // Sequence increments before filling the ring ID.
+    let mut holder_entropy = Sequence(peer.id[0] - 1);
+    holder
+        .initialize_rings(sender.last_clock, &mut holder_entropy)
+        .unwrap();
+    assert_eq!(holder.peer_for(key), Some(peer));
+    let ring = &mut holder.rings.get_mut(&key).unwrap().ring;
+    assert!(ring.joined(ring.context()));
+    assert!(ring.registrations_scheduled(ring.context()));
+    holder.online = true;
+
+    // The first GET records the empty cut at the real holder.
+    let release = check_at_holder(
+        &mut sender,
+        &mut entropy,
+        &mut holder,
+        &mut holder_entropy,
+        key,
+        vec![],
+    );
+    let wal = release
+        .into_iter()
+        .filter(|effect| matches!(effect, Effect::Persist(_)))
+        .collect();
+    let sent = sender
+        .step(persistence_receipt(wal), sender.last_clock, &mut entropy)
+        .unwrap();
+    let (deposit, boxed) = sent_knock_deposit(&sent, epoch);
+    let (request, _) = wake_requests(&sent)
+        .find(|(send, _)| send.metadata == deposit)
+        .unwrap();
+    let admitted = wake_deliver(&mut holder, &mut holder_entropy, request);
+    let replies = holder
+        .step(
+            persistence_receipt(admitted),
+            holder.last_clock,
+            &mut holder_entropy,
+        )
+        .unwrap();
+    assert!(replies.iter().any(|effect| {
+        matches!(effect, Effect::Send(reply)
+            if reply.metadata.request.id == deposit.request.id
+                && Response::decode(reply.body.as_slice()) == Ok(Response::Accepted))
+    }));
+    // Lose the semantic reply, not the deposit or its delivery receipt.
+    drop(replies);
+    b03_complete(
+        &mut sender,
+        &mut entropy,
+        deposit,
+        NetworkOutcome::FinalDelivered,
+    );
+    lose_knock_request(&mut sender, deposit, false, &mut entropy);
+    assert!(sender.confirmed_posts.is_empty());
+    assert!(primary_observations(&mut sender).is_empty());
+
+    let checked = check_at_holder(
+        &mut sender,
+        &mut entropy,
+        &mut holder,
+        &mut holder_entropy,
+        key,
+        vec![boxed.bytes().to_vec()],
+    );
+    assert!(!has_knock_deposit(&checked, epoch));
+    assert_eq!(sender.confirmed_posts.len(), 1);
+    assert!(
+        sender
+            .schedule_knock_posts(key, &mut entropy)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !sender
+            .take_activity()
+            .iter()
+            .any(|fact| matches!(fact, ActivityFact::Sent(_)))
+    );
+    assert_eq!(
+        primary_observations(&mut sender),
+        [PolicyObservation::PrimaryHeld {
+            id: boxed.id(),
+            shelf: boxed.placement(),
+            peer: peer.id,
+            epoch,
+            kind: PrimaryKind::Invitation,
+        }]
+    );
+}
+
+#[test]
+fn key_only_data_and_snapshot_only_confirmation_do_not_prove_invitation_custody() {
+    let (mut node, key, mut entropy, bob) = queued_knock_sender_and_recipient();
+    node.enable_request_observations();
+    let epoch = Node::network_epoch(node.last_clock);
+    let posting =
+        crate::first_contact::card_mailbox::seal_posting(&bob, 1, epoch, &mut entropy).unwrap();
+    let (find, shelf) = start_primary_knock_lookup(&mut node, key, &mut entropy);
+    assert_eq!(posting.placement(), shelf);
+    let get = start_primary_knock_check(&mut node, find, shelf, &mut entropy);
+    let release = receive_answer(
+        &mut node,
+        get,
+        Response::Data(Verb::Data {
+            shelf: shelf.placement(),
+            snapshot: fingerprint_from_digest(
+                hash_canonical(&set_fingerprint_preimage([posting.id()])).unwrap(),
+            ),
+            boxes: vec![posting.bytes().to_vec()],
+        }),
+        &mut entropy,
+    );
+    assert!(primary_observations(&mut node).is_empty());
+    let deposit = release_primary_knock(&mut node, release, &mut entropy);
+    lose_knock_request(&mut node, deposit, false, &mut entropy);
+    let (find, shelf) = start_primary_knock_lookup(&mut node, key, &mut entropy);
+    let id = node.copy_work.values().next().unwrap().boxed.id();
+    assert_ne!(id, posting.id());
+    let get = start_primary_knock_check(&mut node, find, shelf, &mut entropy);
+    let checked = receive_answer(
+        &mut node,
+        get,
+        Response::Data(Verb::Data {
+            shelf: shelf.placement(),
+            snapshot: fingerprint_from_digest(
+                hash_canonical(&set_fingerprint_preimage([id])).unwrap(),
+            ),
+            boxes: vec![],
+        }),
+        &mut entropy,
+    );
+    assert!(!has_knock_deposit(&checked, epoch));
+    assert_eq!(node.confirmed_posts.len(), 1);
+    assert!(primary_observations(&mut node).is_empty());
 }
 
 fn sent_knock_deposit(effects: &Effects, epoch: u64) -> (NetworkMetadata, VerifiedBox) {
@@ -664,7 +953,18 @@ fn validated_ip_change_redrops_a_fresh_box_for_the_same_thread() {
     assert_eq!(redrop.request.context, node.context_for(key).unwrap());
     assert_eq!(redrop.origin.pointer, holder_peer(55).pointer);
     assert_ne!(second.id(), first.id(), "rejoin reused the prior box ID");
-    assert_eq!(node.sealed_knocks.len(), 1, "retired ring kept its seal");
+    assert_eq!(
+        node.sealed_posts
+            .keys()
+            .filter(|post| matches!(post.owner, PrimaryOwner::Knock(_)))
+            .collect::<Vec<_>>(),
+        vec![&sealed_knock_key(
+            redrop.request.context,
+            epoch,
+            node.state.outbound_knocks[0].thread.keys.thread_id
+        )],
+        "retired ring kept its seal"
+    );
 
     let first = open_knock_drop(&recipient, epoch, M1_CARD_DEPTH, &first).unwrap();
     let second = open_knock_drop(&recipient, epoch, M1_CARD_DEPTH, &second).unwrap();
@@ -742,10 +1042,11 @@ fn retry_reuses_the_same_sealed_knock_box_within_an_epoch() {
         );
         assert!(!has_knock_deposit(&checked, epoch));
         assert!(node.knock_deposits.is_empty());
-        assert!(
-            node.knock_posts
-                .contains(&(retry_find.request.context, thread))
-        );
+        assert!(node.confirmed_posts.contains(&sealed_knock_key(
+            retry_find.request.context,
+            epoch,
+            thread
+        )));
     }
 }
 
@@ -786,7 +1087,7 @@ fn sealed_knock_cache_drops_prior_epochs_and_closed_threads() {
     start_primary_knock_lookup(&mut node, key, &mut entropy);
     let first = node.copy_work.values().next().unwrap().boxed.clone();
     let old_key = sealed_knock_key(node.context_for(key).unwrap(), epoch, thread);
-    node.sealed_knocks.insert(old_key, first.clone());
+    node.sealed_posts.insert(old_key, first.clone());
 
     let turn = ClockSample {
         wall: WallTime(Duration::from_secs(
@@ -797,7 +1098,7 @@ fn sealed_knock_cache_drops_prior_epochs_and_closed_threads() {
     node.last_clock = turn;
     node.calendar(before.wall, turn, &mut entropy).unwrap();
     assert!(
-        !node.sealed_knocks.contains_key(&old_key),
+        !node.sealed_posts.contains_key(&old_key),
         "prior epoch survived"
     );
 
@@ -808,7 +1109,7 @@ fn sealed_knock_cache_drops_prior_epochs_and_closed_threads() {
     let next = &node.copy_work.values().next().unwrap().boxed;
     assert_ne!(first.id(), next.id());
     let new_key = sealed_knock_key(node.context_for(key).unwrap(), epoch + 1, thread);
-    assert_eq!(node.sealed_knocks.get(&new_key), Some(next));
+    assert_eq!(node.sealed_posts.get(&new_key), Some(next));
 
     let row = &mut node.state.outbound_knocks[0];
     assert!(row.record_release(epoch + 1, turn.wall));
@@ -818,7 +1119,7 @@ fn sealed_knock_cache_drops_prior_epochs_and_closed_threads() {
     node.last_clock = closed;
     node.calendar(turn.wall, closed, &mut entropy).unwrap();
     assert!(node.state.outbound_knocks[0].window_closed);
-    assert!(node.sealed_knocks.is_empty(), "closed thread survived");
+    assert!(node.sealed_posts.is_empty(), "closed thread survived");
 }
 
 #[test]
@@ -826,9 +1127,12 @@ fn queued_knock_lifetime_survives_restarts_and_starts_at_the_first_release() {
     let (mut node, mut entropy, _, bob, _) = contacts();
     node.online = false;
     let queued_at = node.last_clock;
-    let wal = node
-        .queue_knock(&bob.export_card().unwrap(), terms(), &mut entropy)
-        .unwrap();
+    let wal = intent::promoted_knock(
+        &mut node,
+        &bob.export_card().unwrap(),
+        terms(),
+        &mut entropy,
+    );
     let queued = phase2_checkpoint(&wal);
     let thread = queued.outbound_knocks[0].thread.keys.thread_id;
     node.step(persistence_receipt(wal), queued_at, &mut entropy)

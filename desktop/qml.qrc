@@ -1,1 +1,20 @@
-<RCC><qresource prefix="/"><file alias="Main.qml">qml/Main.qml</file><file alias="PlainLabel.qml">qml/PlainLabel.qml</file><file alias="Startup.qml">qml/Startup.qml</file></qresource></RCC>
+<RCC>
+    <qresource prefix="/">
+        <file alias="Main.qml">qml/Main.qml</file>
+        <file alias="PlainLabel.qml">qml/PlainLabel.qml</file>
+        <file alias="Startup.qml">qml/Startup.qml</file>
+        <file alias="ActionButton.qml">qml/ActionButton.qml</file>
+        <file alias="ActivityDrawer.qml">qml/ActivityDrawer.qml</file>
+        <file alias="BoxMark.qml">qml/BoxMark.qml</file>
+        <file alias="Avatar.qml">qml/Avatar.qml</file>
+        <file alias="ContactRow.qml">qml/ContactRow.qml</file>
+        <file alias="Entry.qml">qml/Entry.qml</file>
+        <file alias="Glyph.qml">qml/Glyph.qml</file>
+        <file alias="TaskBody.qml">qml/TaskBody.qml</file>
+        <file alias="AddFriend.qml">qml/AddFriend.qml</file>
+        <file alias="ChatPage.qml">qml/ChatPage.qml</file>
+        <file alias="CodePage.qml">qml/CodePage.qml</file>
+        <file alias="Invitation.qml">qml/Invitation.qml</file>
+        <file alias="Tools.qml">qml/Tools.qml</file>
+    </qresource>
+</RCC>

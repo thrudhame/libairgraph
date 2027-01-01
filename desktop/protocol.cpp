@@ -1,10 +1,11 @@
 #include "protocol.h"
 
 #include <QRegularExpression>
+#include <QSet>
 
 namespace Plain {
-const QString help = QStringLiteral("/list | /card | /connect <airgraph1:...> [intro...] | /knocks | /accept <knock ID or unique hex prefix> | /open <target> | /send <target> <text> | /history [n] | /name <conversation ID or unique hex prefix> <nickname> | /probe [n] | /help | /quit");
-const QString hubHelp = QStringLiteral("Startup options: --distribution-centre (tenant every floor shelf) | --shelf-limit <BYTES|disk> | --no-input (plain output until interrupted)");
+const QString help = QStringLiteral("/list | /card | /connect <airgraph1:...> [intro...] | /knocks | /cancel <request ID or unique hex prefix> | /accept <knock ID or unique hex prefix> | /open <target> | /send <target> <text> | /history [n] | /name <conversation ID or unique hex prefix> <nickname> | /probe [n] | /activity | /help | /quit");
+const QString hubHelp = QStringLiteral("Startup options: --distribution-centre (tenant every floor shelf) | --shelf-limit <BYTES|disk> | --no-input (plain output until interrupted) | --activity (local box activity)");
 
 bool singleLine(const QString &value)
 {
@@ -13,21 +14,43 @@ bool singleLine(const QString &value)
 
 bool fullId(const QString &value)
 {
-    static const QRegularExpression expression(QStringLiteral("^[0-9a-f]{64}$"));
+    static const QRegularExpression expression(QStringLiteral("^[0-9a-f]{64}\\z"));
     return expression.match(value).hasMatch();
+}
+
+static const QString cardPrefix = QStringLiteral("airgraph1:");
+
+QString cardText(const QByteArray &bytes)
+{
+    // Canonical CBOR [bstr32, bstr32, bstr32]. The participant validates the keys.
+    if (bytes.size() != 103 || bytes[0] != char(0x83))
+        return {};
+    for (int offset = 1; offset < bytes.size(); offset += 34)
+        if (bytes[offset] != 0x58 || bytes[offset + 1] != 0x20)
+            return {};
+    return cardPrefix + QString::fromLatin1(bytes.toBase64(QByteArray::Base64UrlEncoding
+                                                          | QByteArray::OmitTrailingEquals));
+}
+
+QByteArray cardBytes(const QString &text)
+{
+    if (text.size() != cardPrefix.size() + 138 || !text.startsWith(cardPrefix))
+        return {};
+    const auto bytes = QByteArray::fromBase64(text.mid(cardPrefix.size()).toLatin1(),
+        QByteArray::Base64UrlEncoding | QByteArray::AbortOnBase64DecodingErrors);
+    // Also reject aliases with nonzero unused bits in the final character.
+    return cardText(bytes) == text ? bytes : QByteArray();
 }
 
 bool cardShape(const QString &value)
 {
-    // Only a format preflight. The bundled participant owns card validation.
-    static const QRegularExpression expression(QStringLiteral("^airgraph1:[A-Za-z0-9_-]{1722}$"));
-    return singleLine(value) && expression.match(value).hasMatch();
+    return !cardBytes(value).isEmpty();
 }
 
 QString command(const QString &verb, const QStringList &arguments)
 {
-    static const QStringList verbs = {"open", "send", "name", "connect", "accept",
-                                      "history", "probe", "list", "knocks", "card"};
+    static const QStringList verbs = {"open", "send", "name", "connect", "accept", "cancel",
+                                      "history", "probe", "list", "knocks", "card", "activity"};
     if (!verbs.contains(verb))
         return {};
     for (const auto &argument : arguments)
@@ -75,7 +98,7 @@ ProbeOutput probeOutput(const QString &line)
 QStringList arguments(const QString &kit, const QVariantMap &options, QString *error)
 {
     error->clear();
-    QStringList result = {"--plain", "--data", kit};
+    QStringList result = {"--plain", "--activity", "--data", kit};
     if (kit.isEmpty() || !singleLine(kit)) {
         *error = "Choose a data folder without line breaks.";
         return {};
@@ -136,6 +159,209 @@ bool countedRows(const QStringList &lines, const QString &tag, int fields,
     return false;
 }
 
+QString requestId(const QStringList &lines)
+{
+    if (lines.size() != 2 || lines.first() != "Knock queued.")
+        return {};
+    const auto fields = lines.last().split('\t');
+    return fields.size() == 2 && fields[0] == "request" && fullId(fields[1]) ? fields[1] : QString();
+}
+
+bool invitations(const QStringList &lines, QVariantList *result)
+{
+    QVariantList rows;
+    if (!countedRows(lines, "knocks", 5, {"direction", "thread", "fingerprint", "state", "intro"}, &rows)
+        || lines.first() != "knocks\t" + QString::number(rows.size()))
+        return false;
+
+    static const QMap<QString, QStringList> states = {
+        {"Pending", {"checking", "pq-key-unavailable", "conflict"}},
+        {"Inbound", {"unverified", "accepted", "expired", "conflict"}},
+        {"Outbound", {"outbound", "reply-received", "expired", "conflict"}}
+    };
+    QHash<QString, int> threads;
+    QSet<QString> requests, linked, conversations;
+    for (int i = 0; i < rows.size(); ++i) {
+        auto row = rows[i].toMap();
+        const auto direction = row["direction"].toString();
+        const auto id = row["thread"].toString();
+        if (!states.value(direction).contains(row["state"].toString()) || threads.contains(id))
+            return false;
+        threads.insert(id, i);
+        if (direction == "Pending")
+            row["request"] = id;
+        rows[i] = row;
+    }
+    // A settled receipt may still link an installed conversation even
+    // after its row is gone. Do not join by position or by fingerprint.
+    for (int i = rows.size() + 1; i < lines.size(); ++i) {
+        const auto fields = lines[i].split('\t');
+        if (fields.size() != 4 || fields[0] != "contact-link")
+            return false;
+        const auto request = fields[1], thread = fields[2], conversation = fields[3];
+        if (!fullId(request) || !fullId(thread) || request == thread
+            || threads.contains(request) || linked.contains(request) || requests.contains(thread)
+            || requests.contains(request) || linked.contains(thread)
+            || (conversation != "-" && (!fullId(conversation) || conversations.contains(conversation))))
+            return false;
+        requests.insert(request);
+        linked.insert(thread);
+        const int index = threads.value(thread, -1);
+        QVariantMap row;
+        if (index >= 0) {
+            row = rows[index].toMap();
+            if (row["direction"] != "Outbound"
+                || (row["state"] == "outbound" && conversation != "-")
+                || (row["state"] == "reply-received" && conversation == "-"))
+                return false;
+        } else {
+            if (conversation == "-")
+                continue;
+            row = {{"direction", "Outbound"}, {"thread", thread}, {"state", "reply-received"}};
+        }
+        row["request"] = request;
+        if (conversation != "-") {
+            conversations.insert(conversation);
+            row["conversation"] = conversation;
+        }
+        if (index >= 0)
+            rows[index] = row;
+        else
+            rows.append(row);
+    }
+    *result = rows;
+    return true;
+}
+
+QString invitationTitle(const QVariantMap &row)
+{
+    const auto state = row.value("state").toString();
+    if (state == "outbound") {
+        const auto name = row.value("nickname").toString();
+        return name.isEmpty() ? "Waiting for acceptance" : "Waiting for " + name;
+    }
+    if (state == "reply-received") {
+        const auto status = row.value("status").toString();
+        return status == "ready" || status == "ready-for-first-send" ? "Ready to chat" : "Reply received";
+    }
+    static const QMap<QString, QString> titles = {
+        {"unverified", "New invitation"}, {"accepted", "Invitation accepted"},
+        {"checking", "Checking contact key"}, {"pq-key-unavailable", "Contact key unavailable"},
+        {"conflict", "Conflicting contact keys"}, {"expired", "Invitation expired"}
+    };
+    return titles.value(state);
+}
+
+static bool decimal(const QString &text, quint64 *value)
+{
+    bool ok;
+    *value = text.toULongLong(&ok);
+    return ok && QString::number(*value) == text;
+}
+
+static const QMap<QString, QString> capabilities = {
+    {"ready-for-first-send", "Ready for first message. Sending starts the opening controls."},
+    {"ready", "Ready to chat. History below contains local commits, not delivery receipts."},
+    {"opening", "Opening. Initial controls are being placed; please wait."},
+    {"awaiting-witness", "Awaiting witness. A reply arrived; the root still needs to settle."},
+    {"listener", "Listener (read only). This identity cannot send here."},
+    {"opening-failed", "Opening failed. Queued text is retained locally, not shown as sent."}
+};
+
+bool conversations(const QStringList &lines, QVariantList *result)
+{
+    QVariantList rows;
+    if (!countedRows(lines, "conversations", 8,
+                     {"label", "shortId", "unread", "preview", "status", "peer", "id", "origin"}, &rows)
+        || lines.size() != rows.size() + 1
+        || lines.first() != "conversations\t" + QString::number(rows.size()))
+        return false;
+    static const QSet<QString> peers = {"-", "peer-ready", "awaiting-proof", "awaiting-peer-genesis"};
+    QSet<QString> ids;
+    for (auto &value : rows) {
+        auto row = value.toMap();
+        const auto id = row["id"].toString();
+        const auto origin = row.take("origin").toString();
+        quint64 unread;
+        if (ids.contains(id) || row["shortId"] != id.left(8)
+            || !decimal(row["unread"].toString(), &unread)
+            || row["label"].toString().isEmpty() || !singleLine(row["label"].toString())
+            || !singleLine(row["preview"].toString())
+            || !peers.contains(row["peer"].toString())
+            || !capabilities.contains(row["status"].toString())
+            || (origin != "named" && origin != "unnamed"))
+            return false;
+        ids.insert(id);
+        row["named"] = origin == "named";
+        row["display"] = origin == "named" ? row["label"].toString() : QString("Unnamed chat");
+        value = row;
+    }
+    *result = rows;
+    return true;
+}
+
+bool activity(const QStringList &lines, QVariantMap *result)
+{
+    if (lines.isEmpty() || lines.first() != "activity\t" + QString::number(lines.size() - 1))
+        return false;
+
+    // Keep opaque labels as strings in QML: JavaScript numbers cannot
+    // distinguish adjacent u64s. Use numeric order only during validation.
+    QHash<QString, QString> owners;
+    QVariantList shelves, boxes, recent;
+    quint64 lastShelf = 0, lastBox = 0, lastEvent = 0;
+    int held = 0;
+    for (int i = 1; i < lines.size(); ++i) {
+        const auto fields = lines[i].split('\t');
+        if (fields.size() != 5)
+            return false;
+        const auto &kind = fields[0], &owner = fields[3];
+        quint64 shelf, box, sequence;
+        if (!decimal(fields[1], &shelf) || !shelf || !decimal(fields[2], &box) || !box
+            || !decimal(fields[4], &sequence)
+            || (owner != "local" && owner != "incoming" && owner != "unknown")
+            || owners.value(fields[2], owner) != owner)
+            return false;
+        owners.insert(fields[2], owner);
+        QVariantMap row{{"shelf", fields[1]}, {"box", fields[2]}, {"owner", owner}};
+        if (kind == "held") {
+            if (sequence || lastEvent || shelf < lastShelf || (shelf == lastShelf && box <= lastBox))
+                return false;
+            if (shelf != lastShelf && !boxes.isEmpty()) {
+                shelves.append(QVariantMap{{"shelf", QString::number(lastShelf)}, {"boxes", boxes}});
+                boxes.clear();
+            }
+            boxes.append(row);
+            lastShelf = shelf;
+            lastBox = box;
+            ++held;
+        } else {
+            if ((kind != "created" && kind != "received" && kind != "sent")
+                || (kind == "created" && owner != "local")
+                || !sequence || (lastEvent && sequence >= lastEvent))
+                return false;
+            lastEvent = sequence;
+            row["kind"] = kind;
+            row["sequence"] = fields[4];
+            recent.append(row);
+        }
+    }
+    if (!boxes.isEmpty())
+        shelves.append(QVariantMap{{"shelf", QString::number(lastShelf)}, {"boxes", boxes}});
+    *result = {{"shelves", shelves}, {"held", held}, {"recent", recent}};
+    return true;
+}
+
+QString namedConversation(const QString &event)
+{
+    // The optional fifth field is emitted only for an explicit nickname.
+    const auto fields = event.split('\t');
+    if (fields.size() == 5 && fields[0] == "conversation-changed"
+        && fullId(fields[1]) && !fields[4].isEmpty())
+        return fields[1];
+    return {};
+}
+
 QVariantList history(const QStringList &lines)
 {
     static const QRegularExpression expression(QStringLiteral("^history \\[([^\\]]+)\\] (in|out): (.*)$"));
@@ -159,14 +385,14 @@ QString openedId(const QStringList &lines)
     return {};
 }
 
-QString acceptedId(const QStringList &lines)
+QString acceptedId(const QStringList &lines, const QString &thread)
 {
-    for (const auto &line : lines) {
-        const auto columns = line.split('\t', Qt::KeepEmptyParts);
-        if (columns.size() == 3 && (columns[0] == "accepted" || columns[0] == "already-accepted")
-            && fullId(columns[1]) && fullId(columns[2]))
-            return columns[2];
-    }
+    if (lines.size() != 1)
+        return {};
+    const auto columns = lines.first().split('\t');
+    if (columns.size() == 3 && (columns[0] == "accepted" || columns[0] == "already-accepted")
+        && fullId(thread) && columns[1] == thread && fullId(columns[2]))
+        return columns[2];
     return {};
 }
 
@@ -183,19 +409,12 @@ bool isEvent(const QString &line)
     // Never inspect message bodies for tags. User text is prefixed by [HH:MM].
     return line.startsWith("network\t") || line.startsWith("conversation-changed\t")
         || line.startsWith("acceptance-candidate\t") || line.startsWith("send-submitted\t")
+        || line.startsWith("Knock received ")
         || line.startsWith('[') || line.startsWith("Inbound ") || line.startsWith("Outbound ");
 }
 
 QString capability(const QString &status)
 {
-    static const QMap<QString, QString> descriptions = {
-        {"ready-for-first-send", "Ready for first message. Sending starts the opening controls."},
-        {"ready", "Ready to chat. History below contains local commits, not delivery receipts."},
-        {"opening", "Opening. Initial controls are being placed; please wait."},
-        {"awaiting-witness", "Awaiting witness. A reply arrived; the root still needs to settle."},
-        {"listener", "Listener (read only). This identity cannot send here."},
-        {"opening-failed", "Opening failed. Queued text is retained locally, not shown as sent."}
-    };
-    return descriptions.value(status, "Choose a conversation or add a contact to begin.");
+    return capabilities.value(status, "Choose a conversation or add a contact to begin.");
 }
 }

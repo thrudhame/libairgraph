@@ -2,8 +2,9 @@
 
 ## Start a conversation
 
-First contact supports fresh single-device identities. Alice and Bob each
-start `airgraph-chat` with a new data directory:
+Use the same pilot build on both ends and exchange fresh codes. Each local
+identity is a single device at generation 1. Runtime schema 31 does not
+migrate earlier kits. Leave them separate and start with new directories:
 
 ```sh
 # Alice
@@ -17,8 +18,14 @@ starting address explicitly, pass `--seed HUB:PORT` with a reachable
 distribution centre.
 
 1. Bob runs `/card` and shares the standalone `airgraph1:...` line with Alice.
+   This 148-character text encodes a 103-byte card with a key fingerprint.
+   Chat does not accept cards carrying a public key.
 2. Alice runs `/connect <Bob's card> hello`. `Knock queued.` confirms that the
-   invitation was saved locally.
+   request was saved locally. Check `/knocks` for progress. The node finishes
+   the current mailbox read before sending. A verified successor starts a new
+   check; conflicting successions block sending. If the key is unavailable,
+   leave chat running to retry when Bob publishes it. Use `/cancel <request ID
+   or unique hex prefix>` while pending. A sent invitation cannot be recalled.
 3. Bob checks the inbound invitation and intro in `/knocks`, then runs
    `/accept <knock ID or unique hex prefix>`. Accepting the same knock again
    returns the existing conversation ID, including after restart.
@@ -105,16 +112,39 @@ or `network<TAB>offline`, where `<TAB>` is a tab character. Incoming chat still 
 the same grammar as `/send`. Embedded carriage returns and line feeds in
 messages are displayed as `\r` and `\n`.
 
-`/list` starts with `conversations<TAB>COUNT`. Each row has the label, short
-ID, unread count, last message snippet, status, peer status, and full ID.
-`/knocks` starts with `knocks<TAB>COUNT`. Rows have `Inbound` or `Outbound`,
-full thread ID, full fingerprint, state, and intro (possibly empty).
+`/list` starts with `conversations<TAB>COUNT`. Each row has eight tab-separated
+fields: label, short ID, unread count, last message snippet, status, peer
+status, full ID, and name origin. The origin is `named` if the kit has a
+nickname for that full ID, even when it equals the generated ID prefix.
+Otherwise it is `unnamed` and the label is the shortest unique ID prefix
+of at least eight hex digits. The short ID is always the first eight digits.
+
+`/connect` also writes `request<TAB>REQUEST_ID`. `/cancel` confirms a
+durable cancellation with `cancelled<TAB>REQUEST_ID`.
+`/knocks` starts with `knocks<TAB>COUNT`. The counted rows have direction,
+full ID, full fingerprint, state, and intro (possibly empty). `Inbound` and
+`Outbound` use thread IDs. An unanswered invitation past its window shows
+`expired`. A verified succession retires an outbound invitation as `expired`;
+conflicting verified paths show `conflict`. Retired rows have an empty intro
+and retain the link to any established conversation. `Pending` uses a request ID and `checking`,
+`pq-key-unavailable` or `conflict`. After those rows, each promoted request
+has a local `contact-link<TAB>REQUEST_ID<TAB>THREAD_ID<TAB>CONVERSATION_ID`
+line. The final field is `-` until a unique installed requester conversation
+matches. Nicknames and request IDs stay local.
 `/open` writes `opened<TAB>ID<TAB>STATUS<TAB>LABEL`; `/accept` writes
 `accepted<TAB>THREAD<TAB>ID` or `already-accepted<TAB>THREAD<TAB>ID`.
 Live notices use `acceptance-candidate` or `conversation-changed` tags.
 `send-submitted` for an opening message confirms submission only. Command
 errors begin with `error:` on stdout; fatal errors and optional `--trace`
 diagnostics go to stderr. Closing stdin stops the node after the last input line.
+
+With `--plain --activity`, `/activity` prints `activity<TAB>COUNT` and
+five tab-separated fields per row: kind, shelf number, box number, ownership
+and sequence. `held` rows have sequence zero. The last 128 `created`,
+`received` and `sent` observations follow, newest first. Numbers are local
+to this run. `local`, `incoming` and `unknown` describe the exact box,
+not the shelf. A sent copy means another node acknowledged the transfer,
+not that the person received a message. Collection is independent of `--trace`.
 
 Chat saves its local history under `KIT/history/`, separate from `KIT/state/`.
 The history includes received text saved before acknowledging it and outgoing

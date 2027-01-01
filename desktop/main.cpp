@@ -14,7 +14,8 @@ int main(int argc, char **argv)
 #endif
     QApplication app(argc, argv);
     QCoreApplication::setOrganizationName("Airgraph");
-    QCoreApplication::setApplicationName("AirgraphDesktop");
+    QCoreApplication::setApplicationName("AirgraphCompact");
+    QGuiApplication::setApplicationDisplayName("Airgraph");
     QQuickStyle::setStyle("Fusion");
     qmlRegisterType<CardScanner>("Airgraph", 1, 0, "CardScanner");
     Session session;

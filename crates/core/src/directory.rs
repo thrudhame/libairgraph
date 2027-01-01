@@ -87,6 +87,13 @@ impl Mailbox {
         self.remove_reference(shelf, id, body).is_some()
     }
 
+    pub(crate) fn holdings(&self) -> impl Iterator<Item = (Shelf, &VerifiedBox)> {
+        self.references.iter().flat_map(move |(&shelf, ids)| {
+            ids.iter()
+                .filter_map(move |id| self.deposits.get(id).map(|boxed| (shelf, boxed)))
+        })
+    }
+
     pub(crate) fn deposited_members(&self, shelf: Shelf) -> impl Iterator<Item = &VerifiedBox> {
         self.references
             .get(&shelf)

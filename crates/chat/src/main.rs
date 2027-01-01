@@ -1,6 +1,6 @@
 use airgraph_chat_contacts::{Contacts, FILE_NAME, Id, hex};
 use airgraph_core::contract::{CommandId, CommandRejection};
-use airgraph_core::identity::{author_fingerprint, decode_shareable_card};
+use airgraph_core::identity::{author_fingerprint, decode_contact_card};
 use airgraph_core::opening::PrekeyPolicy;
 use airgraph_transport::blocking::{
     BlockingError, BlockingNode, BlockingOptions, BlockingRing, ReaderLevers, RecoveredNetwork,
@@ -51,8 +51,8 @@ mod render;
 
 const POLL: Duration = Duration::from_millis(25);
 const DEFAULT_HISTORY_COUNT: usize = 20;
-const HELP: &str = "/list | /card | /connect <airgraph1:...> [intro...] | /knocks | /accept <knock ID or unique hex prefix> | /open <target> | /send <target> <text> | /history [n] | /name <conversation ID or unique hex prefix> <nickname> | /probe [n] | /help | /quit";
-const HUB_HELP: &str = "Startup options: --distribution-centre (tenant every floor shelf) | --shelf-limit <BYTES|disk> | --no-input (plain output until interrupted)";
+const HELP: &str = "/list | /card | /connect <airgraph1:...> [intro...] | /knocks | /cancel <request ID or unique hex prefix> | /accept <knock ID or unique hex prefix> | /open <target> | /send <target> <text> | /history [n] | /name <conversation ID or unique hex prefix> <nickname> | /probe [n] | /activity | /help | /quit";
+const HUB_HELP: &str = "Startup options: --distribution-centre (tenant every floor shelf) | --shelf-limit <BYTES|disk> | --no-input (plain output until interrupted) | --activity (local box activity)";
 const CONTACT_WINDOW_HOURS: u64 = airgraph_wire::v0::NETWORK_EPOCH_HOURS;
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -91,6 +91,9 @@ struct Args {
     /// Emit timestamped diagnostic observations to stderr (no message text).
     #[arg(long)]
     trace: bool,
+    /// Collect local box activity for /activity in plain mode.
+    #[arg(long)]
+    activity: bool,
     /// Use line-oriented input and output, even on a terminal.
     #[arg(long, conflicts_with = "interactive")]
     plain: bool,
@@ -120,10 +123,12 @@ fn parse_shelf_limit(value: &str) -> std::result::Result<ShelfLimit, &'static st
 
 #[derive(PartialEq, Debug)]
 enum Input<'a> {
+    Activity,
     List,
     Card,
     Connect(&'a str, Option<&'a str>),
     Knocks,
+    Cancel(&'a str),
     Accept(&'a str),
     Open(&'a str),
     Send(Cow<'a, str>, &'a str),
@@ -147,6 +152,9 @@ fn input(line: &str) -> std::result::Result<Input<'_>, &'static str> {
         ("/list", "") => Ok(Input::List),
         ("/card", "") => Ok(Input::Card),
         ("/knocks", "") => Ok(Input::Knocks),
+        ("/activity", "") => Ok(Input::Activity),
+        ("/cancel", selector) if is_hex_prefix(selector) => Ok(Input::Cancel(selector)),
+        ("/cancel", _) => Err("Usage: /cancel <request ID or unique hex prefix>"),
         ("/accept", selector) if is_hex_prefix(selector) => Ok(Input::Accept(selector)),
         ("/accept", _) => Err("Usage: /accept <knock ID or unique hex prefix>"),
         ("/connect", "") => Err("Usage: /connect <airgraph1:...> [intro...]"),
@@ -537,6 +545,9 @@ fn start_chat_node(
         if args.trace {
             node.enable_observations()?;
         }
+        if args.activity {
+            node.enable_activity()?;
+        }
         node.start()?;
         Ok((node, network))
     };
@@ -867,10 +878,15 @@ impl Chat {
         )
     }
 
+    fn label_with_origin(&self, id: &Id) -> (&str, &'static str) {
+        match self.contacts.nickname(id) {
+            Some(name) => (name, "named"),
+            None => (self.prefix(id), "unnamed"),
+        }
+    }
+
     fn label(&self, id: &Id) -> &str {
-        self.contacts
-            .nickname(id)
-            .unwrap_or_else(|| self.prefix(id))
+        self.label_with_origin(id).0
     }
 
     fn incoming_label(&self, id: &Id, mode: Mode) -> Cow<'_, str> {
@@ -938,12 +954,18 @@ impl Chat {
     }
 
     fn contact_link(&self, thread: Id, role: ContactRole) -> Option<ConversationState> {
-        self.conversations.values().find_map(|row| {
+        let mut matches = self.conversations.values().filter_map(|row| {
             row.state
                 .contact_origin
-                .is_some_and(|origin| origin.thread_id == thread && origin.role == role)
+                .is_some_and(|origin| {
+                    origin.thread_id == thread
+                        && origin.role == role
+                        && row.state.capability != ConversationCapability::WaitingForRoot
+                })
                 .then_some(row.state)
-        })
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
     }
 
     fn inbound_threads(&self, knocks: &Knocks) -> BTreeSet<Id> {
@@ -1043,11 +1065,17 @@ impl Chat {
     }
 
     fn knocks(&self, knocks: &Knocks, mode: Mode, out: &mut impl Write) -> io::Result<()> {
-        let count = knocks.outbound.len() + knocks.inbound.len();
+        let count = knocks.outbound.len() + knocks.inbound.len() + knocks.waiting.len();
         match mode {
             Mode::Plain => writeln!(out, "knocks\t{count}")?,
             Mode::Interactive if count == 0 => return writeln!(out, "No knocks."),
             Mode::Interactive => {}
+        }
+        let requests: Vec<_> = request_ids(knocks).map(|id| hex(&id)).collect();
+        for row in &knocks.waiting {
+            let id = hex(&row.request_id);
+            let prefix = unique_prefix(&id, requests.iter().map(String::as_str));
+            render::pending_knock(out, mode, prefix, row)?;
         }
         let inbound: Vec<_> = self.inbound_threads(knocks).iter().map(hex).collect();
         let outbound: Vec<_> = knocks
@@ -1069,6 +1097,20 @@ impl Chat {
                     row,
                     role,
                     self.contact_link(row.thread_id, role).is_some(),
+                )?;
+            }
+        }
+        if mode == Mode::Plain {
+            for link in &knocks.links {
+                let conversation = self
+                    .contact_link(link.thread_id, ContactRole::Requester)
+                    .map(|state| hex(&state.conv_id));
+                writeln!(
+                    out,
+                    "contact-link\t{}\t{}\t{}",
+                    hex(&link.request_id),
+                    hex(&link.thread_id),
+                    conversation.as_deref().unwrap_or("-")
                 )?;
             }
         }
@@ -1229,14 +1271,15 @@ impl Chat {
                 .tail(1)
                 .last()
                 .map_or_else(|| "-".into(), |record| render::snippet(&record.text));
-            let label = render::one_line(self.label(&id));
+            let (label, origin) = self.label_with_origin(&id);
+            let label = render::one_line(label);
             let unread = row.unread;
             let status = render::status(mode, row.state.capability);
             let peer = render::peer_status(mode, row.state);
             match mode {
                 Mode::Plain => writeln!(
                     out,
-                    "{label}\t{}\t{unread}\t{last}\t{status}\t{peer}\t{}",
+                    "{label}\t{}\t{unread}\t{last}\t{status}\t{peer}\t{}\t{origin}",
                     &row.hex[..8],
                     row.hex,
                 )?,
@@ -1852,8 +1895,22 @@ fn run_command(
         Input::Card => show_card(node, mode, out)?,
         Input::Connect(card, intro) => {
             send_contact_knock(card, intro, mode, out, |card, terms| {
-                node.send_knock(card, terms)
+                node.request_knock(card, terms)
             })?
+        }
+        Input::Cancel(selector) => {
+            cancel_contact(&node.list_knocks()?, selector, mode, out, |id| {
+                node.cancel_knock(id)
+            })?;
+        }
+        Input::Activity => {
+            if mode == Mode::Plain
+                && let Some(snapshot) = node.activity()?
+            {
+                render_activity(&snapshot, out)?;
+            } else {
+                render::error(out, mode, "Use --plain --activity for local box activity.")?;
+            }
         }
         Input::Knocks => {
             let knocks = node.list_knocks()?;
@@ -1917,23 +1974,84 @@ fn run_command(
     Ok(())
 }
 
+fn request_ids(knocks: &Knocks) -> impl Iterator<Item = Id> + '_ {
+    knocks
+        .waiting
+        .iter()
+        .map(|row| row.request_id)
+        .chain(knocks.links.iter().map(|row| row.request_id))
+}
+
+fn cancel_contact(
+    knocks: &Knocks,
+    selector: &str,
+    mode: Mode,
+    out: &mut impl Write,
+    cancel: impl FnOnce(Id) -> std::result::Result<u64, BlockingError>,
+) -> Result<()> {
+    let prefix = selector.to_ascii_lowercase();
+    let mut matches = request_ids(knocks).filter(|id| hex(id).starts_with(&prefix));
+    let missing = CommandIssue::new(
+        "unknown-request",
+        "No matching pending request; use /knocks.",
+    );
+    let id = match (matches.next(), matches.next()) {
+        (Some(_), Some(_)) => {
+            return Ok(
+                CommandIssue::new("ambiguous-request", "Use more hex digits from /knocks.")
+                    .render(out, mode)?,
+            );
+        }
+        (Some(id), None) if knocks.waiting.iter().any(|row| row.request_id == id) => id,
+        _ => return Ok(missing.render(out, mode)?),
+    };
+    match cancel(id) {
+        Ok(_) => match mode {
+            Mode::Plain => writeln!(out, "cancelled\t{}", hex(&id))?,
+            Mode::Interactive => writeln!(out, "Pending request cancelled.")?,
+        },
+        Err(BlockingError::CommandRejected(CommandRejection::KnockRejected)) => {
+            missing.render(out, mode)?
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn compact_contact(text: &str) -> Option<airgraph_wire::schema::Card> {
+    match decode_contact_card(text) {
+        Ok((card, None)) => Some(card),
+        _ => None,
+    }
+}
+
 fn send_contact_knock(
     card: &str,
     intro: Option<&str>,
     mode: Mode,
     out: &mut impl Write,
-    send: impl FnOnce(String, KnockTerms) -> std::result::Result<u64, BlockingError>,
+    send: impl FnOnce(String, KnockTerms) -> std::result::Result<Id, BlockingError>,
 ) -> Result<()> {
+    if compact_contact(card).is_none() {
+        return Ok(render::error(
+            out,
+            mode,
+            "Expected a compact contact card from /card.",
+        )?);
+    }
     let terms = KnockTerms {
         epoch_hours: airgraph_wire::v0::MIN_EPOCH_HOURS,
         window_hours: CONTACT_WINDOW_HOURS,
         intro: intro.map(|text| text.as_bytes().to_vec()),
     };
     match send(card.to_owned(), terms) {
-        Ok(_) => {
+        Ok(id) => {
             writeln!(out, "Knock queued.")?;
-            if mode == Mode::Interactive {
-                writeln!(out, "Awaiting reply. Use /knocks.")?;
+            match mode {
+                Mode::Plain => writeln!(out, "request\t{}", hex(&id))?,
+                Mode::Interactive => {
+                    writeln!(out, "Checking for a current contact key. Use /knocks.")?
+                }
             }
         }
         Err(error) => render::error(out, mode, error)?,
@@ -1941,11 +2059,37 @@ fn send_contact_knock(
     Ok(())
 }
 
+fn render_activity(
+    snapshot: &airgraph_transport::activity::Snapshot,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    use airgraph_transport::activity::{Kind, Ownership};
+    writeln!(out, "activity\t{}", snapshot.rows.len())?;
+    for row in &snapshot.rows {
+        let kind = match row.kind {
+            Kind::Held => "held",
+            Kind::Created => "created",
+            Kind::Received => "received",
+            Kind::Sent => "sent",
+        };
+        let owner = match row.ownership {
+            Ownership::Local => "local",
+            Ownership::Incoming => "incoming",
+            Ownership::Unknown => "unknown",
+        };
+        writeln!(
+            out,
+            "{kind}\t{}\t{}\t{owner}\t{}",
+            row.shelf, row.number, row.sequence
+        )?;
+    }
+    Ok(())
+}
+
 fn show_card(node: &mut BlockingNode, mode: Mode, out: &mut impl Write) -> Result<()> {
-    match node.export_card()? {
+    match node.export_compact_card()? {
         Some(encoded) => {
-            let (card, _) = decode_shareable_card(&encoded)
-                .map_err(|error| format!("node exported an invalid contact card: {error:?}"))?;
+            let card = compact_contact(&encoded).ok_or("node exported an invalid compact card")?;
             let fingerprint = author_fingerprint(&card.persona_pub)?;
             render::contact_card(out, &fingerprint, &encoded)?;
         }
@@ -2279,6 +2423,48 @@ mod tests {
     }
 
     #[test]
+    fn activity_plain_rows_have_only_local_labels_and_sequence() {
+        use airgraph_transport::activity::{Kind, Ownership, Row, Snapshot};
+        assert_eq!(input("/activity"), Ok(Input::Activity));
+        assert!(input("/activity 1").is_err());
+        let mut output = Vec::new();
+        render_activity(&Snapshot::default(), &mut output).unwrap();
+        let held = Row {
+            kind: Kind::Held,
+            shelf: 2,
+            number: 7,
+            ownership: Ownership::Unknown,
+            sequence: 0,
+        };
+        let snapshot = Snapshot {
+            rows: vec![
+                held,
+                Row {
+                    kind: Kind::Sent,
+                    sequence: 3,
+                    ..held
+                },
+                Row {
+                    kind: Kind::Received,
+                    ownership: Ownership::Incoming,
+                    number: 8,
+                    sequence: 2,
+                    ..held
+                },
+                Row {
+                    kind: Kind::Created,
+                    ownership: Ownership::Local,
+                    number: 9,
+                    sequence: 1,
+                    ..held
+                },
+            ],
+        };
+        render_activity(&snapshot, &mut output).unwrap();
+        assert_eq!(output, b"activity\t0\nactivity\t4\nheld\t2\t7\tunknown\t0\nsent\t2\t7\tunknown\t3\nreceived\t2\t8\tincoming\t2\ncreated\t2\t9\tlocal\t1\n");
+    }
+
+    #[test]
     fn card_command_accepts_no_arguments() {
         assert_eq!(input(" /card "), Ok(Input::Card));
         assert!(input("/card extra").is_err());
@@ -2301,19 +2487,45 @@ mod tests {
 
     #[test]
     fn connect_sends_a_64_hour_invitation() {
-        let Input::Connect(card, intro) = input("/connect airgraph1:example hello bob").unwrap()
-        else {
+        let kit = tempfile::tempdir().unwrap();
+        provision_fresh_kit(kit.path(), SystemClock::default().sample().unwrap().wall).unwrap();
+        let recipe = profiles::load_recipe("relaxed").unwrap();
+        let mut node = BlockingNode::open(chat_node_options(kit.path(), &recipe)).unwrap();
+        let mut displayed = Vec::new();
+        show_card(&mut node, Mode::Plain, &mut displayed).unwrap();
+        let display = String::from_utf8(displayed).unwrap();
+        let text = display
+            .lines()
+            .find(|line| line.starts_with("airgraph1:"))
+            .unwrap();
+        assert_eq!(text.len(), 148);
+        let (public, key) = decode_contact_card(text).unwrap();
+        assert_eq!(public.encode().len(), 103);
+        assert!(key.is_none());
+        let command = format!("/connect {text} hello bob");
+        let Input::Connect(card, intro) = input(&command).unwrap() else {
             panic!("expected /connect input");
         };
         let mut output = Vec::new();
         send_contact_knock(card, intro, Mode::Plain, &mut output, |sent_card, terms| {
-            assert_eq!(sent_card, "airgraph1:example");
+            assert_eq!(sent_card, text);
             assert_eq!(terms.window_hours, 64);
             assert_eq!(terms.intro.as_deref(), Some(b"hello bob".as_slice()));
-            Ok(1)
+            Ok([0xab; 32])
         })
         .unwrap();
-        assert_eq!(output, b"Knock queued.\n");
+        assert_eq!(
+            output,
+            format!("Knock queued.\nrequest\t{}\n", "ab".repeat(32)).as_bytes()
+        );
+        for invalid in ["airgraph1:example", &node.export_card().unwrap().unwrap()] {
+            output.clear();
+            send_contact_knock(invalid, None, Mode::Plain, &mut output, |_, _| {
+                panic!("invalid pilot input reached submission")
+            })
+            .unwrap();
+            assert!(output.starts_with(b"error: "));
+        }
     }
 
     #[test]
@@ -3015,6 +3227,40 @@ mod tests {
     }
 
     #[test]
+    fn plain_list_distinguishes_explicit_prefixes_after_reopening_the_kit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let a = [0xab; 32];
+        let mut b = a;
+        b[4] = 0xac;
+        let c = [0xcd; 32];
+        let rows = || [a, b, c].map(listener).to_vec();
+        let check = |chat: &Chat, origin: &str| {
+            let mut out = Vec::new();
+            chat.list(Mode::Plain, &mut out).unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!(
+                    "conversations\t3\n\
+                     ababababab\tabababab\t0\t-\tlistener\t-\t{}\t{origin}\n\
+                     ababababac\tabababab\t0\t-\tlistener\t-\t{}\tunnamed\n\
+                     cdcdcdcd\tcdcdcdcd\t0\t-\tlistener\t-\t{}\t{origin}\n",
+                    hex(&a),
+                    hex(&b),
+                    hex(&c)
+                )
+            );
+        };
+        let mut chat = Chat::new(rows(), path.clone()).unwrap();
+        check(&chat, "unnamed");
+        chat.rename(&hex(&a), "ababababab").unwrap();
+        chat.rename(&hex(&c), "cdcdcdcd").unwrap();
+        check(&chat, "named");
+        drop(chat);
+        check(&Chat::new(rows(), path).unwrap(), "named");
+    }
+
+    #[test]
     fn verified_message_updates_its_own_row_not_the_selected_row() {
         let dir = tempfile::tempdir().unwrap();
         let a = [0x12; 32];
@@ -3073,7 +3319,7 @@ mod tests {
         let mut out = Vec::new();
         chat.list(Mode::Plain, &mut out).unwrap();
         assert!(String::from_utf8(out).unwrap().contains(&format!(
-            "Buddy\t34343434\t0\thello\tready\t-\t{}\n",
+            "Buddy\t34343434\t0\thello\tready\t-\t{}\tnamed\n",
             hex(&b)
         )));
     }

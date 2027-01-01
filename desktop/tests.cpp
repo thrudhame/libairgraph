@@ -9,6 +9,7 @@
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QPointer>
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
@@ -19,13 +20,67 @@
 #include <QVideoFilterRunnable>
 #include <QVideoFrame>
 #include <QVideoSurfaceFormat>
+#include <ZXing/BitMatrix.h>
+#include <ZXing/MultiFormatWriter.h>
 #include <ZXing/ReadBarcode.h>
 #include <cstring>
 
 namespace {
 const QString a(64, 'a');
 const QString b(64, 'b');
-const QString card = "airgraph1:" + QString(1722, 'A');
+const QString c(64, 'c');
+const QString d(64, 'd');
+const QString e(64, 'e');
+const QString f(64, 'f');
+
+QByteArray commands(const QString &kit)
+{
+    QFile log(kit + ".commands");
+    return log.open(QIODevice::ReadOnly) ? log.readAll() : QByteArray();
+}
+
+bool setPhase(const QString &kit, const QByteArray &phase)
+{
+    QFile file(kit + ".phase");
+    return file.open(QIODevice::WriteOnly) && file.write(phase) == phase.size();
+}
+const QByteArray cardData = QByteArray::fromHex(
+    "83"
+    "5820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    "5820808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"
+    "5820e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
+const QString card = QStringLiteral(
+    "airgraph1:g1ggAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9YIICBgoOEhYaHiImKi4yNjo-"
+    "QkZKTlJWWl5iZmpucnZ6fWCDg4eLj5OXm5-jp6uvs7e7v8PHy8_T19vf4-fr7_P3-_w");
+
+ZXing::Barcode readQr(const QImage &image)
+{
+    const auto gray = image.convertToFormat(QImage::Format_Grayscale8);
+    return ZXing::ReadBarcode({gray.constBits(), gray.width(), gray.height(),
+                               ZXing::ImageFormat::Lum, gray.bytesPerLine()});
+}
+
+QByteArray payload(const ZXing::Barcode &symbol)
+{
+    const auto &bytes = symbol.bytes();
+    return QByteArray(reinterpret_cast<const char *>(bytes.data()), int(bytes.size()));
+}
+
+QImage otherQr(const QByteArray &bytes, bool binary)
+{
+    ZXing::MultiFormatWriter writer(ZXing::BarcodeFormat::QRCode);
+    writer.setMargin(4).setEccLevel(3);
+    const auto *data = reinterpret_cast<const unsigned char *>(bytes.constData());
+    const auto matrix = binary
+        ? writer.setEncoding(ZXing::CharacterSet::BINARY).encode(std::wstring(data, data + bytes.size()), 0, 0)
+        : writer.encode(bytes.toStdString(), 0, 0);
+    QImage image(matrix.width(), matrix.height(), QImage::Format_Grayscale8);
+    for (int y = 0; y < image.height(); ++y)
+        for (int x = 0; x < image.width(); ++x)
+            image.scanLine(y)[x] = matrix.get(x, y) ? 0 : 255;
+    return image.scaled(image.size() * 4);
+}
+
 // Match crates/chat/tests/support/delivery_wait.rs: two pulls plus a read.
 constexpr int deliveryWait = (2 * 300 + 75) * 1000;
 
@@ -80,6 +135,73 @@ public:
         auto *control = item(name);
         return control && control->setProperty("text", text);
     }
+    QString page() const { return window->property("page").toString(); }
+    QString text(const QString &name) {
+        auto *control = item(name);
+        return control ? control->property("text").toString() : QString();
+    }
+    bool inBounds(const QString &name) {
+        auto *control = item(name);
+        if (!control || !control->isVisible() || control->width() <= 0 || control->height() <= 0)
+            return false;
+        // TextInput::boundingRect() describes the whole horizontally scrolled
+        // string, not the control's on-screen hit area.
+        const auto rect = control->mapRectToScene(QRectF(QPointF(), control->size()));
+        if (!QRectF(QPointF(), window->size()).contains(rect))
+            return false;
+        for (auto *parent = control->parentItem(); parent; parent = parent->parentItem())
+            if (parent->clip() && !parent->mapRectToScene(QRectF(QPointF(), parent->size())).contains(rect))
+                return false;
+        return true;
+    }
+    bool nextFrame() {
+        QSignalSpy rendered(window, &QQuickWindow::frameSwapped);
+        window->update();
+        return !rendered.isEmpty() || rendered.wait();
+    }
+    QImage renderedQr() {
+        // A resize can update the image size before its enclosing column
+        // recenters. Grab first (polishing pending layouts), then measure
+        // that frame, including on every retry and after page changes.
+        if (!nextFrame())
+            return {};
+        const auto frame = window->grabWindow();
+        if (!inBounds("cardQr"))
+            return {};
+        auto *qr = item("cardQr");
+        const auto rect = qr->mapRectToScene(QRectF(QPointF(), qr->size()));
+        if (rect.size() != qr->size() || !frame.rect().contains(rect.toRect()))
+            return {};
+        return frame.copy(rect.toRect()).convertToFormat(QImage::Format_RGB32);
+    }
+    bool capture(const QString &name) {
+        if (!nextFrame())
+            return false;
+        const auto evidence = qEnvironmentVariable("AIRGRAPH_EVIDENCE");
+        if (evidence.isEmpty())
+            return true;
+        return QDir().mkpath(evidence) && window->grabWindow().save(evidence + "/" + name + ".png");
+    }
+    bool showsActivity(const QVariantMap &snapshot) {
+        const auto shelves = snapshot.value("shelves").toList();
+        const auto events = snapshot.value("recent").toList();
+        if (shelves.isEmpty() || events.isEmpty() || !inBounds("activityPanel"))
+            return false;
+        const auto first = shelves.first().toMap();
+        const auto box = first["boxes"].toList().value(0).toMap();
+        const auto tile = "tile-" + first["shelf"].toString() + "-" + box["box"].toString();
+        const auto newest = events.first().toMap();
+        const auto entry = "event-" + newest["sequence"].toString();
+        const auto count = snapshot.value("held").toInt();
+        static const QMap<QString, QString> actions = {
+            {"sent", "Sent a copy"}, {"received", "Received a box"}, {"created", "Created here"}
+        };
+        return inBounds(tile) && inBounds(entry) && inBounds("deliveryNote")
+            && text("activityTotal") == QString::number(count) + (count == 1 ? " box" : " boxes")
+            && text(entry) == actions.value(newest["kind"].toString()) + " / Shelf " + newest["shelf"].toString()
+            && item("activityLog")->property("count").toInt() == events.size()
+            && item("shelves")->property("count").toInt() == shelves.size();
+    }
     bool typeMessage(const QByteArray &text) {
         // Programmatic text assignment skips textEdited, so a refresh would
         // restore the previous draft instead of what the tester typed.
@@ -91,11 +213,7 @@ public:
             QTest::keyClick(window, key);
         return composer->property("text").toString() == QString::fromLatin1(text);
     }
-    bool click(const QString &name) {
-        auto *control = item(name);
-        if (!control || !control->isVisible() || !control->isEnabled())
-            return false;
-        // Reveal controls in scroll views before the actual mouse click.
+    void reveal(QQuickItem *control) {
         for (auto *parent = control->parentItem(); parent; parent = parent->parentItem()) {
             if (parent->property("contentY").isValid()) {
                 const qreal y = control->mapToItem(parent, QPointF()).y()
@@ -104,14 +222,33 @@ public:
                     parent->property("contentHeight").toReal() - parent->height())));
             }
         }
-        QTest::qWait(50); // Allow the scroll view's next polish/render turn.
-        const auto point = control->mapToScene(QPointF(control->width() / 2, control->height() / 2));
-        if (!QRectF(0, 0, window->width(), window->height()).contains(point))
+    }
+    bool click(const QString &name) {
+        // Visibility changes take effect before a newly expanded form has
+        // been laid out. Measure and scroll only after its first frame.
+        if (!nextFrame())
             return false;
+        QPointer<QQuickItem> control = item(name);
+        if (!control || !control->isVisible() || !control->isEnabled())
+            return false;
+        if (!QTest::qWaitFor([&] {
+                if (!control || inBounds(name))
+                    return true;
+                reveal(control);
+                return false;
+            }))
+            return false;
+        if (!control || !control->isEnabled() || !inBounds(name))
+            return false;
+        const auto point = control->mapToScene(QPointF(control->width() / 2, control->height() / 2));
+        if (!QRectF(0, 0, window->width(), window->height()).contains(point)) {
+            qWarning() << "Control out of bounds" << name << point << control->size();
+            return false;
+        }
         QSignalSpy clicked(control, SIGNAL(clicked()));
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, point.toPoint());
         if (clicked.count() != 1)
-            qWarning() << "Mouse click missed" << name << point << control->size();
+            qWarning() << "Mouse click missed" << name << point;
         return clicked.count() == 1;
     }
     CardTools cards;
@@ -125,11 +262,29 @@ class DesktopTests : public QObject
     Q_OBJECT
 private slots:
     void initTestCase();
+    void init();
     void protocol();
+    void invitationProtocol();
+    void conversationProtocol();
+    void activityProtocol();
+    void activityRequests();
+    void activityDrawer();
+    void invalidList();
+    void queuedRename();
+    void contactNames_data();
+    void contactNames();
+    void nameConflict_data();
+    void nameConflict();
     void qr();
+    void qrClipboard();
+    void qrReview();
     void packedCameraFrames();
     void lifecycle();
     void coldLoad();
+    void firstLaunch();
+    void launchOptions();
+    void pendingActions();
+    void inboundActions();
     void desktopActions();
     void independentDrafts();
     void composeAcrossRefresh();
@@ -153,16 +308,31 @@ void DesktopTests::initTestCase()
     QVERIFY(m_root.isValid());
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, m_root.path() + "/settings");
+    qputenv("XDG_DATA_HOME", m_root.path().toUtf8() + "/data");
     QCoreApplication::setOrganizationName("AirgraphTests");
     QCoreApplication::setApplicationName("Desktop");
+    QVERIFY(QSettings().fileName().startsWith(m_root.path() + "/"));
     m_fake = m_root.path() + "/fake-chat";
     QFile file(m_fake);
     QVERIFY(file.open(QIODevice::WriteOnly));
-    file.write(R"PY(#!/usr/bin/env python3
-import os, sys
+    QByteArray script = R"PY(#!/usr/bin/env python3
+import json, os, sys
 A, B = "a"*64, "b"*64
+C, D, E, F = (v*64 for v in "cdef")
+I = "1"*64
 active = A
 kit = sys.argv[sys.argv.index("--data")+1]
+os.makedirs(os.path.dirname(kit), exist_ok=True)
+fixture = kit.endswith(("/contacts", "/conflict", "/prefix", "/listed", "/overlap"))
+def load(suffix, fallback):
+    try:
+        with open(kit + suffix) as stream: return stream.read()
+    except FileNotFoundError: return fallback
+def save(suffix, value):
+    with open(kit + suffix, "w") as stream: stream.write(value)
+requests = json.loads(load(".requests", "[]"))
+names = json.loads(load(".names", "{}"))
+accepted = False
 opens = 0
 def out(text):
     os.write(1, text.encode())
@@ -170,18 +340,83 @@ out("rea")
 out("dy\nnetwork\tconnected\n")
 for raw in sys.stdin:
     line = raw.rstrip("\n")
+    phase = load(".phase", "")
     with open(kit + ".commands", "a") as log: log.write(line + "\n")
     if line == "/quit": break
     if line == "/help":
-        out("/list | /card | /connect <airgraph1:...> [intro...] | /knocks | /accept <knock ID or unique hex prefix> | /open <target> | /send <target> <text> | /history [n] | /name <conversation ID or unique hex prefix> <nickname> | /probe [n] | /help | /quit\n")
-        out("Startup options: --distribution-centre (tenant every floor shelf) | --shelf-limit <BYTES|disk> | --no-input (plain output until interrupted)\n")
-    elif line == "/card": out("Persona fingerprint: 1234abcd\nairgraph1:" + "A"*1722 + "\n")
+        out("/list | /card | /connect <airgraph1:...> [intro...] | /knocks | /cancel <request ID or unique hex prefix> | /accept <knock ID or unique hex prefix> | /open <target> | /send <target> <text> | /history [n] | /name <conversation ID or unique hex prefix> <nickname> | /probe [n] | /activity | /help | /quit\n")
+        out("Startup options: --distribution-centre (tenant every floor shelf) | --shelf-limit <BYTES|disk> | --no-input (plain output until interrupted) | --activity (local box activity)\n")
+    elif line == "/activity":
+        if "--activity" not in sys.argv: out("error: observation disabled\n")
+        elif phase == "partial": out("activity\t2\nheld\t7\t1\tincoming\t0\n")
+        elif phase == "empty" or not phase: out("activity\t0\n")
+        else:
+            rows = ["held\t1\t2\tlocal\t0", "held\t1\t3\tunknown\t0",
+                    "held\t1\t4\tincoming\t0", "held\t2\t2\tlocal\t0"]
+            if phase == "recent":
+                rows += ["sent\t2\t2\tlocal\t14", "received\t3\t9\tunknown\t13",
+                         "received\t1\t4\tincoming\t12", "created\t1\t2\tlocal\t11"]
+            out("activity\t%d\n" % len(rows) + "\n".join(rows) + "\n")
+    elif line == "/card": out("Persona fingerprint: 1234abcd\n@CARD@\n")
+    elif line == "/list" and fixture:
+        labels = {}
+        if phase in ("second", "both"): labels[B] = B[:8]
+        if phase in ("both", "before"): labels[A] = "Existing" if kit.endswith("/conflict") else A[:8]
+        if accepted: labels[I] = I[:8]
+        out("conversations\t%d\n" % (len(labels) + (phase == "partial")))
+        for id, label in labels.items():
+            named = id in names or (id == A and kit.endswith(("/conflict", "/listed")))
+            origin = "named" if named else "unnamed"
+            out(names.get(id, label) + "\t" + id[:8] + "\t0\t-\tready-for-first-send\tpeer-ready\t" + id + "\t" + origin + "\n")
     elif line == "/list":
         out("conversations\t2\n")
-        out("[danger]\taaaaaaaa\t0\t<b>literal</b>\tready\tpeer-ready\t" + A + "\n")
-        out("Bob\tbbbbbbbb\t2\tpreview\tready\tpeer-ready\t" + B + "\n")
-    elif line == "/knocks": out("knocks\t1\nInbound\t" + A + "\t" + B + "\tunverified\t\n")
-    elif line.startswith("/connect "): out("Knock queued.\n")
+        out("[danger]\taaaaaaaa\t0\t<b>literal</b>\tready\tpeer-ready\t" + A + "\tnamed\n")
+        out("Bob\tbbbbbbbb\t2\tpreview\tready\tpeer-ready\t" + B + "\tnamed\n")
+    elif line == "/knocks":
+        if kit.endswith("/prefix") and phase == "both" and A not in names:
+            out("conversation-changed\t" + A + "\tready-for-first-send\tpeer-ready\t" + A[:8] + "\n")
+        rows = ["Inbound\t" + I + "\t" + B + "\t" +
+                ("accepted" if accepted else "expired" if phase == "expired" else "unverified") +
+                "\tHi Mia, it's Sam!"]
+        links = []
+        for id in requests:
+            if phase in ("promote", "second", "both", "partial", "expired", "terminal"):
+                thread, conv = (E, A) if id == C else (F, B)
+                installed = phase in ("both", "partial") or (phase == "second" and id == D)
+                state = ("reply-received" if installed else "expired" if phase == "expired"
+                         else "conflict" if phase == "terminal" else "outbound")
+                rows.append("Outbound\t" + thread + "\t" + B + "\t" + state + "\tsame intro")
+                links.insert(0, "contact-link\t" + id + "\t" + thread + "\t" + (conv if installed else "-"))
+            else:
+                state = phase if phase in ("pq-key-unavailable", "conflict") else "checking"
+                rows.append("Pending\t" + id + "\t" + B + "\t" + state + "\tsame intro")
+        out("knocks\t%d\n" % len(rows) + "\n".join(rows + links) + "\n")
+    elif line.startswith("/connect "):
+        if phase == "reject": out("error: cannot invite\n")
+        else:
+            id = D if C in requests else C
+            requests.append(id)
+            save(".requests", json.dumps(requests))
+            out("Knock queued.\nrequest\t" + id + "\n")
+    elif line.startswith("/cancel "):
+        id = line[8:]
+        if phase == "reject": out("error: cannot cancel\n")
+        else:
+            requests.remove(id)
+            save(".requests", json.dumps(requests))
+            out("cancelled\t" + id + "\n")
+    elif line == "/accept " + I:
+        if phase == "reject": out("error: cannot accept\n")
+        else:
+            accepted = True
+            out("accepted\t" + I + "\t" + I + "\nconversation-changed\t" + I + "\topening\tawaiting-proof\n")
+    elif line.startswith("/name "):
+        _, id, name = line.split(" ", 2)
+        if name in names.values(): out("error: nickname already in use: " + name + "\n")
+        else:
+            names[id] = name
+            save(".names", json.dumps(names))
+            out("Named " + name + ".\n")
     elif line.startswith("/probe "):
         out("[12:00] Bob: ] Probe peer message must stay out of diagnostics\n")
         out("[--:--] Bob: ] round trip peer message must stay out of diagnostics\n")
@@ -201,16 +436,44 @@ for raw in sys.stdin:
         if line.endswith("crash"): os._exit(3)
         if line.endswith("reject"): out("error: cannot send\n")
         else: out("send-submitted\t" + active + "\n")
-)PY");
+)PY";
+    script.replace("@CARD@", card.toLatin1());
+    QCOMPARE(file.write(script), qint64(script.size()));
     file.close();
     QVERIFY(file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
 }
 
+void DesktopTests::init()
+{
+    QSettings().clear();
+}
+
 void DesktopTests::protocol()
 {
+    QCOMPARE(card.size(), 148);
+    QCOMPARE(cardData.size(), 103);
+    QCOMPARE(Plain::cardText(cardData), card);
+    QCOMPARE(Plain::cardBytes(card), cardData);
+    for (const auto offset : {0, 1, 2, 35, 36, 69, 70}) {
+        auto wrong = cardData;
+        wrong[offset] = char(wrong.at(offset) ^ 1);
+        QVERIFY(Plain::cardText(wrong).isEmpty());
+        QVERIFY(!Plain::cardShape("airgraph1:" + QString::fromLatin1(wrong.toBase64(
+            QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals))));
+    }
+    QVERIFY(Plain::cardText(cardData.left(102)).isEmpty());
+    QVERIFY(Plain::cardText(cardData + '\0').isEmpty());
+    QVERIFY(!Plain::cardShape("airgraph1:" + QString(138, 'A')));
+    QVERIFY(!Plain::cardShape(card.left(147) + "x")); // Same last byte, nonzero pad bits.
+    QVERIFY(!Plain::cardShape(QString(card).replace('-', '+')));
+    QVERIFY(!Plain::cardShape(QString(card).replace('_', '/')));
+    QVERIFY(!Plain::cardShape(QString(card).replace(12, 1, " ")));
+    QVERIFY(!Plain::cardShape(QString(card).replace(0, 1, "A")));
     QVERIFY(Plain::cardShape(card));
     QVERIFY(!Plain::cardShape(card + "\n"));
     QVERIFY(!Plain::cardShape("airgraph1:old"));
+    QVERIFY(!Plain::cardShape("airgraph1:" + QString(1722, 'A')));
+    QCOMPARE(Plain::command("cancel", {a}), "/cancel " + a);
     QVERIFY(!Plain::cardShape(card + "="));
     QVERIFY(!Plain::singleLine("hello\r/quit"));
     QVERIFY(!Plain::singleLine(QString("hello") + QChar(0)));
@@ -227,6 +490,8 @@ void DesktopTests::protocol()
     QCOMPARE(args.count("--seed"), 2);
     QCOMPARE(args.count("--domain"), 2);
     QVERIFY(args.contains("--plain"));
+    QVERIFY(args.contains("--activity"));
+    QCOMPARE(Plain::command("activity", {}), "/activity");
     QVERIFY(args.contains("--distribution-centre"));
     QVERIFY(!args.contains("--no-input"));
     QVERIFY(!args.contains("--interactive"));
@@ -256,11 +521,429 @@ void DesktopTests::protocol()
     QCOMPARE(messages.size(), 3);
     QVERIFY(Plain::error({"history [12:00] in: error: user text"}).isEmpty());
     QCOMPARE(Plain::openedId({"opened\t" + a + "\tready\tName"}), a);
-    QCOMPARE(Plain::acceptedId({"accepted\t" + b + "\t" + a}), a);
+    QCOMPARE(Plain::acceptedId({"accepted\t" + b + "\t" + a}, b), a);
     QVERIFY(Plain::isEvent("[12:00] Bob: network\tconnected"));
+    QVERIFY(Plain::isEvent("Knock received 12345678 from abcdef12 (unverified): hello"));
     QCOMPARE(Plain::normalizedLines({" a ", "", " \t ", " b "}), QStringList({"a", "b"}));
     for (const auto &state : {"ready", "opening", "awaiting-witness", "ready-for-first-send", "listener", "opening-failed"})
         QVERIFY(Plain::capability(state) != Plain::capability(""));
+}
+
+void DesktopTests::invitationProtocol()
+{
+    const auto ack = "request\t" + c;
+    QCOMPARE(Plain::requestId({"Knock queued.", ack}), c);
+    QVERIFY(Plain::requestId({"Knock queued."}).isEmpty());
+    QVERIFY(Plain::requestId({"Knock queued.", ack, ack}).isEmpty());
+    QVERIFY(Plain::requestId({"Knock queued.", ack + "\n"}).isEmpty());
+    QVERIFY(Plain::requestId({"Knock queued.", ack.left(12)}).isEmpty());
+    QVERIFY(Plain::acceptedId({"accepted\t" + b + "\t" + a}, a).isEmpty());
+    const auto row = "Outbound\t" + e + "\t" + b + "\treply-received\t";
+    const auto link = "contact-link\t" + c + "\t" + e + "\t" + a;
+    QVariantList rows;
+    QVERIFY(Plain::invitations({"knocks\t1", row, link}, &rows));
+    QCOMPARE(rows.first().toMap().value("request").toString(), c);
+    QCOMPARE(rows.first().toMap().value("conversation").toString(), a);
+    const auto before = rows;
+    for (const auto &invalid : {link + "\textra", link.left(16), link + "x", link,
+                                "contact-link\t" + d + "\t" + f + "\t" + a,
+                                "contact-link\t" + d + "\t" + e + "\t-",
+                                "contact-link\t" + c + "\t" + f + "\t-"}) {
+        QVERIFY(!Plain::invitations({"knocks\t1", row, link, invalid}, &rows));
+        QCOMPARE(rows, before);
+    }
+    QVERIFY(!Plain::invitations({"knocks\t1", "Inbound\t" + e + "\t" + b + "\tunverified\t", link}, &rows));
+    QVERIFY(!Plain::invitations({"knocks\t1", "Pending\t" + c + "\t" + b + "\texpired\t"}, &rows));
+    QVERIFY(Plain::invitations({"knocks\t0", link}, &rows));
+    QCOMPARE(rows.first().toMap().value("conversation").toString(), a);
+    const auto changed = "conversation-changed\t" + a + "\tready\tpeer-ready";
+    QCOMPARE(Plain::namedConversation(changed + "\t" + a.left(8)), a);
+    QVERIFY(Plain::namedConversation(changed).isEmpty());
+    QVERIFY(Plain::namedConversation("[12:00] Friend: " + changed + "\tMia").isEmpty());
+}
+
+void DesktopTests::conversationProtocol()
+{
+    const auto row = a.left(8) + "\taaaaaaaa\t0\t-\tready\tpeer-ready\t" + a;
+    const auto named = row + "\tnamed";
+    const auto unnamed = b.left(8) + "\tbbbbbbbb\t2\t-\topening\tawaiting-proof\t" + b + "\tunnamed";
+    QVariantList rows;
+    QVERIFY(Plain::conversations({"conversations\t2", named, unnamed}, &rows));
+    QCOMPARE(rows.first().toMap().value("display").toString(), a.left(8));
+    QVERIFY(rows.first().toMap().value("named").toBool());
+    QCOMPARE(rows.last().toMap().value("display").toString(), "Unnamed chat");
+    QVERIFY(!rows.last().toMap().value("named").toBool());
+    const auto before = rows;
+    const QList<QStringList> invalid = {
+        {"conversations\t1", row}, {"conversations\t1", named + " "},
+        {"conversations\t1", row + "\t"}, {"conversations\t1", named + "\textra"},
+        {"conversations\t2", named}, {"conversations\t2", named, row + "\tunnamed"},
+        {"conversations\t2", unnamed, row + "\tother"}, {"conversations\t1", named, unnamed},
+        {"conversations\t0", "conversations\t0"}, {"conversations\t01", named},
+        {"conversations\t1", QString(named).replace(a, b)},
+        {"conversations\t1", QString(named).replace("\t0\t", "\t-1\t")},
+        {"conversations\t1", QString(named).replace("peer-ready", "unknown")},
+        {"conversations\t1", QString(named).replace("ready", "unknown")}
+    };
+    for (const auto &lines : invalid) {
+        QVERIFY(!Plain::conversations(lines, &rows));
+        QCOMPARE(rows, before);
+    }
+    QVERIFY(Plain::conversations({"conversations\t0"}, &rows));
+    QVERIFY(rows.isEmpty());
+}
+
+void DesktopTests::activityProtocol()
+{
+    QVariantMap snapshot;
+    QVERIFY(Plain::activity({"activity\t0"}, &snapshot));
+    QVERIFY(snapshot["shelves"].toList().isEmpty());
+    QVERIFY(snapshot["recent"].toList().isEmpty());
+    const QString first = "held\t1\t2\tlocal\t0";
+    const QString second = "held\t2\t2\tlocal\t0";
+    const QString event = "sent\t1\t2\tlocal\t14";
+    const QString large = "18446744073709551615";
+    QVERIFY(Plain::activity({"activity\t5", first, second, "held\t2\t" + large + "\tunknown\t0",
+                             event, "created\t2\t2\tlocal\t13"}, &snapshot));
+    QCOMPARE(snapshot["held"].toInt(), 3);
+    const auto shelves = snapshot["shelves"].toList();
+    QCOMPARE(shelves.size(), 2);
+    QCOMPARE(shelves.last().toMap()["boxes"].toList().last().toMap()["box"].toString(), large);
+    QCOMPARE(snapshot["recent"].toList().first().toMap()["sequence"].toString(), "14");
+    const auto before = snapshot;
+    const QList<QStringList> invalid = {
+        {}, {"activity\t0", first}, {"activity\t2", first}, {"activity\t01", first},
+        {"activity\t2", first, first}, {"activity\t2", second, first},
+        {"activity\t2", event, second}, {"activity\t2", event, event},
+        {"activity\t2", event, "received\t1\t3\tincoming\t15"},
+        {"activity\t2", first, "sent\t2\t2\tunknown\t14"},
+        {"activity\t1", "created\t1\t2\tunknown\t1"}, {"activity\t1", "sent\t1\t2\tlocal\t0"},
+        {"activity\t1", "held\t1\t2\tincoming\t1"}, {"activity\t1", "held\t1\t2\tpeer\t0"},
+        {"activity\t1", "other\t1\t2\tunknown\t1"}, {"activity\t1", event + "\textra"},
+        {"activity\t1", "held\t1\t2\tlocal"}
+    };
+    for (const auto &lines : invalid) {
+        QVERIFY(!Plain::activity(lines, &snapshot));
+        QCOMPARE(snapshot, before);
+    }
+    for (const auto &number : QStringList{"", "0", "+1", "01", "-1", " 1", large + "0", a}) {
+        QVERIFY(!Plain::activity({"activity\t1", "held\t" + number + "\t1\tlocal\t0"}, &snapshot));
+        QVERIFY(!Plain::activity({"activity\t1", "held\t1\t" + number + "\tlocal\t0"}, &snapshot));
+        QVERIFY(!Plain::activity({"activity\t1", "sent\t1\t2\tlocal\t" + number}, &snapshot));
+        QCOMPARE(snapshot, before);
+    }
+}
+
+void DesktopTests::activityRequests()
+{
+    const auto kit = m_root.path() + "/watch";
+    Session session;
+    session.setProgram(m_fake);
+    session.start(kit);
+    QTRY_VERIFY(!session.knocks().isEmpty());
+    QVERIFY(!commands(kit).contains("/activity"));
+    session.showHelp();
+    session.watchActivity(true);
+    session.refreshActivity();
+    session.watchActivity(false); // Hidden before the queued command was sent.
+    session.refreshActivity();
+    QTRY_VERIFY(session.diagnostic().contains("/send"));
+    QVERIFY(!commands(kit).contains("/activity"));
+    session.watchActivity(true);
+    session.refreshActivity();
+    session.refreshActivity();
+    QTRY_VERIFY(!session.activity().isEmpty());
+    session.watchActivity(false);
+    QVERIFY(session.activity().isEmpty());
+    QCOMPARE(commands(kit).count("/activity\n"), 1);
+    // Reopen before the event loop has delivered the first reply. Only
+    // the observation requested for this opening may reach the drawer.
+    int replies = 0;
+    bool publishedOld = false;
+    connect(&session, &Session::operationFinished, &session, [&](const QString &kind, bool) {
+        if (kind == "activity" && ++replies == 1)
+            publishedOld = !session.activity().isEmpty();
+    });
+    session.watchActivity(true);
+    session.watchActivity(false);
+    session.watchActivity(true);
+    session.refreshActivity();
+    QTRY_VERIFY(!session.activity().isEmpty());
+    QVERIFY(!publishedOld);
+    QCOMPARE(replies, 2);
+    session.watchActivity(false);
+    session.close();
+    QTRY_VERIFY(!session.running());
+    QCOMPARE(commands(kit).count("/activity\n"), 3);
+}
+
+void DesktopTests::activityDrawer()
+{
+    const auto kit = m_root.path() + "/activity";
+    Session session;
+    session.setProgram(m_fake);
+    Gui gui(&session);
+    QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
+    gui.window->requestActivate();
+    QVERIFY(QTest::qWaitForWindowActive(gui.window));
+    session.start(kit);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    QVERIFY(gui.click("pulse"));
+    QTRY_VERIFY(gui.inBounds("activityPanel") && gui.inBounds("closeActivity"));
+    QTRY_VERIFY(gui.inBounds("emptyShelves") && gui.inBounds("emptyEvents"));
+    const auto *close = gui.item("closeActivity");
+    QCOMPARE(close->mapToScene(QPointF(close->width(), 0)).x(), gui.window->width() - 12.0);
+    QCOMPARE(gui.text("activityTotal"), "0 boxes");
+    QVERIFY(gui.inBounds("deliveryNote"));
+    QVERIFY(gui.capture("activity-empty"));
+
+    QVERIFY(setPhase(kit, "held"));
+    QVERIFY(gui.click("refreshActivity"));
+    QTRY_VERIFY(gui.inBounds("tile-1-2") && gui.inBounds("tile-1-3")
+                && gui.inBounds("tile-1-4") && gui.inBounds("tile-2-2"));
+    QCOMPARE(gui.text("activityTotal"), "4 boxes");
+    QVERIFY(gui.inBounds("emptyEvents"));
+    QVERIFY(gui.click("tile-1-2"));
+    QTRY_COMPARE(gui.text("boxInfo"), "Box 2 / Held on shelves 1, 2");
+    QVERIFY(gui.capture("activity-held"));
+
+    QVERIFY(setPhase(kit, "recent")); // Let the visible drawer refresh itself.
+    QTRY_VERIFY(gui.inBounds("event-14") && gui.inBounds("event-11"));
+    QCOMPARE(gui.text("event-14"), "Sent a copy / Shelf 2");
+    QCOMPARE(gui.text("event-11"), "Created here / Shelf 1");
+    QVERIFY(!gui.item("event-12"));
+    QCOMPARE(gui.text("boxInfo"), "Box 2 / Held on shelves 1, 2");
+    QVERIFY(gui.capture("activity-selected"));
+    QVERIFY(gui.click("allEvents"));
+    QTRY_VERIFY(gui.inBounds("event-13") && gui.inBounds("event-12"));
+    QCOMPARE(gui.text("event-12"), "Received a box / Shelf 1");
+    QVERIFY(gui.capture("activity-recent"));
+    QVERIFY(gui.click("event-13"));
+    QTRY_COMPARE(gui.text("boxInfo"), "Box 9 / Not currently held");
+    QVERIFY(!gui.item("event-14"));
+    const auto before = session.activity();
+    QVERIFY(setPhase(kit, "partial"));
+    QVERIFY(gui.click("refreshActivity"));
+    QTRY_VERIFY(session.activityFailed());
+    QCOMPARE(session.activity(), before);
+    QVERIFY(gui.text("boxInfo").contains("last snapshot"));
+    QVERIFY(gui.capture("activity-error"));
+    QVERIFY(gui.click("closeActivity"));
+    QTRY_VERIFY(!gui.item("activityPanel"));
+    QCOMPARE(gui.page(), "chats");
+    QVERIFY(session.activity().isEmpty() && !session.activityFailed());
+    const int requests = commands(kit).count("/activity\n");
+    QVERIFY(setPhase(kit, "recent"));
+    QVERIFY(gui.click("conversation-0"));
+    QTRY_VERIFY(session.canSend());
+    QVERIFY(gui.typeMessage("draft"));
+    session.refresh();
+    QTRY_COMPARE(session.messages().size(), 4);
+    QCOMPARE(commands(kit).count("/activity\n"), requests);
+    QVERIFY(gui.click("pulse"));
+    QTRY_VERIFY(gui.inBounds("activityPanel") && gui.inBounds("event-14"));
+    QVERIFY(gui.inBounds("event-12"));
+    QTest::keyClick(gui.window, Qt::Key_Escape);
+    QTRY_VERIFY(!gui.item("activityPanel"));
+    QCOMPARE(gui.page(), "talk");
+    QCOMPARE(gui.text("composer"), "draft");
+    QVERIFY(gui.click("more"));
+    QVERIFY(gui.click("activity"));
+    QTRY_VERIFY(gui.inBounds("activityPanel") && gui.inBounds("tile-2-2"));
+    QVERIFY(gui.click("tile-2-2"));
+    gui.window->resize(300, 440);
+    QTRY_VERIFY(gui.inBounds("activityPanel") && gui.inBounds("allEvents")
+                && gui.inBounds("refreshActivity") && gui.inBounds("deliveryNote"));
+    QVERIFY(gui.capture("activity-narrow"));
+    QTest::mouseClick(gui.window, Qt::LeftButton, Qt::NoModifier, QPoint(5, 200));
+    QTRY_VERIFY(!gui.item("activityPanel"));
+    QCOMPARE(gui.page(), "more");
+    QVERIFY(gui.click("activity"));
+    QTRY_VERIFY(gui.inBounds("activityPanel") && gui.inBounds("tile-1-3"));
+    QVERIFY(gui.click("tile-1-3"));
+    session.close();
+    QTRY_VERIFY(!session.running() && !gui.item("activityPanel"));
+    QVERIFY(session.activity().isEmpty());
+    session.start(m_root.path() + "/other-activity");
+    QTRY_COMPARE(gui.page(), "chats");
+    QVERIFY(gui.click("pulse"));
+    QTRY_VERIFY(gui.inBounds("emptyShelves") && gui.inBounds("emptyEvents"));
+    QCOMPARE(gui.text("activityTotal"), "0 boxes");
+    QVERIFY(!gui.inBounds("allEvents") && !gui.item("tile-1-3"));
+    gui.window->close();
+    QTRY_VERIFY(!session.running());
+}
+
+void DesktopTests::invalidList()
+{
+    const auto kit = m_root.path() + "/invalid/contacts";
+    Session session;
+    session.setProgram(m_fake);
+    session.start(kit);
+    QTRY_COMPARE(session.knocks().size(), 1);
+    session.invite(card, {}, "Local");
+    QTRY_COMPARE(session.knocks().size(), 2);
+    QVERIFY(setPhase(kit, "before"));
+    session.refresh();
+    QTRY_COMPARE(session.conversations().size(), 1);
+    const auto before = session.conversations();
+    QVERIFY(setPhase(kit, "partial"));
+    session.refresh();
+    QTRY_VERIFY(session.diagnostic().contains("response to list"));
+    QTRY_COMPARE(session.knocks().last().toMap().value("conversation").toString(), a);
+    QCOMPARE(session.conversations(), before);
+    QVERIFY(!commands(kit).contains("/name "));
+    QVERIFY(setPhase(kit, "both"));
+    session.refresh();
+    QTRY_COMPARE(session.conversations().size(), 2);
+    QTRY_COMPARE(session.conversations().last().toMap().value("label").toString(), "Local");
+    session.close();
+    QTRY_VERIFY(!session.running());
+    QCOMPARE(commands(kit).count("/name "), 1);
+}
+
+void DesktopTests::queuedRename()
+{
+    const auto kit = m_root.path() + "/manual/contacts";
+    Session session;
+    session.setProgram(m_fake);
+    session.start(kit);
+    QTRY_COMPARE(session.knocks().size(), 1);
+    session.invite(card, {}, "Suggested");
+    QTRY_COMPARE(session.knocks().size(), 2);
+    connect(&session, &Session::conversationsChanged, &session, [&] {
+        if (!session.conversations().isEmpty() && !session.conversations().last().toMap()["named"].toBool())
+            session.rename(a, "Manual");
+    });
+    QVERIFY(setPhase(kit, "both"));
+    session.refresh();
+    QTRY_VERIFY(!session.conversations().isEmpty()
+                && session.conversations().last().toMap()["label"] == "Manual");
+    session.close();
+    QTRY_VERIFY(!session.running());
+    QCOMPARE(commands(kit).count("/name "), 1);
+    QVERIFY(!commands(kit).contains("Suggested"));
+}
+
+void DesktopTests::contactNames_data()
+{
+    QTest::addColumn<QString>("firstName");
+    QTest::newRow("reversed") << QString("Sam");
+    QTest::newRow("duplicate") << QString("Mia");
+}
+
+void DesktopTests::contactNames()
+{
+    QFETCH(QString, firstName);
+    const auto kit = m_root.path() + "/" + QTest::currentDataTag() + "/overlap";
+    {
+        Session first;
+        first.setProgram(m_fake);
+        first.start(kit);
+        QTRY_VERIFY(first.ready());
+        first.invite(card, "same intro", firstName);
+        QTRY_COMPARE(first.knocks().size(), 2);
+        first.invite(card, "same intro", "Mia");
+        QTRY_COMPARE(first.knocks().size(), 3);
+        QVERIFY(setPhase(kit, "promote"));
+        first.refresh();
+        QTRY_COMPARE(first.knocks().last().toMap().value("state").toString(), "outbound");
+        first.close();
+        QTRY_VERIFY(!first.running());
+    }
+    QVERIFY(!commands(kit).contains("Mia"));
+    QVERIFY(!commands(kit).contains(firstName.toUtf8()));
+    QVERIFY(setPhase(kit, "second"));
+    Session second;
+    second.setProgram(m_fake);
+    second.resume();
+    QTRY_VERIFY(commands(kit).contains(("/name " + b + " Mia\n").toUtf8()));
+    QCOMPARE(second.knocks().at(1).toMap().value("nickname").toString(), firstName);
+    QVERIFY(!commands(kit).contains(("/name " + a).toUtf8()));
+    QVERIFY(setPhase(kit, "both"));
+    second.refresh();
+    QTRY_VERIFY(commands(kit).contains(("/name " + a + " " + firstName + "\n").toUtf8()));
+    if (firstName == "Mia") {
+        QTRY_VERIFY(second.knocks().at(1).toMap().value("nameIssue").toBool());
+        QVERIFY(!second.diagnostic().contains("Mia"));
+    } else {
+        QTRY_COMPARE(second.conversations().last().toMap().value("label").toString(), firstName);
+        QVERIFY(!second.knocks().at(1).toMap().value("nameIssue").toBool());
+        QCOMPARE(second.knocks().at(1).toMap().value("title").toString(), "Ready to chat");
+    }
+    second.refresh();
+    second.showHelp();
+    QTRY_VERIFY(second.diagnostic().contains("/send"));
+    QCOMPARE(commands(kit).count("/name "), 2);
+    if (firstName == "Mia") {
+        second.rename(a, "Mia at work");
+        QTRY_VERIFY(!second.knocks().at(1).toMap().value("nameIssue").toBool());
+        QTRY_COMPARE(second.conversations().last().toMap().value("label").toString(), "Mia at work");
+    }
+    second.close();
+    QTRY_VERIFY(!second.running());
+    QCOMPARE(commands(kit).count("/connect "), 2);
+    QCOMPARE(commands(kit).count("/name "), firstName == "Mia" ? 3 : 2);
+}
+
+void DesktopTests::nameConflict_data()
+{
+    QTest::addColumn<QString>("folder");
+    QTest::newRow("existing-name") << QString("conflict");
+    QTest::newRow("explicit-prefix") << QString("prefix");
+    QTest::newRow("fresh-list-prefix") << QString("listed");
+}
+
+void DesktopTests::nameConflict()
+{
+    QFETCH(QString, folder);
+    const auto kit = m_root.path() + "/" + folder;
+    Session session;
+    session.setProgram(m_fake);
+    session.start(kit);
+    QTRY_VERIFY(session.ready());
+    session.invite(card, {}, "Private name");
+    QTRY_COMPARE(session.knocks().size(), 2);
+    if (folder != "listed") {
+        QVERIFY(setPhase(kit, "both"));
+        session.refresh();
+        QTRY_VERIFY(session.knocks().last().toMap().value("nameIssue").toBool());
+    }
+    session.close();
+    QTRY_VERIFY(!session.running());
+    QVERIFY(setPhase(kit, "both"));
+    QVERIFY(!commands(kit).contains("/name "));
+    QVERIFY(!commands(kit).contains("Private name"));
+
+    Session returning;
+    returning.setProgram(m_fake);
+    Gui gui(&returning);
+    QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
+    QTRY_COMPARE(returning.knocks().size(), 2);
+    QVERIFY(returning.knocks().last().toMap().value("nameIssue").toBool());
+    if (folder == "listed")
+        QCOMPARE(returning.conversations().last().toMap().value("display").toString(), a.left(8));
+    QVERIFY(gui.click("pendingInvitations"));
+    QVERIFY(gui.click("invitation-1"));
+    QTRY_VERIFY(gui.inBounds("acceptedName") && gui.inBounds("applyName") && gui.inBounds("openReady"));
+    QCOMPARE(gui.item("invitationPage")->property("heading").toString(), "Ready to chat");
+    QVERIFY(!gui.item("acceptInvitation")->isVisible());
+    QVERIFY(!gui.item("cancelRequest")->isVisible());
+    QVERIFY(gui.capture("name-issue"));
+    QVERIFY(!commands(kit).contains("/name "));
+    QVERIFY(gui.setText("acceptedName", "Mia"));
+    QVERIFY(gui.click("applyName"));
+    QTRY_COMPARE(returning.knocks().last().toMap().value("nickname").toString(), "Mia");
+    QTRY_VERIFY(!gui.item("applyName")->isVisible());
+    QVERIFY(gui.capture("ready"));
+    QVERIFY(gui.click("openReady"));
+    QTRY_COMPARE(returning.activeId(), a);
+    QCOMPARE(returning.activeLabel(), "Mia");
+    QCOMPARE(gui.page(), "talk");
+    gui.window->close();
+    QTRY_VERIFY(!returning.running());
+    QCOMPARE(commands(kit).count("/connect "), 1);
+    QCOMPARE(commands(kit).count("/name "), 1);
 }
 
 void DesktopTests::failedSelection()
@@ -324,9 +1007,13 @@ void DesktopTests::failedStartRetry()
     Gui gui(&session);
     QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
     const auto kit = m_root.path() + "/edited-startup";
+    QVERIFY(gui.click("more"));
+    QVERIFY(gui.click("existingKit"));
     QVERIFY(gui.setText("kitPath", kit));
     QVERIFY(gui.click("openKit"));
     QTRY_VERIFY(session.diagnostic().contains("Cannot start"));
+    QCOMPARE(gui.page(), "setup");
+    QVERIFY(!QSettings().contains("lastKit"));
     QCOMPARE(session.network(), "stopped");
     QCOMPARE(gui.item("kitPath")->property("text").toString(), kit);
     session.start(kit);
@@ -340,6 +1027,22 @@ void DesktopTests::failedStartRetry()
     session.close();
     QTRY_VERIFY(!session.running());
     gui.window->close();
+
+    Session returning;
+    returning.setProgram(m_root.path() + "/missing-program");
+    QSignalSpy stopped(&returning, &Session::stopped);
+    Gui retry(&returning);
+    QVERIFY(retry.window && QTest::qWaitForWindowExposed(retry.window));
+    QTRY_COMPARE(retry.page(), "setup");
+    QCOMPARE(retry.item("kitPath")->property("text").toString(), kit);
+    QCOMPARE(stopped.count(), 1);
+    QVERIFY(!returning.running());
+    returning.setProgram(m_fake);
+    QVERIFY(retry.click("openKit"));
+    QTRY_COMPARE(retry.page(), "chats");
+    QCOMPARE(stopped.count(), 1);
+    retry.window->close();
+    QTRY_VERIFY(!returning.running());
 }
 
 void DesktopTests::scannerRestart()
@@ -455,6 +1158,7 @@ void DesktopTests::requestedRename()
     QTRY_COMPARE(session.conversations().size(), 2);
     session.selectConversation(a);
     QTRY_COMPARE(session.messages().size(), 4);
+    QVERIFY(gui.click("more"));
     QVERIFY(gui.click("tools"));
     QVERIFY(gui.setText("nickname", "Selected name"));
     session.selectConversation(b);
@@ -475,47 +1179,79 @@ void DesktopTests::requestedRename()
 
 void DesktopTests::qr()
 {
+    constexpr int scale = 12;
     const auto image = CardQr::encode(card);
-    QVERIFY(!image.isNull());
-    QCOMPARE(image.width() % 3, 0);
-    const auto gray = image.convertToFormat(QImage::Format_Grayscale8);
-    const auto symbol = ZXing::ReadBarcode({gray.constBits(), gray.width(), gray.height(),
-                                            ZXing::ImageFormat::Lum, gray.bytesPerLine()});
+    QCOMPARE(image.size(), QSize(49 * scale, 49 * scale));
+    const auto symbol = readQr(image);
+    QVERIFY(symbol.isValid());
+    QCOMPARE(QString::fromStdString(symbol.version()), QString("6"));
     QCOMPARE(QString::fromStdString(symbol.ecLevel()), QString("M"));
+    QVERIFY(symbol.hasECI());
+    QCOMPARE(payload(symbol), cardData);
     QCOMPARE(CardQr::decode(image), card);
+    const int quiet = 4 * scale;
+    QCOMPARE(image.pixel(quiet, quiet), qRgb(0, 0, 0));
+    QCOMPARE(image.pixel(image.width() - quiet - 1, quiet), qRgb(0, 0, 0));
+    QCOMPARE(image.pixel(quiet, image.height() - quiet - 1), qRgb(0, 0, 0));
     for (int y = 0; y < image.height(); ++y)
         for (int x = 0; x < image.width(); ++x) {
             const auto pixel = image.pixel(x, y);
             QVERIFY(pixel == qRgb(0, 0, 0) || pixel == qRgb(255, 255, 255));
-            if (x < 12 || y < 12 || x >= image.width() - 12 || y >= image.height() - 12)
+            if (x < quiet || y < quiet || x >= image.width() - quiet || y >= image.height() - quiet)
                 QCOMPARE(pixel, qRgb(255, 255, 255));
-            QCOMPARE(pixel, image.pixel((x / 3) * 3, (y / 3) * 3));
+            QCOMPARE(pixel, image.pixel((x / scale) * scale, (y / scale) * scale));
         }
+    // Independent byte-mode vector: python-qrcode 8.2, cardData, v6 M,
+    // optimize=0, border=4, one pixel per module, no ECI.
+    const auto plainQr = QImage::fromData(QByteArray::fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAADEAAAAxAQAAAABb53yxAAABPUlEQVR4nGP4DwYNDLjoD6Kht1TY"
+        "Gxi+3zqgkfu9geFL4J4nT8WBdNTUGa1gmiFNF0h/vyTSdPU7WH1oCFD9/x/hbseB+r+eedkgdr2B"
+        "4Wfix/m7y4HqpLVa2uqB/DcMCz+tb2D4G5whed4fKG5W/kj1PFCfwL/pE/uB+tZt4pYGqvtyQr2g"
+        "wx2o/uM71fvvgfSBg+ZxQP6/j18t1Y83MPyZ55GeATT/z7O3N2/FNzB8Y7o89Yk+0B1WS54+Arrj"
+        "j7Rig7B5A8Nv28D5v8OB9k0J4+Kf38DweWHR5LVA9/089mBmP1D97/S8JJD9n5jXx0cA6X95D2xV"
+        "04HmnBIvmgA09/+XLs3j+UC+wPyFR9WB7r0xadb0cJD/u8oLQHR0/83rQHd8CYmWLgD5837a9ZPz"
+        "QepPNrCY4w5fKA0AJYTWVTqEQ+UAAAAASUVORK5CYII=")).scaled(294, 294);
+    QVERIFY(!plainQr.isNull());
+    const auto withoutEci = readQr(plainQr);
+    QVERIFY(withoutEci.isValid() && !withoutEci.hasECI());
+    QCOMPARE(payload(withoutEci), cardData);
+    QCOMPARE(CardQr::decode(plainQr), card);
     QVERIFY(CardQr::encode("not a card").isNull());
+    QVERIFY(CardQr::encode(card, 0).isNull());
     QVERIFY(CardQr::decode(QImage()).isEmpty());
     QImage blank(256, 256, QImage::Format_RGB32);
     blank.fill(Qt::white);
     QVERIFY(CardQr::decode(blank).isEmpty());
     CardTools tools;
     QVERIFY(tools.setCard(card));
+    QCOMPARE(tools.displaySize(420), 294);
+    QCOMPARE(tools.displaySize(293), 245);
+    QCOMPARE(tools.displaySize(48), 0);
     const auto path = QUrl::fromLocalFile(m_root.path() + "/card.png");
     QVERIFY(tools.saveImage(path));
+    const QImage saved(path.toLocalFile());
+    QCOMPARE(saved, image);
+    QCOMPARE(payload(readQr(saved)), cardData);
     QVERIFY(tools.openImage(path));
     QCOMPARE(tools.review(), card);
     QVERIFY(!tools.openImage(QUrl("https://example.test/card.png")));
+    QVERIFY(tools.reviewText(card));
     QVERIFY(!tools.reviewText(card + "\r/quit"));
+    QVERIFY(tools.review().isEmpty());
     QVERIFY(!tools.reviewText(card.left(card.size() - 1)));
     QVERIFY(!tools.saveImage(QUrl("https://example.test/out.png")));
     tools.copy(card);
     QCOMPARE(QGuiApplication::clipboard()->text(), card);
     CardScanner scanner;
     scanner.setActive(true);
+    connect(&scanner, &CardScanner::found, &tools, &CardTools::reviewText);
     QSignalSpy found(&scanner, &CardScanner::found);
     std::unique_ptr<QVideoFilterRunnable> runnable(scanner.createFilterRunnable());
     QVideoFrame frame(image);
     runnable->run(&frame, QVideoSurfaceFormat(image.size(), frame.pixelFormat()), {});
     QTRY_COMPARE(found.count(), 1);
     QCOMPARE(found[0][0].toString(), card);
+    QCOMPARE(tools.review(), card);
     scanner.decoded(card);
     scanner.setActive(false); // Cancel even a result already queued by a frame.
     runnable->run(&frame, {}, {});
@@ -523,9 +1259,110 @@ void DesktopTests::qr()
     QCOMPARE(found.count(), 1);
 }
 
+void DesktopTests::qrClipboard()
+{
+    CardTools tools;
+    auto *clipboard = QGuiApplication::clipboard();
+    tools.copy(card);
+    QVERIFY(!tools.copyImage());
+    QCOMPARE(clipboard->text(), card);
+    QVERIFY(tools.setCard(card));
+    QVERIFY(tools.copyImage());
+    QCOMPARE(clipboard->image(), tools.image());
+    QCOMPARE(payload(readQr(clipboard->image())), cardData);
+    QVERIFY(tools.review().isEmpty());
+    QVERIFY(tools.pasteImage());
+    QCOMPARE(tools.review(), card);
+    tools.copy(card);
+    QCOMPARE(tools.review(), card); // Clipboard changes do not trigger imports.
+    QVERIFY(!tools.pasteImage());
+    QVERIFY(tools.review().isEmpty());
+    QVERIFY(tools.error().contains("clipboard"));
+
+    const auto old = QByteArray("airgraph1:") + QByteArray(1722, 'A');
+    auto wrong = cardData;
+    wrong[35] = char(0x59);
+    for (const auto &bytes : {card.toLatin1(), old, wrong, cardData.left(102), cardData + '\0'}) {
+        const auto invalid = otherQr(bytes, !bytes.startsWith("airgraph1:"));
+        QCOMPARE(payload(readQr(invalid)), bytes); // Readable QR, wrong content.
+        QVERIFY(CardQr::decode(invalid).isEmpty());
+        QVERIFY(tools.reviewText(card));
+        clipboard->setImage(invalid);
+        QVERIFY(!tools.pasteImage());
+        QVERIFY(tools.review().isEmpty());
+    }
+    QImage blank(256, 256, QImage::Format_RGB32);
+    blank.fill(Qt::white);
+    QVERIFY(tools.reviewText(card));
+    clipboard->setImage(blank);
+    QVERIFY(!tools.pasteImage());
+    QVERIFY(tools.review().isEmpty());
+    QVERIFY(tools.reviewText(card));
+    tools.clearReview();
+    QVERIFY(tools.review().isEmpty() && tools.error().isEmpty());
+}
+
+void DesktopTests::qrReview()
+{
+    Session session;
+    session.setProgram(m_fake);
+    Gui gui(&session);
+    QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
+    const auto kit = m_root.path() + "/qr-review";
+    session.start(kit);
+    QTRY_COMPARE(session.card(), card);
+    QVERIFY(gui.click("myCard"));
+    const auto expected = CardQr::encode(card, 6);
+    QTRY_COMPARE(gui.renderedQr(), expected);
+    QCOMPARE(payload(readQr(gui.renderedQr())), cardData);
+    QVERIFY(gui.click("copyQr"));
+    QCOMPARE(QGuiApplication::clipboard()->image().size(), QSize(588, 588));
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("addContact"));
+    QVERIFY(gui.cards.review().isEmpty());
+    QVERIFY(gui.click("pasteQr"));
+    QCOMPARE(gui.cards.review(), card);
+    QVERIFY(gui.item("sendInvitation")->isEnabled());
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.cards.review().isEmpty());
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("more"));
+    QVERIFY(gui.click("tools"));
+    QVERIFY(gui.cards.review().isEmpty());
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("addContact"));
+    QVERIFY(gui.click("pasteQr"));
+    QCOMPARE(gui.cards.review(), card);
+    QVERIFY(gui.click("back"));
+    QGuiApplication::clipboard()->clear();
+    QVERIFY(gui.click("pasteQr"));
+    QVERIFY(gui.cards.review().isEmpty());
+    QVERIFY(!gui.item("sendInvitation")->isEnabled());
+    QVERIFY(gui.click("pasteText"));
+    QVERIFY(gui.setText("cardInput", card));
+    QVERIFY(gui.click("reviewCard"));
+    QCOMPARE(gui.cards.review(), card);
+    session.close();
+    QTRY_VERIFY(!session.running());
+    QVERIFY(gui.cards.review().isEmpty());
+    QVERIFY(gui.cards.image().isNull());
+    QFile log(kit + ".commands");
+    QVERIFY(log.open(QIODevice::ReadOnly));
+    QVERIFY(!log.readAll().contains("/connect "));
+    session.start(m_root.path() + "/qr-other");
+    QTRY_COMPARE(session.card(), card);
+    QVERIFY(gui.click("addContact"));
+    QVERIFY(gui.cards.review().isEmpty());
+    QVERIFY(gui.item("cardInput")->property("text").toString().isEmpty());
+    session.close();
+    QTRY_VERIFY(!session.running());
+    gui.window->close();
+}
+
 void DesktopTests::packedCameraFrames()
 {
-    const auto image = CardQr::encode(card).convertToFormat(QImage::Format_Grayscale8);
+    const auto image = CardQr::encode(card, 5).convertToFormat(QImage::Format_Grayscale8);
     const int width = (image.width() + 1) & ~1;
     const int stride = width * 2 + 16;
     CardScanner scanner;
@@ -611,20 +1448,267 @@ void DesktopTests::coldLoad()
     Gui gui(&session);
     QVERIFY(gui.window);
     QVERIFY(QTest::qWaitForWindowExposed(gui.window));
-    QCOMPARE(gui.window->width(), 960);
-    QCOMPARE(gui.window->height(), 620);
+    QCOMPARE(gui.window->width(), 420);
+    QCOMPARE(gui.window->height(), 600);
+    QCOMPARE(gui.window->title(), "Airgraph");
+    QCOMPARE(gui.page(), "welcome");
+    QVERIFY(!session.running());
+    QVERIFY(gui.inBounds("showCode"));
+    QVERIFY(gui.inBounds("useCode"));
+    QVERIFY(gui.inBounds("more"));
+    QVERIFY(gui.capture("welcome"));
     QVERIFY(gui.item("openKit"));
     QVERIFY(gui.item("scanCamera"));
     QVERIFY(gui.item("composer"));
     QVERIFY(gui.item("sendInvitation"));
+    QVERIFY(gui.click("more"));
+    QVERIFY(gui.click("existingKit"));
+    QVERIFY(gui.capture("setup"));
+    QTRY_VERIFY(gui.inBounds("kitPath"));
+    QTRY_VERIFY(gui.inBounds("openKit"));
     QVERIFY(gui.click("advanced"));
     QVERIFY(gui.item("seeds")->isVisible());
-    gui.window->resize(640, 440);
+    gui.window->resize(320, 440);
     QTRY_VERIFY(gui.item("openKit")->isVisible() && gui.item("kitPath")->width() < 440);
-    const auto evidence = qEnvironmentVariable("AIRGRAPH_EVIDENCE");
-    if (!evidence.isEmpty())
-        QVERIFY(gui.window->grabWindow().save(evidence + "/small.png"));
+    QVERIFY(gui.capture("small"));
+    QTRY_VERIFY(gui.inBounds("openKit") && gui.inBounds("kitPath"));
+    gui.window->resize(300, 440);
+    QVERIFY(gui.click("serveOnly"));
+    QVERIFY(gui.inBounds("serveOnly") && gui.inBounds("bindIp") && gui.inBounds("bindPort"));
+    QVERIFY(gui.capture("small-options"));
     gui.window->close();
+}
+
+void DesktopTests::firstLaunch()
+{
+    Session first;
+    first.setProgram(m_fake);
+    Gui gui(&first);
+    QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
+    QVERIFY(gui.click("showCode"));
+    QTRY_COMPARE(first.card(), card);
+    QCOMPARE(first.lastKit(), first.defaultKit());
+    QVERIFY(first.lastKit().startsWith(m_root.path()));
+    QCOMPARE(gui.page(), "code");
+    QTRY_COMPARE(gui.renderedQr(), CardQr::encode(card, 6));
+    QTRY_VERIFY(gui.inBounds("cardQr") && gui.inBounds("copyQr") && gui.inBounds("saveQr")
+                && gui.inBounds("copyCard") && gui.inBounds("viewInvitations"));
+    auto *qr = gui.item("cardQr");
+    QCOMPARE(qr->mapToScene(qr->boundingRect().center()).x(), 210.0);
+    QCOMPARE(qr->size(), QSizeF(294, 294));
+    QVERIFY(gui.capture("code"));
+    gui.window->resize(300, 600);
+    QTRY_COMPARE(gui.renderedQr(), CardQr::encode(card, 5));
+    QCOMPARE(qr->size(), QSizeF(245, 245));
+    QVERIFY(gui.inBounds("cardQr"));
+    QVERIFY(gui.capture("narrow-code"));
+    gui.window->close();
+    QTRY_VERIFY(!first.running());
+    QVERIFY(commands(first.defaultKit()).endsWith("/quit\n"));
+
+    Session returning;
+    returning.setProgram(m_fake);
+    Gui chats(&returning);
+    QVERIFY(chats.window && QTest::qWaitForWindowExposed(chats.window));
+    QTRY_COMPARE(chats.page(), "chats");
+    QCOMPARE(returning.lastKit(), first.defaultKit());
+    QTRY_VERIFY(chats.inBounds("myCard") && chats.inBounds("addContact"));
+    QVERIFY(chats.click("more"));
+    QTRY_VERIFY(chats.inBounds("invitations") && chats.inBounds("tools") && chats.inBounds("activity"));
+    QVERIFY(chats.capture("more"));
+    QVERIFY(chats.click("tools"));
+    QVERIFY(chats.capture("tools"));
+    QVERIFY(chats.click("closeKit"));
+    QTRY_VERIFY(!returning.running());
+    QCOMPARE(chats.page(), "setup");
+    QCOMPARE(chats.item("kitPath")->property("text").toString(), first.defaultKit());
+    QVERIFY(chats.click("openKit"));
+    QTRY_COMPARE(chats.page(), "chats");
+    chats.window->close();
+    QTRY_VERIFY(!returning.running());
+}
+
+void DesktopTests::launchOptions()
+{
+    const auto kit = m_root.path() + "/serve";
+    Session first;
+    first.setProgram(m_fake);
+    Gui gui(&first);
+    QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
+    QVERIFY(gui.click("more"));
+    QVERIFY(gui.click("tools"));
+    QVERIFY(!first.running());
+    QVERIFY(gui.setText("kitPath", kit));
+    QVERIFY(gui.setText("bindIp", "127.0.0.1"));
+    QVERIFY(gui.setText("seeds", "127.0.0.1:34567"));
+    QTRY_VERIFY(gui.item("serveOnly")->isVisible() && gui.item("serveOnly")->height() > 0);
+    QVERIFY(gui.click("serveOnly"));
+    QVERIFY(gui.click("openKit"));
+    QTRY_COMPARE(first.knocks().size(), 1);
+    QVERIFY(first.serveOnly());
+    QVERIFY(!gui.click("addContact"));
+    QVERIFY(!gui.click("conversation-0"));
+    first.invite(card, {});
+    first.selectConversation(a);
+    first.sendToId(a, "/quit");
+    first.accept(QString(64, '1'));
+    QVERIFY(gui.click("pendingInvitations"));
+    QVERIFY(gui.click("invitation-0"));
+    QVERIFY(!gui.item("acceptInvitation")->isVisible());
+    gui.window->close();
+    QTRY_VERIFY(!first.running());
+    for (const auto &action : {"/connect ", "/open ", "/send ", "/accept "})
+        QVERIFY(!commands(kit).contains(action));
+    Session returning;
+    returning.setProgram(m_fake);
+    Gui reopened(&returning);
+    QVERIFY(reopened.window && QTest::qWaitForWindowExposed(reopened.window));
+    QTRY_VERIFY(returning.ready());
+    QCOMPARE(returning.lastKit(), kit);
+    QVERIFY(returning.serveOnly());
+    QCOMPARE(returning.lastOptions().value("ip").toString(), "127.0.0.1");
+    QCOMPARE(reopened.item("seeds")->property("text").toString(), "127.0.0.1:34567");
+    reopened.window->close();
+    QTRY_VERIFY(!returning.running());
+}
+
+void DesktopTests::pendingActions()
+{
+    Session session;
+    session.setProgram(m_fake);
+    Gui gui(&session);
+    QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
+    QVERIFY(gui.click("useCode"));
+    QTRY_COMPARE(gui.page(), "add");
+    const auto kit = session.lastKit();
+    QTRY_VERIFY(gui.inBounds("pasteQr") && gui.inBounds("openQr") && gui.inBounds("scanCamera")
+                && gui.inBounds("pasteText"));
+    QVERIFY(gui.capture("add"));
+    auto *clipboard = QGuiApplication::clipboard();
+    gui.window->requestActivate(); // Xvfb has no window manager to grant keyboard focus.
+    QVERIFY(QTest::qWaitForWindowActive(gui.window));
+    clipboard->clear();
+    QTest::keyClick(gui.window, Qt::Key_V, Qt::ControlModifier);
+    QTRY_VERIFY(gui.cards.error().contains("clipboard"));
+    QCOMPARE(gui.page(), "add");
+    QVERIFY(gui.capture("paste-error"));
+    clipboard->setImage(CardQr::encode(card));
+    QTest::keyClick(gui.window, Qt::Key_V, Qt::ControlModifier);
+    QTRY_COMPARE(gui.cards.review(), card);
+    QVERIFY(gui.setText("invitationName", "Mia"));
+    gui.item("intro")->forceActiveFocus();
+    clipboard->setText("Hi Mia, it's Sam!");
+    QTest::keyClick(gui.window, Qt::Key_V, Qt::ControlModifier);
+    QTRY_COMPARE(gui.item("intro")->property("text").toString(), "Hi Mia, it's Sam!");
+    QTRY_VERIFY(gui.inBounds("sendInvitation") && gui.inBounds("intro") && gui.inBounds("invitationName"));
+    QVERIFY(gui.capture("review"));
+    QVERIFY(!commands(kit).contains("/connect "));
+    QVERIFY(setPhase(kit, "reject"));
+    QVERIFY(gui.click("sendInvitation"));
+    QTRY_VERIFY(session.diagnostic().contains("cannot invite"));
+    QCOMPARE(gui.cards.review(), card);
+    QCOMPARE(gui.item("intro")->property("text").toString(), "Hi Mia, it's Sam!");
+    QCOMPARE(gui.item("invitationName")->property("text").toString(), "Mia");
+    QVERIFY(gui.capture("rejected"));
+    QVERIFY(setPhase(kit, ""));
+    QVERIFY(gui.click("sendInvitation"));
+    QTRY_COMPARE(gui.page(), "invitation");
+    QTRY_VERIFY(gui.inBounds("cancelRequest"));
+    QCOMPARE(gui.item("invitationPage")->property("heading").toString(), "Checking contact key");
+    QVERIFY(gui.capture("checking"));
+    for (const QByteArray phase : {"pq-key-unavailable", "conflict"}) {
+        QVERIFY(setPhase(kit, phase));
+        session.refresh();
+        QTRY_COMPARE(session.knocks().last().toMap().value("state").toByteArray(), phase);
+        QVERIFY(gui.inBounds("cancelRequest"));
+        QVERIFY(!gui.item("acceptInvitation")->isVisible());
+        QVERIFY(gui.capture(phase));
+    }
+    QVERIFY(setPhase(kit, "reject"));
+    QVERIFY(gui.click("cancelRequest"));
+    QTRY_VERIFY(session.diagnostic().contains("cannot cancel"));
+    QCOMPARE(session.knocks().last().toMap().value("nickname").toString(), "Mia");
+    QVERIFY(setPhase(kit, "promote"));
+    session.refresh();
+    QTRY_COMPARE(gui.item("invitationPage")->property("heading").toString(), "Waiting for Mia");
+    QVERIFY(!gui.item("cancelRequest")->isVisible());
+    session.cancel(c);
+    session.accept(e);
+    QVERIFY(gui.capture("waiting"));
+    for (const QByteArray phase : {"terminal", "expired"}) {
+        QVERIFY(setPhase(kit, phase));
+        session.refresh();
+        QTRY_COMPARE(session.knocks().last().toMap().value("state").toString(),
+                     phase == "terminal" ? "conflict" : "expired");
+        QVERIFY(!gui.item("cancelRequest")->isVisible());
+        QVERIFY(!gui.item("acceptInvitation")->isVisible());
+    }
+    QVERIFY(gui.capture("expired"));
+    QCOMPARE(commands(kit).count("/cancel "), 1);
+    QVERIFY(!commands(kit).contains("/accept "));
+    QVERIFY(gui.click("toChats"));
+    QVERIFY(gui.click("addContact"));
+    QVERIFY(gui.click("pasteText"));
+    clipboard->setText(card);
+    QTest::keyClick(gui.window, Qt::Key_V, Qt::ControlModifier);
+    QTRY_COMPARE(gui.item("cardInput")->property("text").toString(), card);
+    QVERIFY(gui.cards.review().isEmpty());
+    QVERIFY(gui.click("reviewCard"));
+    QVERIFY(setPhase(kit, ""));
+    QVERIFY(gui.setText("invitationName", "Private name"));
+    QVERIFY(gui.click("sendInvitation"));
+    QTRY_VERIFY(gui.inBounds("cancelRequest"));
+    QVERIFY(gui.click("cancelRequest"));
+    QTRY_COMPARE(gui.page(), "chats");
+    QTRY_COMPARE(session.knocks().size(), 2);
+    QVERIFY(!commands(kit).contains("Private name"));
+    QVERIFY(!QSettings().value("names/" + QString::fromLatin1(kit.toUtf8().toHex())).toMap().contains(d));
+    gui.window->close();
+    QTRY_VERIFY(!session.running());
+}
+
+void DesktopTests::inboundActions()
+{
+    const auto kit = m_root.path() + "/contacts";
+    Session session;
+    session.setProgram(m_fake);
+    Gui gui(&session);
+    QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
+    session.start(kit);
+    QTRY_COMPARE(session.knocks().size(), 1);
+    QVERIFY(gui.click("myCard"));
+    QVERIFY(gui.click("viewInvitations"));
+    QTRY_VERIFY(gui.inBounds("invitation-0"));
+    QVERIFY(gui.capture("invitations"));
+    QVERIFY(gui.click("invitation-0"));
+    QTRY_VERIFY(gui.inBounds("acceptInvitation") && gui.inBounds("maybeLater"));
+    QVERIFY(gui.capture("inbound"));
+    QVERIFY(gui.click("maybeLater"));
+    QVERIFY(!commands(kit).contains("/accept "));
+    QVERIFY(gui.click("invitation-0"));
+    QVERIFY(setPhase(kit, "reject"));
+    QVERIFY(gui.click("acceptInvitation"));
+    QTRY_VERIFY(session.diagnostic().contains("cannot accept"));
+    QCOMPARE(gui.page(), "invitation");
+    QVERIFY(setPhase(kit, ""));
+    QVERIFY(gui.click("acceptInvitation"));
+    QTRY_COMPARE(gui.page(), "accepted");
+    QTRY_COMPARE(session.activeId(), QString(64, '1'));
+    QVERIFY(!gui.item("acceptInvitation")->isVisible());
+    QVERIFY(gui.inBounds("toChats") && gui.inBounds("applyName"));
+    QVERIFY(gui.capture("accepted"));
+    QVERIFY(gui.setText("acceptedName", "Sam"));
+    QVERIFY(gui.click("applyName"));
+    QTRY_COMPARE(session.activeLabel(), "Sam");
+    QVERIFY(gui.click("toChats"));
+    QVERIFY(gui.click("more"));
+    QVERIFY(gui.click("invitations"));
+    QVERIFY(gui.click("invitation-0"));
+    QVERIFY(!gui.item("acceptInvitation")->isVisible());
+    session.accept(QString(64, '1'));
+    gui.window->close();
+    QTRY_VERIFY(!session.running());
+    QCOMPARE(commands(kit).count("/accept "), 2);
 }
 
 void DesktopTests::desktopActions()
@@ -636,40 +1720,51 @@ void DesktopTests::desktopActions()
     session.start(m_root.path() + "/actions");
     QTRY_COMPARE(session.card(), card);
     QVERIFY(gui.click("myCard"));
-    QTRY_VERIFY(gui.item("cardQr")->width() == gui.cards.imageSize());
-    auto *qr = gui.item("cardQr");
-    const QRect region(qr->mapToScene(QPointF()).toPoint(), qr->size().toSize());
-    QTRY_COMPARE(CardQr::decode(gui.window->grabWindow().copy(region)), card);
+    QTRY_COMPARE(gui.renderedQr(), CardQr::encode(card, 6));
+    QCOMPARE(CardQr::decode(gui.renderedQr()), card);
     QVERIFY(gui.click("copyCard"));
     QCOMPARE(QGuiApplication::clipboard()->text(), card);
+    QVERIFY(gui.click("back"));
     QVERIFY(gui.click("addContact"));
+    QVERIFY(gui.click("pasteText"));
     QVERIFY(gui.setText("cardInput", card));
     QVERIFY(gui.click("reviewCard"));
     QVERIFY(gui.item("sendInvitation")->isEnabled());
     QVERIFY(gui.setText("cardInput", "changed"));
     QVERIFY(gui.cards.review().isEmpty());
     QVERIFY(!gui.item("sendInvitation")->isEnabled());
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("pasteText"));
     QVERIFY(gui.setText("cardInput", card));
     QVERIFY(gui.click("reviewCard"));
     QVERIFY(gui.click("sendInvitation"));
-    QTRY_COMPARE(gui.window->property("page").toInt(), 3);
+    QTRY_COMPARE(gui.page(), "invitation");
+    QVERIFY(gui.click("toChats"));
     QVERIFY(gui.click("conversation-0"));
     QTRY_COMPARE(session.activeId(), a);
     QTRY_COMPARE(session.messages().size(), 4);
+    QVERIFY(gui.click("more"));
     QVERIFY(gui.click("tools"));
     QVERIFY(gui.click("probe"));
     QTRY_VERIFY(session.diagnostic().contains("1/1 replies"));
     QVERIFY(gui.click("help"));
     QTRY_VERIFY(session.diagnostic().contains("/send"));
-    QVERIFY(gui.click("myCard"));
-    QTRY_COMPARE(CardQr::decode(gui.window->grabWindow().copy(region)), card);
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("moreCode"));
+    QTRY_COMPARE(gui.renderedQr(), CardQr::encode(card, 6));
+    QCOMPARE(CardQr::decode(gui.renderedQr()), card);
     session.send(b, "to another conversation");
     QTRY_COMPARE(session.submissions().size(), 1);
     QCOMPARE(session.activeId(), a);
+    QVERIFY(gui.click("back"));
     QVERIFY(gui.click("addContact"));
     QVERIFY(gui.click("scanCamera"));
-    QVERIFY(gui.click("tools"));
+    QVERIFY(gui.capture("camera"));
+    QVERIFY(gui.click("back"));
     QVERIFY(!gui.window->property("scanning").toBool());
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("more"));
+    QVERIFY(gui.click("tools"));
     QVERIFY(gui.click("closeKit"));
     QTRY_VERIFY(!session.running());
     gui.window->close();
@@ -683,6 +1778,8 @@ void DesktopTests::composeAcrossRefresh()
     QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
     session.start(m_root.path() + "/compose");
     QTRY_COMPARE(session.conversations().size(), 2);
+    QTRY_VERIFY(gui.inBounds("conversation-0") && gui.inBounds("conversation-1"));
+    QVERIFY(gui.capture("chats"));
     QVERIFY(gui.click("conversation-0"));
     QTRY_VERIFY(session.canSend());
     QTRY_COMPARE(session.messages().size(), 4);
@@ -693,6 +1790,8 @@ void DesktopTests::composeAcrossRefresh()
     QTRY_VERIFY(!batches.isEmpty());
     QCOMPARE(gui.item("composer")->property("text").toString(), "/literal first message");
     QCOMPARE(session.draft(), "/literal first message");
+    QVERIFY(gui.inBounds("composer") && gui.inBounds("send") && gui.inBounds("pulse"));
+    QVERIFY(gui.capture("talk"));
     QVERIFY(gui.click("send"));
     QTRY_VERIFY(session.draft().isEmpty());
     QCOMPARE(session.submissions().size(), 1);
@@ -716,6 +1815,7 @@ void DesktopTests::independentDrafts()
     session.setDraft("unfinished");
     session.selectConversation(a);
     QTRY_COMPARE(session.activeId(), a);
+    QVERIFY(gui.click("more"));
     QVERIFY(gui.click("tools"));
     QVERIFY(gui.setText("otherId", b));
     QVERIFY(gui.setText("otherText", "separate message"));
@@ -751,6 +1851,8 @@ void DesktopTests::reopenKit()
     Gui gui(&first);
     QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
     const auto kit = m_root.path() + "/first";
+    QVERIFY(gui.click("more"));
+    QVERIFY(gui.click("existingKit"));
     QVERIFY(gui.setText("kitPath", kit));
     QVERIFY(gui.click("advanced"));
     QVERIFY(gui.setText("seeds", "127.0.0.1:31234"));
@@ -760,6 +1862,7 @@ void DesktopTests::reopenKit()
     const auto identity = first.card();
     second.start(m_root.path() + "/second", loopbackOptions(31234));
     QTRY_VERIFY_WITH_TIMEOUT(!second.card().isEmpty(), 30000);
+    QVERIFY(gui.click("more"));
     QVERIFY(gui.click("tools"));
     QVERIFY(gui.click("closeKit"));
     QTRY_VERIFY_WITH_TIMEOUT(!first.running(), 30000);
@@ -792,6 +1895,8 @@ void DesktopTests::realLoopbackGui()
     Gui gui(&alice);
     QVERIFY(gui.window);
     QVERIFY(QTest::qWaitForWindowExposed(gui.window));
+    QVERIFY(gui.click("more"));
+    QVERIFY(gui.click("existingKit"));
     QVERIFY(gui.setText("kitPath", m_root.path() + "/alice"));
     QVERIFY(gui.click("advanced"));
     QVERIFY(gui.setText("seeds", "127.0.0.1:" + QString::number(port)));
@@ -803,42 +1908,80 @@ void DesktopTests::realLoopbackGui()
     QTRY_COMPARE_WITH_TIMEOUT(alice.network(), "connected", deliveryWait);
     QTRY_COMPARE_WITH_TIMEOUT(bob.network(), "connected", deliveryWait);
     qInfo("loopback: both participants connected");
-    QTRY_VERIFY(!bob.card().isEmpty());
-    QCOMPARE(bob.card().size(), 1732);
-    CardTools bobCards;
-    QVERIFY(bobCards.setCard(bob.card()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bob.card().isEmpty() && !alice.card().isEmpty(), 30000);
+    QCOMPARE(bob.card().size(), 148);
+    const auto identity = alice.card();
+    const auto bytes = Plain::cardBytes(bob.card());
+    QCOMPARE(bytes.size(), 103);
+    Gui recipient(&bob);
+    QVERIFY(recipient.window && QTest::qWaitForWindowExposed(recipient.window));
+    QVERIFY(recipient.click("myCard"));
+    QTRY_COMPARE(recipient.renderedQr(), CardQr::encode(bob.card(), 6));
+    QCOMPARE(payload(readQr(recipient.renderedQr())), bytes);
     const auto realQr = QUrl::fromLocalFile(evidence + "/real-card.png");
-    QVERIFY(bobCards.saveImage(realQr));
+    QVERIFY(recipient.cards.saveImage(realQr));
+    QCOMPARE(payload(readQr(QImage(realQr.toLocalFile()))), bytes);
+    QVERIFY(gui.click("addContact"));
     QVERIFY(gui.cards.openImage(realQr));
     QCOMPARE(gui.cards.review(), bob.card());
-    QCOMPARE(CardQr::decode(bobCards.image()), bob.card());
-    qInfo("loopback: real QR exported and decoded");
-    QVERIFY(gui.click("addContact"));
-    QVERIFY(gui.setText("cardInput", gui.cards.review()));
-    QVERIFY(gui.click("reviewCard"));
+    gui.cards.clearReview();
+    QVERIFY(recipient.click("copyQr"));
+    const auto clipboard = QGuiApplication::clipboard()->image();
+    QCOMPARE(clipboard.convertToFormat(QImage::Format_RGB32), CardQr::encode(bob.card()));
+    QCOMPARE(payload(readQr(clipboard)), bytes);
+    QVERIFY(recipient.click("back"));
+    QVERIFY(gui.click("pasteQr"));
+    QCOMPARE(gui.cards.review(), bob.card());
+    QTRY_VERIFY(gui.inBounds("sendInvitation"));
+    QVERIFY(gui.setText("invitationName", "Bob"));
     QVERIFY(gui.setText("intro", "Loopback GUI invitation"));
+    QVERIFY(gui.capture("real-review"));
+    QVERIFY(alice.knocks().isEmpty() && bob.knocks().isEmpty());
+    QVERIFY(!alice.acting());
+    qInfo("loopback: rendered QR, saved file and clipboard match 103 bytes; review before submit");
     QVERIFY(gui.click("sendInvitation"));
-    qInfo("loopback: GUI invitation clicked");
-    QTRY_COMPARE_WITH_TIMEOUT(gui.window->property("page").toInt(), 3, 10000);
-    qInfo() << "loopback: latest local diagnostic:" << alice.diagnostic();
+    QTRY_COMPARE_WITH_TIMEOUT(gui.page(), "invitation", 30000);
+    const auto request = gui.window->property("selectedKey").toString();
+    QVERIFY(Plain::fullId(request));
+    QTRY_COMPARE_WITH_TIMEOUT(alice.knocks().size(), 1, 30000);
+    QCOMPARE(alice.knocks().first().toMap()["request"].toString(), request);
+    QCOMPARE(alice.knocks().first().toMap()["nickname"].toString(), "Bob");
+    qInfo("loopback: explicit GUI invitation saved under a full request ID");
     QTRY_VERIFY_WITH_TIMEOUT(!bob.knocks().isEmpty(), deliveryWait);
     const auto knock = bob.knocks()[0].toMap();
+    QCOMPARE(knock.value("direction").toString(), "Inbound");
     QCOMPARE(knock.value("intro").toString(), "Loopback GUI invitation");
     QCOMPARE(knock.value("state").toString(), "unverified");
     QCOMPARE(knock.value("fingerprint").toString().size(), 64);
-    qInfo("loopback: inbound invitation observed");
-    Gui recipient(&bob);
-    QVERIFY(recipient.window && QTest::qWaitForWindowExposed(recipient.window));
+    QCOMPARE(knock.value("fingerprint").toString().left(8), alice.fingerprint());
+    QTRY_COMPARE_WITH_TIMEOUT(alice.knocks().value(0).toMap()["state"].toString(), "outbound", 30000);
+    QCOMPARE(alice.knocks().first().toMap()["request"].toString(), request);
+    QCOMPARE(alice.knocks().first().toMap()["thread"], knock["thread"]);
+    QVERIFY(recipient.click("more"));
     QVERIFY(recipient.click("invitations"));
-    QTRY_VERIFY(recipient.item("accept-0"));
-    QVERIFY(recipient.click("accept-0"));
+    QVERIFY(recipient.click("invitation-0"));
+    QTRY_VERIFY(recipient.inBounds("acceptInvitation"));
+    QVERIFY(recipient.capture("real-inbound"));
+    QVERIFY(alice.conversations().isEmpty() && bob.conversations().isEmpty());
+    qInfo("loopback: unverified inbound intro and author fingerprint matched; no chat before acceptance");
+    QVERIFY(recipient.click("acceptInvitation"));
+    QTRY_COMPARE_WITH_TIMEOUT(recipient.page(), "accepted", 30000);
     QTRY_VERIFY_WITH_TIMEOUT(!bob.activeId().isEmpty(), 30000);
-    qInfo("loopback: Bob opened accepted conversation");
+    QVERIFY(recipient.setText("acceptedName", "Alice"));
+    QVERIFY(recipient.click("applyName"));
+    QTRY_COMPARE_WITH_TIMEOUT(bob.activeLabel(), "Alice", 30000);
+    QVERIFY(recipient.click("toChats"));
+    QVERIFY(recipient.click("conversation-0"));
+    QTRY_COMPARE(recipient.page(), "talk");
+    qInfo("loopback: recipient explicitly accepted and named the conversation");
     QTRY_VERIFY_WITH_TIMEOUT(!alice.conversations().isEmpty(), deliveryWait);
-    qInfo("loopback: acceptance conversation observed by both");
     const auto conversation = alice.conversations()[0].toMap().value("id").toString();
-    QTRY_VERIFY(gui.item("conversation-0"));
-    QVERIFY(gui.click("conversation-0"));
+    QVERIFY(Plain::fullId(conversation));
+    QCOMPARE(bob.activeId(), conversation);
+    QTRY_COMPARE_WITH_TIMEOUT(alice.conversations().value(0).toMap()["display"].toString(), "Bob", 30000);
+    QTRY_VERIFY_WITH_TIMEOUT(gui.inBounds("openReady"), 30000);
+    QCOMPARE(alice.knocks().first().toMap()["conversation"].toString(), conversation);
+    QVERIFY(gui.click("openReady"));
     QTRY_COMPARE(alice.activeId(), conversation);
     QTRY_COMPARE_WITH_TIMEOUT(status(alice), "ready-for-first-send", deliveryWait);
     QTRY_VERIFY(alice.canSend());
@@ -848,27 +1991,67 @@ void DesktopTests::realLoopbackGui()
     qInfo("loopback: GUI first message clicked");
     QTRY_VERIFY_WITH_TIMEOUT(texts(bob).contains("/literal first message"), deliveryWait);
     QTRY_COMPARE_WITH_TIMEOUT(status(bob), "ready", deliveryWait);
-    bob.send(bob.activeId(), "reply from Bob");
+    QTRY_COMPARE(recipient.text("bubble-0"), "/literal first message");
+    QVERIFY(recipient.typeMessage("reply from Bob"));
+    QVERIFY(recipient.click("send"));
     QTRY_VERIFY_WITH_TIMEOUT(texts(alice).contains("reply from Bob"), deliveryWait);
     QTRY_VERIFY_WITH_TIMEOUT(texts(alice).contains("/literal first message"), 30000);
-    qInfo("loopback: bidirectional committed history observed");
+    QTRY_VERIFY_WITH_TIMEOUT(texts(bob).contains("reply from Bob"), 30000);
+    QTRY_COMPARE(gui.text("bubble-1"), "reply from Bob");
+    QTRY_COMPARE(recipient.text("bubble-1"), "reply from Bob");
+    QCOMPARE(alice.messages().first().toMap()["direction"].toString(), "out");
+    QCOMPARE(bob.messages().first().toMap()["direction"].toString(), "in");
+    QCOMPARE(alice.messages().last().toMap()["direction"].toString(), "in");
+    QCOMPARE(bob.messages().last().toMap()["direction"].toString(), "out");
+    qInfo("loopback: slash-first message and GUI reply in both transcripts");
+    QVERIFY(gui.click("pulse"));
+    QTRY_VERIFY_WITH_TIMEOUT(gui.showsActivity(alice.activity()), 30000);
+    QVERIFY(!alice.activityFailed());
+    const auto activity = alice.activity();
+    QSet<QString> kinds;
+    for (const auto &entry : activity["recent"].toList())
+        kinds.insert(entry.toMap()["kind"].toString());
+    qInfo() << "loopback: live rendered drawer:" << activity["held"].toInt() << "holdings,"
+            << activity["recent"].toList().size() << "events" << kinds;
+    QVERIFY(kinds.contains("created") && kinds.contains("received") && kinds.contains("sent"));
+    QVERIFY(gui.capture("real-activity"));
+    QVERIFY(gui.click("closeActivity"));
+    QTRY_VERIFY(!gui.item("activityPanel"));
+    QCOMPARE(gui.page(), "talk");
+    QVERIFY(recipient.click("pulse"));
+    QTRY_VERIFY_WITH_TIMEOUT(recipient.showsActivity(bob.activity()), 30000);
+    QVERIFY(!bob.activityFailed());
+    qInfo() << "loopback: recipient drawer:" << bob.activity()["held"].toInt() << "holdings,"
+            << bob.activity()["recent"].toList().size() << "events";
+    QVERIFY(recipient.capture("real-activity-recipient"));
+    QVERIFY(recipient.click("closeActivity"));
+    QTRY_VERIFY(!recipient.item("activityPanel"));
+    QCOMPARE(recipient.page(), "talk");
+    QVERIFY(gui.click("more"));
     QVERIFY(gui.click("tools"));
     QVERIFY(gui.setText("nickname", "Bob Local"));
     QVERIFY(gui.click("rename"));
     QTRY_COMPARE(alice.activeLabel(), "Bob Local");
-    QVERIFY(gui.click("conversation-0"));
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("back"));
+    QCOMPARE(gui.page(), "talk");
     QTRY_VERIFY(texts(alice).size() >= 2);
     const auto before = texts(alice);
     QCOMPARE(before.indexOf("/literal first message"), 0);
     QCOMPARE(before.indexOf("reply from Bob"), 1);
-    QVERIFY(gui.window->grabWindow().save(evidence + "/conversation.png"));
+    QCOMPARE(before, texts(bob));
+    QCOMPARE(before.size(), 2);
+    QVERIFY(gui.capture("conversation"));
+    QVERIFY(gui.typeMessage("unfinished draft"));
+    QVERIFY(gui.click("back"));
     QVERIFY(gui.click("myCard"));
     QVERIFY(gui.cards.imageSize() > 0);
-    auto *publicQr = gui.item("cardQr");
-    const QRect qrRegion(publicQr->mapToScene(QPointF()).toPoint(), publicQr->size().toSize());
-    QTRY_COMPARE(CardQr::decode(gui.window->grabWindow().copy(qrRegion)), alice.card());
-    QVERIFY(gui.window->grabWindow().save(evidence + "/public-card.png"));
+    QTRY_COMPARE(gui.renderedQr(), CardQr::encode(alice.card(), 6));
+    QCOMPARE(CardQr::decode(gui.renderedQr()), alice.card());
+    QVERIFY(gui.capture("public-card"));
     QVERIFY(gui.click("closeKit") == false); // Hidden tool cannot be clicked.
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("more"));
     QVERIFY(gui.click("tools"));
     QVERIFY(gui.click("closeKit"));
     QTRY_VERIFY_WITH_TIMEOUT(!alice.running(), 30000);
@@ -877,18 +2060,26 @@ void DesktopTests::realLoopbackGui()
     QTRY_VERIFY_WITH_TIMEOUT(alice.ready() || !alice.running(), deliveryWait);
     QVERIFY2(alice.ready(), qPrintable(alice.diagnostic()));
     QTRY_VERIFY_WITH_TIMEOUT(!alice.conversations().isEmpty(), 30000);
+    QCOMPARE(alice.card(), identity);
+    QVERIFY(alice.conversations().first().toMap()["named"].toBool());
     QVERIFY(gui.click("conversation-0"));
     QTRY_COMPARE(alice.activeId(), conversation);
     QTRY_COMPARE(texts(alice), before);
     QCOMPARE(alice.activeLabel(), "Bob Local");
+    QCOMPARE(gui.text("composer"), "unfinished draft");
+    QTRY_COMPARE(gui.text("bubble-0"), before.first());
+    QTRY_COMPARE(gui.text("bubble-1"), before.last());
+    QVERIFY(gui.capture("real-reopen"));
+    qInfo("loopback: reopened same kit with identity, full conversation, nickname, ordered history and draft");
     alice.close();
     bob.close();
     hub.close();
     QTRY_VERIFY_WITH_TIMEOUT(!alice.running() && !bob.running() && !hub.running(), 30000);
     gui.window->close();
+    recipient.window->close();
     QFile verdict(evidence + "/loopback.txt");
     QVERIFY(verdict.open(QIODevice::WriteOnly));
-    verdict.write("PASS: real QR export/import, explicit GUI invitation, explicit acceptance, full-ID first slash text, reply, rename, orderly restart and ordered persisted local history. Physical camera not tested.\n");
+    verdict.write("PASS: real 103-byte QR rendered, file and clipboard, review, explicit invitation and acceptance, both local names, slash first text and GUI reply, live drawer, rename, same-kit restart with identity, history and draft. Physical camera not tested.\n");
 }
 
 int main(int argc, char **argv)

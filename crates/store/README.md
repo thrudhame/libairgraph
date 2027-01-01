@@ -107,9 +107,12 @@ This namespace is independent of protocol wire v0. The checksum detects damage,
 not forgery, encryption or rollback. CBOR uses the workspace's selected minicbor
 0.26 typed Encoder/Decoder; SHA-256 uses sha2 0.10 only for local integrity.
 
-The runtime uses application schema 30, with depth samples in box counts.
-Schema-29 stores are refused before repair and require re-provisioning.
-No migration is performed. Provision old stores separately. Body files live
+Application schema 31 retains box-count depth samples and adds pending
+contact requests before the dropped-box table. The outbound journal tags
+live threads and retired records separately. Core owns these rows; the
+store publishes their opaque snapshot atomically. Earlier runtime schemas
+are refused before repair. Keep old data separate and provision a fresh kit.
+Body files live
 under `boxes/bodies/<hash prefix>/` keyed by unpersonalized BLAKE2b-256, and
 ordinary holding references under `boxes/refs/<expiry / 3600>/`, with exact
 whole-second expiry in each record. `write_box` orders

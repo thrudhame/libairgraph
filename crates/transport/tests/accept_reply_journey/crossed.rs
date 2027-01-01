@@ -37,18 +37,6 @@ fn wait_on_edition(participant: &mut Participant, seed: &mut Seed, edition: u64)
         .to_owned()
 }
 
-#[track_caller]
-fn wait_for_seed_custody(seed: &mut Seed) {
-    let deadline = Instant::now() + DELIVERY_WAIT;
-    while seed.node.store_status().unwrap().held_for_others == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "seed did not take custody of the current knock"
-        );
-        seed.poll();
-    }
-}
-
 fn advance_pull_cadence(
     seed: &mut Seed,
     alice: &mut Participant,
@@ -145,7 +133,7 @@ fn crossed_journey(accept_in_n: bool) {
     drop(sockets);
     let mut seed = Seed::open(options(&temp.path().join("seed"), seed_addr, None));
     seed.node.start().unwrap();
-    seed_ready(&mut seed, JOURNEY_EPOCH);
+    let first_seed = seed_ready(&mut seed, JOURNEY_EPOCH);
     let alice_path = provision(temp.path(), "alice");
     let bob_path = provision(temp.path(), "bob");
     let mut alice = Participant::open(&alice_path, alice_addr, seed_addr, seed.started);
@@ -159,9 +147,12 @@ fn crossed_journey(accept_in_n: bool) {
     wait_on_edition(&mut alice, &mut seed, JOURNEY_EPOCH);
     alice.command(&format!("knock {}", &card[5..]));
     alice.wait_for(&mut seed, |line| line == "queued");
-    wait_for_seed_custody(&mut seed);
+    let first_shelf = card_shelf(&bob_card, JOURNEY_EPOCH, CARD_DEPTH).unwrap();
+    let first =
+        alice.wait_invitation_custody(&mut seed, first_shelf, JOURNEY_EPOCH, &[&first_seed]);
     bob.command("start");
     let notice = bob.wait_for(&mut seed, |line| line.starts_with("knock "));
+    bob.verify_invitation(&mut seed, first_shelf, &first);
     let thread = notice.split_whitespace().nth(1).unwrap();
 
     let early = if accept_in_n {
@@ -201,23 +192,20 @@ fn crossed_journey(accept_in_n: bool) {
     let current_seed = seed_ready(&mut seed, NEXT);
     wait_on_edition(&mut alice, &mut seed, NEXT);
     advance_pull_cadence(&mut seed, &mut alice, &mut bob, &mut wall_origin);
-    if early.is_none() {
-        wait_for_seed_custody(&mut seed);
-        bob.command("start");
-    }
-    let holder = wait_on_edition(&mut bob, &mut seed, NEXT);
     let card_shelf = card_shelf(&bob_card, NEXT, CARD_DEPTH).unwrap();
-    let shelf = shelf_name(card_shelf);
-    let seed_redrop = format!("data {current_seed} {shelf} ");
-    // When Bob is already online, the shared loopback seat can select Bob
-    // instead of the seed to hold the new-edition knock.
-    let holder_redrop = early.as_ref().map(|_| format!("data {holder} {shelf} "));
-    bob.wait_for(&mut seed, |line| {
-        line.starts_with(&seed_redrop)
-            || holder_redrop
-                .as_ref()
-                .is_some_and(|prefix| line.starts_with(prefix))
-    });
+    let (holder, redrop) = if early.is_none() {
+        let custody = alice.wait_invitation_custody(&mut seed, card_shelf, NEXT, &[&current_seed]);
+        bob.command("start");
+        (wait_on_edition(&mut bob, &mut seed, NEXT), custody)
+    } else {
+        // Bob can occupy the shared loopback seat in this edition.
+        let holder = wait_on_edition(&mut bob, &mut seed, NEXT);
+        let custody =
+            alice.wait_invitation_custody(&mut seed, card_shelf, NEXT, &[&current_seed, &holder]);
+        (holder, custody)
+    };
+    assert_ne!(first.1, redrop.1);
+    bob.verify_invitation(&mut seed, card_shelf, &redrop);
     if early.is_none() {
         bob.command(&format!("accept {thread}"));
         bob.wait_for(&mut seed, |line| line == "accepted");
@@ -287,7 +275,10 @@ fn crossed_journey(accept_in_n: bool) {
 
     let a_store = FileStore::open(&alice_path, OpenMode::Existing).unwrap();
     let a_saved = recovered(&a_store);
-    assert_eq!(a_store.recover_current().unwrap().state.schema(), 30);
+    assert_eq!(
+        a_store.recover_current().unwrap().state.schema(),
+        airgraph_core::recovery::STATE_SCHEMA.0
+    );
     assert_eq!(
         a_saved.outbound_knocks[0].posted_epochs,
         [JOURNEY_EPOCH, NEXT].into()

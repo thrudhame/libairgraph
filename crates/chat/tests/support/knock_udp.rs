@@ -205,6 +205,61 @@ impl Drop for LiveParticipant {
     }
 }
 
+fn query(
+    peer: &mut LiveParticipant,
+    seed: &mut airgraph_transport::blocking::BlockingNode,
+    command: &str,
+) -> Vec<String> {
+    let mark = peer.mark();
+    peer.command(command);
+    peer.command("/help");
+    let (end, _) = peer.wait_since(seed, mark, DELIVERY_WAIT, |line| {
+        line.starts_with("/list |")
+    });
+    peer.transcript()[mark..end].to_vec()
+}
+
+fn queue_contact(
+    alice: &mut LiveParticipant,
+    seed: &mut airgraph_transport::blocking::BlockingNode,
+    card: &str,
+) -> String {
+    let output = query(alice, seed, &format!("/connect {card} hello bob"));
+    assert!(output.iter().any(|line| line == "Knock queued."));
+    let request = output
+        .iter()
+        .find_map(|line| line.strip_prefix("request\t"))
+        .unwrap();
+    assert_eq!(request.len(), 64);
+    request.to_owned()
+}
+
+fn wait_missing_key(
+    alice: &mut LiveParticipant,
+    seed: &mut airgraph_transport::blocking::BlockingNode,
+    id: &str,
+) {
+    let deadline = Instant::now() + DELIVERY_WAIT;
+    loop {
+        let output = query(alice, seed, "/knocks");
+        assert!(output.iter().any(|line| line == "knocks\t1"));
+        assert!(!output.iter().any(|line| line.starts_with("contact-link\t")));
+        let row = output
+            .iter()
+            .find(|line| line.starts_with("Pending\t"))
+            .unwrap();
+        let fields: Vec<_> = row.split('\t').collect();
+        assert_eq!(fields.len(), 5);
+        assert_eq!(fields[1], id);
+        if fields[3] == "pq-key-unavailable" {
+            return;
+        }
+        assert_eq!(fields[3], "checking");
+        assert!(Instant::now() < deadline, "missing key never reported");
+        seed.poll_event(Duration::from_millis(50)).unwrap();
+    }
+}
+
 #[test]
 fn independent_identities_deliver_a_knock_through_a_udp_seed() {
     use airgraph_transport::NodeEvent;
@@ -212,19 +267,13 @@ fn independent_identities_deliver_a_knock_through_a_udp_seed() {
     use std::time::{Duration, Instant};
     let temp = tempfile::tempdir().unwrap();
     let idle_seed = local_socket();
-    let seed_addr = idle_seed.local_addr().unwrap();
-    let seed_spelling = seed_addr.to_string();
+    let idle = idle_seed.local_addr().unwrap().to_string();
     let bob = temp.path().join("bob");
-    // Export Bob's card with no responding seed, so the seed cannot retain a
-    // stale Bob route when Alice does her directory walk.
-    let printed = successful_text(session(
-        &bob,
-        "--plain",
-        &[&seed_spelling],
-        "/card\n/quit\n",
-    ));
+    // Bob's first run must not publish his key to Alice's seed.
+    let printed = successful_text(session(&bob, "--plain", &[&idle], "/card\n/quit\n"));
     let bob_card = printed_card(&printed);
-    drop(idle_seed);
+    let seed_addr = local_socket().local_addr().unwrap();
+    let seed_spelling = seed_addr.to_string();
 
     let mut seed = BlockingNode::open(BlockingOptions {
         path: temp.path().join("seed"),
@@ -260,23 +309,28 @@ fn independent_identities_deliver_a_knock_through_a_udp_seed() {
     alice.command("/card");
     let alice_card = alice.wait_for(&mut seed, |line| line.starts_with("airgraph1:"));
     assert_ne!(alice_card, bob_card);
-    let (alice_identity, _) = decode_shareable_card(&alice_card).unwrap();
+    let alice_identity = compact_card(&alice_card);
     let alice_fingerprint = hex(&author_fingerprint(&alice_identity.persona_pub).unwrap());
-    alice.command(&format!("/connect {bob_card} hello bob"));
-    alice.wait_for(&mut seed, |line| line.starts_with("Knock queued"));
-
-    let deadline = Instant::now() + Duration::from_secs(90);
-    while seed.store_status().unwrap().usage.body_count == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "the UDP seed never held the knock"
-        );
-        seed.poll_event(Duration::from_millis(25)).unwrap();
-    }
-    // Both chats used only the public seed pointer. Bob's rejoin reads the
-    // seed's orphan mailbox and delivers the durable event to his terminal.
-    let mut bob_live = LiveParticipant::start(&bob, &seed_spelling);
-    let notice = bob_live.wait_for(&mut seed, |line| line.starts_with("Knock received"));
+    let first = queue_contact(&mut alice, &mut seed, bob_card);
+    wait_missing_key(&mut alice, &mut seed, &first);
+    alice.stop_polling(&mut seed);
+    let mut alice = LiveParticipant::with_remembered_port(&alice_data, Some(&seed_spelling));
+    wait_missing_key(&mut alice, &mut seed, &first);
+    let cancelled = query(&mut alice, &mut seed, &format!("/cancel {first}"));
+    assert!(cancelled.contains(&format!("cancelled\t{first}")));
+    alice.stop_polling(&mut seed);
+    let mut alice = LiveParticipant::with_remembered_port(&alice_data, Some(&seed_spelling));
+    let empty = query(&mut alice, &mut seed, "/knocks");
+    assert!(empty.iter().any(|line| line == "knocks\t0"));
+    assert!(!empty.iter().any(|line| line.contains(&first)));
+    let request = queue_contact(&mut alice, &mut seed, bob_card);
+    assert_ne!(request, first);
+    wait_missing_key(&mut alice, &mut seed, &request);
+    let mut bob_live =
+        LiveParticipant::with_options(&bob, &seed_spelling, &["--activity"], Stdio::piped());
+    let notice = bob_live.wait_for_within(&mut seed, DELIVERY_WAIT, |line| {
+        line.starts_with("Knock received")
+    });
     assert!(notice.contains(&alice_fingerprint[..8]), "{notice}");
     assert!(
         notice.contains("unverified") && notice.ends_with("hello bob"),
@@ -293,7 +347,30 @@ fn independent_identities_deliver_a_knock_through_a_udp_seed() {
         fields[2..],
         [alice_fingerprint.as_str(), "unverified", "hello bob"]
     );
-    println!("{notice}\n{row}");
+    let activity = query(&mut bob_live, &mut seed, "/activity");
+    let header = activity
+        .iter()
+        .position(|line| line.starts_with("activity\t"))
+        .unwrap();
+    let count: usize = activity[header]
+        .split_once('\t')
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    let rows = &activity[header + 1..][..count];
+    assert!(rows.iter().all(|line| line.split('\t').count() == 5
+        && !line.contains(thread_id)
+        && !line.contains("hello bob")
+        && !line.contains(&alice_fingerprint)));
+    assert!(
+        rows.iter()
+            .any(|line| line.starts_with("received\t") && line.contains("\tincoming\t"))
+    );
+    let promoted = query(&mut alice, &mut seed, "/knocks");
+    let link = format!("contact-link\t{request}\t{thread_id}\t-");
+    assert!(promoted.contains(&link));
+    assert!(!promoted.iter().any(|line| line.starts_with("Pending\t")));
     bob_live.stop();
     alice.stop();
     let inbound = successful_text(session(&bob, "--interactive", &[], "/knocks\n/quit\n"));
@@ -306,6 +383,7 @@ fn independent_identities_deliver_a_knock_through_a_udp_seed() {
         "{inbound}"
     );
     let outbound = successful_text(session(&alice_data, "--plain", &[], "/knocks\n/quit\n"));
+    assert!(outbound.lines().any(|line| line == link));
     assert!(
         outbound
             .lines()

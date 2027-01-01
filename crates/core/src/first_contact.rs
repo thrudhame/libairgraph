@@ -26,10 +26,12 @@ use zeroize::{Zeroize, Zeroizing};
 mod wal;
 pub(crate) use wal::wall_epoch;
 pub use wal::{
-    AcceptanceCandidate, AcceptedKnock, CandidateRoot, InboundKnock, OutboundKnock, ReplyDrop,
+    AcceptanceCandidate, AcceptedKnock, CandidateRoot, ContactStatus, InboundKnock, OutboundKnock,
+    PendingContact, ReplyDrop, TerminalKnock, TerminalReason,
 };
 
 pub mod accept;
+pub mod card_mailbox;
 
 /// Fixed contact-card profile rung; independent of conversation k-control.
 pub(crate) const M1_CARD_DEPTH: u16 = 12;
@@ -58,11 +60,41 @@ fn contact_shelf(
     Shelf::cut(depth, digest?).ok_or(CryptoError::InvalidEncoding)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KnockTerms {
     pub epoch_hours: u64,
     pub window_hours: u64,
     pub intro: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for KnockTerms {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KnockTerms")
+            .field("epoch_hours", &self.epoch_hours)
+            .field("window_hours", &self.window_hours)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KnockTerms {
+    fn fields(&self) -> [Value; 3] {
+        [
+            Value::Uint(self.epoch_hours),
+            Value::Uint(self.window_hours),
+            self.intro.as_deref().map_or(Value::Null, b),
+        ]
+    }
+
+    fn from_fields(fields: &[Value]) -> Result<Self, WireError> {
+        Ok(Self {
+            epoch_hours: fields[0].uint()?,
+            window_hours: fields[1].uint()?,
+            intro: match &fields[2] {
+                Value::Null => None,
+                intro => Some(intro.bytes()?.to_vec()),
+            },
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -78,6 +110,16 @@ pub struct KnockOffer {
 }
 
 impl KnockOffer {
+    fn thread_id(&self) -> Result<[u8; 32], CryptoError> {
+        let mut thread = Value::Array(vec![
+            b(self.reply_entropy.as_bytes()),
+            b(&self.ephemeral_public),
+        ]);
+        let id = hash_canonical(&thread);
+        erase_value(&mut thread);
+        id
+    }
+
     fn transcript_1(&self, card_hash: [u8; 32], ct_1: &[u8; 1088]) -> Value {
         let mut transcript = vec![b(&card_hash), b(ct_1)];
         transcript.extend(self.fields());
@@ -85,7 +127,7 @@ impl KnockOffer {
     }
 
     fn fields(&self) -> Vec<Value> {
-        vec![
+        let mut fields = vec![
             self.sender.value(),
             Value::Uint(self.generation),
             self.cert.value(),
@@ -93,10 +135,9 @@ impl KnockOffer {
             b(&self.pq_public),
             b(&self.stream_index),
             b(self.reply_entropy.as_bytes()),
-            Value::Uint(self.terms.epoch_hours),
-            Value::Uint(self.terms.window_hours),
-            self.terms.intro.as_deref().map_or(Value::Null, b),
-        ]
+        ];
+        fields.extend(self.terms.fields());
+        fields
     }
 
     fn from_fields(fields: &[Value]) -> Result<Self, WireError> {
@@ -108,14 +149,7 @@ impl KnockOffer {
             pq_public: fields[4].fixed()?,
             stream_index: fields[5].fixed()?,
             reply_entropy: Secret::new(fields[6].fixed()?),
-            terms: KnockTerms {
-                epoch_hours: fields[7].uint()?,
-                window_hours: fields[8].uint()?,
-                intro: match &fields[9] {
-                    Value::Null => None,
-                    intro => Some(intro.bytes()?.to_vec()),
-                },
-            },
+            terms: KnockTerms::from_fields(&fields[7..])?,
         })
     }
 
@@ -138,6 +172,13 @@ pub struct KnockThread {
     pub keys: KnockKeys,
 }
 
+impl Drop for KnockThread {
+    fn drop(&mut self) {
+        // The private key fields zeroize themselves; ct_1 is a plain array.
+        self.ct_1.zeroize();
+    }
+}
+
 #[derive(Debug)]
 pub struct KnockKeys {
     pub thread_id: [u8; 32],
@@ -153,12 +194,6 @@ impl KnockKeys {
         es: &Secret<32>,
         pq_1: &Secret<32>,
     ) -> Result<Self, CryptoError> {
-        let mut thread = Value::Array(vec![
-            b(offer.reply_entropy.as_bytes()),
-            b(&offer.ephemeral_public),
-        ]);
-        let thread_id = hash_canonical(&thread);
-        erase_value(&mut thread);
         let transcript = offer.transcript_1(card_hash, ct_1);
         let transcript_hash = hash_canonical(&transcript);
         let knock = derive_secret(
@@ -166,7 +201,7 @@ impl KnockKeys {
             vec![b(es.as_bytes()), transcript, b(pq_1.as_bytes())],
         )?;
         Ok(Self {
-            thread_id: thread_id?,
+            thread_id: offer.thread_id()?,
             transcript_hash: transcript_hash?,
             knock,
         })
@@ -196,6 +231,38 @@ pub struct OpenedKnock {
     pub keys: KnockKeys,
 }
 
+// Only fixed-width byte strings are unknown at admission. Measure the real
+// sender, certificate and terms with the same encoder used on every drop.
+fn check_intent(
+    sender: &SelfIdentity,
+    recipient: Card,
+    terms: &KnockTerms,
+) -> Result<(), CryptoError> {
+    if sender.card().persona_pub == recipient.persona_pub {
+        return Err(CryptoError::InvalidKey);
+    }
+    check_authored_knock_terms(terms)?;
+    check_offer_size(&KnockOffer {
+        sender: sender.card(),
+        generation: 1,
+        cert: sender.local().cert,
+        ephemeral_public: [0; 32],
+        pq_public: [0; 1184],
+        stream_index: [0; 16],
+        reply_entropy: Secret::new([0; 16]),
+        terms: terms.clone(),
+    })
+}
+
+fn check_offer_size(offer: &KnockOffer) -> Result<(), CryptoError> {
+    // Reserve the widest posted_epoch so a later re-drop still fits.
+    let (capacity, _) = knock_capacity()?;
+    if payload_bytes(offer, u64::MAX, &[0; POW_INNER_WIDTH], [0; 32]).len() > capacity {
+        return Err(CryptoError::InvalidEncoding);
+    }
+    Ok(())
+}
+
 pub fn build_knock_thread(
     sender: &SelfIdentity,
     recipient: Card,
@@ -203,11 +270,7 @@ pub fn build_knock_thread(
     terms: KnockTerms,
     entropy: &mut dyn Entropy,
 ) -> Result<KnockThread, CryptoError> {
-    let sender_card = sender.card();
-    if sender_card.persona_pub == recipient.persona_pub {
-        return Err(CryptoError::InvalidKey);
-    }
-    check_authored_knock_terms(&terms)?;
+    check_intent(sender, recipient, &terms)?;
     let recipient_public = PersonaPublic::from_ed25519(&recipient.persona_pub)?;
     let key = CheckedEncapsulationKey::parse(recipient_key)?;
     if pq_fingerprint(recipient_key)? != recipient.pq_fp {
@@ -217,7 +280,7 @@ pub fn build_knock_thread(
     let pq_seed = draw_secret(entropy)?;
     let pq = PqCompanion::from_seed(Secret::new(*pq_seed.as_bytes()));
     let offer = KnockOffer {
-        sender: sender_card,
+        sender: sender.card(),
         generation: 1,
         cert: sender.local().cert,
         ephemeral_public: *ephemeral.public_key().as_bytes(),
@@ -226,12 +289,6 @@ pub fn build_knock_thread(
         reply_entropy: draw_secret(entropy)?,
         terms,
     };
-    // Reserve the widest posted_epoch encoding so a later re-drop never
-    // outgrows the intro budget it was admitted under.
-    let (capacity, _) = knock_capacity()?;
-    if payload_bytes(&offer, u64::MAX, &[0; POW_INNER_WIDTH], [0; 32]).len() > capacity {
-        return Err(CryptoError::InvalidEncoding);
-    }
     let encapsulation = key.encapsulate_with_entropy(&draw_secret(entropy)?);
     let es = ephemeral.agree_persona(&recipient_public)?;
     let keys = KnockKeys::derive(
@@ -975,6 +1032,10 @@ mod tests {
         assert_eq!(encoded_len(&offer), capacity);
         let (card, key) = target(&f.bob);
         let mut entropy = TestEntropy(29);
+        let admitted =
+            PendingContact::submit(&f.alice, card, None, offer.terms.clone(), &mut entropy)
+                .unwrap();
+        assert_eq!(admitted.terms, offer.terms);
         let largest = build_knock_thread(&f.alice, card, &key, offer.terms, &mut entropy).unwrap();
         let boxed = seal_knock_drop(&largest, u64::MAX, DEPTH, &mut entropy).unwrap();
         let opened = open_knock_drop(&f.bob, u64::MAX, DEPTH, &boxed).unwrap();
@@ -983,7 +1044,12 @@ mod tests {
             intro: Some(vec![0; max_intro + 1]),
             ..terms()
         };
+        let before = entropy.0;
+        assert!(
+            PendingContact::submit(&f.alice, card, None, oversized.clone(), &mut entropy).is_err()
+        );
         assert!(build_knock_thread(&f.alice, card, &key, oversized, &mut entropy).is_err());
+        assert_eq!(entropy.0, before);
     }
 
     #[test]

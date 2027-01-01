@@ -19,7 +19,17 @@ fn network_wall(edition: u64) -> WallTime {
 }
 
 fn crossed(epochs: &[u64], accepted_at: u64, latest: u64) -> (Node, Sequence, Conversation) {
+    crossed_with_target(epochs, accepted_at, latest, None)
+}
+
+fn crossed_with_target(
+    epochs: &[u64],
+    accepted_at: u64,
+    latest: u64,
+    target: Option<crate::identity::SelfIdentity>,
+) -> (Node, Sequence, Conversation) {
     let (mut alice, mut entropy, _, bob, _) = contacts();
+    let bob = target.unwrap_or(bob);
     alice.online = false;
     alice.rings.clear();
     alice.config.max_counter_trials = 2;
@@ -178,6 +188,98 @@ fn drive_to_install(alice: &mut Node, entropy: &mut Sequence) -> Option<Effects>
 }
 
 #[test]
+fn succession_checks_the_witness_owner_and_retains_only_installed_history() {
+    use crate::first_contact::card_mailbox::{CardSweep, first_path_fixture, forward_fixture};
+    for settled in [false, true] {
+        let target = provision_fresh_identity(&Secret::new([7; 32]), Secret::new([8; 32])).unwrap();
+        let (mut alice, mut entropy, mut bob) =
+            crossed_with_target(&[N, N + 1], N, N + 1, Some(target));
+        let path = first_path_fixture();
+        assert_eq!(path.card(), alice.state.outbound_knocks[0].thread.recipient);
+        alice.state.outbound_knocks[0].path = path.clone();
+        let tick = first_contact_epoch(N + 1, 8).unwrap();
+        let body = signed_b_box(
+            &mut bob,
+            tick,
+            EntryBody::Content(Zeroizing::new(b"history".to_vec())),
+            0,
+            &mut entropy,
+        );
+        add_retained(&mut alice, &[&body]);
+        alice.state.acceptance_candidates[0].accepted.roster[0].generation = 2;
+        assert!(drive_to_install(&mut alice, &mut entropy).is_none());
+        assert!(alice.candidate_read_cut.is_empty() && alice.candidate_bodies.is_empty());
+        alice.state.acceptance_candidates[0].accepted.roster[0].generation = 1;
+        let now = alice.last_clock;
+        let delayed = if settled {
+            let write = drive_to_install(&mut alice, &mut entropy).unwrap();
+            let installed = phase2_checkpoint(&write);
+            assert!(matches!(
+                installed.acceptance_candidates[0].root,
+                CandidateRoot::Settled {
+                    witness: Some(_),
+                    ..
+                }
+            ));
+            alice = Node::new(alice.config).unwrap();
+            alice.last_clock = now;
+            alice.install_restored(installed);
+            None
+        } else {
+            let work = alice.step(Input::ClockAdvanced, now, &mut entropy).unwrap();
+            assert!(alice.candidate_bodies.contains_key(&body.conv_id));
+            Some(
+                work.into_iter()
+                    .find_map(|effect| match effect {
+                        Effect::ArmDeadline(d)
+                            if matches!(alice.deadlines[&d.token], Task::CandidateWitness) =>
+                        {
+                            Some(d.token)
+                        }
+                        _ => None,
+                    })
+                    .unwrap(),
+            )
+        };
+        let mut sweep = CardSweep::new(&path, N + 1, None).unwrap();
+        sweep
+            .observe(&forward_fixture(N + 1, false, &mut entropy))
+            .unwrap();
+        let erase = alice.finish_live_contact(0, &sweep).unwrap().unwrap();
+        let (mut image, receipt) = c16_checkpoint(&erase);
+        assert!(image.outbound_knocks.is_empty());
+        assert_eq!(image.conversations.contains_key(&body.conv_id), settled);
+        if let Some(token) = delayed {
+            assert!(image.acceptance_candidates.is_empty());
+            assert!(alice.candidate_bodies.is_empty() && alice.candidate_read_cut.is_empty());
+            alice.step(receipt, now, &mut entropy).unwrap();
+            alice
+                .step(Input::Deadline(token), now, &mut entropy)
+                .unwrap();
+            assert!(alice.state.conversations.is_empty());
+        } else {
+            assert!(
+                image
+                    .batch
+                    .remaining
+                    .as_ref()
+                    .unwrap()
+                    .contains(&body.boxed.id())
+            );
+            assert!(image.held.iter().any(|(_, boxed, received)| {
+                boxed.body_hash() == body.boxed.body_hash() && *received == body.received
+            }));
+            let CandidateRoot::Settled { witness, .. } = &mut image.acceptance_candidates[0].root
+            else {
+                unreachable!()
+            };
+            witness.as_mut().unwrap().entry_id[0] ^= 1;
+            assert!(Snapshot::decode(image.encode(alice.config.state_limit).unwrap()).is_err());
+        }
+    }
+}
+
+#[test]
 fn crossed_witness_selects_only_posted_roots_and_resumes_burned_counters() {
     for (posted, accepted_at, latest) in [
         (vec![N, N + 1], N, N + 1),
@@ -243,7 +345,19 @@ fn crossed_witness_selects_only_posted_roots_and_resumes_burned_counters() {
 
 #[test]
 fn crossed_witness_holds_admission_and_reopens_the_install_image_with_historical_bodies() {
-    let (mut alice, mut entropy, mut bob) = crossed(&[N, N + 1], N, N + 1);
+    reopen_witness_history(false);
+}
+
+#[test]
+fn succession_reopens_witness_history_and_delivers_both_messages() {
+    reopen_witness_history(true);
+}
+
+fn reopen_witness_history(retire: bool) {
+    use crate::first_contact::card_mailbox::{CardSweep, forward_fixture};
+    let target = retire
+        .then(|| provision_fresh_identity(&Secret::new([7; 32]), Secret::new([8; 32])).unwrap());
+    let (mut alice, mut entropy, mut bob) = crossed_with_target(&[N, N + 1], N, N + 1, target);
     let conv_id = bob.knowledge.conv_id;
     let tick = first_contact_epoch(N + 1, 8).unwrap();
     let cert = bob.author.as_ref().unwrap().identity.local.cert;
@@ -340,9 +454,24 @@ fn crossed_witness_holds_admission_and_reopens_the_install_image_with_historical
         }
     ));
 
+    let installed = if retire {
+        alice = Node::new(alice.config).unwrap();
+        alice.last_clock = clock;
+        alice.install_restored(installed);
+        let mut sweep = CardSweep::new(&alice.state.outbound_knocks[0].path, N + 1, None).unwrap();
+        sweep
+            .observe(&forward_fixture(N + 1, false, &mut entropy))
+            .unwrap();
+        let erase = alice.finish_live_contact(0, &sweep).unwrap().unwrap();
+        let (image, _) = c16_checkpoint(&erase);
+        assert!(image.outbound_knocks.is_empty());
+        image
+    } else {
+        installed
+    };
     let mut restarted = Node::new(alice.config).unwrap();
     let image = installed.encode(restarted.config.state_limit).unwrap();
-    assert_eq!(image.version, SchemaVersion(30));
+    assert_eq!(image.version, SchemaVersion(31));
     let restored = restarted
         .step(Input::Restore(image), clock, &mut entropy)
         .unwrap();

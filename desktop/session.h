@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QProcess>
 #include <QQueue>
+#include <QSet>
 #include <QSettings>
 #include <QTimer>
 #include <QUrl>
@@ -30,11 +31,15 @@ class Session : public QObject
     Q_PROPERTY(QString draft READ draft WRITE setDraft NOTIFY changed)
     Q_PROPERTY(QString defaultKit READ defaultKit CONSTANT)
     Q_PROPERTY(QString lastKit READ lastKit NOTIFY changed)
+    Q_PROPERTY(QVariantMap lastOptions READ lastOptions NOTIFY changed)
+    Q_PROPERTY(bool acting READ acting NOTIFY changed)
     Q_PROPERTY(QString dialOutput READ dialOutput NOTIFY changed)
     Q_PROPERTY(QVariantList conversations READ conversations NOTIFY conversationsChanged)
     Q_PROPERTY(QVariantList knocks READ knocks NOTIFY knocksChanged)
     Q_PROPERTY(QVariantList messages READ messages NOTIFY messagesChanged)
     Q_PROPERTY(QVariantList submissions READ submissions NOTIFY submissionsChanged)
+    Q_PROPERTY(QVariantMap activity READ activity NOTIFY activityChanged)
+    Q_PROPERTY(bool activityFailed READ activityFailed NOTIFY activityChanged)
 public:
     explicit Session(QObject *parent = nullptr);
     ~Session() override;
@@ -56,22 +61,30 @@ public:
     void setDraft(const QString &text);
     QString defaultKit() const;
     QString lastKit() const;
+    QVariantMap lastOptions() const { return m_lastOptions; }
+    bool acting() const { return m_acting; }
     QString dialOutput() const;
     QVariantList conversations() const { return m_conversations; }
     QVariantList knocks() const { return m_knocks; }
     QVariantList messages() const { return m_messages; }
     QVariantList submissions() const { return m_submissions; }
+    QVariantMap activity() const { return m_activity; }
+    bool activityFailed() const { return m_activityFailed; }
     void setProgram(const QString &program) { m_program = program; }
     Q_INVOKABLE QString folderPath(const QUrl &url) const { return url.toLocalFile(); }
     Q_INVOKABLE void start(const QString &kit, const QVariantMap &options = {});
+    Q_INVOKABLE void resume();
     Q_INVOKABLE void close();
     Q_INVOKABLE void refresh();
+    Q_INVOKABLE void watchActivity(bool visible);
+    Q_INVOKABLE void refreshActivity();
     Q_INVOKABLE void selectConversation(const QString &id);
     Q_INVOKABLE void send(const QString &id, const QString &text);
     Q_INVOKABLE void sendToId(const QString &id, const QString &text);
     Q_INVOKABLE void rename(const QString &id, const QString &name);
-    Q_INVOKABLE void invite(const QString &card, const QString &intro);
+    Q_INVOKABLE void invite(const QString &card, const QString &intro, const QString &nickname = {});
     Q_INVOKABLE void accept(const QString &thread);
+    Q_INVOKABLE void cancel(const QString &request);
     Q_INVOKABLE void historyCount(int count);
     Q_INVOKABLE void probe(int count);
     Q_INVOKABLE void showHelp();
@@ -82,7 +95,12 @@ signals:
     void knocksChanged();
     void messagesChanged();
     void submissionsChanged();
+    void activityChanged();
     void stopped();
+    void opened();
+    void invitationSaved(const QString &request);
+    void invitationAccepted(const QString &id);
+    void namingFinished(const QString &id, const QString &message);
     void operationFinished(const QString &kind, bool ok);
 private:
     struct Batch {
@@ -93,6 +111,7 @@ private:
         QStringList lines;
         int submission = -1;
         bool fromComposer = false;
+        bool discarded = false;
     };
     void readOutput();
     void handleLine(const QString &line);
@@ -112,6 +131,13 @@ private:
     void saveSubmissions();
     void updateSubmission(const Batch &batch, bool ok);
     bool userAction() const;
+    void contactAction(const QString &kind, const QString &id, const QString &command,
+                       const QString &text = {});
+    bool applyInvitations(const QStringList &lines);
+    QString kitKey(const QString &group) const;
+    void saveNames();
+    void queueName(const QString &id, const QString &name);
+    void finishName(const Batch &batch, bool ok);
 
     QProcess m_process;
     QProcess m_dial;
@@ -126,6 +152,14 @@ private:
     bool m_stopping = false;
     bool m_serveOnly = false;
     bool m_refreshQueued = false;
+    bool m_watchingActivity = false;
+    bool m_activityFailed = false;
+    QVariantMap m_activity;
+    bool m_acting = false;
+    bool m_hasKit = false;
+    bool m_listValid = false;
+    QVariantMap m_options, m_lastOptions, m_names;
+    QSet<QString> m_namedSinceList;
     int m_tableRows = 0;
     int m_historyCount = 20;
     QString m_program, m_kit, m_lastKit, m_network = "stopped", m_diagnostic;

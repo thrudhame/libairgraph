@@ -1,7 +1,10 @@
 use crate::mode::Mode;
 use crate::{history, local_time};
 use airgraph_chat_contacts::{Id, hex};
-use airgraph_transport::{ContactRole, ConversationCapability, ConversationState, KnockInfo};
+use airgraph_transport::{
+    ContactRole, ContactStatus, ConversationCapability, ConversationState, KnockInfo,
+    WaitingContact,
+};
 use std::borrow::Cow;
 use std::io::{self, Write};
 
@@ -194,6 +197,39 @@ fn knock_intro(intro: &[u8]) -> String {
     )
 }
 
+pub fn pending_knock(
+    out: &mut impl Write,
+    mode: Mode,
+    prefix: &str,
+    row: &WaitingContact,
+) -> io::Result<()> {
+    let (state, detail) = match row.status {
+        ContactStatus::Checking => ("checking", "Checking for a current contact key"),
+        ContactStatus::Unavailable => ("pq-key-unavailable", "Contact key unavailable; will retry"),
+        ContactStatus::Conflict => ("conflict", "Conflicting verified successions"),
+    };
+    match mode {
+        Mode::Plain => writeln!(
+            out,
+            "Pending\t{}\t{}\t{state}\t{}",
+            hex(&row.request_id),
+            hex(&row.persona_fingerprint),
+            row.intro.as_deref().map_or_else(String::new, knock_intro),
+        ),
+        Mode::Interactive => {
+            knock_description(
+                out,
+                "Pending",
+                prefix,
+                &row.persona_fingerprint,
+                false,
+                row.intro.as_deref(),
+            )?;
+            writeln!(out, " [{detail}; /cancel {prefix}]")
+        }
+    }
+}
+
 pub fn knock_row(
     out: &mut impl Write,
     mode: Mode,
@@ -202,11 +238,18 @@ pub fn knock_row(
     role: ContactRole,
     linked: bool,
 ) -> io::Result<()> {
-    let (label, state) = match (role, linked) {
-        (ContactRole::Requester, false) => ("Outbound", "outbound"),
-        (ContactRole::Requester, true) => ("Outbound", "reply-received"),
-        (ContactRole::Accepter, false) => ("Inbound", "unverified"),
-        (ContactRole::Accepter, true) => ("Inbound", "accepted"),
+    use airgraph_transport::KnockDisposition::*;
+    let label = match role {
+        ContactRole::Requester => "Outbound",
+        ContactRole::Accepter => "Inbound",
+    };
+    let state = match (row.disposition, role, linked) {
+        (Conflict, _, _) => "conflict",
+        (Expired { retired: true }, _, _) | (Expired { .. }, _, false) => "expired",
+        (_, ContactRole::Requester, true) => "reply-received",
+        (_, ContactRole::Accepter, true) => "accepted",
+        (Normal, ContactRole::Requester, false) => "outbound",
+        (Normal, ContactRole::Accepter, false) => "unverified",
     };
     match mode {
         Mode::Plain => writeln!(
@@ -225,7 +268,7 @@ pub fn knock_row(
                 role == ContactRole::Accepter,
                 row.intro.as_deref(),
             )?;
-            if linked {
+            if linked || row.disposition != Normal {
                 write!(out, " [{state}]")?;
             }
             writeln!(out)

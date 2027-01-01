@@ -397,7 +397,7 @@ impl Node {
         Ok(())
     }
 
-    fn ensure_reader_pull(
+    pub(super) fn ensure_reader_pull(
         &mut self,
         ring: &ReaderPullRing,
         shelf: Shelf,
@@ -407,13 +407,16 @@ impl Node {
         entropy: &mut dyn Entropy,
     ) -> Result<PullId, StepError> {
         if let Some(id) = self.active_reader_pull(ring.context, shelf) {
+            let gate_only = self.contact_gate.exclusive(id);
+            self.contact_gate.share(id);
             let discovery = self.pulls.get_mut(&id).expect("active reader pull");
             discovery.priority = discovery.priority.max(priority);
             if reconnect
-                && self
-                    .candidate_pulls
-                    .get(&id)
-                    .is_some_and(|work| work.exclusive)
+                && (gate_only
+                    || self
+                        .candidate_pulls
+                        .get(&id)
+                        .is_some_and(|work| work.exclusive))
             {
                 discovery.pull.track_reconnect();
                 self.reconnect_inventory

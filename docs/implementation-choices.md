@@ -163,7 +163,7 @@ reports `cohort`, `observed_heartbeats` and the largest counted content ID in
 in `largest_id`. These are operands for an application diagnostic; core
 computes no ratio or verdict and uses neither operand to make decisions.
 
-Runtime schema 30 stores the device's live read depth, box-count sample
+Runtime schema 31 stores the device's live read depth, box-count sample
 window, and latest evaluated family boundary. Earlier schemas are refused
 before repair with `unsupported store schema, re-provision`.
 
@@ -226,6 +226,23 @@ syntax/help errors; only a recognized version operation returns `Command`.
 hook is a staged Git source/whitespace check only; guest fmt/clippy/tests
 and cold-start remain separate gates. Portability linker settings are not
 chosen yet in `.cargo/config.toml`; C15 owns that configuration.
+
+## Runtime schema 31: compact contact requests
+
+The pilot accepts only compact cards. The pre-thread journal keeps terms,
+the local request ID, public card path, wait state and any verified conflict
+evidence. A library request can also supply the matching public key. No
+thread secrets exist until the current pull completes across all participating
+rings. Signed succession takes priority over a key and restarts the check;
+missing keys wait. A single checkpoint replaces the request with a live
+thread before release. Outbound rows tag live threads and terminal records,
+both retaining the request ID when submitted locally. A terminal record
+cannot send. Only a settled opening retains an outcome receipt.
+
+Local authors remain at generation 1. A bare remote card requires a nonzero
+authenticated generation; a verified path binds the actual recipient and
+generation. Local rotation and the remaining `W_ALARM` erase policy are
+unresolved. This schema has no migration or alternate tuple shapes.
 
 ## Runtime snapshot schema 7
 

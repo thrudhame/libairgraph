@@ -224,6 +224,11 @@ impl Node {
         &mut self,
         read: &mut ReadBoxBody<'_>,
     ) -> Result<Effects, StepError> {
+        // Deadline dispatch precedes the step drain. Let it reconcile the
+        // fence first; surviving witnesses are rearmed in the epilogue.
+        if self.contact_gate.completed().is_some() {
+            return Ok(Vec::new());
+        }
         self.probe_candidate_retained(read);
         if !self.candidate_retained.is_empty() {
             return Ok(Vec::new());

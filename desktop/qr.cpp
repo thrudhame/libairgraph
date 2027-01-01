@@ -7,22 +7,36 @@
 #include <QVideoFrame>
 #include <ZXing/BarcodeFormat.h>
 #include <ZXing/BitMatrix.h>
+#include <ZXing/CharacterSet.h>
 #include <ZXing/ImageView.h>
 #include <ZXing/MultiFormatWriter.h>
 #include <ZXing/ReadBarcode.h>
 #include <ZXing/ReaderOptions.h>
 
 #include <exception>
+#include <limits>
+
+namespace {
+constexpr int modules = 41 + 2 * 4; // Version 6 with a four-module quiet zone.
+}
 
 QImage CardQr::encode(const QString &text, int modulePixels)
 {
-    if (!Plain::cardShape(text) || modulePixels < 1)
+    const auto bytes = Plain::cardBytes(text);
+    if (bytes.isEmpty() || modulePixels < 1 || modulePixels > std::numeric_limits<int>::max() / modules)
         return {};
-    // ZXing 2.3 maps levels 3 and 4 to QR ECC M. Generate native modules,
-    // including four quiet modules on every edge; scale only by an integer.
+    // ZXing 2.3's default text encoder rejects the CBOR 0x83. BINARY widens
+    // one unsigned byte per character and keeps the ECI outside the payload.
+    const auto *data = reinterpret_cast<const unsigned char *>(bytes.constData());
+    const std::wstring payload(data, data + bytes.size());
     auto matrix = ZXing::MultiFormatWriter(ZXing::BarcodeFormat::QRCode)
-                      .setEccLevel(3).setMargin(4).encode(text.toStdString(), 0, 0);
+                      .setEncoding(ZXing::CharacterSet::BINARY)
+                      .setEccLevel(3).setMargin(4).encode(payload, 0, 0);
+    if (matrix.width() != modules || matrix.height() != modules)
+        return {};
     QImage image(matrix.width() * modulePixels, matrix.height() * modulePixels, QImage::Format_RGB32);
+    if (image.isNull())
+        return {};
     image.fill(Qt::white);
     for (int y = 0; y < matrix.height(); ++y)
         for (int x = 0; x < matrix.width(); ++x)
@@ -40,15 +54,22 @@ QString CardQr::decode(const QImage &image)
     if (image.isNull())
         return {};
     const auto gray = image.convertToFormat(QImage::Format_Grayscale8);
+    if (gray.isNull())
+        return {};
     const auto barcode = ZXing::ReadBarcode(
         ZXing::ImageView(gray.constBits(), gray.width(), gray.height(), ZXing::ImageFormat::Lum,
                          gray.bytesPerLine()),
         ZXing::ReaderOptions().setFormats(ZXing::BarcodeFormat::QRCode).setTryHarder(true));
     if (!barcode.isValid())
         return {};
-    return QString::fromStdString(barcode.text());
+    const auto &bytes = barcode.bytes();
+    return Plain::cardText(QByteArray(reinterpret_cast<const char *>(bytes.data()), int(bytes.size())));
 }
 
+int CardTools::displaySize(int available) const
+{
+    return modules * qBound(0, available / modules, 6);
+}
 bool CardTools::setCard(const QString &text)
 {
     try {
@@ -62,35 +83,41 @@ bool CardTools::setCard(const QString &text)
     emit changed();
     return !m_image.isNull();
 }
+void CardTools::reset()
+{
+    m_image = {};
+    ++m_revision;
+    clearReview();
+}
 void CardTools::clearReview()
 {
     m_review.clear();
     m_error.clear();
     emit changed();
 }
-bool CardTools::reviewText(const QString &text)
+bool CardTools::rejectReview(const QString &message)
 {
     m_review.clear();
-    m_error = Plain::cardShape(text) ? QString() : "Not a complete single-line Airgraph contact card.";
-    if (m_error.isEmpty())
-        m_review = text;
+    m_error = message;
     emit changed();
-    return !m_review.isEmpty();
+    return false;
+}
+bool CardTools::reviewText(const QString &text)
+{
+    if (!Plain::cardShape(text))
+        return rejectReview("Not a complete single-line Airgraph contact card.");
+    m_review = text;
+    m_error.clear();
+    emit changed();
+    return true;
 }
 bool CardTools::openImage(const QUrl &url)
 {
-    clearReview();
-    if (!url.isLocalFile()) {
-        m_error = "Choose a local QR image file.";
-        emit changed();
-        return false;
-    }
+    if (!url.isLocalFile())
+        return rejectReview("Choose a local QR image file.");
     const QImage image(url.toLocalFile());
-    if (image.isNull()) {
-        m_error = "Could not read the QR image. Choose a readable image file.";
-        emit changed();
-        return false;
-    }
+    if (image.isNull())
+        return rejectReview("Could not read the QR image. Choose a readable image file.");
     return reviewText(CardQr::decode(image));
 }
 bool CardTools::saveImage(const QUrl &url)
@@ -99,6 +126,22 @@ bool CardTools::saveImage(const QUrl &url)
     m_error = ok ? QString() : "Could not save QR PNG. Choose a writable local file.";
     emit changed();
     return ok;
+}
+bool CardTools::copyImage()
+{
+    if (m_image.isNull())
+        return false;
+    QGuiApplication::clipboard()->setImage(m_image);
+    m_error.clear();
+    emit changed();
+    return true;
+}
+bool CardTools::pasteImage()
+{
+    const auto text = CardQr::decode(QGuiApplication::clipboard()->image());
+    if (text.isEmpty())
+        return rejectReview("No readable Airgraph QR image on the clipboard. Copy it again or open an image.");
+    return reviewText(text);
 }
 void CardTools::copy(const QString &text) { QGuiApplication::clipboard()->setText(text); }
 QImage CardImageProvider::requestImage(const QString &, QSize *size, const QSize &)

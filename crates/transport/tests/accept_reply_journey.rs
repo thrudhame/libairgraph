@@ -1,10 +1,12 @@
 use airgraph_core::contract::{ByteLimit, WallTime};
+use airgraph_core::events::PrimaryKind;
 use airgraph_core::first_contact::card_shelf;
 use airgraph_core::identity::{author_fingerprint, cert_digest, decode_shareable_card};
 use airgraph_core::receiver::{VerifiedEntry, verify_open_entry};
 use airgraph_core::recovery::{Conversation, Snapshot};
 use airgraph_core::tenant::{Shelf, VerifiedBox};
 use airgraph_store::{BoxRole, FileStore, OpenMode};
+use airgraph_transport::activity::{Kind, Ownership};
 use airgraph_transport::blocking::{BlockingNode, BlockingOptions, BlockingRing, ReaderLevers};
 use airgraph_transport::driver::{Output, recover_reference_snapshot};
 use airgraph_transport::provision::provision_fresh_kit;
@@ -157,6 +159,84 @@ impl Seed {
     }
 }
 
+fn invitation_line(observation: &PolicyObservation) -> Option<String> {
+    let (proof, epoch, shelf, peer, id) = match observation {
+        PolicyObservation::PrimaryAccepted {
+            id,
+            peer,
+            shelf,
+            epoch,
+            kind: PrimaryKind::Invitation,
+        } => ("invitation-accepted", epoch, shelf, peer, id),
+        PolicyObservation::PrimaryHeld {
+            id,
+            peer,
+            shelf,
+            epoch,
+            kind: PrimaryKind::Invitation,
+        } => ("invitation-held", epoch, shelf, peer, id),
+        _ => return None,
+    };
+    Some(format!(
+        "{proof} {epoch} {} {} {}",
+        shelf_name(*shelf),
+        hex(peer),
+        hex(id)
+    ))
+}
+
+fn invitation_at<'a>(line: &'a str, target: &str, peers: &[&str]) -> Option<(&'a str, &'a str)> {
+    let (proof, tail) = line.split_once(' ')?;
+    if !matches!(proof, "invitation-accepted" | "invitation-held") {
+        return None;
+    }
+    let (peer, id) = tail.strip_prefix(target)?.split_once(' ')?;
+    peers.contains(&peer).then_some((peer, id))
+}
+
+#[test]
+fn invitation_custody_requires_an_invitation_at_the_expected_holder_shelf_and_epoch() {
+    let id = [1; 32];
+    let peer = [2; 32];
+    let shelf = Shelf::cut(CARD_DEPTH, [3; 32]).unwrap();
+    let epoch = JOURNEY_EPOCH;
+    let target = format!("{epoch} {} ", shelf_name(shelf));
+    let holder = hex(&peer);
+    let accepted = |kind| PolicyObservation::PrimaryAccepted {
+        id,
+        peer,
+        shelf,
+        epoch,
+        kind,
+    };
+    let held = |kind| PolicyObservation::PrimaryHeld {
+        id,
+        peer,
+        shelf,
+        epoch,
+        kind,
+    };
+    assert!(invitation_line(&accepted(PrimaryKind::Key)).is_none());
+    assert!(invitation_line(&held(PrimaryKind::Key)).is_none());
+    let accepted = invitation_line(&accepted(PrimaryKind::Invitation)).unwrap();
+    let held = invitation_line(&held(PrimaryKind::Invitation)).unwrap();
+    assert!(accepted.starts_with("invitation-accepted "));
+    assert!(held.starts_with("invitation-held "));
+    let next = format!("{} {} ", epoch + 1, shelf_name(shelf));
+    let other = Shelf::cut(CARD_DEPTH, [4; 32]).unwrap();
+    let wrong = format!("{epoch} {} ", shelf_name(other));
+    let unrelated = format!("data {target}{holder} {}", hex(&id));
+    assert!(invitation_at(&unrelated, &target, &[&holder]).is_none());
+    for line in [accepted, held] {
+        let (name, found) = invitation_at(&line, &target, &[&holder]).unwrap();
+        assert_eq!(name, holder);
+        assert_eq!(thread_id(found), id);
+        assert!(invitation_at(&line, &target, &["other"]).is_none());
+        assert!(invitation_at(&line, &next, &[&holder]).is_none());
+        assert!(invitation_at(&line, &wrong, &[&holder]).is_none());
+    }
+}
+
 fn report_output(output: Output) {
     use PolicyObservation::{
         AskIssued, DataVerified, IndexAccepted, PullFinished, RegisterAccepted,
@@ -269,7 +349,11 @@ fn report_output(output: Output) {
                 }
             }
             PullFinished { shelf, .. } => println!("finished {}", shelf_name(shelf)),
-            _ => {}
+            other => {
+                if let Some(line) = invitation_line(&other) {
+                    println!("{line}");
+                }
+            }
         },
         _ => {}
     }
@@ -298,6 +382,7 @@ fn reply_journey_child() {
     let mut clock = JourneyClock::with_origin(started, origin);
     let mut node = clock.open(options(Path::new(&path), bind, Some(seed)));
     node.enable_observations().unwrap();
+    node.enable_activity().unwrap();
     let (send, commands) = mpsc::channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
@@ -312,6 +397,16 @@ fn reply_journey_child() {
             Ok(line) => {
                 let (command, argument) = line.split_once(' ').unwrap_or((&line, ""));
                 match command {
+                    "activity" => {
+                        let snapshot = node.activity().unwrap().unwrap();
+                        for row in snapshot.rows {
+                            println!(
+                                "activity {:?} {} {} {:?}",
+                                row.kind, row.shelf, row.number, row.ownership
+                            );
+                        }
+                        println!("activity-end");
+                    }
                     "card" => println!("card {}", node.export_card().unwrap().unwrap()),
                     "list" => {
                         let states = node.list_conversation_states().unwrap();
@@ -435,10 +530,25 @@ impl Participant {
 
     #[track_caller]
     fn wait_for(&mut self, seed: &mut Seed, matches: impl Fn(&str) -> bool) -> String {
+        self.wait_since(seed, 0, matches)
+    }
+
+    fn mark(&mut self) -> usize {
+        self.transcript.extend(self.lines.try_iter());
+        self.transcript.len()
+    }
+
+    #[track_caller]
+    fn wait_since(
+        &mut self,
+        seed: &mut Seed,
+        mark: usize,
+        matches: impl Fn(&str) -> bool,
+    ) -> String {
         let deadline = Instant::now() + DELIVERY_WAIT;
         loop {
             self.transcript.extend(self.lines.try_iter());
-            if let Some(found) = self.transcript.iter().find(|line| matches(line)) {
+            if let Some(found) = self.transcript[mark..].iter().find(|line| matches(line)) {
                 return found.clone();
             }
             assert!(
@@ -448,6 +558,56 @@ impl Participant {
             );
             seed.poll();
         }
+    }
+
+    fn wait_invitation_custody(
+        &mut self,
+        seed: &mut Seed,
+        shelf: Shelf,
+        epoch: u64,
+        holders: &[&str],
+    ) -> (String, [u8; 32]) {
+        let target = format!("{epoch} {} ", shelf_name(shelf));
+        let line = self.wait_for(seed, |line| invitation_at(line, &target, holders).is_some());
+        let (peer, id) = invitation_at(&line, &target, holders).unwrap();
+        (peer.to_owned(), thread_id(id))
+    }
+
+    fn verify_invitation(
+        &mut self,
+        seed: &mut Seed,
+        shelf: Shelf,
+        (peer, id): &(String, [u8; 32]),
+    ) {
+        let route = format!("{peer} {}", shelf_name(shelf));
+        let prefix = format!("data {route} ");
+        let suffix = format!(" {}", hex(id));
+        let data = self.wait_for(seed, |line| {
+            line.starts_with(&prefix) && line.ends_with(&suffix)
+        });
+        let token = data
+            .strip_prefix(&prefix)
+            .unwrap()
+            .strip_suffix(&suffix)
+            .unwrap();
+        let get = format!("get {route} {token}");
+        assert!(
+            self.transcript
+                .iter()
+                .take_while(|line| **line != data)
+                .any(|line| *line == get)
+        );
+    }
+
+    fn assert_activity_arrival(&mut self, seed: &mut Seed) {
+        let mark = self.mark();
+        self.command("activity");
+        self.wait_since(seed, mark, |line| line == "activity-end");
+        assert!(
+            self.transcript[mark..].iter().any(|line| {
+                line.starts_with("activity Received ") && line.ends_with(" Incoming")
+            })
+        );
     }
 
     fn close(&mut self) {
@@ -465,14 +625,14 @@ impl Participant {
     }
 
     fn assert_reopened(&mut self, seed: &mut Seed, conv: [u8; 32]) {
+        let mark = self.mark();
         self.command("list");
         assert_eq!(
-            self.wait_for(seed, |line| line.starts_with("listed ")),
+            self.wait_since(seed, mark, |line| line.starts_with("listed ")),
             "listed 1"
         );
         assert!(
-            self.transcript
-                .contains(&format!("state {} Writable true true", hex(&conv)))
+            self.transcript[mark..].contains(&format!("state {} Writable true true", hex(&conv)))
         );
     }
 
@@ -697,6 +857,7 @@ fn reply_uses_tenant_custody_and_survives_both_process_restarts() {
     drop(sockets);
     let seed_path = temp.path().join("seed");
     let mut seed = Seed::open(options(&seed_path, seed_addr, None));
+    seed.node.enable_activity().unwrap();
     seed.node.start().unwrap();
     let deadline = Instant::now() + DELIVERY_WAIT;
     let (seed_id, epoch) = loop {
@@ -729,17 +890,37 @@ fn reply_uses_tenant_custody_and_survives_both_process_restarts() {
     alice.wait_for(&mut seed, |line| line.starts_with("ready "));
     alice.command(&format!("knock {}", &bob_card[5..]));
     alice.wait_for(&mut seed, |line| line == "queued");
-    let deadline = Instant::now() + DELIVERY_WAIT;
-    while seed.node.store_status().unwrap().held_for_others == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "seed never took custody of the invitation"
-        );
-        seed.poll();
-    }
+    let card = card_shelf(&bob_contact, epoch, CARD_DEPTH).unwrap();
+    let invitation = alice.wait_invitation_custody(&mut seed, card, epoch, &[&seed_id]);
+    let before = seed.node.activity().unwrap().unwrap();
 
     bob.command("start");
     let notice = bob.wait_for(&mut seed, |line| line.starts_with("knock "));
+    bob.verify_invitation(&mut seed, card, &invitation);
+    bob.assert_activity_arrival(&mut seed);
+    let deadline = Instant::now() + DELIVERY_WAIT;
+    loop {
+        seed.poll();
+        let after = seed.node.activity().unwrap().unwrap();
+        if before.rows.iter().any(|held| {
+            held.kind == Kind::Held
+                && held.ownership == Ownership::Unknown
+                && after.rows.contains(held)
+                && after.rows.iter().any(|row| {
+                    row.kind == Kind::Sent
+                        && row.shelf == held.shelf
+                        && row.number == held.number
+                        && row.ownership == held.ownership
+                        && !before.rows.contains(row)
+                })
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no retained, acknowledged DATA copy"
+        );
+    }
     let (thread, sender) = notice
         .strip_prefix("knock ")
         .unwrap()
@@ -754,20 +935,6 @@ fn reply_uses_tenant_custody_and_survives_both_process_restarts() {
     bob.command(&format!("accept {thread}"));
     bob.wait_for(&mut seed, |line| line == "accepted");
     bob.close();
-    let card = card_shelf(&bob_contact, epoch, CARD_DEPTH).unwrap();
-    let seed_data = format!("data {seed_id} {} ", shelf_name(card));
-    let invitations: Vec<_> = bob
-        .transcript
-        .iter()
-        .filter_map(|line| {
-            let (_, id) = line.strip_prefix(&seed_data)?.split_once(' ')?;
-            Some(thread_id(id))
-        })
-        .collect();
-    assert!(
-        !invitations.is_empty(),
-        "B never verified invitation DATA from the seed"
-    );
 
     let store = FileStore::open(&bob_path, OpenMode::Existing).unwrap();
     let saved = recovered(&store);
@@ -1004,8 +1171,7 @@ fn reply_uses_tenant_custody_and_survives_both_process_restarts() {
         .filter(|reference| reference.header.role == BoxRole::Indexer)
         .collect();
     assert!(indexers.iter().any(|reference| {
-        reference.header.placement == card_placement
-            && invitations.contains(&reference.header.protocol_id)
+        reference.header.placement == card_placement && reference.header.protocol_id == invitation.1
     }));
     assert!(
         indexers

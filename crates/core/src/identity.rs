@@ -45,34 +45,62 @@ impl From<CryptoError> for IdentityError {
 }
 
 const SHAREABLE_CARD_PREFIX: &str = "airgraph1:";
+const COMPACT_CARD_BYTES: usize = 103;
 // CBOR: array of two (1), Card (103), and ML-KEM-768 bstr (3 + 1184).
-const SHAREABLE_CARD_BYTES: usize = 1 + 103 + 3 + 1184;
+const SHAREABLE_CARD_BYTES: usize = 1 + COMPACT_CARD_BYTES + 3 + 1184;
+
+fn card_text(bytes: &[u8]) -> String {
+    let encoded = Base64UrlUnpadded::encode_string(bytes);
+    format!("{SHAREABLE_CARD_PREFIX}{encoded}")
+}
+
+/// The text form of the raw three-field card. Binary QR carries `card.encode()`.
+pub fn encode_compact_card(card: &Card) -> Result<String, IdentityError> {
+    PersonaPublic::from_ed25519(&card.persona_pub)?;
+    Ok(card_text(&card.encode()))
+}
 
 /// Encode the unsigned public card and its matching KEM key for sharing.
 pub fn encode_shareable_card(card: &Card, pq_pk: &[u8; 1184]) -> Result<String, IdentityError> {
     validate_shareable_card(card, pq_pk)?;
     let value = Value::Array(vec![card.value(), b(pq_pk)]);
-    let encoded = Base64UrlUnpadded::encode_string(&encode_canonical(&value));
-    Ok(format!("{SHAREABLE_CARD_PREFIX}{encoded}"))
+    Ok(card_text(&encode_canonical(&value)))
 }
 
 /// Parse a canonical shareable card. Trust in the persona still comes from the
 /// channel that delivered the card, not from proof of possession.
 pub fn decode_shareable_card(text: &str) -> Result<(Card, [u8; 1184]), IdentityError> {
+    let (card, key) = decode_contact_card(text)?;
+    Ok((card, key.ok_or(IdentityError::Wire)?))
+}
+
+/// Accept only a canonical raw card or the original bundled container.
+pub fn decode_contact_card(text: &str) -> Result<(Card, Option<[u8; 1184]>), IdentityError> {
     let encoded = text
         .strip_prefix(SHAREABLE_CARD_PREFIX)
         .ok_or(IdentityError::Wire)?;
     let mut bytes = [0; SHAREABLE_CARD_BYTES];
     let bytes = Base64UrlUnpadded::decode(encoded, &mut bytes).map_err(|_| IdentityError::Wire)?;
+    if bytes.len() == COMPACT_CARD_BYTES {
+        let card = Card::decode(bytes)?;
+        PersonaPublic::from_ed25519(&card.persona_pub)?;
+        return Ok((card, None));
+    }
+    if bytes.len() != SHAREABLE_CARD_BYTES {
+        return Err(IdentityError::Wire);
+    }
     let value = decode_strict(bytes)?;
     let fields = tuple(&value, 2)?;
     let card = Card::from_value(&fields[0])?;
     let pq_pk = fields[1].fixed()?;
     validate_shareable_card(&card, &pq_pk)?;
-    Ok((card, pq_pk))
+    Ok((card, Some(pq_pk)))
 }
 
-fn validate_shareable_card(card: &Card, pq_pk: &[u8; 1184]) -> Result<(), IdentityError> {
+pub(crate) fn validate_shareable_card(
+    card: &Card,
+    pq_pk: &[u8; 1184],
+) -> Result<(), IdentityError> {
     PersonaPublic::from_ed25519(&card.persona_pub)?;
     CheckedEncapsulationKey::parse(pq_pk).map_err(|_| IdentityError::Wire)?;
     if pq_fingerprint(pq_pk)? != card.pq_fp {
@@ -134,7 +162,7 @@ pub fn provision_fresh_identity(
 ) -> Result<SelfIdentity, IdentityError> {
     let persona_seed = derive_persona(stretched, 1)?;
     let next_public = public_key(&derive_persona(stretched, 2)?);
-    let h_next = hash_canonical(&Value::Array(vec![b(&next_public)]))?;
+    let h_next = next_commitment(&next_public)?;
     let cert = mint_device_cert(&persona_seed, public_key(&device_seed))?;
     SelfIdentity::from_local(
         Arc::new(LocalIdentity {
@@ -144,6 +172,10 @@ pub fn provision_fresh_identity(
         }),
         h_next,
     )
+}
+
+pub(crate) fn next_commitment(public: &[u8; 32]) -> Result<[u8; 32], CryptoError> {
+    hash_canonical(&Value::Array(vec![b(public)]))
 }
 
 #[derive(Debug)]
@@ -304,8 +336,14 @@ impl Knowledge {
         let [accepter] = accepted.roster.as_slice() else {
             return Err(IdentityError::Authority);
         };
-        if offer.generation != 1
-            || accepter.generation != 1
+        let local_generation = if origin.is_requester() {
+            offer.generation
+        } else {
+            accepter.generation
+        };
+        if local_generation != 1
+            || offer.generation == 0
+            || accepter.generation == 0
             || accepter.status != 0
             || accepter.cert != accepted.cert
             || accepter.stream_index != accepted.stream_index

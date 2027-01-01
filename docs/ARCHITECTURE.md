@@ -53,8 +53,9 @@ Fresh-kit provisioning writes `state.vault/seed.cbor` before stretching the
 seed and installing the runtime store in `state/`. The runtime snapshot
 keeps only the public card and current persona/device authority. Core
 regenerates the KEM companion from the current persona seed on restore.
-`BlockingNode::export_card` asks the node owner for the public card and its
-matching KEM public key.
+`BlockingNode::export_compact_card` supplies chat with only the 103-byte
+canonical card as `airgraph1:` text. The library's distinct `export_card`
+profile includes the matching KEM public key.
 
 Ordinary polls may return an already queued FIFO head before unrelated
 driver work. Before another such return, one normal service turn must
@@ -518,7 +519,30 @@ An already durable sighting is not signaled again on reopen while it remains
 in PieceHistory, even if the previous signal never reached the app. This is
 an at-most-once indicator, not an acknowledged receipt or PROCESS coverage.
 Own-history and original receipt replay do not produce arrival signals.
-For fresh, unfrozen generation-1 single-device identities, B installs the
+First contact uses fresh, unfrozen single-device local identities at
+generation 1. A posts its own companion key on its current card shelf, as
+does B. The request journal holds public authority, optional supplied public
+key, terms, status and local request ID. Only the matching durable receipt
+releases the command-correlated ID. The driver consumes it for both Rust
+send APIs; it never enters the C event stream. A pending request can be
+cancelled by ID. Promotion retains that ID alongside the thread, including
+after retirement. Chat joins a thread to an installed conversation only by
+its exact origin and role.
+
+Before creating a thread A completes a non-registering pull of the current
+card shelf, including local evidence, discovery and holder pages across the
+participating rings. A supplied key does not bypass this check. An offline
+or abandoned pass cannot promote. Core verifies the key fingerprint,
+signed succession chain and next-key commitments. A verified successor
+replaces the recipient and requires a fresh pass; conflicting signed paths
+block promotion. Missing keys wait for another pass. The thread checkpoint
+precedes any placement. A later verified succession or conflict retires
+the live sending material through an erase checkpoint; a settled opening
+can keep a non-sendable receipt. The recipient's authenticated certificate,
+stream and generation must match the verified path when known. A bare card
+does not itself specify the remote generation.
+
+B installs the
 conversation in the same durable write as the acceptance journal. B stores
 the exact reply privately before placing a separate, evictable tenant
 reference through an ordinary pull. Only the serving reference authorizes
@@ -550,15 +574,16 @@ An exact opening that misses its placement tick fails closed and keeps the
 queued text. Rust callers can query live capability and peer proof with
 `list_conversation_states`; controls do not produce `Message` or `ContentPlaced`.
 
-Private runtime schema 30 stores the opening cursor, pending links, and
-genesis prekeys. Local authoring takes an explicit `PrekeyPolicy`; the
+Private runtime schema 31 stores pending contacts, tagged live and retired
+threads, the opening cursor, pending links and genesis prekeys. Local
+authoring takes an explicit `PrekeyPolicy`; the
 private key is erased at the signed window's end plus the configured settle
 period. Acceptance cache expiry does not retire a live conversation. The
 handshake records still retain master or reconstructible root material;
 their remaining erase-behind depends on the unresolved `W_ALARM` policy.
-Forwarding sweeps, succession, estate freeze, duplicity evidence, REDIRECT
-execution, escrow, multi-box acceptances, and recurring prekey heartbeats
-and heals are outside this implementation.
+Local persona rotation, estate freeze, general duplicity adjudication,
+REDIRECT execution, escrow, multi-box acceptances, recurring prekey
+heartbeats and heals are outside this implementation.
 
 PROCESS rotates over writer streams and takes the lowest untried position
 across the boxes already in hand for each stream. It installs each hit
