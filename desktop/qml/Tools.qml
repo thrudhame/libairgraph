@@ -51,7 +51,7 @@ ScrollView {
             Button { text: "Load history"; onClicked: tools.backend.historyCount(historyCount.value) }
         }
         RowLayout {
-            enabled: !!tools.backend.requestedId && !tools.backend.serveOnly
+            enabled: tools.backend.canProbe
             PlainLabel { text: "Probe count"; Layout.fillWidth: true }
             SpinBox { id: probeCount; from: 1; to: 2147483647; value: 10; editable: true }
             Button { objectName: "probe"; text: "Run probe"; onClicked: tools.backend.probe(probeCount.value) }
@@ -59,7 +59,7 @@ ScrollView {
         PlainLabel { text: "Send without switching"; font.bold: true }
         TextField { id: otherId; objectName: "otherId"; placeholderText: "Full conversation ID"; selectByMouse: true; Layout.fillWidth: true }
         TextField { id: otherText; objectName: "otherText"; placeholderText: "One-line message"; selectByMouse: true; Layout.fillWidth: true }
-        Button { objectName: "sendToId"; text: "Send to this ID"; enabled: !tools.backend.serveOnly; onClicked: tools.backend.sendToId(otherId.text, otherText.text) }
+        Button { objectName: "sendToId"; text: "Send to this ID"; enabled: tools.backend.canUseNetwork; onClicked: tools.backend.sendToId(otherId.text, otherText.text) }
         PlainLabel { text: "DNS dial information (separate process; no kit opened)"; font.bold: true; Layout.fillWidth: true }
         TextField { id: dialDomain; placeholderText: "Optional domain"; Layout.fillWidth: true }
         TextField { id: dialNamespace; placeholderText: "Optional additional namespace"; Layout.fillWidth: true }

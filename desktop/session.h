@@ -28,6 +28,8 @@ class Session : public QObject
     Q_PROPERTY(QString activeLabel READ activeLabel NOTIFY changed)
     Q_PROPERTY(QString capability READ capability NOTIFY changed)
     Q_PROPERTY(QString peerStatus READ peerStatus NOTIFY changed)
+    Q_PROPERTY(bool canUseNetwork READ canUseNetwork NOTIFY changed)
+    Q_PROPERTY(bool canProbe READ canProbe NOTIFY changed)
     Q_PROPERTY(bool canSend READ canSend NOTIFY changed)
     Q_PROPERTY(QString draft READ draft WRITE setDraft NOTIFY changed)
     Q_PROPERTY(QString defaultKit READ defaultKit CONSTANT)
@@ -58,6 +60,8 @@ public:
     QString activeLabel() const;
     QString capability() const;
     QString peerStatus() const;
+    bool canUseNetwork() const;
+    bool canProbe() const;
     bool canSend() const;
     QString draft() const;
     void setDraft(const QString &text);
@@ -128,6 +132,7 @@ private:
     void appendDiagnostic(const QString &text);
     void appendDialOutput(const QString &text);
     QVariantMap activeRow() const;
+    bool writableConversation() const;
     QString draftKey(const QString &id) const;
     void submit(const QString &id, const QString &text, bool fromComposer);
     void saveSubmissions();

@@ -105,16 +105,25 @@ QVariantMap Session::activeRow() const
 QString Session::activeLabel() const { return activeRow().value("label", "No conversation").toString(); }
 QString Session::capability() const
 {
-    return m_active == m_requested ? Plain::capability(activeRow().value("status").toString())
-                                   : "Opening selected conversation...";
+    if (m_active != m_requested)
+        return "Opening selected conversation...";
+    if (writableConversation() && !m_ringReady)
+        return m_network == "offline" ? "Offline. You can still type a draft."
+                                     : "You can type a draft while Airgraph connects.";
+    return Plain::capability(activeRow().value("status").toString());
 }
 QString Session::peerStatus() const { return activeRow().value("peer").toString(); }
-bool Session::canSend() const
+bool Session::canUseNetwork() const { return userAction() && m_ringReady; }
+bool Session::canProbe() const
+{
+    return canUseNetwork() && !m_active.isEmpty() && m_active == m_requested;
+}
+bool Session::writableConversation() const
 {
     const auto state = activeRow().value("status").toString();
-    return userAction() && m_ringReady && !m_active.isEmpty() && m_active == m_requested
-        && (state == "ready" || state == "ready-for-first-send");
+    return state == "ready" || state == "ready-for-first-send";
 }
+bool Session::canSend() const { return canProbe() && writableConversation(); }
 QString Session::kitKey(const QString &group) const
 {
     return group + "/" + QString::fromLatin1(m_kit.toUtf8().toHex());
@@ -552,7 +561,7 @@ void Session::submit(const QString &id, const QString &text, bool fromComposer)
 {
     if (!userAction() || text.trimmed().isEmpty())
         return;
-    if (!m_ringReady)
+    if (!canUseNetwork())
         return fail("Network is still starting. Your text is unchanged; retry when ready.");
     if (!Plain::fullId(id))
         return fail("Choose a conversation or enter its full 64-character ID.");
@@ -728,7 +737,7 @@ void Session::historyCount(int count)
 }
 void Session::probe(int count)
 {
-    if (userAction() && m_ringReady && count > 0 && m_active == m_requested && !m_active.isEmpty())
+    if (canProbe() && count > 0)
         enqueue("probe", Plain::command("probe", {QString::number(count)}), m_active);
 }
 void Session::showHelp()

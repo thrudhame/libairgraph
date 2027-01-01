@@ -12995,13 +12995,20 @@ mod observation_tests {
         assert!(node.configure_initial_ring(wrong).is_err());
         assert!(node.config.rings.is_empty());
         node.state.airplane = true;
-        let _ = node
+        let effects = node
             .step(
                 Command::Start.encode(CommandId(0)).unwrap(),
                 node.last_clock,
                 &mut entropy,
             )
             .unwrap();
+        assert!(node.configure_initial_ring(ring.clone()).is_err());
+        node.step(persistence_receipt(effects), node.last_clock, &mut entropy)
+            .unwrap();
+        assert!(node.pending.is_none());
+        assert!(!node.online);
+        assert!(node.config.rings.is_empty());
+        assert!(node.rings.is_empty());
         assert!(node.configure_initial_ring(ring).is_err());
     }
 
