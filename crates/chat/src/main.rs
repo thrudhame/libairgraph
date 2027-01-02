@@ -35,6 +35,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod desktop;
 mod dial;
 mod discovery;
 mod dns;
@@ -846,6 +847,7 @@ impl Chat {
             local_first: false,
         };
         chat.reconcile(rows)?;
+        chat.recover_publications()?;
         Ok(chat)
     }
 
@@ -1237,19 +1239,25 @@ impl Chat {
         match node.submit_keyed_publish(id, key, pending.text.as_bytes().to_vec()) {
             Ok(command) => {
                 pending.command = Some(command);
+                self.pending.set_state(
+                    &self.history_directory,
+                    key,
+                    history::PendingState::Queued,
+                )?;
                 Ok(true)
             }
             Err(BlockingError::CommandRejected(rejection)) => {
                 let keep = should_keep_pending_on_rejection(rejection);
-                if keep {
-                    pending.command = None;
-                } else {
-                    self.pending.remove(&self.history_directory, key)?;
-                }
+                self.retire_attempt(key, keep)?;
                 publish_rejection(rejection, id, keep).render(out, mode)?;
                 Ok(false)
             }
             Err(error) => {
+                self.pending.set_state(
+                    &self.history_directory,
+                    key,
+                    history::PendingState::Unknown,
+                )?;
                 let detail = format!(
                     "Submission outcome is unknown for {}. Text retained locally: {error}",
                     hex(&id),
@@ -1270,6 +1278,17 @@ impl Chat {
         out: &mut impl Write,
     ) -> io::Result<()> {
         let Some(pending) = self.pending.items.get(&key) else {
+            for (id, row) in &self.conversations {
+                if let Some(action) = row.log.published_action(key)
+                    && (*id != conversation
+                        || row
+                            .log
+                            .action(action)
+                            .is_none_or(|r| r.entry_id != hex(&entry_id)))
+                {
+                    return Err(io::Error::other("conflicting repeated publish receipt"));
+                }
+            }
             return Ok(());
         };
         if pending.conversation != conversation || !self.is_installed(conversation) {
@@ -1287,16 +1306,38 @@ impl Chat {
             .conversations
             .get_mut(&conversation)
             .expect("installed conversation");
-        row.log.append(
-            Record::new(
-                history::unix_elapsed().as_secs(),
-                Direction::Out,
-                entry_id,
-                pending.text.clone(),
-            )
-            .with_position(row.state.local_author, position),
-        )?;
+        let mut record = Record::new(
+            history::unix_elapsed().as_secs(),
+            Direction::Out,
+            entry_id,
+            pending.text.clone(),
+        )
+        .with_position(row.state.local_author, position);
+        record.publication = pending
+            .action
+            .clone()
+            .map(|action| history::Publication { action, key });
+        row.log.append(record)?;
         self.pending.remove(&self.history_directory, key)
+    }
+
+    fn retire_attempt(&mut self, key: u64, keep: bool) -> io::Result<()> {
+        let item = self
+            .pending
+            .items
+            .get_mut(&key)
+            .expect("matched publication");
+        item.command = None;
+        if keep {
+            self.pending
+                .set_state(&self.history_directory, key, history::PendingState::Held)
+        } else if let Some(action) = item.action.clone() {
+            let id = item.conversation;
+            self.pending
+                .reject(&self.history_directory, id, action, Some(key))
+        } else {
+            self.pending.remove(&self.history_directory, key)
+        }
     }
 
     fn publish_failed(
@@ -1312,15 +1353,7 @@ impl Chat {
             })
         });
         if let Some(key) = key {
-            if keep {
-                self.pending
-                    .items
-                    .get_mut(&key)
-                    .expect("matched command")
-                    .command = None;
-            } else {
-                self.pending.remove(&self.history_directory, key)?;
-            }
+            self.retire_attempt(key, keep)?;
         }
         Ok(key.is_some())
     }
@@ -1951,7 +1984,11 @@ fn run_chat(
             Some(InputEvent::Eof) => return Ok(()),
             None => None,
         };
-        if let Some(line) = line {
+        if let Some(line) = line
+            && !(chat.local_first
+                && mode == Mode::Plain
+                && chat.desktop_command(&line, node, &mut lines)?)
+        {
             match input(&line) {
                 Ok(Input::Quit) => return Ok(()),
                 Ok(command) => {
@@ -2024,6 +2061,9 @@ fn run_command(
             let knocks = node.list_knocks()?;
             chat.refresh(mode, out, || node.list_conversation_states())?;
             chat.knocks(&knocks, mode, out)?;
+            if chat.local_first {
+                writeln!(out, "contact-links\t{}", knocks.links.len())?;
+            }
         }
         Input::Accept(selector) => {
             let knocks = node.list_knocks()?;
