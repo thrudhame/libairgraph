@@ -1,6 +1,7 @@
 import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
+import QtQuick.Window 2.15
 
 ApplicationWindow {
     id: window
@@ -18,6 +19,7 @@ ApplicationWindow {
     property string moreOrigin: "welcome"
     property string listOrigin: "chats"
     property string selectedKey
+    property string invitationOrigin: "invitations"
     property string acceptedId
     property bool closeRequested: false
     readonly property bool scanning: add.scanning
@@ -32,8 +34,33 @@ ApplicationWindow {
         invitation: "Invitations", invitations: "Invitations", accepted: "Invitations",
         talk: selectedChat.display || "Chat"
     })
+    property bool dockOpen: false
+    property bool restoreCompact: false
+    property Item previousFocus
+    readonly property bool stacked: width < minimumWidth + 304
+    readonly property bool compactHeader: pages.width < 370
+    // A later resize belongs to the compositor or the user. Never resize
+    // a tiled window in response to a layout binding.
+    onWidthChanged: if (width !== 784) restoreCompact = false
+    onHeightChanged: restoreCompact = false
     function activityRequested() {
-        if (session.ready && !locked) activity.open()
+        if (dockOpen || !session.ready || locked) return
+        previousFocus = activeFocusItem
+        if (visibility === Window.Windowed && width === 420 && height === 600
+                && Screen.desktopAvailableWidth >= 784) {
+            width = 784
+            restoreCompact = width === 784
+        }
+        dockOpen = true
+    }
+    function closeActivity() {
+        const restoreFocus = activity.activeFocus
+        dockOpen = false
+        if (restoreCompact && visibility === Window.Windowed) width = 420
+        restoreCompact = false
+        if (restoreFocus && previousFocus && previousFocus.visible && previousFocus.enabled)
+            previousFocus.forceActiveFocus()
+        previousFocus = null
     }
 
     function begin(task) {
@@ -64,7 +91,7 @@ ApplicationWindow {
         case "more": page = moreOrigin; break
         case "tools": page = "more"; break
         case "invitations": page = listOrigin; break
-        case "invitation": page = "invitations"; break
+        case "invitation": page = invitationOrigin; break
         default: page = "chats"
         }
     }
@@ -81,15 +108,23 @@ ApplicationWindow {
             session.close()
         }
     }
-    Shortcut { sequence: "Escape"; enabled: !window.home && !activity.visible; onActivated: window.back() }
-    ActivityDrawer {
+    Shortcut {
+        sequence: "Escape"
+        enabled: window.active && (!window.home || activity.visible)
+        onActivated: activity.visible ? window.closeActivity() : window.back()
+    }
+    ActivityDock {
         id: activity
-        width: Math.min(364, Math.floor(window.width * 0.96))
-        height: window.height
+        visible: window.dockOpen && session.ready && !window.locked
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        stacked: window.stacked
+        width: stacked ? window.width : Math.max(304, Math.min(364, window.width - 420))
+        height: stacked ? Math.floor(window.height * 0.46) : window.height
         snapshot: session.activity
         failed: session.activityFailed
-        onAboutToShow: session.watchActivity(true)
-        onAboutToHide: session.watchActivity(false)
+        onVisibleChanged: session.watchActivity(visible)
+        onDismiss: window.closeActivity()
         onRefresh: session.refreshActivity()
     }
     Connections {
@@ -100,7 +135,7 @@ ApplicationWindow {
             window.destination = "chats"
         }
         function onStopped() {
-            activity.close()
+            window.closeActivity()
             window.destination = "chats"
             window.page = "setup"
             window.selectedKey = ""
@@ -111,6 +146,7 @@ ApplicationWindow {
         }
         function onInvitationSaved(request) {
             window.selectedKey = request
+            window.invitationOrigin = "chats"
             window.listOrigin = "chats"
             window.page = "invitation"
         }
@@ -125,7 +161,6 @@ ApplicationWindow {
             if (kind === "connect" && !ok) add.failure = session.diagnostic
             if (kind === "cancel" && ok) window.page = "chats"
             if ((kind === "accept" || kind === "cancel") && !ok) detail.failure = session.diagnostic
-            if ((kind === "send" || kind === "open") && !ok && chat.visible) chat.failure = session.diagnostic
         }
     }
     TaskBody {
@@ -136,17 +171,24 @@ ApplicationWindow {
         ActionButton { visible: !session.stopping; text: "Close kit"; secondary: true; onClicked: session.close() }
     }
     ColumnLayout {
-        anchors.fill: parent
+        id: pages
+        objectName: "pagePane"
+        anchors.left: parent.left
+        anchors.top: parent.top
+        anchors.right: activity.visible && !window.stacked ? activity.left : parent.right
+        anchors.bottom: activity.visible && window.stacked ? activity.top : parent.bottom
         visible: !window.locked
         spacing: 0
         RowLayout {
+            objectName: "pageHeader"
             Layout.fillWidth: true
             Layout.preferredHeight: 72
-            Layout.leftMargin: window.home ? 24 : 20
-            Layout.rightMargin: 20
-            spacing: 10
+            Layout.leftMargin: window.compactHeader ? 8 : window.home ? 24 : 20
+            Layout.rightMargin: window.compactHeader ? 8 : 20
+            spacing: window.compactHeader ? 6 : 10
             ActionButton {
                 objectName: "back"
+                compact: window.compactHeader
                 visible: !window.home
                 enabled: !session.acting
                 symbol: "back"
@@ -166,7 +208,7 @@ ApplicationWindow {
                 PlainLabel {
                     text: window.titles[window.page]
                     font.bold: true
-                    font.pixelSize: window.home ? 22 : 20
+                    font.pixelSize: window.compactHeader ? 18 : window.home ? 22 : 20
                     Layout.fillWidth: true
                     maximumLineCount: 1
                     elide: Text.ElideRight
@@ -184,15 +226,19 @@ ApplicationWindow {
             }
             ActionButton {
                 objectName: "pulse"
+                compact: window.compactHeader
+                active: activity.visible
+                focusPolicy: Qt.TabFocus
                 visible: window.page === "chats" || window.page === "talk"
                 text: "Network activity"
                 round: true
                 link: true
                 symbol: "pulse"
-                onClicked: window.activityRequested()
+                onClicked: activity.visible ? window.closeActivity() : window.activityRequested()
             }
             ActionButton {
                 objectName: "more"
+                compact: window.compactHeader
                 visible: window.home || window.page === "talk"
                 text: "More"
                 round: true
@@ -201,9 +247,14 @@ ApplicationWindow {
                 onClicked: window.openMore()
             }
         }
-        Item {
+        Flickable {
             Layout.fillWidth: true
             Layout.fillHeight: true
+            contentWidth: width
+            contentHeight: window.page === "chats" ? Math.max(height, 280) : height
+            interactive: contentHeight > height
+            clip: true
+            ScrollBar.vertical: ScrollBar {}
             TaskBody {
                 anchors.fill: parent
                 visible: window.page === "welcome"
@@ -314,7 +365,11 @@ ApplicationWindow {
                     text: modelData.title
                     symbol: modelData.state === "unverified" ? "message" : modelData.state === "accepted" || modelData.state === "reply-received" ? "check" : "clock"
                     subtitle: modelData.nameIssue ? "Check local nickname" : modelData.nickname || modelData.intro || modelData.direction
-                    onClicked: { window.selectedKey = modelData.key; window.page = "invitation" }
+                    onClicked: {
+                        window.selectedKey = modelData.key
+                        window.invitationOrigin = "invitations"
+                        window.page = "invitation"
+                    }
                 }
             }
             Invitation {
@@ -343,12 +398,23 @@ ApplicationWindow {
                 spacing: 8
                 PlainLabel { text: "Chats"; font.bold: true; font.pixelSize: 26; Layout.topMargin: 12 }
                 PlainLabel { visible: session.serveOnly; text: "Serve only / " + session.network; color: "#576575" }
-                ActionButton {
+                ContactRow {
                     objectName: "pendingInvitations"
-                    visible: session.knocks.some(row => row.state === "unverified" || row.direction === "Pending" || row.nameIssue)
-                    link: true
-                    text: session.knocks.some(row => row.nameIssue) ? "Check local nickname" : "View invitations"
-                    onClicked: window.openInvitations()
+                    readonly property var shortcut: session.invitationShortcut
+                    visible: !!shortcut.title
+                    text: shortcut.title || ""
+                    symbol: shortcut.symbol || ""
+                    subtitle: shortcut.key ? "Invitation details" : ""
+                    onClicked: {
+                        if (!shortcut.key) {
+                            window.openInvitations()
+                            return
+                        }
+                        window.invitationOrigin = "chats"
+                        window.selectedKey = shortcut.key
+                        window.page = "invitation"
+                        session.refresh()
+                    }
                 }
                 ListView {
                     id: conversationList
@@ -360,7 +426,7 @@ ApplicationWindow {
                     ScrollBar.vertical: ScrollBar {}
                     PlainLabel {
                         anchors.centerIn: parent
-                        visible: !conversationList.count
+                        visible: !conversationList.count && !session.invitationShortcut.title
                         text: "No chats yet."
                         color: "#576575"
                     }

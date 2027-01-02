@@ -1,5 +1,10 @@
 #include "protocol.h"
 
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QRegularExpression>
 #include <QSet>
 
@@ -95,14 +100,38 @@ ProbeOutput probeOutput(const QString &line)
     return metric.match(line).hasMatch() ? ProbeOutput::Metric : ProbeOutput::None;
 }
 
-QStringList arguments(const QString &kit, const QVariantMap &options, QString *error)
+// Resolve the existing ancestor even when the participant will create the
+// kit. A relative spelling or a directory alias must not own recovery data.
+static QString kitDirectory(const QString &kit)
+{
+    if (kit.isEmpty() || !singleLine(kit) || kit.startsWith(':'))
+        return {};
+    QFileInfo ancestor(QDir::current().absoluteFilePath(QDir::fromNativeSeparators(kit)));
+    QStringList missing;
+    while (!ancestor.exists()) {
+        if (ancestor.isSymLink() || ancestor.isRoot() || ancestor.path() == ancestor.filePath())
+            return {};
+        missing.prepend(ancestor.fileName());
+        ancestor = QFileInfo(ancestor.path());
+    }
+    const auto root = ancestor.canonicalFilePath();
+    if (!ancestor.isDir() || root.isEmpty())
+        return {};
+    const auto path = QDir::cleanPath(QDir(root).filePath(missing.join('/')));
+    return singleLine(path) && QDir::isAbsolutePath(path) ? path : QString();
+}
+
+QStringList arguments(const QString &kit, const QVariantMap &options, QString *error, QString *resolvedKit)
 {
     error->clear();
-    QStringList result = {"--plain", "--local-first", "--activity", "--data", kit};
-    if (kit.isEmpty() || !singleLine(kit)) {
-        *error = "Choose a data folder without line breaks.";
+    const auto directory = kitDirectory(kit);
+    if (directory.isEmpty()) {
+        *error = "Choose a valid data folder without line breaks.";
         return {};
     }
+    if (resolvedKit)
+        *resolvedKit = directory;
+    QStringList result = {"--plain", "--local-first", "--activity", "--data", directory};
     const QStringList values = {"dns", "ip", "port", "profile", "shelf-limit"};
     for (const auto &key : values) {
         const QString value = options.value(key).toString();
@@ -233,6 +262,48 @@ bool invitations(const QStringList &lines, QVariantList *result)
     return true;
 }
 
+bool linkedInvitations(const QStringList &lines, QVariantList *result)
+{
+    // The ordinary /knocks count excludes links (including retired receipts).
+    // A complete row table alone cannot establish that the last link arrived.
+    if (lines.size() < 2)
+        return false;
+    bool ok = false;
+    const auto rows = lines.first().section('\t', 1).toInt(&ok);
+    if (!ok || rows < 0 || rows > lines.size() - 2
+        || lines.last() != "contact-links\t" + QString::number(lines.size() - rows - 2))
+        return false;
+    return invitations(lines.mid(0, lines.size() - 1), result);
+}
+
+QVariantMap invitationShortcut(const QVariantList &rows, const QVariantList &chats)
+{
+    QSet<QString> listed;
+    for (const auto &chat : chats)
+        listed.insert(chat.toMap().value("id").toString());
+    QVariantMap single;
+    bool repair = false;
+    int open = 0;
+    for (const auto &value : rows) {
+        const auto row = value.toMap();
+        const auto state = row.value("state").toString();
+        const bool outgoing = row.value("direction") == "Pending" || state == "outbound"
+            || (state == "reply-received" && !listed.contains(row.value("conversation").toString()));
+        if (row.value("nameIssue").toBool())
+            repair = true;
+        else if (!outgoing && state != "unverified")
+            continue;
+        ++open;
+        if (outgoing)
+            single = row;
+    }
+    if (!open)
+        return {};
+    if (!repair && open == 1 && !single.isEmpty())
+        return {{"key", single["key"]}, {"title", single["title"]}, {"symbol", "clock"}};
+    return {{"title", repair ? "Check local nickname" : "View invitations"}, {"symbol", "message"}};
+}
+
 QString invitationTitle(const QVariantMap &row)
 {
     const auto state = row.value("state").toString();
@@ -257,6 +328,161 @@ static bool decimal(const QString &text, quint64 *value)
     bool ok;
     *value = text.toULongLong(&ok);
     return ok && QString::number(*value) == text;
+}
+
+static bool actionId(const QString &action)
+{
+    static const QRegularExpression pattern("^[0-9a-f]{32}\\z");
+    return pattern.match(action).hasMatch();
+}
+
+static bool publishKey(const QString &key)
+{
+    quint64 number;
+    return decimal(key, &number) && number != 0;
+}
+
+static QString jsonCommand(const QString &verb, const QJsonObject &body)
+{
+    return "/" + verb + " " + QString::fromUtf8(QJsonDocument(body).toJson(QJsonDocument::Compact));
+}
+
+QString sendCommand(const QString &id, const QString &action, const QString &text)
+{
+    if (!fullId(id) || !actionId(action) || !singleLine(text) || text.trimmed().isEmpty())
+        return {};
+    return jsonCommand("desktop-send", {{"id", id}, {"action", action}, {"text", text}});
+}
+
+QString snapshotCommand(const QString &id, int count, const QStringList &actions)
+{
+    if (!fullId(id) || count < 0)
+        return {};
+    return jsonCommand("desktop-snapshot", {{"id", id}, {"count", count},
+                                            {"actions", QJsonArray::fromStringList(actions)}});
+}
+
+static QJsonObject response(const QStringList &lines, const QString &tag)
+{
+    if (lines.size() != 1 || !lines.first().startsWith(tag + "\t"))
+        return {};
+    return QJsonDocument::fromJson(lines.first().mid(tag.size() + 1).toUtf8()).object();
+}
+
+static bool strings(const QJsonObject &row, const QStringList &fields)
+{
+    if (row.size() != fields.size())
+        return false;
+    for (const auto &field : fields)
+        if (!row.value(field).isString())
+            return false;
+    return true;
+}
+
+static bool pendingState(const QString &state)
+{
+    return state == "queued" || state == "held" || state == "unknown";
+}
+
+static bool outcome(const QJsonObject &row)
+{
+    if (!strings(row, {"action", "entry", "key", "state"}) || !actionId(row["action"].toString()))
+        return false;
+    const auto state = row["state"].toString(), key = row["key"].toString();
+    const auto entry = row["entry"].toString();
+    if (state == "saved")
+        return publishKey(key) && fullId(entry);
+    if (state == "rejected" || state == "unknown")
+        return entry.isEmpty() && (key.isEmpty() || publishKey(key));
+    return pendingState(state) && entry.isEmpty() && publishKey(key);
+}
+
+bool receipt(const QStringList &lines, const QString &id, const QString &action, QVariantMap *result)
+{
+    auto body = lines;
+    if (body.size() == 2 && body.first().startsWith("error: "))
+        body.removeFirst();
+    auto row = response(body, "desktop-send");
+    if (!fullId(id) || row.take("id").toString() != id || !outcome(row)
+        || row["action"].toString() != action || row["state"] == "saved"
+        || (body.size() != lines.size() && row["state"] == "queued"))
+        return false;
+    *result = row.toVariantMap();
+    return true;
+}
+
+bool snapshot(const QStringList &lines, const QString &id, int count, const QStringList &actions,
+              Snapshot *result)
+{
+    const auto body = response(lines, "desktop-snapshot");
+    quint64 total;
+    if (body.size() != 7 || !fullId(id) || body["id"].toString() != id || count < 0
+        || !decimal(body["total"].toString(), &total)
+        || body["count"].toInt(-1) != count || !body["history"].isArray()
+        || !body["pending"].isArray() || !body["outcomes"].isArray())
+        return false;
+    const auto history = body["history"].toArray(), pending = body["pending"].toArray();
+    const auto outcomes = body["outcomes"].toArray();
+    if (quint64(history.size()) != qMin(total, quint64(count)) || outcomes.size() != actions.size()
+        || body["pendingCount"].toString() != QString::number(pending.size()))
+        return false;
+    QSet<QString> entries, keys, queried;
+    QHash<QString, QJsonObject> indexed;
+    static const QRegularExpression time("^(?:[01][0-9]|2[0-3]):[0-5][0-9]\\z");
+    for (const auto &value : history) {
+        const auto row = value.toObject();
+        const auto action = row["action"].toString(), entry = row["entry"].toString();
+        const auto key = row["key"].toString(), stamp = row["time"].toString();
+        if (!strings(row, {"entry", "time", "direction", "text", "action", "key"})
+            || !fullId(entry) || entries.contains(entry)
+            || (stamp != "--:--" && !time.match(stamp).hasMatch())
+            || (row["direction"] != "in" && row["direction"] != "out"))
+            return false;
+        entries.insert(entry);
+        if (action.isEmpty() && key.isEmpty())
+            continue;
+        if (row["direction"] != "out" || !actionId(action) || indexed.contains(action)
+            || !publishKey(key) || keys.contains(key))
+            return false;
+        keys.insert(key);
+        indexed.insert(action, {{"action", action}, {"state", "saved"}, {"entry", entry}, {"key", key}});
+    }
+    for (const auto &value : pending) {
+        const auto row = value.toObject();
+        const auto action = row["action"].toString(), key = row["key"].toString();
+        if (!strings(row, {"key", "action", "text", "state"}) || !publishKey(key)
+            || keys.contains(key) || !pendingState(row["state"].toString())
+            || (!action.isEmpty() && (!actionId(action) || indexed.contains(action))))
+            return false;
+        keys.insert(key);
+        if (!action.isEmpty())
+            indexed.insert(action, {{"action", action}, {"state", row["state"]}, {"key", key}, {"entry", ""}});
+    }
+    for (int i = 0; i < outcomes.size(); ++i) {
+        const auto row = outcomes.at(i).toObject();
+        const auto action = row["action"].toString(), key = row["key"].toString();
+        if (!outcome(row) || action != actions.at(i) || queried.contains(action))
+            return false;
+        queried.insert(action);
+        if (indexed.contains(action)) {
+            if (indexed.value(action) != row)
+                return false;
+            continue;
+        }
+        if ((pendingState(row["state"].toString()) && (row["state"] != "unknown" || !key.isEmpty()))
+            || (!key.isEmpty() && keys.contains(key)))
+            return false;
+        if (!key.isEmpty())
+            keys.insert(key);
+        if (row["state"] == "saved") {
+            const auto entry = row["entry"].toString();
+            if (entries.contains(entry) || quint64(entries.size()) >= total)
+                return false;
+            entries.insert(entry);
+        }
+    }
+    *result = {history.toVariantList(), pending.toVariantList(), outcomes.toVariantList(), total};
+    return true;
 }
 
 static const QMap<QString, QString> capabilities = {

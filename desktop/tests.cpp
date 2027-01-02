@@ -6,13 +6,20 @@
 #include <QApplication>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QQmlApplicationEngine>
+#include <QQmlComponent>
 #include <QQmlContext>
 #include <QPointer>
+#include <QProcess>
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QRegularExpression>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -90,6 +97,59 @@ QStringList texts(const Session &session)
     for (const auto &row : session.messages())
         result << row.toMap().value("text").toString();
     return result;
+}
+
+// Inspect the exact local stores, independently of the participant snapshot.
+// This two-message exchange has one outgoing action per kit and no other work.
+bool committedHistory(const QString &kit, const QString &conversation, const QVariantList &messages,
+                      const QVariantList &submissions)
+{
+    if (!Plain::fullId(conversation) || messages.size() != 2 || submissions.size() != 1)
+        return false;
+    const auto root = kit + "/history/";
+    QFile history(root + conversation + ".jsonl"), pending(root + "pending.json");
+    if (!history.open(QIODevice::ReadOnly) || !pending.open(QIODevice::ReadOnly))
+        return false;
+    const auto sidecar = QJsonDocument::fromJson(pending.readAll()).object();
+    if (!sidecar["items"].isObject() || !sidecar["items"].toObject().isEmpty()
+        || (sidecar.contains("rejected")
+            && (!sidecar["rejected"].isObject() || !sidecar["rejected"].toObject().isEmpty())))
+        return false;
+    const auto sent = submissions.first().toMap();
+    QSet<QString> entries;
+    int outgoing = 0;
+    for (const auto &value : messages) {
+        const auto line = history.readLine();
+        if (!line.endsWith('\n'))
+            return false;
+        const auto record = QJsonDocument::fromJson(line).object();
+        const auto row = value.toMap();
+        const auto id = record["entry_id"].toString();
+        if (!Plain::fullId(id) || entries.contains(id) || row["entry"] != id
+            || record["dir"].toString() != row["direction"].toString()
+            || !record["text"].isString() || record["text"].toString() != row["text"].toString())
+            return false;
+        entries.insert(id);
+        if (record["dir"] == "in") {
+            if (record.contains("publication") || !row["action"].toString().isEmpty())
+                return false;
+            continue;
+        }
+        const auto publication = record["publication"].toObject();
+        // Qt 5 JSON numbers cannot represent adjacent u64 keys. Compare the
+        // original decimal token, never a conversion through double.
+        static const QRegularExpression key(R"((?:\{|,)\s*"key"\s*:\s*([0-9]+)\s*[,}])");
+        const auto storedKey = key.match(QString::fromUtf8(line)).captured(1);
+        if (record["dir"] != "out" || sent["id"] != conversation || sent["entry"] != id
+            || row["state"] != "saved" || sent["state"] != "saved" || sent["text"] != row["text"]
+            || sent["action"].toString().isEmpty() || sent["action"] != row["action"]
+            || publication["action"].toString() != sent["action"].toString()
+            || storedKey.isEmpty() || storedKey != row["key"].toString() || storedKey != sent["key"].toString())
+            return false;
+        ++outgoing;
+    }
+    return outgoing == 1 && history.atEnd() && history.error() == QFile::NoError
+        && pending.error() == QFile::NoError;
 }
 
 QString status(const Session &session)
@@ -194,24 +254,61 @@ public:
             return true;
         return QDir().mkpath(evidence) && window->grabWindow().save(evidence + "/" + name + ".png");
     }
+    QRectF sceneRect(const QString &name) {
+        auto *control = item(name);
+        return control ? control->mapRectToScene(QRectF(QPointF(), control->size())) : QRectF();
+    }
+    void collectTiles(QQuickItem *root, QStringList *names) {
+        if (!root->isVisible())
+            return;
+        if (root->objectName().startsWith("tile-"))
+            names->append(root->objectName());
+        for (auto *child : root->childItems())
+            collectTiles(child, names);
+    }
+    // Measure without reveal(): a click helper must never scroll a missing
+    // holding into view or focus the composer on behalf of the dock.
+    bool visibleHoldings(const QVariantMap &snapshot, bool fullSize) {
+        const QRectF grid = sceneRect("shelves");
+        QSet<QString> expected;
+        QList<QRectF> cells;
+        for (const auto &group : snapshot["shelves"].toList()) {
+            const auto shelf = group.toMap();
+            for (const auto &value : shelf["boxes"].toList()) {
+                const QString name = "tile-" + shelf["shelf"].toString() + "-" + value.toMap()["box"].toString();
+                const auto rect = sceneRect(name);
+                if (!inBounds(name) || !grid.contains(rect) || expected.contains(name)
+                    || (fullSize && rect.size() != QSizeF(22, 22)))
+                    return false;
+                for (const auto &cell : cells)
+                    if (cell.intersects(rect))
+                        return false;
+                expected.insert(name);
+                cells.append(rect);
+            }
+        }
+        if (!inBounds("shelves"))
+            return false;
+        QStringList rendered;
+        collectTiles(item("shelves"), &rendered);
+        return expected.size() == snapshot["held"].toInt() && rendered.size() == expected.size()
+            && QSet<QString>(rendered.begin(), rendered.end()) == expected;
+    }
     bool showsActivity(const QVariantMap &snapshot) {
         const auto shelves = snapshot.value("shelves").toList();
         const auto events = snapshot.value("recent").toList();
         if (shelves.isEmpty() || events.isEmpty() || !inBounds("activityPanel"))
             return false;
-        const auto first = shelves.first().toMap();
-        const auto box = first["boxes"].toList().value(0).toMap();
-        const auto tile = "tile-" + first["shelf"].toString() + "-" + box["box"].toString();
         const auto newest = events.first().toMap();
         const auto entry = "event-" + newest["sequence"].toString();
         const auto count = snapshot.value("held").toInt();
         static const QMap<QString, QString> actions = {
             {"sent", "Sent a copy"}, {"received", "Received a box"}, {"created", "Created here"}
         };
-        return inBounds(tile) && inBounds(entry) && inBounds("deliveryNote")
+        return visibleHoldings(snapshot, false) && inBounds(entry) && inBounds("deliveryNote")
             && text("activityTotal") == QString::number(count) + (count == 1 ? " box" : " boxes")
             && text(entry) == actions.value(newest["kind"].toString()) + " / Shelf " + newest["shelf"].toString()
-            && item("activityLog")->property("count").toInt() == events.size()
+            && item("activityLog")->property("count").toInt() == 1
             && item("shelves")->property("count").toInt() == shelves.size();
     }
     bool typeMessage(const QByteArray &text) {
@@ -234,6 +331,15 @@ public:
                     parent->property("contentHeight").toReal() - parent->height())));
             }
         }
+    }
+    // Captions use TapHandler, not a button's clicked() signal. Exercise the
+    // rendered right-hand text and check the clipboard at the consumer.
+    void copyCaption(const QString &name) {
+        QTRY_VERIFY(inBounds(name));
+        auto *copy = item(name);
+        QGuiApplication::clipboard()->clear();
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          copy->mapToScene(QPointF(copy->width() - 16, copy->height() / 2)).toPoint());
     }
     bool click(const QString &name) {
         // Visibility changes take effect before a newly expanded form has
@@ -279,8 +385,10 @@ private slots:
     void invitationProtocol();
     void conversationProtocol();
     void activityProtocol();
+    void activityLayout();
     void activityRequests();
-    void activityDrawer();
+    void activityDock();
+    void transcriptPosition();
     void invalidList();
     void queuedRename();
     void contactNames_data();
@@ -305,6 +413,21 @@ private slots:
     void desktopActions();
     void independentDrafts();
     void composeAcrossRefresh();
+    void sendVisibility();
+    void sendRecovery();
+    void visibilityProtocol();
+    void recoveryStorageFailure();
+    void recoveryKitScope();
+    void publicationOwnership();
+    void recoveryPaths();
+    void recoveryHandoff();
+    void recoveryGrantFailure();
+    void recoveryClosingReceipt();
+    void hiddenOwnership_data();
+    void hiddenOwnership();
+    void rejectedRevision();
+    void historyEvidence();
+    void waitingInvitations();
     void failedSelection();
     void pendingComposer();
     void failedStartRetry();
@@ -333,14 +456,21 @@ void DesktopTests::initTestCase()
     QFile file(m_fake);
     QVERIFY(file.open(QIODevice::WriteOnly));
     QByteArray script = R"PY(#!/usr/bin/env python3
-import json, os, select, sys
+import json, os, select, sys, time
 A, B = "a"*64, "b"*64
 C, D, E, F = (v*64 for v in "cdef")
 I = "1"*64
 active = A
 kit = sys.argv[sys.argv.index("--data")+1]
-os.makedirs(os.path.dirname(kit), exist_ok=True)
-fixture = kit.endswith(("/contacts", "/conflict", "/prefix", "/listed", "/overlap"))
+os.makedirs(os.path.dirname(kit) or ".", exist_ok=True)
+if os.path.exists(kit + ".gate"):
+    os.rename(kit + ".gate", kit + ".waiting")
+    deadline = time.monotonic() + 30
+    while os.path.exists(kit + ".waiting"):
+        if time.monotonic() >= deadline: os._exit(6)
+        time.sleep(0.01)
+outgoing_only = kit.endswith("/waiting-only")
+fixture = outgoing_only or kit.endswith(("/contacts", "/conflict", "/prefix", "/listed", "/overlap"))
 def load(suffix, fallback):
     try:
         with open(kit + suffix) as stream: return stream.read()
@@ -348,11 +478,104 @@ def load(suffix, fallback):
 def save(suffix, value):
     with open(kit + suffix, "w") as stream: stream.write(value)
 requests = json.loads(load(".requests", "[]"))
+publications = json.loads(load(".publications", "{}"))
 names = json.loads(load(".names", "{}"))
 accepted = False
 opens = 0
 def out(text):
-    os.write(1, text.encode())
+    data = text.encode()
+    while data:
+        data = data[os.write(1, data):]
+def tagged(tag, body):
+    out(tag + "\t" + json.dumps(body, separators=(",", ":")) + "\n")
+def result(action, target):
+    item = publications.get(action)
+    if not item or item["id"] != target:
+        return dict(action=action, state="unknown", key="", entry="")
+    return dict(action=action, state=item["state"], key=item["key"],
+                entry=item["entry"] if item["state"] == "saved" else "")
+def send_action(request, phase):
+    action, target, text = request["action"], request["id"], request["text"]
+    if text == "crash": os._exit(3)
+    assert action not in publications
+    deadline = time.monotonic() + 30
+    while phase == "hold" and load(".phase", "") == "hold":
+        if time.monotonic() >= deadline: os._exit(4)
+        time.sleep(0.01)
+    key = str(2**60 + len(publications))
+    state = "rejected" if text == "reject" else "queued"
+    publications[action] = dict(id=target, text=text, state=state,
+                                key=key, entry="%064x" % (100 + len(publications)))
+    save(".publications", json.dumps(publications))
+    if phase == "lost": os._exit(5)
+    if phase == "unanswered": return
+    if phase == "silent": return
+    if state == "rejected": out("error: cannot send\n")
+    receipt = result(action, target)
+    if phase == "alias-key": receipt["key"] = next(iter(publications.values()))["key"]
+    tagged("desktop-send", dict(id=target, **receipt))
+def snapshot(request, phase):
+    target, count = request["id"], request["count"]
+    if kit.endswith("/activity"):
+        sample = ["Let's meet in front of the station after lunch.", "Sounds good.",
+                  "Which entrance?", "The one on the east side.", "I'll bring the map."]
+        # Entry ownership spans the kit. Keep both chats disjoint from each other and publications.
+        prefix = {A: "e0", B: "e1"}[target]
+        rows = [dict(direction="out" if n % 2 else "in", entry=prefix + "%062x" % n,
+                     text=sample[n-8] if 8 <= n <= 12 else "Message %d" % n,
+                     time="12:00", action="", key="") for n in range(30)]
+    else:
+        rows = [dict(direction="out" if i == 0 else "in", entry="%064x" % (i + (10 if target == B else 0)), text=text,
+                     time="12:01" if i == 3 else "12:00", action="", key="")
+                for i, text in enumerate([target, "repeat", "repeat", "network\\tconnected"])]
+    if phase == "late": save(".late", target)
+    if load(".late", "") == target:
+        rows.insert(1, dict(direction="in", entry="9"*64 if target == A else "8"*64, time="11:59", text="late", action="", key=""))
+    pending = []
+    if kit.endswith("/transcript-position") and target == A:
+        # Retire one earlier terminal send and append another at each step.
+        # The two identical siblings differ only in their exact decimal keys.
+        first = {"shift": 0, "grow": 1}.get(phase, -1)
+        for n in range(first, first + 20):
+            text = "same pending text" if n in (0, 1) else "Terminal %d" % n
+            if n == 20: text = "A longer pending message that wraps across multiple lines at the end of the transcript."
+            pending.append(dict(action="", text=text, key=str(2**60 + n), state="queued"))
+    for action, item in publications.items():
+        if item["id"] != target: continue
+        if item["state"] not in ("saved", "rejected"):
+            state = {"held":"held", "commit":"saved", "alias-entry":"saved", "late-reject":"rejected"}.get(phase)
+            if state: item["state"] = state
+        if item["state"] == "saved":
+            rows.append(dict(direction="out", entry=item["entry"], time="12:02",
+                             action=action, key=item["key"], text=item["text"]))
+        elif item["state"] != "rejected":
+            pending.append(dict(action=action, text=item["text"], key=item["key"], state=item["state"]))
+    save(".publications", json.dumps(publications))
+    if phase == "bad-json": return out("desktop-snapshot\t{\n")
+    if phase == "missing": return
+    outcomes = [result(action, target) for action in request["actions"]]
+    if phase == "truncated": outcomes = outcomes[:-1]
+    if phase == "stale": rows = rows[:-1]
+    if phase == "rebound": rows[-1]["action"] = "d"*32
+    if phase == "reordered": rows.reverse()
+    if phase == "alias-key" and target == B and outcomes:
+        pending[-1]["key"] = outcomes[-1]["key"] = next(iter(publications.values()))["key"]
+    if phase == "alias-entry" and target == B and outcomes:
+        rows[-1]["entry"] = outcomes[-1]["entry"] = next(iter(publications.values()))["entry"]
+    total = len(rows)
+    if outcomes and phase in ("unanswered", "steal-in", "steal-out", "undercount"):
+        pending = []
+        item = outcomes[-1]
+        if phase == "unanswered":
+            item.update(state="unknown", key="", entry="")
+        else:
+            entry = {"steal-in":1, "steal-out":0, "undercount":100}[phase]
+            item.update(state="saved", entry="%064x" % entry)
+            if phase != "undercount": total += 1
+    if phase == "partial-history": rows = rows[:-1]
+    tagged("desktop-snapshot", dict(id=B if phase == "wrong-id" else target, count=count,
+                                  total=str(total), pendingCount=str(len(pending)),
+                                  history=rows[-count:] if count else [], pending=pending, outcomes=outcomes))
 local_opening = kit.endswith("/local-opening")
 missing_marker = kit.endswith("/missing-marker")
 delayed_marker = kit.endswith("/delayed-marker")
@@ -391,13 +614,29 @@ for raw in sys.stdin:
         out("/list | /card | /connect <airgraph1:...> [intro...] | /knocks | /cancel <request ID or unique hex prefix> | /accept <knock ID or unique hex prefix> | /open <target> | /send <target> <text> | /history [n] | /name <conversation ID or unique hex prefix> <nickname> | /probe [n] | /activity | /help | /quit\n")
         out("Startup options: --distribution-centre (tenant every floor shelf) | --shelf-limit <BYTES|disk> | --no-input (plain output until interrupted) | --activity (local box activity)\n")
     elif line == "/activity":
+        if phase == "loading":
+            while load(".phase", "") != "partial":
+                select.select([], [], [], 0.01)
+            phase = "partial"
         if "--activity" not in sys.argv: out("error: observation disabled\n")
+        elif phase == "sample":
+            groups = [[1],[2,3],[4],[5,6],[7],[8],[10],[11,12],[13],[14],[15],[16,17],[18],[19],[20],[21],[22],[23],[24],[9,25]]
+            rows = ["held\t%d\t%d\t%s\t0" % (s, b, ("unknown", "local", "incoming")[b%3])
+                    for s, boxes in enumerate(groups, 1) for b in boxes]
+            rows += ["sent\t20\t25\tlocal\t28"]
+            rows += ["received\t2\t2\tincoming\t%d" % seq for seq in range(27, 0, -1)]
+            out("activity\t%d\n" % len(rows) + "\n".join(rows) + "\n")
+        elif phase in ("crowded", "many", "changed"):
+            rows = ["held\t%d\t%d\tlocal\t0" % (1 if phase == "crowded" else b, b)
+                    for b in range(2 if phase == "changed" else 1, 261)]
+            rows += ["held\t18446744073709551615\t260\tlocal\t0", "sent\t1\t260\tlocal\t1"]
+            out("activity\t%d\n" % len(rows) + "\n".join(rows) + "\n")
         elif phase == "partial": out("activity\t2\nheld\t7\t1\tincoming\t0\n")
         elif phase == "empty" or not phase: out("activity\t0\n")
         else:
             rows = ["held\t1\t2\tlocal\t0", "held\t1\t3\tunknown\t0",
                     "held\t1\t4\tincoming\t0", "held\t2\t2\tlocal\t0"]
-            if phase == "recent":
+            if phase == "recent" or (phase == "commit" and kit.endswith("/activity")):
                 rows += ["sent\t2\t2\tlocal\t14", "received\t3\t9\tunknown\t13",
                          "received\t1\t4\tincoming\t12", "created\t1\t2\tlocal\t11"]
             out("activity\t%d\n" % len(rows) + "\n".join(rows) + "\n")
@@ -420,7 +659,11 @@ for raw in sys.stdin:
         out("conversations\t2\n")
         state = load(".capability", "ready") if local_opening else "ready"
         label = names.get(A, "diagnostic") if local_opening else "[danger]"
-        out(label + "\taaaaaaaa\t0\t<b>literal</b>\t" + state + "\tpeer-ready\t" + A + "\tnamed\n")
+        if kit.endswith("/activity"): label = "Bob Local"
+        preview = "<b>literal</b>"
+        for item in publications.values():
+            if item["id"] == A and item["state"] == "saved": preview = item["text"].replace("\t", " ")
+        out(label + "\taaaaaaaa\t0\t" + preview + "\t" + state + "\tpeer-ready\t" + A + "\tnamed\n")
         out("Bob\tbbbbbbbb\t2\tpreview\tready\tpeer-ready\t" + B + "\tnamed\n")
     elif line == "/knocks":
         if kit.endswith("/prefix") and phase == "both" and A not in names:
@@ -428,6 +671,7 @@ for raw in sys.stdin:
         rows = ["Inbound\t" + I + "\t" + B + "\t" +
                 ("accepted" if accepted else "expired" if phase == "expired" else "unverified") +
                 "\tHi Mia, it's Sam!"]
+        if outgoing_only: rows = []
         links = []
         for id in requests:
             if phase in ("promote", "second", "both", "partial", "expired", "terminal"):
@@ -440,7 +684,10 @@ for raw in sys.stdin:
             else:
                 state = phase if phase in ("pq-key-unavailable", "conflict") else "checking"
                 rows.append("Pending\t" + id + "\t" + B + "\t" + state + "\tsame intro")
-        out("knocks\t%d\n" % len(rows) + "\n".join(rows + links) + "\n")
+        link_count = len(links)
+        if load(".drop-link", ""): links = links[:-1]
+        out("knocks\t%d\n" % len(rows) + "".join(row + "\n" for row in rows + links))
+        out("contact-links\t%d\n" % link_count)
     elif line.startswith("/connect "):
         if phase == "reject": out("error: cannot invite\n")
         else:
@@ -479,6 +726,10 @@ for raw in sys.stdin:
             continue
         active = line.split(" ", 1)[1]
         out("opened\t" + active + "\tready\tFriend\n")
+    elif line.startswith("/desktop-send "):
+        send_action(json.loads(line.split(" ", 1)[1]), phase)
+    elif line.startswith("/desktop-snapshot "):
+        snapshot(json.loads(line.split(" ", 1)[1]), phase)
     elif line.startswith("/history"):
         if line != "/history 0":
             out("history [12:00] out: " + active + "\nhistory [12:00] in: repeat\nhistory [12:00] in: repeat\nhistory [12:01] in: network\\tconnected\n")
@@ -685,6 +936,44 @@ void DesktopTests::activityProtocol()
     }
 }
 
+void DesktopTests::activityLayout()
+{
+    QQmlEngine engine;
+    QQmlComponent projection(&engine);
+    projection.setData(R"QML(
+        import QtQml 2.15
+        import "ShelfLayout.js" as Shelves
+        QtObject {
+            readonly property var pairs: [{ shelf: "3", boxes: [{box: "1"}] },
+                { shelf: "10", boxes: [{box: "1"}] },
+                { shelf: "11", boxes: [{box: "1"}, {box: "2"}] }]
+            readonly property var groups: Shelves.groupShelves(pairs, 2)
+            readonly property var range: Shelves.within(pairs, groups[0])
+            readonly property var boxes: [{box: "1"}, {box: "18446744073709551614"}, {box: "18446744073709551615"}]
+            readonly property var page: Shelves.detail(boxes, 47, 22, boxes[2].box)
+            readonly property int full: Shelves.fit(2, 47, 22).size
+            readonly property int dotGap: Shelves.fit(260, 66, 24).gap
+            readonly property int dense: Shelves.fit(400, 20, 20).size
+            readonly property int countOnly: Shelves.fit(401, 20, 20).size
+            readonly property string firstRange: range.map(row => row.shelf).join(",")
+            readonly property int total: groups[0].boxes.length + groups[1].boxes.length
+            readonly property string last: page.boxes[0].box
+            readonly property string previous: page.previous
+        }
+    )QML", QUrl("qrc:/LayoutTest.qml"));
+    QVERIFY2(projection.isReady(), qPrintable(projection.errorString()));
+    QScopedPointer<QObject> layout(projection.create());
+    QVERIFY(layout);
+    QCOMPARE(layout->property("firstRange").toString(), "3,10");
+    QCOMPARE(layout->property("total").toInt(), 4);
+    QCOMPARE(layout->property("full").toInt(), 22);
+    QCOMPARE(layout->property("dotGap").toInt(), 1);
+    QCOMPARE(layout->property("dense").toInt(), 1);
+    QCOMPARE(layout->property("countOnly").toInt(), 0);
+    QCOMPARE(layout->property("last").toString(), "18446744073709551615");
+    QCOMPARE(layout->property("previous").toString(), "1");
+}
+
 void DesktopTests::activityRequests()
 {
     const auto kit = m_root.path() + "/watch";
@@ -708,7 +997,7 @@ void DesktopTests::activityRequests()
     QVERIFY(session.activity().isEmpty());
     QCOMPARE(commands(kit).count("/activity\n"), 1);
     // Reopen before the event loop has delivered the first reply. Only
-    // the observation requested for this opening may reach the drawer.
+    // the observation requested for this opening may reach the dock.
     int replies = 0;
     bool publishedOld = false;
     connect(&session, &Session::operationFinished, &session, [&](const QString &kind, bool) {
@@ -728,7 +1017,7 @@ void DesktopTests::activityRequests()
     QCOMPARE(commands(kit).count("/activity\n"), 3);
 }
 
-void DesktopTests::activityDrawer()
+void DesktopTests::activityDock()
 {
     const auto kit = m_root.path() + "/activity";
     Session session;
@@ -739,14 +1028,29 @@ void DesktopTests::activityDrawer()
     QVERIFY(QTest::qWaitForWindowActive(gui.window));
     session.start(kit);
     QTRY_COMPARE(session.conversations().size(), 2);
-    QVERIFY(gui.click("pulse"));
+    QVERIFY(setPhase(kit, "loading"));
+    const bool opened = gui.click("pulse");
+    const bool loading = QTest::qWaitFor([&] {
+        return commands(kit).contains("/activity\n") && gui.text("boxInfo") == "Loading activity..."
+            && !gui.inBounds("emptyShelves") && !gui.inBounds("emptyEvents");
+    });
+    // Release the scripted reply even if a GUI check failed, without consuming
+    // the /help fence or introducing a delay into production observation.
+    QVERIFY(setPhase(kit, "partial"));
+    QVERIFY(opened && loading);
     QTRY_VERIFY(gui.inBounds("activityPanel") && gui.inBounds("closeActivity"));
+    QTRY_VERIFY(gui.sceneRect("pulse").right() <= gui.sceneRect("activityPanel").left());
+    QCOMPARE(gui.window->size(), QSize(784, 600));
+    QTRY_VERIFY(session.activityFailed() && session.activity().isEmpty());
+    QTRY_COMPARE(gui.text("boxInfo"), "Could not load activity. Try Refresh.");
+    QVERIFY(setPhase(kit, "empty"));
+    QVERIFY(gui.click("refreshActivity"));
     QTRY_VERIFY(gui.inBounds("emptyShelves") && gui.inBounds("emptyEvents"));
+    QVERIFY(gui.capture("activity-empty"));
     const auto *close = gui.item("closeActivity");
-    QCOMPARE(close->mapToScene(QPointF(close->width(), 0)).x(), gui.window->width() - 12.0);
+    QTRY_COMPARE(close->mapToScene(QPointF(close->width(), 0)).x(), gui.window->width() - 12.0);
     QCOMPARE(gui.text("activityTotal"), "0 boxes");
     QVERIFY(gui.inBounds("deliveryNote"));
-    QVERIFY(gui.capture("activity-empty"));
 
     QVERIFY(setPhase(kit, "held"));
     QVERIFY(gui.click("refreshActivity"));
@@ -758,7 +1062,7 @@ void DesktopTests::activityDrawer()
     QTRY_COMPARE(gui.text("boxInfo"), "Box 2 / Held on shelves 1, 2");
     QVERIFY(gui.capture("activity-held"));
 
-    QVERIFY(setPhase(kit, "recent")); // Let the visible drawer refresh itself.
+    QVERIFY(setPhase(kit, "recent")); // Let the visible dock refresh itself.
     QTRY_VERIFY(gui.inBounds("event-14") && gui.inBounds("event-11"));
     QCOMPARE(gui.text("event-14"), "Sent a copy / Shelf 2");
     QCOMPARE(gui.text("event-11"), "Created here / Shelf 1");
@@ -780,24 +1084,130 @@ void DesktopTests::activityDrawer()
     QVERIFY(gui.text("boxInfo").contains("last snapshot"));
     QVERIFY(gui.capture("activity-error"));
     QVERIFY(gui.click("closeActivity"));
-    QTRY_VERIFY(!gui.item("activityPanel"));
+    QTRY_VERIFY(!gui.inBounds("activityPanel"));
+    QTRY_COMPARE(gui.window->size(), QSize(420, 600));
     QCOMPARE(gui.page(), "chats");
     QVERIFY(session.activity().isEmpty() && !session.activityFailed());
     const int requests = commands(kit).count("/activity\n");
     QVERIFY(setPhase(kit, "recent"));
+    session.historyCount(31); // All 30 samples plus the committed send.
     QVERIFY(gui.click("conversation-0"));
     QTRY_VERIFY(session.canSend());
     QVERIFY(gui.typeMessage("draft"));
     session.refresh();
-    QTRY_COMPARE(session.messages().size(), 4);
+    QTRY_COMPARE(session.messages().size(), 30);
     QCOMPARE(commands(kit).count("/activity\n"), requests);
+    QVERIFY(setPhase(kit, "sample"));
+    auto *composer = gui.item("composer");
+    auto *transcript = gui.item("transcript");
+    QVERIFY(gui.nextFrame());
+    QTRY_VERIFY(gui.inBounds("bubble-29"));
+    QVERIFY(QMetaObject::invokeMethod(transcript, "positionViewAtIndex", Q_ARG(int, 8), Q_ARG(int, 0)));
+    QTRY_VERIFY(gui.inBounds("bubble-8"));
+    const auto anchor = gui.sceneRect("bubble-8").top() - gui.sceneRect("transcript").top();
+    QVERIFY(composer->hasActiveFocus());
+    QTest::keyClick(gui.window, Qt::Key_Left, Qt::ShiftModifier);
+    QCOMPARE(composer->property("selectedText").toString(), "t");
+    QVERIFY(gui.capture("activity-closed"));
     QVERIFY(gui.click("pulse"));
-    QTRY_VERIFY(gui.inBounds("activityPanel") && gui.inBounds("event-14"));
-    QVERIFY(gui.inBounds("event-12"));
+    QTRY_COMPARE(session.activity()["held"].toInt(), 25);
+    for (const QSize size : {QSize(784, 600), QSize(616, 768)}) {
+        gui.window->resize(size);
+        const int chatWidth = size.width() == 784 ? 420 : 312;
+        QVERIFY(gui.nextFrame());
+        QTRY_VERIFY(gui.visibleHoldings(session.activity(), true));
+        QTRY_VERIFY(gui.inBounds("bubble-8"));
+        QCOMPARE(gui.sceneRect("bubble-8").top() - gui.sceneRect("transcript").top(), anchor);
+        QCOMPARE(session.activity()["shelves"].toList().size(), 20);
+        QCOMPARE(gui.sceneRect("activityPanel"), QRectF(chatWidth, 0, size.width() - chatWidth, size.height()));
+        QCOMPARE(gui.sceneRect("pageHeader").height(), 72.);
+        QCOMPARE(gui.sceneRect("activityHeader").height(), 72.);
+        QCOMPARE(gui.sceneRect("pagePane"), QRectF(0, 0, chatWidth, size.height()));
+        QCOMPARE(gui.sceneRect("pagePane").right(), gui.sceneRect("activityPanel").left());
+        QCOMPARE(gui.sceneRect("pageHeader").right(), chatWidth - (chatWidth == 420 ? 20. : 8.));
+        QCOMPARE(gui.sceneRect("pageHeader").top(), gui.sceneRect("activityHeader").top());
+        QVERIFY(gui.inBounds("deliveryNote") && gui.inBounds("event-28") && gui.inBounds("send"));
+        QVERIFY(gui.sceneRect("event-28").bottom() <= gui.sceneRect("deliveryNote").top());
+        QVERIFY(gui.sceneRect("send").right() <= chatWidth);
+        QCOMPARE(gui.item("composer"), composer);
+        QVERIFY(composer->hasActiveFocus());
+        QCOMPARE(gui.item("transcript"), transcript);
+        QCOMPARE(gui.text("composer"), "draft");
+        QCOMPARE(composer->property("selectedText").toString(), "t");
+        QTest::mouseMove(gui.window, gui.sceneRect("activityHeader").center().toPoint());
+        QVERIFY(gui.capture(size.width() == 784 ? "activity-wide" : "activity-tiled"));
+        // Click each pre-verified target at its actual center without reveal().
+        for (const auto &value : session.activity()["shelves"].toList()) {
+            const auto group = value.toMap();
+            for (const auto &holding : group["boxes"].toList()) {
+                const auto box = holding.toMap()["box"].toString();
+                const auto name = "tile-" + group["shelf"].toString() + "-" + box;
+                QVERIFY(gui.inBounds(name));
+                QTest::mouseClick(gui.window, Qt::LeftButton, Qt::NoModifier, gui.sceneRect(name).center().toPoint());
+                QTRY_COMPARE(gui.text("boxInfo"), "Box " + box + " / Held on shelf " + group["shelf"].toString());
+                QVERIFY(gui.click("shelvesTab"));
+                QVERIFY(gui.nextFrame());
+            }
+        }
+    }
+    QVERIFY(gui.click("tile-20-25"));
+    QTRY_VERIFY(gui.inBounds("allEvents") && gui.inBounds("event-28"));
+    QCOMPARE(gui.item("activityLog")->property("count").toInt(), 1);
+    QVERIFY(gui.click("allEvents"));
+    QTRY_COMPARE(gui.item("activityLog")->property("count").toInt(), 28);
+    QVERIFY(gui.click("shelvesTab"));
+    QTRY_VERIFY(gui.visibleHoldings(session.activity(), true));
+    QVERIFY(gui.click("eventsTab"));
+    QTRY_COMPARE(gui.item("activityLog")->property("count").toInt(), 28);
+    QVERIFY(gui.click("shelvesTab"));
+    QVERIFY(composer->hasActiveFocus());
+    QCOMPARE(composer->property("selectedText").toString(), "t");
+    QTest::keyClick(gui.window, Qt::Key_End);
+    QTest::keyClick(gui.window, 'x');
+    QCOMPARE(session.draft(), "draftx");
+    QVERIFY(gui.inBounds("activityPanel"));
+    QSet<QString> sampleEntries;
+    for (const auto &row : session.messages())
+        sampleEntries.insert(row.toMap()["entry"].toString());
+    QCOMPARE(sampleEntries.size(), 30);
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("conversation-1"));
+    QTRY_COMPARE(session.activeId(), b);
+    QTRY_COMPARE(session.messages().size(), 30);
+    for (const auto &row : session.messages())
+        sampleEntries.insert(row.toMap()["entry"].toString());
+    QCOMPARE(sampleEntries.size(), 60);
+    QVERIFY(gui.inBounds("activityPanel"));
+    QVERIFY(gui.typeMessage("another"));
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("conversation-0"));
+    QTRY_COMPARE(session.activeId(), a);
+    QTRY_COMPARE(gui.text("composer"), "draftx");
+    QCOMPARE(gui.item("composer"), composer);
+    QTest::mouseClick(gui.window, Qt::LeftButton, Qt::NoModifier, gui.sceneRect("composer").center().toPoint());
+    QVERIFY(composer->hasActiveFocus());
+    QVERIFY(gui.inBounds("activityPanel"));
+    QVERIFY(gui.click("pulse"));
+    QTRY_VERIFY(!gui.inBounds("activityPanel"));
+    QCOMPARE(gui.window->size(), QSize(616, 768));
+    QVERIFY(composer->hasActiveFocus());
+    QVERIFY(gui.click("pulse"));
+    QTRY_VERIFY(gui.visibleHoldings(session.activity(), true));
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("myCard"));
+    QTRY_VERIFY(!gui.renderedQr().isNull());
+    QVERIFY(gui.inBounds("activityPanel"));
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("conversation-0"));
+    QTRY_COMPARE(session.activeId(), a);
+    QTest::mouseClick(gui.window, Qt::LeftButton, Qt::NoModifier, gui.sceneRect("composer").center().toPoint());
+    QVERIFY(composer->hasActiveFocus());
     QTest::keyClick(gui.window, Qt::Key_Escape);
-    QTRY_VERIFY(!gui.item("activityPanel"));
+    QTRY_VERIFY(!gui.inBounds("activityPanel"));
     QCOMPARE(gui.page(), "talk");
-    QCOMPARE(gui.text("composer"), "draft");
+    QCOMPARE(gui.text("composer"), "draftx");
+    QVERIFY(composer->hasActiveFocus());
+    QVERIFY(setPhase(kit, "recent"));
     QVERIFY(gui.click("more"));
     QVERIFY(gui.click("activity"));
     QTRY_VERIFY(gui.inBounds("activityPanel") && gui.inBounds("tile-2-2"));
@@ -806,14 +1216,111 @@ void DesktopTests::activityDrawer()
     QTRY_VERIFY(gui.inBounds("activityPanel") && gui.inBounds("allEvents")
                 && gui.inBounds("refreshActivity") && gui.inBounds("deliveryNote"));
     QVERIFY(gui.capture("activity-narrow"));
-    QTest::mouseClick(gui.window, Qt::LeftButton, Qt::NoModifier, QPoint(5, 200));
-    QTRY_VERIFY(!gui.item("activityPanel"));
     QCOMPARE(gui.page(), "more");
-    QVERIFY(gui.click("activity"));
+    QVERIFY(gui.click("back"));
+    QCOMPARE(gui.page(), "talk");
+    QTRY_VERIFY(gui.inBounds("transcript") && gui.inBounds("composer") && gui.inBounds("send"));
+    QVERIFY(gui.sceneRect("composer").bottom() <= gui.sceneRect("activityPanel").top());
+    QVERIFY(gui.click("shelvesTab"));
+    QTRY_VERIFY(gui.visibleHoldings(session.activity(), true));
+    QVERIFY(gui.capture("activity-stacked"));
+    QCOMPARE(gui.item("composer"), composer);
+    QCOMPARE(gui.text("composer"), "draftx");
+    const auto recent = session.activity();
+    QSignalSpy operations(&session, &Session::operationFinished);
+    QVERIFY(gui.click("send"));
+    QTRY_COMPARE(session.submissions().size(), 1);
+    QCOMPARE(session.submissions().first().toMap()["text"].toString(), "draftx");
+    const auto action = session.submissions().first().toMap()["action"].toString();
+    QVERIFY(!action.isEmpty());
+    QTRY_VERIFY(operations.contains(QList<QVariant>({QString("send"), true})));
+    const auto staged = session.submissions().first().toMap();
+    QCOMPARE(staged["id"].toString(), a);
+    QCOMPARE(staged["action"].toString(), action);
+    QCOMPARE(staged["state"].toString(), "queued");
+    QVERIFY(!staged["key"].toString().isEmpty() && staged["entry"].toString().isEmpty());
+    QCOMPARE(commands(kit).count("/desktop-send "), 1);
+    QVERIFY(commands(kit).split('\n').contains(Plain::sendCommand(a, action, "draftx").toUtf8()));
+    QCOMPARE(session.messages().last().toMap()["action"], staged["action"]);
+    QCOMPARE(session.messages().last().toMap()["key"], staged["key"]);
+    QCOMPARE(texts(session).count("draftx"), 1);
+    QTRY_COMPARE(gui.text("sendStatus-30"), "Queued on this device");
+    QTRY_VERIFY(gui.text("composer").isEmpty());
+    QVERIFY(gui.nextFrame());
+    QTRY_VERIFY(gui.inBounds("bubble-30") && gui.inBounds("sendStatus-30"));
+    QCOMPARE(gui.text("bubble-30"), "draftx");
+    QVERIFY(gui.capture("activity-stacked-queued"));
+    QVERIFY(gui.inBounds("activityPanel"));
+    QVERIFY(setPhase(kit, "commit"));
+    session.refresh();
+    QTRY_COMPARE(gui.text("sendStatus-30"), "Saved locally");
+    QCOMPARE(session.messages().size(), 31);
+    const auto committed = session.messages().last().toMap();
+    QCOMPARE(committed["action"], staged["action"]);
+    QCOMPARE(committed["key"], staged["key"]);
+    QCOMPARE(committed["direction"].toString(), "out");
+    QVERIFY(Plain::fullId(committed["entry"].toString()));
+    QVERIFY(!sampleEntries.contains(committed["entry"].toString()));
+    QCOMPARE(session.submissions().size(), 1);
+    QCOMPARE(session.submissions().first().toMap()["entry"], committed["entry"]);
+    QCOMPARE(session.submissions().first().toMap()["state"].toString(), "saved");
+    QCOMPARE(commands(kit).count("/desktop-send "), 1);
+    QCOMPARE(texts(session).count("draftx"), 1);
+    QCOMPARE(gui.text("bubble-30"), "draftx");
+    QVERIFY(gui.nextFrame());
+    QTRY_VERIFY(gui.inBounds("bubble-30") && gui.inBounds("sendStatus-30"));
+    QCOMPARE(gui.item("composer"), composer);
+    QCOMPARE(session.activity(), recent);
+    QVERIFY(gui.inBounds("activityPanel"));
+    QVERIFY(gui.capture("activity-stacked-saved"));
+    QVERIFY(setPhase(kit, "crowded"));
+    QVERIFY(gui.click("refreshActivity"));
+    QTRY_COMPARE(session.activity()["held"].toInt(), 261);
+    QCOMPARE(gui.text("activityTotal"), "261 boxes");
+    QTRY_VERIFY(gui.visibleHoldings(session.activity(), false));
+    QVERIFY(gui.capture("activity-crowded"));
+    QVERIFY(gui.click("group-1"));
+    QTRY_VERIFY(gui.inBounds("tile-1-1"));
+    QCOMPARE(gui.sceneRect("tile-1-1").size(), QSizeF(22, 22));
+    QSet<QString> inspected;
+    while (true) {
+        QVERIFY(gui.nextFrame());
+        const auto previous = inspected.size();
+        for (int box = 1; box <= 260; ++box) {
+            const auto tile = "tile-1-" + QString::number(box);
+            if (gui.inBounds(tile)) {
+                QCOMPARE(gui.sceneRect(tile).size(), QSizeF(22, 22));
+                inspected.insert(tile);
+            }
+        }
+        QVERIFY(inspected.size() > previous);
+        if (inspected.size() == 260)
+            break;
+        QVERIFY(gui.click("detailNext"));
+    }
+    QVERIFY(gui.click("tile-1-260"));
+    QTRY_COMPARE(gui.text("boxInfo"), "Box 260 / Held on shelves 1, 18446744073709551615");
+    QVERIFY(setPhase(kit, "many"));
+    QVERIFY(gui.click("refreshActivity"));
+    QTRY_COMPARE(gui.text("boxInfo"), "Box 260 / Held on shelves 260, 18446744073709551615");
+    QVERIFY(gui.click("shelvesTab"));
+    gui.window->resize(616, 768);
+    QTRY_VERIFY(gui.visibleHoldings(session.activity(), false));
+    QVERIFY(gui.capture("activity-many"));
+    QVERIFY(gui.click("range-1"));
+    QTRY_VERIFY(gui.inBounds("tile-2-2"));
+    QVERIFY(gui.click("tile-2-2"));
+    QVERIFY(setPhase(kit, "changed"));
+    QVERIFY(gui.click("refreshActivity"));
+    QTRY_COMPARE(session.activity()["held"].toInt(), 260);
+    QCOMPARE(gui.text("boxInfo"), "Box 2 / Held on shelf 2");
+    QVERIFY(setPhase(kit, "recent"));
+    QVERIFY(gui.click("shelvesTab"));
+    QVERIFY(gui.click("refreshActivity"));
     QTRY_VERIFY(gui.inBounds("activityPanel") && gui.inBounds("tile-1-3"));
     QVERIFY(gui.click("tile-1-3"));
     session.close();
-    QTRY_VERIFY(!session.running() && !gui.item("activityPanel"));
+    QTRY_VERIFY(!session.running() && !gui.inBounds("activityPanel"));
     QVERIFY(session.activity().isEmpty());
     session.start(m_root.path() + "/other-activity");
     QTRY_COMPARE(gui.page(), "chats");
@@ -821,6 +1328,81 @@ void DesktopTests::activityDrawer()
     QTRY_VERIFY(gui.inBounds("emptyShelves") && gui.inBounds("emptyEvents"));
     QCOMPARE(gui.text("activityTotal"), "0 boxes");
     QVERIFY(!gui.inBounds("allEvents") && !gui.item("tile-1-3"));
+    gui.window->close();
+    QTRY_VERIFY(!session.running());
+}
+
+void DesktopTests::transcriptPosition()
+{
+    const auto kit = m_root.path() + "/transcript-position";
+    Session session;
+    session.setProgram(m_fake);
+    Gui gui(&session);
+    QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
+    gui.window->resize(312, 440);
+    session.start(kit);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    QVERIFY(gui.click("conversation-0"));
+    QTRY_COMPARE(session.messages().size(), 24);
+    auto *view = gui.item("transcript");
+    QVERIFY(view);
+    const auto position = [view](int index) {
+        return QMetaObject::invokeMethod(view, "positionViewAtIndex", Q_ARG(int, index), Q_ARG(int, 0));
+    };
+    const auto top = [&](int index) {
+        return gui.sceneRect("message-" + QString::number(index)).top() - gui.sceneRect("transcript").top();
+    };
+    const auto identity = [&](int index) {
+        auto *delegate = gui.item("message-" + QString::number(index));
+        return delegate ? delegate->property("rowIdentity").toString() : QString();
+    };
+    const QString first = "1152921504606846976", second = "1152921504606846977";
+    QTRY_VERIFY(view->property("atYEnd").toBool() && gui.inBounds("sendStatus-23"));
+    QVERIFY(position(5));
+    QVERIFY(gui.nextFrame());
+    QCOMPARE(gui.text("bubble-5"), "same pending text");
+    QCOMPARE(gui.text("bubble-6"), gui.text("bubble-5"));
+    QCOMPARE(identity(5), "key:" + first);
+    QCOMPARE(identity(6), "key:" + second);
+    QVERIFY(position(6));
+    QVERIFY(view->setProperty("contentY", view->property("contentY").toReal() + 7));
+    QVERIFY(gui.nextFrame());
+    const auto offset = top(6);
+    QVERIFY(offset < 0 && gui.inBounds("sendStatus-6"));
+    QVERIFY(!view->property("atYEnd").toBool());
+    QVERIFY(setPhase(kit, "shift"));
+    session.refresh();
+    QTRY_COMPARE(session.messages().value(5).toMap()["key"].toString(), second);
+    QCOMPARE(session.messages().size(), 24);
+    QVERIFY(gui.nextFrame());
+    QTRY_COMPARE(identity(5), "key:" + second);
+    QCOMPARE(gui.text("bubble-5"), "same pending text");
+    QCOMPARE(top(5), offset);
+    QVERIFY(gui.inBounds("sendStatus-5"));
+
+    // Two synchronous projections queue end positioning. Direct navigation
+    // before the next layout must supersede both of them.
+    session.historyCount(3);
+    QCOMPARE(session.messages().size(), 23);
+    session.historyCount(2);
+    QCOMPARE(session.messages().size(), 22);
+    QVERIFY(position(10));
+    QVERIFY(gui.nextFrame());
+    QVERIFY(gui.nextFrame());
+    QCOMPARE(top(10), 0.);
+    QVERIFY(gui.inBounds("bubble-10"));
+    QVERIFY(!view->property("atYEnd").toBool());
+    QVERIFY(QMetaObject::invokeMethod(view, "positionViewAtEnd"));
+    QTRY_VERIFY(view->property("atYEnd").toBool() && gui.inBounds("sendStatus-21"));
+    const auto previousHeight = gui.sceneRect("bubble-21").height();
+    QVERIFY(setPhase(kit, "grow"));
+    session.refresh();
+    QTRY_VERIFY(texts(session).value(21).startsWith("A longer pending message"));
+    QCOMPARE(session.messages().size(), 22);
+    QVERIFY(gui.nextFrame());
+    QTRY_VERIFY(gui.inBounds("bubble-21") && gui.inBounds("sendStatus-21"));
+    QVERIFY(gui.sceneRect("bubble-21").height() > previousHeight);
+    QVERIFY(view->property("atYEnd").toBool());
     gui.window->close();
     QTRY_VERIFY(!session.running());
 }
@@ -1023,6 +1605,7 @@ void DesktopTests::failedSelection()
     const auto commands = log.readAll();
     const auto afterSwitch = commands.mid(commands.indexOf(("/open " + b).toUtf8()));
     QVERIFY(!afterSwitch.contains("/history "));
+    QVERIFY(!afterSwitch.contains("/desktop-snapshot "));
     QVERIFY(!afterSwitch.contains("/probe "));
     session.close();
     QTRY_VERIFY(!session.running());
@@ -1471,7 +2054,8 @@ void DesktopTests::lifecycle()
     QVERIFY(session.diagnostic().contains("one line"));
     QVERIFY(session.running());
     session.historyCount(0);
-    QTRY_VERIFY(session.messages().isEmpty());
+    QTRY_COMPARE(texts(session), QStringList{"reject"});
+    QCOMPARE(session.messages().first().toMap()["state"].toString(), "rejected");
     session.showHelp();
     QTRY_VERIFY(session.diagnostic().contains("/send"));
     session.close();
@@ -1677,6 +2261,7 @@ void DesktopTests::startupControls()
         QVERIFY(gui.click("help"));
         QTRY_VERIFY(session.diagnostic().contains("/send"));
         QVERIFY(!commands(kit).contains("/send "));
+        QVERIFY(!commands(kit).contains("/desktop-send "));
         QVERIFY(!commands(kit).contains("/probe "));
         if (phase.isEmpty()) {
             QVERIFY(gui.setText("nickname", "Local friend"));
@@ -1684,7 +2269,7 @@ void DesktopTests::startupControls()
             QTRY_COMPARE(session.activeLabel(), "Local friend");
             session.historyCount(7);
             QVERIFY(gui.click("refresh"));
-            QTRY_VERIFY(commands(kit).contains("/history 7\n"));
+            QTRY_VERIFY(commands(kit).contains("\"count\":7,"));
             QCOMPARE(texts(session), transcript);
         }
         QVERIFY(gui.click("back"));
@@ -1726,7 +2311,7 @@ void DesktopTests::startupControls()
     QTRY_VERIFY(session.diagnostic().contains("1/1 replies"));
     QVERIFY(gui.click("sendToId"));
     QTRY_COMPARE(session.submissions().size(), 1);
-    QTRY_VERIFY(commands(kit).contains(("/send " + b + " Advanced message\n").toUtf8()));
+    QTRY_VERIFY(commands(kit).contains(("\"id\":\"" + b + "\",\"text\":\"Advanced message\"").toUtf8()));
     QCOMPARE(session.submissions().first().toMap().value("id").toString(), b);
     QCOMPARE(session.submissions().first().toMap().value("text").toString(), "Advanced message");
     QVERIFY(gui.click("back"));
@@ -1916,7 +2501,7 @@ void DesktopTests::launchOptions()
     QVERIFY(!gui.item("acceptInvitation")->isVisible());
     gui.window->close();
     QTRY_VERIFY(!first.running());
-    for (const auto &action : {"/connect ", "/open ", "/send ", "/accept "})
+    for (const auto &action : {"/connect ", "/open ", "/send ", "/desktop-send ", "/accept "})
         QVERIFY(!commands(kit).contains(action));
     Session returning;
     returning.setProgram(m_fake);
@@ -2129,6 +2714,770 @@ void DesktopTests::desktopActions()
     gui.window->close();
 }
 
+void DesktopTests::visibilityProtocol()
+{
+    const auto action = a.left(32);
+    const QString key = "1152921504606846976";
+    const QString literal = "  /quit\t\" \u2603  ";
+    const auto command = Plain::sendCommand(a, action, literal);
+    QVERIFY(Plain::singleLine(command));
+    QCOMPARE(QJsonDocument::fromJson(command.section(' ', 1).toUtf8()).object()["text"].toString(), literal);
+    QVERIFY(Plain::sendCommand(a, action, "hello\n/quit").isEmpty());
+    QVERIFY(Plain::sendCommand(a.left(8), action, literal).isEmpty());
+    QVERIFY(Plain::sendCommand(a, "1", literal).isEmpty());
+    const QJsonObject queued{{"action", action}, {"state", "queued"}, {"key", key}, {"entry", ""}};
+    auto receipt = queued;
+    receipt["id"] = a;
+    const auto json = [](const QString &tag, const QJsonObject &row) {
+        return tag + "\t" + QString::fromUtf8(QJsonDocument(row).toJson(QJsonDocument::Compact));
+    };
+    const auto line = json("desktop-send", receipt);
+    QVariantMap result;
+    QVERIFY(Plain::receipt({line}, a, action, &result));
+    QCOMPARE(result.value("key").toString(), key);
+    QVERIFY(!Plain::receipt({}, a, action, &result));
+    QVERIFY(!Plain::receipt({line}, b, action, &result));
+    QVERIFY(!Plain::receipt({line}, a, b.left(32), &result));
+    QVERIFY(!Plain::receipt({line, line}, a, action, &result));
+    receipt["key"] = 1;
+    QVERIFY(!Plain::receipt({json("desktop-send", receipt)}, a, action, &result));
+    QJsonObject pending{{"action", action}, {"state", "queued"}, {"text", literal}, {"key", key}};
+    QJsonObject body{{"id", a}, {"count", 0}, {"history", QJsonArray{}}, {"total", "0"}, {"pendingCount", "1"},
+                     {"pending", QJsonArray{pending}}, {"outcomes", QJsonArray{queued}}};
+    Plain::Snapshot snapshot;
+    const auto parse = [&] {
+        return Plain::snapshot({json("desktop-snapshot", body)}, a, 0, {action}, &snapshot);
+    };
+    QVERIFY(parse());
+    const auto before = snapshot.pending;
+    body["pending"] = QJsonArray{pending, pending};
+    body["pendingCount"] = "2";
+    QVERIFY(!parse());
+    auto adjacent = pending;
+    adjacent["key"] = "1152921504606846977";
+    adjacent["action"] = b.left(32);
+    body["pending"] = QJsonArray{pending, adjacent};
+    QVERIFY(parse());
+    QVERIFY(snapshot.pending.first().toMap()["key"] != snapshot.pending.last().toMap()["key"]);
+    body["pendingCount"] = "1";
+    body["pending"] = QJsonArray{pending};
+    QVERIFY(parse());
+    body["pending"] = QJsonArray{};
+    QVERIFY(!parse());
+    body["pendingCount"] = "0";
+    QVERIFY(!parse());
+    body["outcomes"] = QJsonArray{};
+    QVERIFY(!parse());
+    QCOMPARE(snapshot.pending, before);
+    body["outcomes"] = QJsonArray{QJsonObject{{"action", action}, {"state", "saved"},
+                                             {"key", key}, {"entry", b}}};
+    QVERIFY(!parse());
+    body["total"] = "1";
+    QVERIFY(parse());
+    QCOMPARE(snapshot.outcomes.first().toMap()["entry"].toString(), b);
+    QVariantList rows;
+    const auto link = "contact-link\t" + c + "\t" + e + "\t" + a;
+    QVERIFY(Plain::linkedInvitations({"knocks\t0", link, "contact-links\t1"}, &rows));
+    const auto prior = rows;
+    QVERIFY(!Plain::linkedInvitations({"knocks\t0", "contact-links\t1"}, &rows));
+    QVERIFY(!Plain::linkedInvitations({"knocks\t0", link}, &rows));
+    QCOMPARE(rows, prior);
+}
+
+void DesktopTests::recoveryStorageFailure()
+{
+    // A regular file in place of the settings directory makes the sync fail.
+    const auto path = m_root.path() + "/not-a-directory";
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.close();
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, path);
+    Session session;
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, m_root.path() + "/settings");
+    const auto kit = m_root.path() + "/storage-failure";
+    session.setProgram(m_fake);
+    session.start(kit);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_VERIFY(session.canSend());
+    session.setDraft("keep this draft");
+    session.send(a, session.draft());
+    QCOMPARE(session.draft(), "keep this draft");
+    QVERIFY(session.chatError().contains("recovery copy"));
+    QVERIFY(session.submissions().isEmpty());
+    session.close();
+    QTRY_VERIFY(!session.running());
+    QVERIFY(!commands(kit).contains("/desktop-send "));
+}
+
+void DesktopTests::recoveryKitScope()
+{
+    const auto kit = m_root.path() + "/scope";
+    const auto other = m_root.path() + "/scope-other";
+    Session session;
+    session.setProgram(m_fake);
+    session.start(kit);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_VERIFY(session.canSend());
+    const QString literal = "  /quit\t\" \u2603  ";
+    session.send(a, literal);
+    QTRY_VERIFY(session.draft().isEmpty());
+    const auto submission = session.submissions().first().toMap();
+    session.close();
+    QTRY_VERIFY(!session.running());
+    // Simulate stopping between the receipt sync and the draft removal.
+    const auto suffix = "/" + QString::fromLatin1(kit.toUtf8().toHex()) + "/" + a;
+    QSettings settings;
+    settings.setValue("drafts" + suffix, literal);
+    settings.setValue("revisions" + suffix, submission["revision"]);
+    settings.sync();
+    QCOMPARE(settings.status(), QSettings::NoError);
+    session.start(other);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_COMPARE(session.messages().size(), 4);
+    QVERIFY(session.draft().isEmpty() && session.submissions().isEmpty());
+    QVERIFY(!commands(other).contains(submission["action"].toByteArray()));
+    session.setDraft(literal);
+    session.close();
+    QTRY_VERIFY(!session.running());
+    session.start(kit);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_COMPARE(texts(session).count(literal), 1);
+    QVERIFY(session.draft().isEmpty());
+    QCOMPARE(session.messages().last().toMap()["key"], submission["key"]);
+    QCOMPARE(commands(kit).count("/desktop-send "), 1);
+    session.close();
+    QTRY_VERIFY(!session.running());
+    session.start(other);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_VERIFY(session.canSend());
+    QCOMPARE(session.draft(), literal);
+    QVERIFY(session.submissions().isEmpty());
+    session.close();
+    QTRY_VERIFY(!session.running());
+}
+
+void DesktopTests::sendVisibility()
+{
+    const auto kit = m_root.path() + "/visibility";
+    Session session;
+    session.setProgram(m_fake);
+    Gui gui(&session);
+    QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
+    session.start(kit);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    QVERIFY(gui.click("conversation-0"));
+    QTRY_COMPARE(session.messages().size(), 4);
+    QVERIFY(setPhase(kit, "hold"));
+    QVERIFY(gui.typeMessage("/literal first message"));
+    bool gap = false;
+    const auto watch = connect(&session, &Session::messagesChanged, &session, [&] {
+        gap |= texts(session).count("/literal first message") != 1;
+    });
+    QVERIFY(gui.click("send"));
+    QCOMPARE(texts(session).count("/literal first message"), 1);
+    QTRY_COMPARE(gui.text("bubble-4"), "/literal first message");
+    QTRY_VERIFY(gui.inBounds("bubble-4"));
+    QCOMPARE(gui.text("composer"), "/literal first message");
+    QTRY_COMPARE(gui.text("sendStatus-4"), "Submitting...");
+    QVERIFY(!gui.item("send")->isEnabled());
+    session.send(a, session.draft());
+    QCOMPARE(session.submissions().size(), 1);
+    QVERIFY(gui.capture("visibility-submitting"));
+    session.setDraft("");
+    QVERIFY(gui.typeMessage("/literal first message"));
+    QVERIFY(gui.item("send")->isEnabled());
+    QVERIFY(setPhase(kit, "release"));
+    QTRY_COMPARE(gui.text("sendStatus-4"), "Queued on this device");
+    QCOMPARE(session.draft(), "/literal first message");
+    QCOMPARE(texts(session).count("/literal first message"), 1);
+    QVERIFY(gui.capture("visibility-queued"));
+    const auto action = session.submissions().first().toMap()["action"].toString();
+    QCOMPARE(session.messages().last().toMap()["action"].toString(), action);
+    QVERIFY(session.conversations().first().toMap()["preview"].toString().contains("Queued on this device"));
+    for (const auto &phase : {"missing", "wrong-id", "bad-json", "truncated"}) {
+        QVERIFY(setPhase(kit, phase));
+        QSignalSpy batches(&session, &Session::operationFinished);
+        session.refresh();
+        QTRY_VERIFY(batches.contains(QList<QVariant>({QString("snapshot"), false})));
+        QCOMPARE(gui.text("bubble-4"), "/literal first message");
+        QCOMPARE(gui.text("sendStatus-4"), "Queued on this device");
+    }
+    QVERIFY(setPhase(kit, "commit"));
+    session.refresh();
+    QTRY_COMPARE(gui.text("sendStatus-4"), "Saved locally");
+    QCOMPARE(session.conversations().first().toMap()["preview"].toString(), "/literal first message");
+    QVERIFY(gui.inBounds("bubble-4") && gui.inBounds("sendStatus-4"));
+    QVERIFY(gui.capture("visibility-saved"));
+    QCOMPARE(session.messages().last().toMap()["action"].toString(), action);
+    QVERIFY(Plain::fullId(session.messages().last().toMap()["entry"].toString()));
+    QCOMPARE(session.submissions().first().toMap()["entry"], session.messages().last().toMap()["entry"]);
+    const auto saved = session.messages();
+    for (const auto &phase : {"partial-history", "stale", "rebound", "reordered"}) {
+        QVERIFY(setPhase(kit, phase));
+        QSignalSpy batches(&session, &Session::operationFinished);
+        session.refresh();
+        QTRY_VERIFY(batches.contains(QList<QVariant>({QString("snapshot"), false})));
+        QCOMPARE(session.messages(), saved);
+        QCOMPARE(gui.text("sendStatus-4"), "Saved locally");
+    }
+    QVERIFY(setPhase(kit, "late"));
+    session.refresh();
+    QTRY_COMPARE(texts(session).value(1), "late");
+    QTRY_COMPARE(gui.text("bubble-5"), "/literal first message");
+    QVERIFY(!gap);
+    disconnect(watch);
+    QVERIFY(gui.click("send"));
+    QTRY_VERIFY(session.draft().isEmpty());
+    QCOMPARE(texts(session).count("/literal first message"), 2);
+    QVERIFY(session.submissions().last().toMap()["action"] != action);
+    QVERIFY(setPhase(kit, "held"));
+    session.refresh();
+    QTRY_COMPARE(session.messages().last().toMap()["status"].toString(), "On hold. Saved for retry.");
+    QTRY_COMPARE(gui.text("sendStatus-6"), "On hold. Saved for retry.");
+    QTRY_VERIFY(gui.inBounds("bubble-6") && gui.inBounds("sendStatus-6"));
+    QVERIFY(gui.capture("visibility-held"));
+    QVERIFY(gui.typeMessage("new draft"));
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("conversation-1"));
+    QTRY_COMPARE(session.activeId(), b);
+    QTRY_COMPARE(session.messages().size(), 4);
+    QVERIFY(setPhase(kit, "late-reject"));
+    session.refresh();
+    QTRY_COMPARE(session.submissions().last().toMap()["state"].toString(), "rejected");
+    QVERIFY(session.chatError().isEmpty());
+    QVERIFY(!texts(session).contains("/literal first message"));
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("conversation-0"));
+    QTRY_COMPARE(gui.text("sendStatus-6"), "Not sent. Copy to edit.");
+    gui.copyCaption("sendStatus-6");
+    QTRY_COMPARE(QGuiApplication::clipboard()->text(), "/literal first message");
+    QCOMPARE(gui.text("composer"), "new draft");
+    QVERIFY(gui.capture("visibility-rejected"));
+    QCOMPARE(commands(kit).count("/desktop-send "), 2);
+    session.close();
+    QTRY_VERIFY(!session.running());
+    session.resume();
+    QTRY_COMPARE(session.conversations().size(), 2);
+    QVERIFY(gui.click("conversation-0"));
+    QTRY_COMPARE(texts(session).count("/literal first message"), 2);
+    QCOMPARE(session.messages().last().toMap()["state"].toString(), "rejected");
+    QCOMPARE(session.draft(), "new draft");
+    session.close();
+    QTRY_VERIFY(!session.running());
+}
+
+void DesktopTests::recoveryPaths()
+{
+    const auto parent = m_root.path() + "/directories";
+    const auto first = parent + "/one", second = parent + "/two";
+    QVERIFY(QDir().mkpath(first));
+    QVERIFY(QDir().mkpath(second));
+    const auto spelling = QStringLiteral("nested/kit");
+    const auto legacy = "drafts/" + QString::fromLatin1(spelling.toUtf8().toHex()) + "/" + a;
+    QSettings settings;
+    settings.setValue(legacy, "ambiguous");
+    settings.sync();
+    struct RestoreDirectory {
+        QString path = QDir::currentPath();
+        ~RestoreDirectory() { QDir::setCurrent(path); }
+    } restore;
+    Session session;
+    session.setProgram(m_fake);
+    QVERIFY(QDir::setCurrent(first));
+    session.start(spelling);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_COMPARE(session.messages().size(), 4);
+    QVERIFY(session.draft().isEmpty());
+    session.send(a, "reject");
+    QTRY_COMPARE(session.submissions().value(0).toMap()["state"].toString(), "rejected");
+    session.setDraft("first draft");
+    session.close();
+    QTRY_VERIFY(!session.running());
+    QVERIFY(QDir::setCurrent(second));
+    session.start(spelling);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_COMPARE(session.messages().size(), 4);
+    QVERIFY(session.draft().isEmpty() && session.submissions().isEmpty());
+    QCOMPARE(session.lastKit(), QFileInfo(second).canonicalFilePath() + "/" + spelling);
+    session.setDraft("second draft");
+    session.close();
+    QTRY_VERIFY(!session.running());
+    QVERIFY(QDir::setCurrent(first));
+    session.resume();
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_VERIFY(session.canSend());
+    QCOMPARE(session.draft(), "second draft");
+    session.close();
+    QTRY_VERIFY(!session.running());
+    QVERIFY(QDir().mkpath(first + "/" + spelling));
+    QString alias = first;
+#ifdef Q_OS_UNIX
+    alias = parent + "/alias";
+    QVERIFY(QFile::link(first, alias));
+#endif
+    session.start(alias + "/" + spelling);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_VERIFY(session.canSend());
+    QCOMPARE(session.draft(), "first draft");
+    QCOMPARE(session.submissions().size(), 1);
+    QCOMPARE(settings.value(legacy).toString(), "ambiguous");
+    session.close();
+    QTRY_VERIFY(!session.running());
+    QString error;
+    const auto args = Plain::arguments(alias + "/new/kit", {}, &error);
+    QCOMPARE(args.value(args.indexOf("--data") + 1), QFileInfo(first).canonicalFilePath() + "/new/kit");
+    for (const auto &bad : QStringList{"", "bad\n/..", "bad\r/..", QString("bad") + QChar(0)})
+        QVERIFY(Plain::arguments(bad, {}, &error).isEmpty());
+}
+
+// A separate Qt process is necessary: QSettings shares its cache in-process.
+static int handoffWriter(const QStringList &args)
+{
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, args.at(2));
+    QCoreApplication::setOrganizationName("AirgraphTests");
+    QCoreApplication::setApplicationName("Desktop");
+    Session first;
+    first.setProgram(args.at(3));
+    first.start(args.at(4));
+    if (!QTest::qWaitFor([&] { return first.conversations().size() == 2; }))
+        return 1;
+    first.selectConversation(a);
+    if (!QTest::qWaitFor([&] { return first.canSend(); }))
+        return 2;
+    first.send(a, "reject");
+    if (!QTest::qWaitFor([&] { return first.submissions().value(0).toMap()["state"] == "rejected"; }))
+        return 3;
+    first.setDraft("from process A");
+    first.close();
+    return QTest::qWaitFor([&] { return !first.running(); }) ? 0 : 4;
+}
+
+void DesktopTests::recoveryClosingReceipt()
+{
+    const auto kit = m_root.path() + "/closing-receipt";
+    Session session;
+    session.setProgram(m_fake);
+    session.start(kit);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_COMPARE(session.messages().size(), 4);
+    QVERIFY(setPhase(kit, "hold"));
+    session.send(a, "in flight");
+    QTRY_COMPARE(commands(kit).count("/desktop-send "), 1);
+    const auto key = "submissions/" + QString::fromLatin1(session.lastKit().toUtf8().toHex());
+    const auto marker = QSettings().value(key).toList();
+    QCOMPARE(marker.size(), 1);
+    QVERIFY(marker.first().toMap()["dispatched"].toBool());
+    session.close();
+    QVERIFY(setPhase(kit, "release"));
+    QTRY_VERIFY(!session.running());
+    QCOMPARE(session.submissions().first().toMap()["state"].toString(), "queued");
+    QCOMPARE(QSettings().value(key).toList(), marker);
+    session.resume();
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_COMPARE(session.submissions().first().toMap()["state"].toString(), "queued");
+    QTRY_COMPARE(texts(session).count("in flight"), 1);
+    QCOMPARE(session.submissions().first().toMap()["action"], marker.first().toMap()["action"]);
+    QVERIFY(session.draft().isEmpty());
+    QCOMPARE(commands(kit).count("/desktop-send "), 1);
+}
+
+void DesktopTests::recoveryGrantFailure()
+{
+    // A bad settings file must prevent opening even after the helper grants
+    // the kit. Neither refresh nor a submission can race the failed read.
+    const auto path = m_root.path() + "/broken-settings";
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, path);
+    const auto filename = QSettings().fileName();
+    Session session;
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, m_root.path() + "/settings");
+    QVERIFY(filename.startsWith(path + "/"));
+    QVERIFY(QDir().mkpath(QFileInfo(filename).absolutePath()));
+    QFile file(filename);
+    const QByteArray corrupt("[incomplete section\nkey=value\n");
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(corrupt), qint64(corrupt.size()));
+    file.close();
+    const auto kit = m_root.path() + "/failed-grant";
+    QSignalSpy opened(&session, &Session::opened);
+    QSignalSpy stopped(&session, &Session::stopped);
+    session.setProgram(m_fake);
+    session.start(kit);
+    QTRY_COMPARE(stopped.size(), 1);
+    QVERIFY(opened.isEmpty() && !session.ready());
+    QVERIFY(session.diagnostic().contains("recovery settings"));
+    session.sendToId(a, "not accepted");
+    QVERIFY(session.submissions().isEmpty());
+    QVERIFY(!commands(kit).contains("/list") && !commands(kit).contains("/desktop-send "));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), corrupt);
+}
+
+void DesktopTests::recoveryHandoff()
+{
+    const auto kit = m_root.path() + "/handoff";
+    QSettings().sync();
+    Session next;
+    next.setProgram(m_fake);
+    QFile gate(kit + ".gate");
+    QVERIFY(gate.open(QIODevice::WriteOnly));
+    gate.close();
+    next.start(kit);
+    QTRY_VERIFY(QFile::exists(kit + ".waiting"));
+    QVERIFY(!next.ready() && next.submissions().isEmpty());
+    QProcess writer;
+    writer.start(QCoreApplication::applicationFilePath(),
+                 {"--handoff-writer", m_root.path() + "/settings", m_fake, kit});
+    QVERIFY(writer.waitForFinished(20000));
+    QCOMPARE(writer.exitStatus(), QProcess::NormalExit);
+    QCOMPARE(writer.exitCode(), 0);
+    QVERIFY(QFile::remove(kit + ".waiting"));
+    QTRY_COMPARE(next.conversations().size(), 2);
+    next.selectConversation(a);
+    QTRY_VERIFY(next.canSend());
+    QCOMPARE(next.submissions().size(), 1);
+    const auto previous = next.submissions().first().toMap();
+    QCOMPARE(previous["state"].toString(), "rejected");
+    QCOMPARE(next.draft(), "from process A");
+    next.send(a, "from process B");
+    QTRY_COMPARE(next.submissions().value(1).toMap()["state"].toString(), "queued");
+    const auto current = next.submissions().last().toMap();
+    QVERIFY(previous["action"] != current["action"]);
+    next.close();
+    QTRY_VERIFY(!next.running());
+    Session reopened;
+    reopened.setProgram(m_fake);
+    reopened.resume();
+    QTRY_COMPARE(reopened.conversations().size(), 2);
+    reopened.selectConversation(a);
+    QTRY_COMPARE(reopened.messages().size(), 6);
+    QCOMPARE(reopened.submissions(), (QVariantList{previous, current}));
+    QCOMPARE(texts(reopened).count("reject"), 1);
+    QCOMPARE(texts(reopened).count("from process B"), 1);
+    QCOMPARE(commands(kit).count("/desktop-send "), 2);
+}
+
+void DesktopTests::hiddenOwnership_data()
+{
+    QTest::addColumn<QByteArray>("claim");
+    QTest::addColumn<bool>("intervening");
+    QTest::newRow("incoming") << QByteArray("steal-in") << false;
+    QTest::newRow("incoming-after-zero") << QByteArray("steal-in") << true;
+    QTest::newRow("uncorrelated-out") << QByteArray("steal-out") << true;
+    QTest::newRow("distinct-total") << QByteArray("undercount") << true;
+}
+
+void DesktopTests::hiddenOwnership()
+{
+    QFETCH(QByteArray, claim);
+    QFETCH(bool, intervening);
+    const auto kit = m_root.path() + "/" + QTest::currentDataTag();
+    Session session;
+    session.setProgram(m_fake);
+    session.start(kit);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_COMPARE(session.messages().size(), 4);
+    const auto incoming = session.messages().at(1);
+    QVERIFY(setPhase(kit, "unanswered"));
+    QSignalSpy batches(&session, &Session::operationFinished);
+    session.send(a, "unresolved");
+    QTRY_COMPARE(session.submissions().value(0).toMap()["state"].toString(), "unknown");
+    QTRY_VERIFY(batches.contains(QList<QVariant>({QString("snapshot"), true})));
+    const auto before = session.submissions();
+    const auto preview = session.conversations().first().toMap()["preview"];
+    batches.clear();
+    if (intervening) {
+        session.historyCount(0);
+        QTRY_VERIFY(batches.contains(QList<QVariant>({QString("snapshot"), true})));
+        batches.clear();
+    }
+    QVERIFY(setPhase(kit, claim));
+    session.historyCount(0);
+    QTRY_VERIFY(batches.contains(QList<QVariant>({QString("snapshot"), false}))
+                || session.submissions() != before);
+    QCOMPARE(session.submissions(), before);
+    QCOMPARE(session.draft(), "unresolved");
+    QCOMPARE(texts(session), QStringList{"unresolved"});
+    QCOMPARE(session.conversations().first().toMap()["preview"], preview);
+    QVERIFY(setPhase(kit, "commit"));
+    session.refresh();
+    QTRY_COMPARE(session.submissions().first().toMap()["state"].toString(), "saved");
+    QVERIFY(session.messages().isEmpty() && session.draft().isEmpty());
+    session.historyCount(20);
+    QTRY_COMPARE(session.messages().size(), 5);
+    QCOMPARE(session.messages().at(1), incoming);
+    QCOMPARE(session.messages().last().toMap()["entry"], session.submissions().first().toMap()["entry"]);
+    QCOMPARE(commands(kit).count("/desktop-send "), 1);
+}
+
+void DesktopTests::rejectedRevision()
+{
+    const auto kit = m_root.path() + "/rejected-revision";
+    Session session;
+    session.setProgram(m_fake);
+    Gui gui(&session);
+    QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
+    session.start(kit);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    QVERIFY(gui.click("conversation-0"));
+    QTRY_COMPARE(session.messages().size(), 4);
+    QVERIFY(gui.typeMessage("reject"));
+    QVERIFY(gui.click("send"));
+    QTRY_COMPARE(gui.text("sendStatus-4"), "Not sent. Copy to edit.");
+    QCOMPARE(gui.text("composer"), "reject");
+    session.send(a, "reject");
+    session.showHelp();
+    QTRY_VERIFY(session.diagnostic().contains("/send"));
+    QCOMPARE(commands(kit).count("/desktop-send "), 1);
+    QVERIFY(!gui.item("send")->isEnabled());
+    QCOMPARE(session.submissions().size(), 1);
+    const auto original = session.submissions().first().toMap();
+    session.close();
+    QTRY_VERIFY(!session.running());
+    session.resume();
+    QTRY_COMPARE(session.conversations().size(), 2);
+    QVERIFY(gui.click("conversation-0"));
+    QTRY_COMPARE(gui.text("sendStatus-4"), "Not sent. Copy to edit.");
+    QVERIFY(!gui.item("send")->isEnabled());
+    gui.copyCaption("sendStatus-4");
+    QTRY_COMPARE(QGuiApplication::clipboard()->text(), "reject");
+    QTRY_VERIFY(gui.item("send")->isEnabled());
+    QVERIFY(gui.click("send"));
+    QTRY_COMPARE(gui.text("sendStatus-5"), "Not sent. Copy to edit.");
+    session.setDraft("");
+    QVERIFY(gui.typeMessage("reject"));
+    QVERIFY(gui.click("send"));
+    QTRY_COMPARE(gui.text("sendStatus-6"), "Not sent. Copy to edit.");
+    QCOMPARE(commands(kit).count("/desktop-send "), 3);
+    QVERIFY(original["revision"] != session.submissions().last().toMap()["revision"]);
+    QCOMPARE(session.submissions().first().toMap(), original);
+}
+
+void DesktopTests::historyEvidence()
+{
+    const auto kit = m_root.path() + "/history-evidence";
+    QVERIFY(QDir().mkpath(kit + "/history"));
+    const auto action = a.left(32);
+    const QString key = "1152921504606846977";
+    const QVariantMap sent{{"id", a}, {"direction", "out"}, {"text", "/literal"}, {"entry", b},
+                           {"action", action}, {"key", key}, {"state", "saved"}};
+    const QVariantMap received{{"entry", c}, {"direction", "in"}, {"text", "reply"}};
+    const auto log = kit + "/history/" + a + ".jsonl";
+    const auto pending = kit + "/history/pending.json";
+    const auto write = [](const QString &path, const QByteArray &bytes) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.flush();
+    };
+    const auto valid = [&] { return committedHistory(kit, a, {sent, received}, {sent}); };
+    const auto out = QString("{\"entry_id\":\"%1\",\"dir\":\"out\",\"text\":\"/literal\","
+                             "\"publication\":{\"action\":\"%2\",\"key\":%3}}\n").arg(b, action, key).toUtf8();
+    const auto in = QString("{\"entry_id\":\"%1\",\"dir\":\"in\",\"text\":\"reply\"}\n").arg(c).toUtf8();
+    QVERIFY(write(pending, "{\"items\":{}}"));
+    QVERIFY(write(log, out + in));
+    QVERIFY(valid());
+    for (const auto &bad : {in + out, out + out, out + in + in, out + in.trimmed(),
+                            out + QByteArray(in).replace("reply", "other"),
+                            out + QByteArray(in).replace("\"in\"", "\"out\""),
+                            QByteArray(out).replace(key.toUtf8(), "1152921504606846976") + in}) {
+        QVERIFY(write(log, bad));
+        QVERIFY(!valid());
+    }
+    QVERIFY(write(log, out + in));
+    QVERIFY(write(pending, "{\"items\":{\"1\":{}}}"));
+    QVERIFY(!valid());
+    QVERIFY(write(pending, "{\"items\":{},\"rejected\":{\"action\":{}}}"));
+    QVERIFY(!valid());
+}
+
+void DesktopTests::publicationOwnership()
+{
+    const auto kit = m_root.path() + "/publication-ownership";
+    Session session;
+    session.setProgram(m_fake);
+    session.start(kit);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    session.selectConversation(a);
+    QTRY_COMPARE(session.messages().size(), 4);
+    QVERIFY(setPhase(kit, "commit"));
+    session.send(a, "same");
+    QTRY_COMPARE(session.submissions().first().toMap()["state"].toString(), "saved");
+    const auto first = session.submissions().first();
+    session.selectConversation(b);
+    QTRY_COMPARE(session.messages().size(), 4);
+    QVERIFY(setPhase(kit, "alias-key"));
+    QSignalSpy batches(&session, &Session::operationFinished);
+    session.send(b, "same");
+    QTRY_VERIFY(batches.contains(QList<QVariant>({QString("send"), false})));
+    QTRY_VERIFY(batches.contains(QList<QVariant>({QString("snapshot"), false})));
+    QCOMPARE(session.submissions().last().toMap()["state"].toString(), "unknown");
+    QCOMPARE(session.draft(), "same");
+    QCOMPARE(texts(session).count("same"), 1);
+    QVERIFY(setPhase(kit, "release"));
+    session.refresh();
+    QTRY_COMPARE(session.submissions().last().toMap()["state"].toString(), "queued");
+    QVERIFY(session.draft().isEmpty());
+    QVERIFY(session.submissions().last().toMap()["key"] != first.toMap()["key"]);
+    batches.clear();
+    QVERIFY(setPhase(kit, "alias-entry"));
+    session.refresh();
+    QTRY_VERIFY(batches.contains(QList<QVariant>({QString("snapshot"), false})));
+    QCOMPARE(session.submissions().last().toMap()["state"].toString(), "queued");
+    QVERIFY(setPhase(kit, "commit"));
+    session.refresh();
+    QTRY_COMPARE(session.submissions().last().toMap()["state"].toString(), "saved");
+    QVERIFY(session.submissions().last().toMap()["entry"] != first.toMap()["entry"]);
+    QCOMPARE(session.submissions().first(), first);
+    QCOMPARE(texts(session).count("same"), 1);
+    QCOMPARE(commands(kit).count("/desktop-send "), 2);
+    session.close();
+    QTRY_VERIFY(!session.running());
+}
+
+void DesktopTests::sendRecovery()
+{
+    const auto kit = m_root.path() + "/recovery";
+    Session session;
+    session.setProgram(m_fake);
+    Gui gui(&session);
+    QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
+    gui.window->resize(312, 600);
+    session.start(kit);
+    QTRY_COMPARE(session.conversations().size(), 2);
+    QVERIFY(gui.click("conversation-0"));
+    QTRY_COMPARE(session.messages().size(), 4);
+    session.send(a, "crash");
+    QTRY_VERIFY(!session.running());
+    session.resume();
+    QTRY_VERIFY(session.ready());
+    QTRY_COMPARE(session.conversations().size(), 2);
+    QVERIFY(gui.click("conversation-0"));
+    QTRY_COMPARE(session.activeId(), a);
+    QTRY_COMPARE(texts(session).count("crash"), 1);
+    QCOMPARE(session.draft(), "crash");
+    QTRY_COMPARE(gui.text("sendStatus-4"), "Status unknown. Check before resending.");
+    QTRY_VERIFY(gui.inBounds("sendStatus-4") && gui.inBounds("bubble-4"));
+    QVERIFY(gui.capture("visibility-unknown"));
+    QVERIFY(!gui.item("send")->isEnabled());
+    QVERIFY(setPhase(kit, "lost"));
+    session.send(a, "staged");
+    QTRY_VERIFY(!session.running());
+    QVERIFY(setPhase(kit, "release"));
+    session.resume();
+    QTRY_COMPARE(session.conversations().size(), 2);
+    QVERIFY(gui.click("conversation-0"));
+    QTRY_COMPARE(gui.text("sendStatus-5"), "Queued on this device");
+    QTRY_VERIFY(session.draft().isEmpty());
+    QCOMPARE(texts(session).count("staged"), 1);
+    QCOMPARE(commands(kit).count("/desktop-send "), 2);
+    session.historyCount(0);
+    QTRY_COMPARE(session.messages().size(), 2);
+    QVERIFY(setPhase(kit, "commit"));
+    session.refresh();
+    QTRY_COMPARE(session.submissions().last().toMap()["state"].toString(), "saved");
+    QCOMPARE(texts(session), QStringList{"crash"});
+    session.historyCount(20);
+    QTRY_COMPARE(texts(session).count("staged"), 1);
+    QVERIFY(setPhase(kit, "silent"));
+    session.send(a, "lost fence result");
+    QTRY_COMPARE(session.submissions().last().toMap()["state"].toString(), "queued");
+    QCOMPARE(texts(session).count("lost fence result"), 1);
+    session.showHelp();
+    session.send(a, "never written");
+    session.close();
+    QTRY_VERIFY(!session.running());
+    QCOMPARE(session.submissions().last().toMap()["state"].toString(), "unsent");
+    QCOMPARE(session.draft(), "never written");
+    QCOMPARE(commands(kit).count("/desktop-send "), 3);
+    QVERIFY(!commands(kit).contains("never written"));
+}
+
+void DesktopTests::waitingInvitations()
+{
+    const auto kit = m_root.path() + "/waiting-only";
+    Session session;
+    session.setProgram(m_fake);
+    Gui gui(&session);
+    QVERIFY(gui.window && QTest::qWaitForWindowExposed(gui.window));
+    session.start(kit);
+    QTRY_COMPARE(gui.page(), "chats");
+    session.invite(card, {}, "Mia");
+    QTRY_COMPARE(gui.page(), "invitation");
+    QTRY_COMPARE(session.knocks().size(), 1);
+    QVERIFY(gui.click("toChats"));
+    QTRY_COMPARE(gui.text("pendingInvitations"), "Checking contact key");
+    QVERIFY(!findTextItem(gui.window->contentItem(), "No chats yet."));
+    QVERIFY(gui.click("pendingInvitations"));
+    QCOMPARE(gui.window->property("selectedKey").toString(), c);
+    QVERIFY(setPhase(kit, "promote"));
+    session.refresh();
+    QTRY_COMPARE(session.knocks().first().toMap()["title"].toString(), "Waiting for Mia");
+    QVERIFY(gui.click("toChats"));
+    QTRY_VERIFY(findTextItem(gui.window->contentItem(), "Waiting for Mia"));
+    QVERIFY(!findTextItem(gui.window->contentItem(), "No chats yet."));
+    QVERIFY(gui.capture("visibility-waiting"));
+    QVERIFY(gui.click("pendingInvitations"));
+    QCOMPARE(gui.page(), "invitation");
+    QCOMPARE(gui.window->property("selectedKey").toString(), c);
+    QVERIFY(gui.click("back"));
+    QCOMPARE(gui.page(), "chats");
+    session.close();
+    QTRY_VERIFY(!session.running());
+    session.resume();
+    QTRY_COMPARE(gui.text("pendingInvitations"), "Waiting for Mia");
+    const auto before = session.knocks();
+    QFile drop(kit + ".drop-link");
+    QVERIFY(drop.open(QIODevice::WriteOnly));
+    QCOMPARE(drop.write("1"), qint64(1));
+    drop.close();
+    session.refresh();
+    QTRY_VERIFY(session.diagnostic().contains("response to knocks"));
+    QCOMPARE(session.knocks(), before);
+    QCOMPARE(gui.text("pendingInvitations"), "Waiting for Mia");
+    QVERIFY(drop.remove());
+    QVERIFY(setPhase(kit, "partial"));
+    session.refresh();
+    QTRY_COMPARE(gui.text("pendingInvitations"), "Reply received");
+    QVERIFY(session.conversations().isEmpty());
+    QVERIFY(!findTextItem(gui.window->contentItem(), "No chats yet."));
+    QVERIFY(setPhase(kit, "promote"));
+    session.invite(card, {});
+    QTRY_COMPARE(session.knocks().size(), 2);
+    QVERIFY(gui.click("toChats"));
+    QTRY_COMPARE(gui.text("pendingInvitations"), "View invitations");
+    QVERIFY(gui.click("pendingInvitations"));
+    QCOMPARE(gui.page(), "invitations");
+    QVERIFY(gui.click("invitation-1"));
+    QCOMPARE(gui.window->property("selectedKey").toString(), d);
+    QCOMPARE(gui.item("invitationPage")->property("heading").toString(), "Waiting for acceptance");
+    QVERIFY(gui.click("toChats"));
+    QVERIFY(setPhase(kit, "second"));
+    session.refresh();
+    QTRY_COMPARE(session.conversations().size(), 1);
+    QTRY_COMPARE(gui.text("pendingInvitations"), "Waiting for Mia");
+    QCOMPARE(session.conversations().first().toMap()["id"].toString(), b);
+    QVERIFY(setPhase(kit, "both"));
+    session.refresh();
+    QTRY_COMPARE(session.conversations().size(), 2);
+    QTRY_VERIFY(!gui.item("pendingInvitations")->isVisible());
+    QTRY_COMPARE(session.conversations().last().toMap()["label"].toString(), "Mia");
+    QCOMPARE(commands(kit).count("/name "), 1);
+    QVERIFY(!commands(kit).contains("/accept "));
+    session.close();
+    QTRY_VERIFY(!session.running());
+}
+
 void DesktopTests::composeAcrossRefresh()
 {
     Session session;
@@ -2153,6 +3502,8 @@ void DesktopTests::composeAcrossRefresh()
     QVERIFY(gui.capture("talk"));
     QVERIFY(gui.click("send"));
     QTRY_VERIFY(session.draft().isEmpty());
+    QTRY_COMPARE(gui.text("bubble-4"), "/literal first message");
+    QCOMPARE(texts(session).count("/literal first message"), 1);
     QCOMPARE(session.submissions().size(), 1);
     QCOMPARE(session.submissions().first().toMap().value("text").toString(), "/literal first message");
     session.close();
@@ -2316,6 +3667,10 @@ void DesktopTests::realLoopbackGui()
     QTRY_COMPARE_WITH_TIMEOUT(alice.knocks().value(0).toMap()["state"].toString(), "outbound", 30000);
     QCOMPARE(alice.knocks().first().toMap()["request"].toString(), request);
     QCOMPARE(alice.knocks().first().toMap()["thread"], knock["thread"]);
+    QVERIFY(gui.click("toChats"));
+    QTRY_COMPARE(gui.text("pendingInvitations"), "Waiting for Bob");
+    QVERIFY(gui.click("pendingInvitations"));
+    QCOMPARE(gui.window->property("selectedKey").toString(), request);
     QVERIFY(recipient.click("more"));
     QVERIFY(recipient.click("invitations"));
     QVERIFY(recipient.click("invitation-0"));
@@ -2344,15 +3699,43 @@ void DesktopTests::realLoopbackGui()
     QTRY_COMPARE(alice.activeId(), conversation);
     QTRY_COMPARE_WITH_TIMEOUT(status(alice), "ready-for-first-send", deliveryWait);
     QTRY_VERIFY(alice.canSend());
+    QVERIFY(gui.click("pulse"));
+    QTRY_VERIFY(gui.inBounds("activityPanel") && !alice.activity().isEmpty());
+    QVERIFY(!alice.activityFailed());
+    const auto beforeTransfer = alice.activity();
+    const QPointer<QQuickItem> liveDock = gui.item("activityPanel");
+    QSignalSpy visibilityChanges(liveDock, &QQuickItem::visibleChanged);
+    QSignalSpy parentChanges(liveDock, &QQuickItem::parentChanged);
+    QVERIFY(visibilityChanges.isValid() && parentChanges.isValid());
     QVERIFY(gui.typeMessage("/literal first message"));
     QCOMPARE(alice.draft(), "/literal first message");
     QVERIFY(gui.click("send"));
+    QVERIFY(liveDock && gui.item("activityPanel") == liveDock.data() && gui.inBounds("activityPanel"));
     qInfo("loopback: GUI first message clicked");
+    QCOMPARE(texts(alice).count("/literal first message"), 1);
+    QTRY_COMPARE(gui.text("bubble-0"), "/literal first message");
+    QTRY_VERIFY(gui.inBounds("bubble-0") && gui.inBounds("sendStatus-0"));
+    QVERIFY(gui.capture("visibility-real-first"));
     QTRY_VERIFY_WITH_TIMEOUT(texts(bob).contains("/literal first message"), deliveryWait);
     QTRY_COMPARE_WITH_TIMEOUT(status(bob), "ready", deliveryWait);
     QTRY_COMPARE(recipient.text("bubble-0"), "/literal first message");
+    QTRY_VERIFY(bob.canSend());
+    QVERIFY(recipient.click("pulse"));
+    QTRY_VERIFY(recipient.inBounds("activityPanel") && !bob.activity().isEmpty());
+    QVERIFY(!bob.activityFailed());
+    const auto beforeReply = bob.activity();
+    const QPointer<QQuickItem> replyDock = recipient.item("activityPanel");
+    QSignalSpy replyVisibilityChanges(replyDock, &QQuickItem::visibleChanged);
+    QSignalSpy replyParentChanges(replyDock, &QQuickItem::parentChanged);
+    QVERIFY(replyVisibilityChanges.isValid() && replyParentChanges.isValid());
     QVERIFY(recipient.typeMessage("reply from Bob"));
+    QCOMPARE(bob.draft(), "reply from Bob");
     QVERIFY(recipient.click("send"));
+    QVERIFY(replyDock && recipient.item("activityPanel") == replyDock.data() && recipient.inBounds("activityPanel"));
+    QCOMPARE(texts(bob).count("reply from Bob"), 1);
+    QTRY_COMPARE(recipient.text("bubble-1"), "reply from Bob");
+    QTRY_VERIFY(recipient.inBounds("bubble-1") && recipient.inBounds("sendStatus-1"));
+    QVERIFY(recipient.capture("visibility-real-reply"));
     QTRY_VERIFY_WITH_TIMEOUT(texts(alice).contains("reply from Bob"), deliveryWait);
     QTRY_VERIFY_WITH_TIMEOUT(texts(alice).contains("/literal first message"), 30000);
     QTRY_VERIFY_WITH_TIMEOUT(texts(bob).contains("reply from Bob"), 30000);
@@ -2362,29 +3745,68 @@ void DesktopTests::realLoopbackGui()
     QCOMPARE(bob.messages().first().toMap()["direction"].toString(), "in");
     QCOMPARE(alice.messages().last().toMap()["direction"].toString(), "in");
     QCOMPARE(bob.messages().last().toMap()["direction"].toString(), "out");
+    QTRY_COMPARE(gui.text("sendStatus-0"), "Saved locally");
+    QTRY_COMPARE(recipient.text("sendStatus-1"), "Saved locally");
+    const auto firstEntry = alice.messages().first().toMap()["entry"].toString();
+    const auto replyEntry = bob.messages().last().toMap()["entry"].toString();
+    QVERIFY(Plain::fullId(firstEntry) && Plain::fullId(replyEntry) && firstEntry != replyEntry);
+    QCOMPARE(alice.messages().size(), 2);
+    QCOMPARE(bob.messages().size(), 2);
+    QCOMPARE(bob.messages().first().toMap()["entry"].toString(), firstEntry);
+    QCOMPARE(alice.messages().last().toMap()["entry"].toString(), replyEntry);
+    QCOMPARE(alice.submissions().first().toMap()["entry"].toString(), firstEntry);
+    QCOMPARE(bob.submissions().first().toMap()["entry"].toString(), replyEntry);
+    QVERIFY(bob.messages().first().toMap()["action"].toString().isEmpty());
+    QVERIFY(alice.messages().last().toMap()["action"].toString().isEmpty());
+    const auto matchesHistory = [&](const Session &participant) {
+        return participant.activeId() == conversation
+            && committedHistory(participant.lastKit(), conversation, participant.messages(),
+                                participant.submissions());
+    };
+    QVERIFY(matchesHistory(alice));
+    QVERIFY(matchesHistory(bob));
+    qInfo() << "loopback: exact local and peer entry IDs" << firstEntry << replyEntry;
     qInfo("loopback: slash-first message and GUI reply in both transcripts");
-    QVERIFY(gui.click("pulse"));
-    QTRY_VERIFY_WITH_TIMEOUT(gui.showsActivity(alice.activity()), 30000);
+    QTRY_VERIFY_WITH_TIMEOUT(alice.activity() != beforeTransfer && gui.showsActivity(alice.activity()), 30000);
+    QVERIFY(liveDock && gui.item("activityPanel") == liveDock.data());
+    QCOMPARE(visibilityChanges.count(), 0);
+    QCOMPARE(parentChanges.count(), 0);
+    qInfo("loopback: same dock visible from before Send through rendered activity, no hide or reparent");
+    QVERIFY(gui.inBounds("composer") && gui.inBounds("send"));
     QVERIFY(!alice.activityFailed());
     const auto activity = alice.activity();
     QSet<QString> kinds;
     for (const auto &entry : activity["recent"].toList())
         kinds.insert(entry.toMap()["kind"].toString());
-    qInfo() << "loopback: live rendered drawer:" << activity["held"].toInt() << "holdings,"
+    qInfo() << "loopback: live dock updated during chat:" << activity["held"].toInt() << "holdings,"
             << activity["recent"].toList().size() << "events" << kinds;
     QVERIFY(kinds.contains("created") && kinds.contains("received") && kinds.contains("sent"));
     QVERIFY(gui.capture("real-activity"));
+    QVERIFY(gui.click("eventsTab"));
+    QTRY_COMPARE(gui.item("activityLog")->property("count").toInt(), alice.activity()["recent"].toList().size());
+    QVERIFY(liveDock && gui.item("activityPanel") == liveDock.data());
+    QCOMPARE(visibilityChanges.count(), 0);
+    QCOMPARE(parentChanges.count(), 0);
     QVERIFY(gui.click("closeActivity"));
-    QTRY_VERIFY(!gui.item("activityPanel"));
+    QTRY_VERIFY(!gui.inBounds("activityPanel"));
     QCOMPARE(gui.page(), "talk");
-    QVERIFY(recipient.click("pulse"));
-    QTRY_VERIFY_WITH_TIMEOUT(recipient.showsActivity(bob.activity()), 30000);
+    QTRY_VERIFY_WITH_TIMEOUT(bob.activity() != beforeReply && recipient.showsActivity(bob.activity()), 30000);
+    QVERIFY(replyDock && recipient.item("activityPanel") == replyDock.data());
+    QCOMPARE(replyVisibilityChanges.count(), 0);
+    QCOMPARE(replyParentChanges.count(), 0);
+    qInfo("loopback: same recipient dock visible from before reply through rendered activity, no hide or reparent");
+    QVERIFY(recipient.inBounds("composer") && recipient.inBounds("send"));
     QVERIFY(!bob.activityFailed());
-    qInfo() << "loopback: recipient drawer:" << bob.activity()["held"].toInt() << "holdings,"
+    qInfo() << "loopback: recipient dock:" << bob.activity()["held"].toInt() << "holdings,"
             << bob.activity()["recent"].toList().size() << "events";
     QVERIFY(recipient.capture("real-activity-recipient"));
+    QVERIFY(recipient.click("eventsTab"));
+    QTRY_COMPARE(recipient.item("activityLog")->property("count").toInt(), bob.activity()["recent"].toList().size());
+    QVERIFY(replyDock && recipient.item("activityPanel") == replyDock.data());
+    QCOMPARE(replyVisibilityChanges.count(), 0);
+    QCOMPARE(replyParentChanges.count(), 0);
     QVERIFY(recipient.click("closeActivity"));
-    QTRY_VERIFY(!recipient.item("activityPanel"));
+    QTRY_VERIFY(!recipient.inBounds("activityPanel"));
     QCOMPARE(recipient.page(), "talk");
     QVERIFY(gui.click("more"));
     QVERIFY(gui.click("tools"));
@@ -2424,11 +3846,28 @@ void DesktopTests::realLoopbackGui()
     QVERIFY(gui.click("conversation-0"));
     QTRY_COMPARE(alice.activeId(), conversation);
     QTRY_COMPARE(texts(alice), before);
+    QCOMPARE(alice.messages().first().toMap()["entry"].toString(), firstEntry);
+    QCOMPARE(alice.messages().last().toMap()["entry"].toString(), replyEntry);
+    QCOMPARE(alice.messages().first().toMap()["action"], alice.submissions().first().toMap()["action"]);
+    QTRY_COMPARE(gui.text("sendStatus-0"), "Saved locally");
     QCOMPARE(alice.activeLabel(), "Bob Local");
     QCOMPARE(gui.text("composer"), "unfinished draft");
     QTRY_COMPARE(gui.text("bubble-0"), before.first());
     QTRY_COMPARE(gui.text("bubble-1"), before.last());
     QVERIFY(gui.capture("real-reopen"));
+    QVERIFY(matchesHistory(alice));
+    QVERIFY(matchesHistory(bob));
+    QCOMPARE(texts(bob), before);
+    QCOMPARE(bob.messages().first().toMap()["entry"].toString(), firstEntry);
+    QCOMPARE(bob.messages().last().toMap()["entry"].toString(), replyEntry);
+    const QJsonObject receipt{{"conversation", conversation}, {"entries", QJsonArray{firstEntry, replyEntry}},
+                              {"alice", QJsonArray{"out", "in"}}, {"bob", QJsonArray{"in", "out"}},
+                              {"liveAndReopenedJsonlMatch", true}, {"pending", 0}, {"rejected", 0}};
+    QFile ids(evidence + "/history-ids.json");
+    QVERIFY(ids.open(QIODevice::WriteOnly));
+    const auto json = QJsonDocument(receipt).toJson(QJsonDocument::Compact) + '\n';
+    QCOMPARE(ids.write(json), qint64(json.size()));
+    QVERIFY(ids.flush());
     qInfo("loopback: reopened same kit with identity, full conversation, nickname, ordered history and draft");
     alice.close();
     bob.close();
@@ -2438,13 +3877,15 @@ void DesktopTests::realLoopbackGui()
     recipient.window->close();
     QFile verdict(evidence + "/loopback.txt");
     QVERIFY(verdict.open(QIODevice::WriteOnly));
-    verdict.write("PASS: real 103-byte QR rendered, file and clipboard, review, explicit invitation and acceptance, both local names, slash first text and GUI reply, live drawer, rename, same-kit restart with identity, history and draft. Physical camera not tested.\n");
+    verdict.write("PASS: real 103-byte QR rendered, file and clipboard, review, explicit invitation and acceptance, both local names, slash first text and GUI reply, live dock update, rename, same-kit restart with identity, history and draft. Physical camera not tested.\n");
 }
 
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
     QQuickStyle::setStyle("Fusion");
+    if (argc == 5 && app.arguments().at(1) == "--handoff-writer")
+        return handoffWriter(app.arguments());
     qmlRegisterType<CardScanner>("Airgraph", 1, 0, "CardScanner");
     DesktopTests tests;
     return QTest::qExec(&tests, argc, argv);

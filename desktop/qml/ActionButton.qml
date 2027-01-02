@@ -10,9 +10,10 @@ Button {
     property bool link: false
     property bool round: false
     property bool compact: false
-    readonly property color ink: link ? (round ? "#576575" : "#295e9e") : secondary ? "#295e9e" : "white"
+    property bool active: false
+    readonly property color ink: link ? (round && !active ? "#576575" : "#295e9e") : secondary ? "#295e9e" : "white"
     implicitHeight: round && link ? 42 : link ? 44 : compact ? 49 : 54
-    implicitWidth: round ? implicitHeight : 1
+    implicitWidth: round ? (compact ? 34 : implicitHeight) : 1
     Layout.fillWidth: !round
     padding: 0
     opacity: enabled ? 1 : 0.48
@@ -22,7 +23,7 @@ Button {
     ToolTip.text: text
     background: Rectangle {
         radius: action.round ? height / 2 : 12
-        color: action.link ? (action.hovered ? "#edf3fa" : "transparent")
+        color: action.link ? (action.hovered || action.active ? "#edf3fa" : "transparent")
                            : action.secondary ? (action.down || action.hovered ? "#dfeafa" : "#edf3fa")
                                               : (action.down || action.hovered ? "#204f86" : "#295e9e")
         border.width: action.visualFocus ? 2 : 0
