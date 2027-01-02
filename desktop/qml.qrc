@@ -4,7 +4,9 @@
         <file alias="PlainLabel.qml">qml/PlainLabel.qml</file>
         <file alias="Startup.qml">qml/Startup.qml</file>
         <file alias="ActionButton.qml">qml/ActionButton.qml</file>
-        <file alias="ActivityDrawer.qml">qml/ActivityDrawer.qml</file>
+        <file alias="ActivityDock.qml">qml/ActivityDock.qml</file>
+        <file alias="ShelfInventory.qml">qml/ShelfInventory.qml</file>
+        <file alias="ShelfLayout.js">qml/ShelfLayout.js</file>
         <file alias="BoxMark.qml">qml/BoxMark.qml</file>
         <file alias="Avatar.qml">qml/Avatar.qml</file>
         <file alias="ContactRow.qml">qml/ContactRow.qml</file>

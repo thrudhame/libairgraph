@@ -8,6 +8,7 @@
 #include <QFile>
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
+#include <QQmlComponent>
 #include <QQmlContext>
 #include <QPointer>
 #include <QQuickItem>
@@ -194,24 +195,61 @@ public:
             return true;
         return QDir().mkpath(evidence) && window->grabWindow().save(evidence + "/" + name + ".png");
     }
+    QRectF sceneRect(const QString &name) {
+        auto *control = item(name);
+        return control ? control->mapRectToScene(QRectF(QPointF(), control->size())) : QRectF();
+    }
+    void collectTiles(QQuickItem *root, QStringList *names) {
+        if (!root->isVisible())
+            return;
+        if (root->objectName().startsWith("tile-"))
+            names->append(root->objectName());
+        for (auto *child : root->childItems())
+            collectTiles(child, names);
+    }
+    // Measure without reveal(): a click helper must never scroll a missing
+    // holding into view or focus the composer on behalf of the dock.
+    bool visibleHoldings(const QVariantMap &snapshot, bool fullSize) {
+        const QRectF grid = sceneRect("shelves");
+        QSet<QString> expected;
+        QList<QRectF> cells;
+        for (const auto &group : snapshot["shelves"].toList()) {
+            const auto shelf = group.toMap();
+            for (const auto &value : shelf["boxes"].toList()) {
+                const QString name = "tile-" + shelf["shelf"].toString() + "-" + value.toMap()["box"].toString();
+                const auto rect = sceneRect(name);
+                if (!inBounds(name) || !grid.contains(rect) || expected.contains(name)
+                    || (fullSize && rect.size() != QSizeF(22, 22)))
+                    return false;
+                for (const auto &cell : cells)
+                    if (cell.intersects(rect))
+                        return false;
+                expected.insert(name);
+                cells.append(rect);
+            }
+        }
+        if (!inBounds("shelves"))
+            return false;
+        QStringList rendered;
+        collectTiles(item("shelves"), &rendered);
+        return expected.size() == snapshot["held"].toInt() && rendered.size() == expected.size()
+            && QSet<QString>(rendered.begin(), rendered.end()) == expected;
+    }
     bool showsActivity(const QVariantMap &snapshot) {
         const auto shelves = snapshot.value("shelves").toList();
         const auto events = snapshot.value("recent").toList();
         if (shelves.isEmpty() || events.isEmpty() || !inBounds("activityPanel"))
             return false;
-        const auto first = shelves.first().toMap();
-        const auto box = first["boxes"].toList().value(0).toMap();
-        const auto tile = "tile-" + first["shelf"].toString() + "-" + box["box"].toString();
         const auto newest = events.first().toMap();
         const auto entry = "event-" + newest["sequence"].toString();
         const auto count = snapshot.value("held").toInt();
         static const QMap<QString, QString> actions = {
             {"sent", "Sent a copy"}, {"received", "Received a box"}, {"created", "Created here"}
         };
-        return inBounds(tile) && inBounds(entry) && inBounds("deliveryNote")
+        return visibleHoldings(snapshot, false) && inBounds(entry) && inBounds("deliveryNote")
             && text("activityTotal") == QString::number(count) + (count == 1 ? " box" : " boxes")
             && text(entry) == actions.value(newest["kind"].toString()) + " / Shelf " + newest["shelf"].toString()
-            && item("activityLog")->property("count").toInt() == events.size()
+            && item("activityLog")->property("count").toInt() == 1
             && item("shelves")->property("count").toInt() == shelves.size();
     }
     bool typeMessage(const QByteArray &text) {
@@ -279,8 +317,9 @@ private slots:
     void invitationProtocol();
     void conversationProtocol();
     void activityProtocol();
+    void activityLayout();
     void activityRequests();
-    void activityDrawer();
+    void activityDock();
     void invalidList();
     void queuedRename();
     void contactNames_data();
@@ -391,7 +430,23 @@ for raw in sys.stdin:
         out("/list | /card | /connect <airgraph1:...> [intro...] | /knocks | /cancel <request ID or unique hex prefix> | /accept <knock ID or unique hex prefix> | /open <target> | /send <target> <text> | /history [n] | /name <conversation ID or unique hex prefix> <nickname> | /probe [n] | /activity | /help | /quit\n")
         out("Startup options: --distribution-centre (tenant every floor shelf) | --shelf-limit <BYTES|disk> | --no-input (plain output until interrupted) | --activity (local box activity)\n")
     elif line == "/activity":
+        if phase == "loading":
+            while load(".phase", "") != "partial":
+                select.select([], [], [], 0.01)
+            phase = "partial"
         if "--activity" not in sys.argv: out("error: observation disabled\n")
+        elif phase == "sample":
+            groups = [[1],[2,3],[4],[5,6],[7],[8],[10],[11,12],[13],[14],[15],[16,17],[18],[19],[20],[21],[22],[23],[24],[9,25]]
+            rows = ["held\t%d\t%d\t%s\t0" % (s, b, ("unknown", "local", "incoming")[b%3])
+                    for s, boxes in enumerate(groups, 1) for b in boxes]
+            rows += ["sent\t20\t25\tlocal\t28"]
+            rows += ["received\t2\t2\tincoming\t%d" % seq for seq in range(27, 0, -1)]
+            out("activity\t%d\n" % len(rows) + "\n".join(rows) + "\n")
+        elif phase in ("crowded", "many", "changed"):
+            rows = ["held\t%d\t%d\tlocal\t0" % (1 if phase == "crowded" else b, b)
+                    for b in range(2 if phase == "changed" else 1, 261)]
+            rows += ["held\t18446744073709551615\t260\tlocal\t0", "sent\t1\t260\tlocal\t1"]
+            out("activity\t%d\n" % len(rows) + "\n".join(rows) + "\n")
         elif phase == "partial": out("activity\t2\nheld\t7\t1\tincoming\t0\n")
         elif phase == "empty" or not phase: out("activity\t0\n")
         else:
@@ -420,6 +475,7 @@ for raw in sys.stdin:
         out("conversations\t2\n")
         state = load(".capability", "ready") if local_opening else "ready"
         label = names.get(A, "diagnostic") if local_opening else "[danger]"
+        if kit.endswith("/activity"): label = "Bob Local"
         out(label + "\taaaaaaaa\t0\t<b>literal</b>\t" + state + "\tpeer-ready\t" + A + "\tnamed\n")
         out("Bob\tbbbbbbbb\t2\tpreview\tready\tpeer-ready\t" + B + "\tnamed\n")
     elif line == "/knocks":
@@ -479,6 +535,12 @@ for raw in sys.stdin:
             continue
         active = line.split(" ", 1)[1]
         out("opened\t" + active + "\tready\tFriend\n")
+    elif line.startswith("/history") and kit.endswith("/activity"):
+        sample = ["Let's meet in front of the station after lunch.", "Sounds good.",
+                  "Which entrance?", "The one on the east side.", "I'll bring the map."]
+        for n in range(30):
+            text = sample[n-8] if 8 <= n <= 12 else "Message %d" % n
+            out("history [12:00] %s: %s\n" % ("out" if n%2 else "in", text))
     elif line.startswith("/history"):
         if line != "/history 0":
             out("history [12:00] out: " + active + "\nhistory [12:00] in: repeat\nhistory [12:00] in: repeat\nhistory [12:01] in: network\\tconnected\n")
@@ -685,6 +747,44 @@ void DesktopTests::activityProtocol()
     }
 }
 
+void DesktopTests::activityLayout()
+{
+    QQmlEngine engine;
+    QQmlComponent projection(&engine);
+    projection.setData(R"QML(
+        import QtQml 2.15
+        import "ShelfLayout.js" as Shelves
+        QtObject {
+            readonly property var pairs: [{ shelf: "3", boxes: [{box: "1"}] },
+                { shelf: "10", boxes: [{box: "1"}] },
+                { shelf: "11", boxes: [{box: "1"}, {box: "2"}] }]
+            readonly property var groups: Shelves.groupShelves(pairs, 2)
+            readonly property var range: Shelves.within(pairs, groups[0])
+            readonly property var boxes: [{box: "1"}, {box: "18446744073709551614"}, {box: "18446744073709551615"}]
+            readonly property var page: Shelves.detail(boxes, 47, 22, boxes[2].box)
+            readonly property int full: Shelves.fit(2, 47, 22).size
+            readonly property int dotGap: Shelves.fit(260, 66, 24).gap
+            readonly property int dense: Shelves.fit(400, 20, 20).size
+            readonly property int countOnly: Shelves.fit(401, 20, 20).size
+            readonly property string firstRange: range.map(row => row.shelf).join(",")
+            readonly property int total: groups[0].boxes.length + groups[1].boxes.length
+            readonly property string last: page.boxes[0].box
+            readonly property string previous: page.previous
+        }
+    )QML", QUrl("qrc:/LayoutTest.qml"));
+    QVERIFY2(projection.isReady(), qPrintable(projection.errorString()));
+    QScopedPointer<QObject> layout(projection.create());
+    QVERIFY(layout);
+    QCOMPARE(layout->property("firstRange").toString(), "3,10");
+    QCOMPARE(layout->property("total").toInt(), 4);
+    QCOMPARE(layout->property("full").toInt(), 22);
+    QCOMPARE(layout->property("dotGap").toInt(), 1);
+    QCOMPARE(layout->property("dense").toInt(), 1);
+    QCOMPARE(layout->property("countOnly").toInt(), 0);
+    QCOMPARE(layout->property("last").toString(), "18446744073709551615");
+    QCOMPARE(layout->property("previous").toString(), "1");
+}
+
 void DesktopTests::activityRequests()
 {
     const auto kit = m_root.path() + "/watch";
@@ -708,7 +808,7 @@ void DesktopTests::activityRequests()
     QVERIFY(session.activity().isEmpty());
     QCOMPARE(commands(kit).count("/activity\n"), 1);
     // Reopen before the event loop has delivered the first reply. Only
-    // the observation requested for this opening may reach the drawer.
+    // the observation requested for this opening may reach the dock.
     int replies = 0;
     bool publishedOld = false;
     connect(&session, &Session::operationFinished, &session, [&](const QString &kind, bool) {
@@ -728,7 +828,7 @@ void DesktopTests::activityRequests()
     QCOMPARE(commands(kit).count("/activity\n"), 3);
 }
 
-void DesktopTests::activityDrawer()
+void DesktopTests::activityDock()
 {
     const auto kit = m_root.path() + "/activity";
     Session session;
@@ -739,14 +839,29 @@ void DesktopTests::activityDrawer()
     QVERIFY(QTest::qWaitForWindowActive(gui.window));
     session.start(kit);
     QTRY_COMPARE(session.conversations().size(), 2);
-    QVERIFY(gui.click("pulse"));
+    QVERIFY(setPhase(kit, "loading"));
+    const bool opened = gui.click("pulse");
+    const bool loading = QTest::qWaitFor([&] {
+        return commands(kit).contains("/activity\n") && gui.text("boxInfo") == "Loading activity..."
+            && !gui.inBounds("emptyShelves") && !gui.inBounds("emptyEvents");
+    });
+    // Release the scripted reply even if a GUI check failed, without consuming
+    // the /help fence or introducing a delay into production observation.
+    QVERIFY(setPhase(kit, "partial"));
+    QVERIFY(opened && loading);
     QTRY_VERIFY(gui.inBounds("activityPanel") && gui.inBounds("closeActivity"));
+    QTRY_VERIFY(gui.sceneRect("pulse").right() <= gui.sceneRect("activityPanel").left());
+    QCOMPARE(gui.window->size(), QSize(784, 600));
+    QTRY_VERIFY(session.activityFailed() && session.activity().isEmpty());
+    QTRY_COMPARE(gui.text("boxInfo"), "Could not load activity. Try Refresh.");
+    QVERIFY(setPhase(kit, "empty"));
+    QVERIFY(gui.click("refreshActivity"));
     QTRY_VERIFY(gui.inBounds("emptyShelves") && gui.inBounds("emptyEvents"));
+    QVERIFY(gui.capture("activity-empty"));
     const auto *close = gui.item("closeActivity");
-    QCOMPARE(close->mapToScene(QPointF(close->width(), 0)).x(), gui.window->width() - 12.0);
+    QTRY_COMPARE(close->mapToScene(QPointF(close->width(), 0)).x(), gui.window->width() - 12.0);
     QCOMPARE(gui.text("activityTotal"), "0 boxes");
     QVERIFY(gui.inBounds("deliveryNote"));
-    QVERIFY(gui.capture("activity-empty"));
 
     QVERIFY(setPhase(kit, "held"));
     QVERIFY(gui.click("refreshActivity"));
@@ -758,7 +873,7 @@ void DesktopTests::activityDrawer()
     QTRY_COMPARE(gui.text("boxInfo"), "Box 2 / Held on shelves 1, 2");
     QVERIFY(gui.capture("activity-held"));
 
-    QVERIFY(setPhase(kit, "recent")); // Let the visible drawer refresh itself.
+    QVERIFY(setPhase(kit, "recent")); // Let the visible dock refresh itself.
     QTRY_VERIFY(gui.inBounds("event-14") && gui.inBounds("event-11"));
     QCOMPARE(gui.text("event-14"), "Sent a copy / Shelf 2");
     QCOMPARE(gui.text("event-11"), "Created here / Shelf 1");
@@ -780,7 +895,8 @@ void DesktopTests::activityDrawer()
     QVERIFY(gui.text("boxInfo").contains("last snapshot"));
     QVERIFY(gui.capture("activity-error"));
     QVERIFY(gui.click("closeActivity"));
-    QTRY_VERIFY(!gui.item("activityPanel"));
+    QTRY_VERIFY(!gui.inBounds("activityPanel"));
+    QTRY_COMPARE(gui.window->size(), QSize(420, 600));
     QCOMPARE(gui.page(), "chats");
     QVERIFY(session.activity().isEmpty() && !session.activityFailed());
     const int requests = commands(kit).count("/activity\n");
@@ -789,15 +905,111 @@ void DesktopTests::activityDrawer()
     QTRY_VERIFY(session.canSend());
     QVERIFY(gui.typeMessage("draft"));
     session.refresh();
-    QTRY_COMPARE(session.messages().size(), 4);
+    QTRY_COMPARE(session.messages().size(), 30);
     QCOMPARE(commands(kit).count("/activity\n"), requests);
+    QVERIFY(setPhase(kit, "sample"));
+    auto *composer = gui.item("composer");
+    auto *transcript = gui.item("transcript");
+    QVERIFY(gui.nextFrame());
+    QTRY_VERIFY(gui.inBounds("bubble-29"));
+    QVERIFY(QMetaObject::invokeMethod(transcript, "positionViewAtIndex", Q_ARG(int, 8), Q_ARG(int, 0)));
+    QTRY_VERIFY(gui.inBounds("bubble-8"));
+    const auto anchor = gui.sceneRect("bubble-8").top() - gui.sceneRect("transcript").top();
+    QVERIFY(composer->hasActiveFocus());
+    QTest::keyClick(gui.window, Qt::Key_Left, Qt::ShiftModifier);
+    QCOMPARE(composer->property("selectedText").toString(), "t");
+    QVERIFY(gui.capture("activity-closed"));
     QVERIFY(gui.click("pulse"));
-    QTRY_VERIFY(gui.inBounds("activityPanel") && gui.inBounds("event-14"));
-    QVERIFY(gui.inBounds("event-12"));
+    QTRY_COMPARE(session.activity()["held"].toInt(), 25);
+    for (const QSize size : {QSize(784, 600), QSize(616, 768)}) {
+        gui.window->resize(size);
+        const int chatWidth = size.width() == 784 ? 420 : 312;
+        QVERIFY(gui.nextFrame());
+        QTRY_VERIFY(gui.visibleHoldings(session.activity(), true));
+        QTRY_VERIFY(gui.inBounds("bubble-8"));
+        QCOMPARE(gui.sceneRect("bubble-8").top() - gui.sceneRect("transcript").top(), anchor);
+        QCOMPARE(session.activity()["shelves"].toList().size(), 20);
+        QCOMPARE(gui.sceneRect("activityPanel"), QRectF(chatWidth, 0, size.width() - chatWidth, size.height()));
+        QCOMPARE(gui.sceneRect("pageHeader").height(), 72.);
+        QCOMPARE(gui.sceneRect("activityHeader").height(), 72.);
+        QCOMPARE(gui.sceneRect("pagePane"), QRectF(0, 0, chatWidth, size.height()));
+        QCOMPARE(gui.sceneRect("pagePane").right(), gui.sceneRect("activityPanel").left());
+        QCOMPARE(gui.sceneRect("pageHeader").right(), chatWidth - (chatWidth == 420 ? 20. : 8.));
+        QCOMPARE(gui.sceneRect("pageHeader").top(), gui.sceneRect("activityHeader").top());
+        QVERIFY(gui.inBounds("deliveryNote") && gui.inBounds("event-28") && gui.inBounds("send"));
+        QVERIFY(gui.sceneRect("event-28").bottom() <= gui.sceneRect("deliveryNote").top());
+        QVERIFY(gui.sceneRect("send").right() <= chatWidth);
+        QCOMPARE(gui.item("composer"), composer);
+        QVERIFY(composer->hasActiveFocus());
+        QCOMPARE(gui.item("transcript"), transcript);
+        QCOMPARE(gui.text("composer"), "draft");
+        QCOMPARE(composer->property("selectedText").toString(), "t");
+        QTest::mouseMove(gui.window, gui.sceneRect("activityHeader").center().toPoint());
+        QVERIFY(gui.capture(size.width() == 784 ? "activity-wide" : "activity-tiled"));
+        // Click each pre-verified target at its actual center without reveal().
+        for (const auto &value : session.activity()["shelves"].toList()) {
+            const auto group = value.toMap();
+            for (const auto &holding : group["boxes"].toList()) {
+                const auto box = holding.toMap()["box"].toString();
+                const auto name = "tile-" + group["shelf"].toString() + "-" + box;
+                QVERIFY(gui.inBounds(name));
+                QTest::mouseClick(gui.window, Qt::LeftButton, Qt::NoModifier, gui.sceneRect(name).center().toPoint());
+                QTRY_COMPARE(gui.text("boxInfo"), "Box " + box + " / Held on shelf " + group["shelf"].toString());
+                QVERIFY(gui.click("shelvesTab"));
+                QVERIFY(gui.nextFrame());
+            }
+        }
+    }
+    QVERIFY(gui.click("tile-20-25"));
+    QTRY_VERIFY(gui.inBounds("allEvents") && gui.inBounds("event-28"));
+    QCOMPARE(gui.item("activityLog")->property("count").toInt(), 1);
+    QVERIFY(gui.click("allEvents"));
+    QTRY_COMPARE(gui.item("activityLog")->property("count").toInt(), 28);
+    QVERIFY(gui.click("shelvesTab"));
+    QTRY_VERIFY(gui.visibleHoldings(session.activity(), true));
+    QVERIFY(gui.click("eventsTab"));
+    QTRY_COMPARE(gui.item("activityLog")->property("count").toInt(), 28);
+    QVERIFY(gui.click("shelvesTab"));
+    QVERIFY(composer->hasActiveFocus());
+    QCOMPARE(composer->property("selectedText").toString(), "t");
+    QTest::keyClick(gui.window, Qt::Key_End);
+    QTest::keyClick(gui.window, 'x');
+    QCOMPARE(session.draft(), "draftx");
+    QVERIFY(gui.inBounds("activityPanel"));
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("conversation-1"));
+    QTRY_COMPARE(session.activeId(), b);
+    QVERIFY(gui.inBounds("activityPanel"));
+    QVERIFY(gui.typeMessage("another"));
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("conversation-0"));
+    QTRY_COMPARE(session.activeId(), a);
+    QTRY_COMPARE(gui.text("composer"), "draftx");
+    QCOMPARE(gui.item("composer"), composer);
+    QTest::mouseClick(gui.window, Qt::LeftButton, Qt::NoModifier, gui.sceneRect("composer").center().toPoint());
+    QVERIFY(composer->hasActiveFocus());
+    QVERIFY(gui.inBounds("activityPanel"));
+    QVERIFY(gui.click("pulse"));
+    QTRY_VERIFY(!gui.inBounds("activityPanel"));
+    QCOMPARE(gui.window->size(), QSize(616, 768));
+    QVERIFY(composer->hasActiveFocus());
+    QVERIFY(gui.click("pulse"));
+    QTRY_VERIFY(gui.visibleHoldings(session.activity(), true));
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("myCard"));
+    QTRY_VERIFY(!gui.renderedQr().isNull());
+    QVERIFY(gui.inBounds("activityPanel"));
+    QVERIFY(gui.click("back"));
+    QVERIFY(gui.click("conversation-0"));
+    QTRY_COMPARE(session.activeId(), a);
+    QTest::mouseClick(gui.window, Qt::LeftButton, Qt::NoModifier, gui.sceneRect("composer").center().toPoint());
+    QVERIFY(composer->hasActiveFocus());
     QTest::keyClick(gui.window, Qt::Key_Escape);
-    QTRY_VERIFY(!gui.item("activityPanel"));
+    QTRY_VERIFY(!gui.inBounds("activityPanel"));
     QCOMPARE(gui.page(), "talk");
-    QCOMPARE(gui.text("composer"), "draft");
+    QCOMPARE(gui.text("composer"), "draftx");
+    QVERIFY(composer->hasActiveFocus());
+    QVERIFY(setPhase(kit, "recent"));
     QVERIFY(gui.click("more"));
     QVERIFY(gui.click("activity"));
     QTRY_VERIFY(gui.inBounds("activityPanel") && gui.inBounds("tile-2-2"));
@@ -806,14 +1018,66 @@ void DesktopTests::activityDrawer()
     QTRY_VERIFY(gui.inBounds("activityPanel") && gui.inBounds("allEvents")
                 && gui.inBounds("refreshActivity") && gui.inBounds("deliveryNote"));
     QVERIFY(gui.capture("activity-narrow"));
-    QTest::mouseClick(gui.window, Qt::LeftButton, Qt::NoModifier, QPoint(5, 200));
-    QTRY_VERIFY(!gui.item("activityPanel"));
     QCOMPARE(gui.page(), "more");
-    QVERIFY(gui.click("activity"));
+    QVERIFY(gui.click("back"));
+    QCOMPARE(gui.page(), "talk");
+    QTRY_VERIFY(gui.inBounds("transcript") && gui.inBounds("composer") && gui.inBounds("send"));
+    QVERIFY(gui.sceneRect("composer").bottom() <= gui.sceneRect("activityPanel").top());
+    QVERIFY(gui.click("shelvesTab"));
+    QTRY_VERIFY(gui.visibleHoldings(session.activity(), true));
+    QVERIFY(gui.capture("activity-stacked"));
+    QVERIFY(gui.click("send"));
+    QTRY_COMPARE(session.submissions().size(), 1);
+    QCOMPARE(session.submissions().first().toMap()["text"].toString(), "draftx");
+    QVERIFY(gui.inBounds("activityPanel"));
+    QVERIFY(setPhase(kit, "crowded"));
+    QVERIFY(gui.click("refreshActivity"));
+    QTRY_COMPARE(session.activity()["held"].toInt(), 261);
+    QCOMPARE(gui.text("activityTotal"), "261 boxes");
+    QTRY_VERIFY(gui.visibleHoldings(session.activity(), false));
+    QVERIFY(gui.capture("activity-crowded"));
+    QVERIFY(gui.click("group-1"));
+    QTRY_VERIFY(gui.inBounds("tile-1-1"));
+    QCOMPARE(gui.sceneRect("tile-1-1").size(), QSizeF(22, 22));
+    QSet<QString> inspected;
+    while (true) {
+        QVERIFY(gui.nextFrame());
+        const auto previous = inspected.size();
+        for (int box = 1; box <= 260; ++box) {
+            const auto tile = "tile-1-" + QString::number(box);
+            if (gui.inBounds(tile)) {
+                QCOMPARE(gui.sceneRect(tile).size(), QSizeF(22, 22));
+                inspected.insert(tile);
+            }
+        }
+        QVERIFY(inspected.size() > previous);
+        if (inspected.size() == 260)
+            break;
+        QVERIFY(gui.click("detailNext"));
+    }
+    QVERIFY(gui.click("tile-1-260"));
+    QTRY_COMPARE(gui.text("boxInfo"), "Box 260 / Held on shelves 1, 18446744073709551615");
+    QVERIFY(setPhase(kit, "many"));
+    QVERIFY(gui.click("refreshActivity"));
+    QTRY_COMPARE(gui.text("boxInfo"), "Box 260 / Held on shelves 260, 18446744073709551615");
+    QVERIFY(gui.click("shelvesTab"));
+    gui.window->resize(616, 768);
+    QTRY_VERIFY(gui.visibleHoldings(session.activity(), false));
+    QVERIFY(gui.capture("activity-many"));
+    QVERIFY(gui.click("range-1"));
+    QTRY_VERIFY(gui.inBounds("tile-2-2"));
+    QVERIFY(gui.click("tile-2-2"));
+    QVERIFY(setPhase(kit, "changed"));
+    QVERIFY(gui.click("refreshActivity"));
+    QTRY_COMPARE(session.activity()["held"].toInt(), 260);
+    QCOMPARE(gui.text("boxInfo"), "Box 2 / Held on shelf 2");
+    QVERIFY(setPhase(kit, "recent"));
+    QVERIFY(gui.click("shelvesTab"));
+    QVERIFY(gui.click("refreshActivity"));
     QTRY_VERIFY(gui.inBounds("activityPanel") && gui.inBounds("tile-1-3"));
     QVERIFY(gui.click("tile-1-3"));
     session.close();
-    QTRY_VERIFY(!session.running() && !gui.item("activityPanel"));
+    QTRY_VERIFY(!session.running() && !gui.inBounds("activityPanel"));
     QVERIFY(session.activity().isEmpty());
     session.start(m_root.path() + "/other-activity");
     QTRY_COMPARE(gui.page(), "chats");
@@ -2344,9 +2608,17 @@ void DesktopTests::realLoopbackGui()
     QTRY_COMPARE(alice.activeId(), conversation);
     QTRY_COMPARE_WITH_TIMEOUT(status(alice), "ready-for-first-send", deliveryWait);
     QTRY_VERIFY(alice.canSend());
+    QVERIFY(gui.click("pulse"));
+    QTRY_VERIFY(gui.inBounds("activityPanel") && !alice.activity().isEmpty());
+    const auto beforeTransfer = alice.activity();
+    const QPointer<QQuickItem> liveDock = gui.item("activityPanel");
+    QSignalSpy visibilityChanges(liveDock, &QQuickItem::visibleChanged);
+    QSignalSpy parentChanges(liveDock, &QQuickItem::parentChanged);
+    QVERIFY(visibilityChanges.isValid() && parentChanges.isValid());
     QVERIFY(gui.typeMessage("/literal first message"));
     QCOMPARE(alice.draft(), "/literal first message");
     QVERIFY(gui.click("send"));
+    QVERIFY(liveDock && gui.item("activityPanel") == liveDock.data() && gui.inBounds("activityPanel"));
     qInfo("loopback: GUI first message clicked");
     QTRY_VERIFY_WITH_TIMEOUT(texts(bob).contains("/literal first message"), deliveryWait);
     QTRY_COMPARE_WITH_TIMEOUT(status(bob), "ready", deliveryWait);
@@ -2363,28 +2635,36 @@ void DesktopTests::realLoopbackGui()
     QCOMPARE(alice.messages().last().toMap()["direction"].toString(), "in");
     QCOMPARE(bob.messages().last().toMap()["direction"].toString(), "out");
     qInfo("loopback: slash-first message and GUI reply in both transcripts");
-    QVERIFY(gui.click("pulse"));
-    QTRY_VERIFY_WITH_TIMEOUT(gui.showsActivity(alice.activity()), 30000);
+    QTRY_VERIFY_WITH_TIMEOUT(alice.activity() != beforeTransfer && gui.showsActivity(alice.activity()), 30000);
+    QVERIFY(liveDock && gui.item("activityPanel") == liveDock.data());
+    QCOMPARE(visibilityChanges.count(), 0);
+    QCOMPARE(parentChanges.count(), 0);
+    qInfo("loopback: same dock visible from before Send through rendered activity, no hide or reparent");
+    QVERIFY(gui.inBounds("composer") && gui.inBounds("send"));
     QVERIFY(!alice.activityFailed());
     const auto activity = alice.activity();
     QSet<QString> kinds;
     for (const auto &entry : activity["recent"].toList())
         kinds.insert(entry.toMap()["kind"].toString());
-    qInfo() << "loopback: live rendered drawer:" << activity["held"].toInt() << "holdings,"
+    qInfo() << "loopback: live dock updated during chat:" << activity["held"].toInt() << "holdings,"
             << activity["recent"].toList().size() << "events" << kinds;
     QVERIFY(kinds.contains("created") && kinds.contains("received") && kinds.contains("sent"));
     QVERIFY(gui.capture("real-activity"));
+    QVERIFY(gui.click("eventsTab"));
+    QTRY_COMPARE(gui.item("activityLog")->property("count").toInt(), alice.activity()["recent"].toList().size());
     QVERIFY(gui.click("closeActivity"));
-    QTRY_VERIFY(!gui.item("activityPanel"));
+    QTRY_VERIFY(!gui.inBounds("activityPanel"));
     QCOMPARE(gui.page(), "talk");
     QVERIFY(recipient.click("pulse"));
     QTRY_VERIFY_WITH_TIMEOUT(recipient.showsActivity(bob.activity()), 30000);
     QVERIFY(!bob.activityFailed());
-    qInfo() << "loopback: recipient drawer:" << bob.activity()["held"].toInt() << "holdings,"
+    qInfo() << "loopback: recipient dock:" << bob.activity()["held"].toInt() << "holdings,"
             << bob.activity()["recent"].toList().size() << "events";
     QVERIFY(recipient.capture("real-activity-recipient"));
+    QVERIFY(recipient.click("eventsTab"));
+    QTRY_COMPARE(recipient.item("activityLog")->property("count").toInt(), bob.activity()["recent"].toList().size());
     QVERIFY(recipient.click("closeActivity"));
-    QTRY_VERIFY(!recipient.item("activityPanel"));
+    QTRY_VERIFY(!recipient.inBounds("activityPanel"));
     QCOMPARE(recipient.page(), "talk");
     QVERIFY(gui.click("more"));
     QVERIFY(gui.click("tools"));
@@ -2438,7 +2718,7 @@ void DesktopTests::realLoopbackGui()
     recipient.window->close();
     QFile verdict(evidence + "/loopback.txt");
     QVERIFY(verdict.open(QIODevice::WriteOnly));
-    verdict.write("PASS: real 103-byte QR rendered, file and clipboard, review, explicit invitation and acceptance, both local names, slash first text and GUI reply, live drawer, rename, same-kit restart with identity, history and draft. Physical camera not tested.\n");
+    verdict.write("PASS: real 103-byte QR rendered, file and clipboard, review, explicit invitation and acceptance, both local names, slash first text and GUI reply, live dock update, rename, same-kit restart with identity, history and draft. Physical camera not tested.\n");
 }
 
 int main(int argc, char **argv)

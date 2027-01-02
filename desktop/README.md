@@ -45,9 +45,18 @@ the app reopens the last successful kit at **Chats**. Use **My code** or
 
 ## Network activity
 
-Open the pulse button in Chats or a conversation, or choose **Network
-activity** under More. Select a box on a shelf or a recent event to inspect
-it. A box can be stored on more than one shelf. The labels are local to this
+Select the pulse button in Chats or a conversation, or choose **Network
+activity** under More. Keep typing or switch chats while activity is open.
+In narrow windows the panel sits below the chat. Close it with the pulse,
+the X or Escape.
+
+**Shelves** shows the inventory and the latest event. Select a blue shelf
+or range to enlarge a dense group. Use **Previous** and **Next** to inspect
+a large shelf at full size, and the back arrow for the overview. **Events**
+shows recent activity. Select a box or event to filter the history across
+shelves, then **Show all** to clear the filter.
+
+A box can be stored on more than one shelf. The labels are local to this
 run. A box can be created here, recognized as incoming, or unclassified.
 Sending a copy leaves the original in place. It does not tell you whether
 the other person received or read a message.
