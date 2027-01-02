@@ -366,7 +366,12 @@ mod tests {
         let mut chat = Chat::new(rows.clone(), file.clone()).unwrap();
         let key = chat
             .pending
-            .stage(&chat.history_directory, id, "retained send".into())
+            .stage_action(
+                &chat.history_directory,
+                id,
+                "retained send".into(),
+                Some("a".repeat(32)),
+            )
             .unwrap();
         drop(chat);
         let mut chat = Chat::new(rows, file.clone()).unwrap();
@@ -457,6 +462,11 @@ mod tests {
         let (mut node, _) = open_local(&args, &data, &recipe, false).unwrap();
         let recovered = Chat::new(node.list_conversation_states().unwrap(), file).unwrap();
         assert!(recovered.pending.items.is_empty());
+        let committed = recovered.conversations[&id]
+            .log
+            .action(&"a".repeat(32))
+            .unwrap();
+        assert_eq!(committed.publication.as_ref().unwrap().key, key);
         assert_eq!(
             recovered.conversations[&id]
                 .log

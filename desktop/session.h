@@ -1,5 +1,7 @@
 #pragma once
 
+#include "protocol.h"
+
 #include <QHash>
 #include <QObject>
 #include <QProcess>
@@ -32,6 +34,9 @@ class Session : public QObject
     Q_PROPERTY(bool canProbe READ canProbe NOTIFY changed)
     Q_PROPERTY(bool canSend READ canSend NOTIFY changed)
     Q_PROPERTY(QString draft READ draft WRITE setDraft NOTIFY changed)
+    Q_PROPERTY(bool draftPending READ draftPending NOTIFY changed)
+    Q_PROPERTY(QString chatError READ chatError NOTIFY changed)
+    Q_PROPERTY(QVariantMap invitationShortcut READ invitationShortcut NOTIFY changed)
     Q_PROPERTY(QString defaultKit READ defaultKit CONSTANT)
     Q_PROPERTY(QString lastKit READ lastKit NOTIFY changed)
     Q_PROPERTY(QVariantMap lastOptions READ lastOptions NOTIFY changed)
@@ -64,7 +69,11 @@ public:
     bool canProbe() const;
     bool canSend() const;
     QString draft() const;
+    bool draftPending() const;
+    QString chatError() const { return m_chatError; }
+    QVariantMap invitationShortcut() const;
     void setDraft(const QString &text);
+    Q_INVOKABLE void editRejected(const QString &action);
     QString defaultKit() const;
     QString lastKit() const;
     QVariantMap lastOptions() const { return m_lastOptions; }
@@ -109,15 +118,27 @@ signals:
     void namingFinished(const QString &id, const QString &message);
     void operationFinished(const QString &kind, bool ok);
 private:
+    // Immutable identifiers only. A history window is a view, not the
+    // lifetime of a binding. Never retain a second copy of message bodies.
+    struct PublicationOwners {
+        struct Binding {
+            QString id, action, key, entry, direction;
+        };
+        QHash<QString, Binding> actions, keys, entries;
+        QHash<QString, quint64> counts;
+        bool observe(const QString &id, const QVariantMap &row);
+    };
     struct Batch {
         QString kind;
         QString command;
         QString id;
         QString text;
         QStringList lines;
-        int submission = -1;
-        bool fromComposer = false;
         bool discarded = false;
+        QString action;
+        QStringList actions;
+        int count = 0;
+        quint64 selection = 0;
     };
     void readOutput();
     void handleLine(const QString &line);
@@ -128,15 +149,26 @@ private:
     void processFinished(int code, QProcess::ExitStatus status);
     void processStopped();
     bool targetCurrent(const Batch &batch) const;
-    bool pendingComposer(const QString &id, const QString &text) const;
+    bool selected() const;
+    void requestSnapshot(const QString &id);
+    bool syncRecovery();
+    bool restoreRecovery();
+    bool applySnapshot(const Batch &batch);
+    void project();
+    QVariantList transcript(const QString &id) const;
+    void interruptSubmissions(bool includeCurrent);
+    int submissionIndex(const QString &id, const QString &action) const;
+    QString revisionKey(const QString &id) const;
     void appendDiagnostic(const QString &text);
     void appendDialOutput(const QString &text);
     QVariantMap activeRow() const;
     bool writableConversation() const;
     QString draftKey(const QString &id) const;
     void submit(const QString &id, const QString &text, bool fromComposer);
-    void saveSubmissions();
-    void updateSubmission(const Batch &batch, bool ok);
+    bool saveSubmissions(const QString &owner);
+    bool updateSubmission(const Batch &batch);
+    void publishSubmissions(const QString &owner = {});
+    void releaseStagedDrafts();
     bool userAction() const;
     void contactAction(const QString &kind, const QString &id, const QString &command,
                        const QString &text = {});
@@ -170,6 +202,12 @@ private:
     QSet<QString> m_namedSinceList;
     int m_tableRows = 0;
     int m_historyCount = 20;
+    quint64 m_selection = 0;
+    quint64 m_openedSelection = 0;
+    QString m_chatError;
+    QVariantList m_list;
+    QHash<QString, Plain::Snapshot> m_snapshots;
+    PublicationOwners m_owners;
     QString m_program, m_kit, m_lastKit, m_network = "stopped", m_diagnostic;
     QString m_card, m_fingerprint, m_active, m_requested, m_dialOutput;
     QVariantList m_conversations, m_knocks, m_messages, m_submissions;

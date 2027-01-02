@@ -878,6 +878,37 @@ The desktop consumes these records only outside counted snapshot rows.
 It opens and persists a kit on `kit-ready` once, consumes later `ready`
 without navigation, and derives connectivity only from network state records.
 
+Desktop uses one absolute directory for the helper and the settings key,
+resolving existing directory aliases even when the kit is new. Only after
+the helper grants the kit does Session synchronize settings and restore
+recovery copies and names. A failed read stops the open. A dispatched
+composer revision stays consumed even after rejection; editing or copying
+that rejection for another attempt starts a new revision.
+
+In plain local-first mode only, `/desktop-send` takes one compact JSON
+object with a full conversation ID, local action UUID (32 lowercase hex
+digits), and literal single-line text. Desktop syncs its kit-scoped recovery
+copy before writing the command. Chat uses its ordinary writer checks and
+stages the action with its own monotone publish key. Only a keyed staging
+result or a reconciled local record can release the submitted draft revision.
+An empty response fence and asynchronous diagnostics prove no outcome.
+
+`/desktop-snapshot` returns the requested ordered history window, pending
+work and one disposition per requested action, including commits outside
+the window. Publish keys are decimal strings on this bridge. The chat JSONL
+log indexes correlated outgoing records by action and key in addition to
+entry ID. A correlated entry needs a full lowercase 64-digit hex ID before
+append or recovery. A synced record wins over leftover pending work before
+Start. Session keeps the observed identifier bindings, including incoming
+and uncorrelated entries, independently of the visible history window.
+It checks the proposed snapshot and distinct entry count against those
+bindings before publishing it, including when the display count is zero.
+Rejection and removal from replay are one pending-file replacement; held
+work keeps its original key. Only chat resumes pending work. Earlier rows
+without correlation remain independent. Action IDs never enter peer data.
+The local-first `/knocks` response ends with a `contact-links` count because
+the original row count excludes the trailing request-to-thread links.
+
 Discovery is serviced on every chat loop turn, even when warnings or trace
 rows are queued. A local path outage or loss of a connected walk discards the
 cached DNS worker so the next scan uses current resolver configuration. Chat

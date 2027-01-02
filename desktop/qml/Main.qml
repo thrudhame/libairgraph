@@ -18,6 +18,7 @@ ApplicationWindow {
     property string moreOrigin: "welcome"
     property string listOrigin: "chats"
     property string selectedKey
+    property string invitationOrigin: "invitations"
     property string acceptedId
     property bool closeRequested: false
     readonly property bool scanning: add.scanning
@@ -64,7 +65,7 @@ ApplicationWindow {
         case "more": page = moreOrigin; break
         case "tools": page = "more"; break
         case "invitations": page = listOrigin; break
-        case "invitation": page = "invitations"; break
+        case "invitation": page = invitationOrigin; break
         default: page = "chats"
         }
     }
@@ -111,6 +112,7 @@ ApplicationWindow {
         }
         function onInvitationSaved(request) {
             window.selectedKey = request
+            window.invitationOrigin = "chats"
             window.listOrigin = "chats"
             window.page = "invitation"
         }
@@ -125,7 +127,6 @@ ApplicationWindow {
             if (kind === "connect" && !ok) add.failure = session.diagnostic
             if (kind === "cancel" && ok) window.page = "chats"
             if ((kind === "accept" || kind === "cancel") && !ok) detail.failure = session.diagnostic
-            if ((kind === "send" || kind === "open") && !ok && chat.visible) chat.failure = session.diagnostic
         }
     }
     TaskBody {
@@ -314,7 +315,11 @@ ApplicationWindow {
                     text: modelData.title
                     symbol: modelData.state === "unverified" ? "message" : modelData.state === "accepted" || modelData.state === "reply-received" ? "check" : "clock"
                     subtitle: modelData.nameIssue ? "Check local nickname" : modelData.nickname || modelData.intro || modelData.direction
-                    onClicked: { window.selectedKey = modelData.key; window.page = "invitation" }
+                    onClicked: {
+                        window.selectedKey = modelData.key
+                        window.invitationOrigin = "invitations"
+                        window.page = "invitation"
+                    }
                 }
             }
             Invitation {
@@ -343,12 +348,23 @@ ApplicationWindow {
                 spacing: 8
                 PlainLabel { text: "Chats"; font.bold: true; font.pixelSize: 26; Layout.topMargin: 12 }
                 PlainLabel { visible: session.serveOnly; text: "Serve only / " + session.network; color: "#576575" }
-                ActionButton {
+                ContactRow {
                     objectName: "pendingInvitations"
-                    visible: session.knocks.some(row => row.state === "unverified" || row.direction === "Pending" || row.nameIssue)
-                    link: true
-                    text: session.knocks.some(row => row.nameIssue) ? "Check local nickname" : "View invitations"
-                    onClicked: window.openInvitations()
+                    readonly property var shortcut: session.invitationShortcut
+                    visible: !!shortcut.title
+                    text: shortcut.title || ""
+                    symbol: shortcut.symbol || ""
+                    subtitle: shortcut.key ? "Invitation details" : ""
+                    onClicked: {
+                        if (!shortcut.key) {
+                            window.openInvitations()
+                            return
+                        }
+                        window.invitationOrigin = "chats"
+                        window.selectedKey = shortcut.key
+                        window.page = "invitation"
+                        session.refresh()
+                    }
                 }
                 ListView {
                     id: conversationList
@@ -360,7 +376,7 @@ ApplicationWindow {
                     ScrollBar.vertical: ScrollBar {}
                     PlainLabel {
                         anchors.centerIn: parent
-                        visible: !conversationList.count
+                        visible: !conversationList.count && !session.invitationShortcut.title
                         text: "No chats yet."
                         color: "#576575"
                     }

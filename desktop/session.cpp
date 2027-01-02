@@ -1,18 +1,54 @@
 #include "session.h"
-#include "protocol.h"
 
 #include <QCoreApplication>
 #include <QDir>
 #include <QStandardPaths>
+#include <QUuid>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #endif
+
+static QString newIdentity()
+{
+    return QUuid::createUuid().toString(QUuid::Id128);
+}
+
+static QString caption(const QString &state)
+{
+    static const QMap<QString, QString> captions = {
+        {"submitting", "Submitting..."}, {"queued", "Queued on this device"},
+        {"saved", "Saved locally"}, {"held", "On hold. Saved for retry."},
+        {"rejected", "Not sent. Copy to edit."}, {"unsent", "Not sent. Copy to edit."},
+        {"unknown", "Status unknown. Check before resending."}
+    };
+    return captions.value(state);
+}
+
+static void setState(QVariantMap &row, const QString &state)
+{
+    row["state"] = state;
+    row["status"] = caption(state);
+}
+
+static void applyDisposition(QVariantMap &row, const QVariantMap &result)
+{
+    row["key"] = result["key"];
+    row["entry"] = result["entry"];
+    setState(row, result["state"].toString());
+}
+
+static bool unresolved(const QVariantMap &row)
+{
+    const auto state = row.value("state").toString();
+    return !row.value("action").toString().isEmpty()
+        && (state == "unknown" || state == "queued" || state == "held");
+}
 
 Session::Session(QObject *parent) : QObject(parent)
 {
     // Read the shared preference once. Other windows can open different kits.
     m_lastKit = m_settings.value("lastKit", defaultKit()).toString();
-    m_hasKit = m_settings.contains("lastKit");
+    m_hasKit = m_settings.contains("lastKit") && QDir::isAbsolutePath(m_lastKit);
     m_lastOptions = m_settings.value("lastOptions").toMap();
     m_program = QCoreApplication::applicationDirPath() + "/airgraph-chat"
 #ifdef Q_OS_WIN
@@ -28,6 +64,10 @@ Session::Session(QObject *parent) : QObject(parent)
         if (error == QProcess::FailedToStart) {
             fail("Cannot start bundled participant: " + m_process.errorString());
             processStopped();
+        } else if (error == QProcess::WriteError) {
+            interruptSubmissions(true);
+            fail("Cannot write to participant. Input is retained.");
+            close();
         }
     });
     connect(&m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
@@ -105,7 +145,7 @@ QVariantMap Session::activeRow() const
 QString Session::activeLabel() const { return activeRow().value("label", "No conversation").toString(); }
 QString Session::capability() const
 {
-    if (m_active != m_requested)
+    if (!selected())
         return "Opening selected conversation...";
     if (writableConversation() && !m_ringReady)
         return m_network == "offline" ? "Offline. You can still type a draft."
@@ -114,9 +154,13 @@ QString Session::capability() const
 }
 QString Session::peerStatus() const { return activeRow().value("peer").toString(); }
 bool Session::canUseNetwork() const { return userAction() && m_ringReady; }
+bool Session::selected() const
+{
+    return !m_active.isEmpty() && m_active == m_requested && m_selection == m_openedSelection;
+}
 bool Session::canProbe() const
 {
-    return canUseNetwork() && !m_active.isEmpty() && m_active == m_requested;
+    return canUseNetwork() && selected();
 }
 bool Session::writableConversation() const
 {
@@ -129,20 +173,53 @@ QString Session::kitKey(const QString &group) const
     return group + "/" + QString::fromLatin1(m_kit.toUtf8().toHex());
 }
 QString Session::draftKey(const QString &id) const { return kitKey("drafts") + "/" + id; }
+QString Session::revisionKey(const QString &id) const { return kitKey("revisions") + "/" + id; }
 QString Session::draft() const { return m_settings.value(draftKey(m_requested)).toString(); }
+bool Session::draftPending() const
+{
+    const auto revision = m_settings.value(revisionKey(m_requested)).toString();
+    if (revision.isEmpty())
+        return false;
+    for (const auto &value : m_submissions) {
+        const auto row = value.toMap();
+        if (row["id"] == m_requested && row["revision"] == revision
+            && (row["dispatched"].toBool() || row["state"] == "submitting" || unresolved(row)))
+            return true;
+    }
+    return false;
+}
+
+QVariantMap Session::invitationShortcut() const
+{
+    return Plain::invitationShortcut(m_knocks, m_list);
+}
+
 void Session::setDraft(const QString &text)
 {
-    if (m_requested.isEmpty() || draft() == text)
+    if (!userAction() || m_requested.isEmpty())
         return;
+    m_settings.setValue(revisionKey(m_requested), newIdentity());
     m_settings.setValue(draftKey(m_requested), text);
     emit changed();
 }
+void Session::editRejected(const QString &action)
+{
+    const int index = submissionIndex(m_requested, action);
+    if (!selected() || index < 0)
+        return;
+    const auto row = m_submissions.at(index).toMap();
+    const auto revision = row["revision"].toString();
+    if (row["state"] == "rejected" && !revision.isEmpty()
+        && revision == m_settings.value(revisionKey(m_requested)).toString())
+        setDraft(draft());
+}
+
 void Session::fail(const QString &detail)
 {
     m_diagnostic = Plain::recentTail(detail);
     emit changed();
 }
-bool Session::userAction() const { return m_ready && !m_stopping && !m_serveOnly; }
+bool Session::userAction() const { return m_ready && running() && !m_stopping && !m_serveOnly; }
 
 void Session::resume()
 {
@@ -155,10 +232,13 @@ void Session::start(const QString &kit, const QVariantMap &options)
     if (running() || m_stopping)
         return fail("Close the current participant before opening a kit.");
     QString error;
-    const auto args = Plain::arguments(kit, options, &error);
+    QString directory;
+    const auto args = Plain::arguments(kit, options, &error, &directory);
     if (!error.isEmpty())
         return fail(error);
-    m_kit = QDir::cleanPath(kit);
+    if (m_kit != directory)
+        m_owners = {};
+    m_kit = directory;
     m_options = options;
     m_serveOnly = options.value("serve-only").toBool();
     m_ready = m_ringReady = false;
@@ -173,10 +253,13 @@ void Session::start(const QString &kit, const QVariantMap &options)
     m_card.clear();
     m_fingerprint.clear();
     m_conversations.clear();
+    m_list.clear();
+    m_snapshots.clear();
+    m_chatError.clear();
     m_knocks.clear();
     m_messages.clear();
-    m_submissions = m_settings.value(kitKey("submissions")).toList();
-    m_names = m_settings.value(kitKey("names")).toMap();
+    m_submissions.clear();
+    m_names.clear();
     m_namedSinceList.clear();
     m_acting = m_listValid = false;
     emit conversationsChanged();
@@ -187,6 +270,58 @@ void Session::start(const QString &kit, const QVariantMap &options)
     emit changed();
 }
 
+bool Session::syncRecovery()
+{
+    m_settings.sync();
+    if (m_settings.status() == QSettings::NoError)
+        return true;
+    fail("Cannot synchronize recovery settings. Check local storage before sending.");
+    return false;
+}
+
+bool Session::restoreRecovery()
+{
+    // Only kit-ready grants this process ownership. Another process may
+    // have saved the same kit since this Session constructed its QSettings.
+    if (!syncRecovery())
+        return false;
+    auto submissions = m_settings.value(kitKey("submissions")).toList();
+    const auto names = m_settings.value(kitKey("names")).toMap();
+    auto owners = m_owners;
+    for (auto &value : submissions) {
+        auto row = value.toMap();
+        if (row["state"] == "submitting") {
+            setState(row, row["dispatched"].toBool() ? "unknown" : "unsent");
+            value = row;
+        }
+        // A reply drained during shutdown can be newer than the last
+        // synchronized dispatch marker. Preserve the stronger binding for
+        // validation, but only a participant query can advance the row.
+        const auto action = row["action"].toString();
+        if (action.isEmpty())
+            continue;
+        if (unresolved(row)) {
+            const auto prior = owners.actions.value(action);
+            if (row["key"].toString().isEmpty())
+                row["key"] = prior.key;
+            if (row["entry"].toString().isEmpty())
+                row["entry"] = prior.entry;
+        }
+        if (!owners.observe(row["id"].toString(), row)) {
+            fail("Conflicting submission identifiers in recovery settings.");
+            return false;
+        }
+    }
+    if (m_settings.status() != QSettings::NoError) {
+        fail("Cannot read recovery settings. Check local storage before sending.");
+        return false;
+    }
+    m_owners = owners;
+    m_submissions = submissions;
+    m_names = names;
+    return true;
+}
+
 void Session::close()
 {
     m_refresh.stop();
@@ -194,7 +329,10 @@ void Session::close()
         return;
     m_stopping = true;
     watchActivity(false);
+    interruptSubmissions(false);
     m_queue.clear();
+    if (m_ready)
+        syncRecovery();
     m_process.write("/quit\n");
     m_process.closeWriteChannel();
     emit changed();
@@ -204,9 +342,9 @@ void Session::processFinished(int code, QProcess::ExitStatus status)
 {
     readOutput();
     const bool expected = m_stopping && code == 0 && status == QProcess::NormalExit;
-    if (expected)
+    if (expected && m_ready && m_settings.status() == QSettings::NoError)
         m_diagnostic.clear();
-    else
+    else if (!expected)
         appendDiagnostic(QString("\nParticipant stopped (%1). Drafts and submissions remain recoverable. Reopen the same kit.").arg(code));
     processStopped();
 }
@@ -218,6 +356,7 @@ void Session::processStopped()
     m_ready = m_ringReady = m_stopping = false;
     m_acting = false;
     m_network = "stopped";
+    interruptSubmissions(true);
     m_queue.clear();
     m_batch = {};
     m_busy = m_refreshQueued = m_fence = false;
@@ -231,7 +370,9 @@ void Session::enqueue(const QString &kind, const QString &command, const QString
 {
     if (!m_ready || m_stopping || (!command.isEmpty() && !Plain::singleLine(command)))
         return;
-    m_queue.enqueue({kind, command, id, {}, {}});
+    Batch batch{kind, command, id, {}, {}};
+    batch.selection = m_selection;
+    m_queue.enqueue(batch);
     pump();
 }
 void Session::pump()
@@ -249,14 +390,38 @@ void Session::pump()
     m_fence = false;
     if (m_batch.kind == "list")
         m_namedSinceList.clear();
+    if (m_batch.kind == "send") {
+        const int index = submissionIndex(m_batch.id, m_batch.action);
+        Q_ASSERT(index >= 0);
+        auto row = m_submissions.at(index).toMap();
+        row["dispatched"] = true;
+        m_submissions[index] = row;
+        if (!saveSubmissions(m_batch.id)) {
+            row["dispatched"] = false;
+            setState(row, "unsent");
+            m_submissions[index] = row;
+            publishSubmissions();
+            m_busy = false;
+            emit operationFinished("send", false);
+            pump();
+            return;
+        }
+    }
     const QString input = (m_batch.command.isEmpty() ? QString() : m_batch.command + "\n") + "/help\n";
-    if (m_process.write(input.toUtf8()) < 0)
+    const auto bytes = input.toUtf8();
+    if (m_process.write(bytes) != bytes.size()) {
+        interruptSubmissions(true);
         fail("Cannot write to participant. Input is retained.");
+        close();
+    }
 }
 bool Session::targetCurrent(const Batch &batch) const
 {
-    return (batch.kind != "history" && batch.kind != "probe")
-        || (!batch.id.isEmpty() && batch.id == m_active && batch.id == m_requested);
+    if (batch.kind == "snapshot")
+        return batch.count == m_historyCount
+            && (!batch.actions.isEmpty() || !m_snapshots.value(batch.id).pending.isEmpty()
+                || (selected() && batch.id == m_requested && batch.selection == m_selection));
+    return batch.kind != "probe" || (selected() && batch.id == m_requested && batch.selection == m_selection);
 }
 void Session::readOutput()
 {
@@ -309,14 +474,22 @@ void Session::handleLine(const QString &line)
         return;
     }
     if (line == "kit-ready") {
-        if (m_stopping || m_ready)
+        if (m_stopping || m_ready || !running())
             return;
+        if (!restoreRecovery()) {
+            close();
+            return;
+        }
         m_ready = true;
         m_lastKit = m_kit;
         m_lastOptions = m_options;
         m_hasKit = true;
         m_settings.setValue("lastKit", m_lastKit);
         m_settings.setValue("lastOptions", m_lastOptions);
+        // A previous run could stop between saving the receipt and releasing
+        // its draft. The saved revision, never the draft contents, owns it.
+        releaseStagedDrafts();
+        emit submissionsChanged();
         m_refresh.start();
         enqueue("card", "/card");
         refresh();
@@ -347,7 +520,7 @@ void Session::handleLine(const QString &line)
                 m_namedSinceList.insert(id);
         }
         // Live output is only an invalidation. The authoritative transcript
-        // comes from /history, retaining repeats and late insertions in order.
+        // comes from the participant snapshot, including late insertions.
         if (line.startsWith("send-submitted\t"))
             m_diagnostic = "First message submitted. Check local history for a commit.";
         refresh();
@@ -383,9 +556,9 @@ void Session::finishBatch()
     } else if (ok && batch.kind == "list") {
         QVariantList rows;
         ok = m_listValid = Plain::conversations(batch.lines, &rows);
-        if (ok && rows != m_conversations) {
-            m_conversations = rows;
-            emit conversationsChanged();
+        if (ok && rows != m_list) {
+            m_list = rows;
+            project();
         }
     } else if (ok && batch.kind == "knocks") {
         ok = applyInvitations(batch.lines);
@@ -405,17 +578,14 @@ void Session::finishBatch()
         if (!opened.isEmpty())
             m_active = opened; // The helper changed target even if selection moved on.
         ok = opened == batch.id;
-        if (ok && m_active == m_requested) {
-            enqueue("history", "/history " + QString::number(m_historyCount), batch.id);
+        if (ok && m_active == m_requested && batch.selection == m_selection) {
+            m_openedSelection = batch.selection;
+            m_chatError.clear();
+            project();
+            requestSnapshot(batch.id);
         }
-    } else if (ok && batch.kind == "history") {
-        if (targetCurrent(batch)) {
-            const auto history = Plain::history(batch.lines);
-            if (history != m_messages) {
-                m_messages = history;
-                emit messagesChanged();
-            }
-        }
+    } else if (ok && batch.kind == "snapshot" && targetCurrent(batch)) {
+        ok = applySnapshot(batch);
     } else if (ok && batch.kind == "connect") {
         const auto request = Plain::requestId(batch.lines);
         ok = !request.isEmpty() && !m_names.contains(request);
@@ -461,12 +631,14 @@ void Session::finishBatch()
         ok = ok && batch.lines == QStringList{"Named " + batch.text + "."};
         finishName(batch, ok);
     } else if (batch.kind == "send") {
-        updateSubmission(batch, ok);
+        ok = updateSubmission(batch);
     } else if (ok && batch.kind == "help") {
         m_diagnostic = Plain::help + "\n" + Plain::hubHelp;
     }
     if (!ok && error.isEmpty() && batch.kind != "name" && batch.kind != "activity")
         m_diagnostic = "Unexpected participant response to " + batch.kind + ". Reopen if this persists.";
+    if (batch.kind == "open" && !ok && batch.selection == m_selection && batch.id == m_requested)
+        m_chatError = m_diagnostic;
     if (batch.kind == "connect" || batch.kind == "cancel" || batch.kind == "accept") {
         m_acting = false;
         refresh();
@@ -520,8 +692,19 @@ void Session::refresh()
     m_refreshQueued = true;
     enqueue("list", "/list");
     enqueue("knocks", "/knocks");
-    if (!m_active.isEmpty() && m_active == m_requested)
-        enqueue("history", "/history " + QString::number(m_historyCount), m_active);
+    QSet<QString> ids;
+    if (selected())
+        ids.insert(m_active);
+    for (const auto &value : m_submissions) {
+        const auto row = value.toMap();
+        if (unresolved(row))
+            ids.insert(row["id"].toString());
+    }
+    for (auto it = m_snapshots.cbegin(); it != m_snapshots.cend(); ++it)
+        if (!it->pending.isEmpty())
+            ids.insert(it.key());
+    for (const auto &id : ids)
+        requestSnapshot(id);
     enqueue("refresh-end", {});
 }
 void Session::selectConversation(const QString &id)
@@ -529,26 +712,303 @@ void Session::selectConversation(const QString &id)
     if (!userAction() || !Plain::fullId(id))
         return;
     m_requested = id;
-    m_messages.clear();
-    emit messagesChanged();
+    ++m_selection;
+    m_chatError.clear();
+    project();
     enqueue("open", Plain::command("open", {id}), id);
     emit changed();
 }
-void Session::saveSubmissions()
+void Session::requestSnapshot(const QString &id)
+{
+    if (!userAction() || !Plain::fullId(id))
+        return;
+    Batch batch{"snapshot", {}, id, {}, {}};
+    batch.selection = m_selection;
+    batch.count = m_historyCount;
+    for (const auto &value : m_submissions) {
+        const auto row = value.toMap();
+        if (row["id"] == id && unresolved(row))
+            batch.actions.append(row["action"].toString());
+    }
+    batch.command = Plain::snapshotCommand(id, batch.count, batch.actions);
+    m_queue.enqueue(batch);
+    pump();
+}
+
+int Session::submissionIndex(const QString &id, const QString &action) const
+{
+    if (!action.isEmpty()) {
+        for (int i = 0; i < m_submissions.size(); ++i) {
+            const auto row = m_submissions.at(i).toMap();
+            if (row["id"] == id && row["action"] == action)
+                return i;
+        }
+    }
+    return -1;
+}
+
+// An action may gain a publish key, then an entry. An observed entry is
+// already final, including the absence of a local action on a peer record.
+bool Session::PublicationOwners::observe(const QString &id, const QVariantMap &row)
+{
+    const Binding next{id, row["action"].toString(), row["key"].toString(),
+                       row["entry"].toString(), row.value("direction", "out").toString()};
+    const auto agrees = [&](const Binding &prior) {
+        return prior.id == id && prior.direction == next.direction && prior.action == next.action
+            && (prior.key == next.key || (prior.key.isEmpty() && prior.entry.isEmpty()))
+            && (prior.entry.isEmpty() || prior.entry == next.entry);
+    };
+    const auto action = actions.constFind(next.action);
+    const auto key = keys.constFind(next.key);
+    const auto entry = entries.constFind(next.entry);
+    if ((action != actions.cend() && !agrees(*action))
+        || (key != keys.cend() && !agrees(*key))
+        || (entry != entries.cend() && !agrees(*entry)))
+        return false;
+    if (!next.action.isEmpty() && (action == actions.cend() || action->key != next.key
+                                   || action->entry != next.entry))
+        actions.insert(next.action, next);
+    if (!next.key.isEmpty() && (key == keys.cend() || key->entry != next.entry))
+        keys.insert(next.key, next);
+    if (!next.entry.isEmpty() && entry == entries.cend()) {
+        entries.insert(next.entry, next);
+        ++counts[id];
+    }
+    return true;
+}
+
+// History is append-only, but a late writer position can insert a new entry
+// anywhere. Only a prefix of the previous window can fall out of the tail.
+static bool consistentHistory(const Plain::Snapshot &prior, const Plain::Snapshot &next)
+{
+    if (next.total < prior.total)
+        return false;
+    QHash<QString, int> previous;
+    for (int i = 0; i < prior.history.size(); ++i)
+        previous.insert(prior.history.at(i).toMap().value("entry").toString(), i);
+    const auto previousStart = prior.total - quint64(prior.history.size());
+    const auto nextStart = next.total - quint64(next.history.size());
+    int seen = 0;
+    for (const auto &value : next.history) {
+        const auto row = value.toMap();
+        const int index = previous.value(row["entry"].toString(), -1);
+        if (index < 0)
+            continue;
+        if (seen ? index != seen : (index > 0 && previousStart + quint64(index) > nextStart))
+            return false;
+        const auto original = prior.history.at(index).toMap();
+        for (const auto &field : {"direction", "action", "key", "text"})
+            if (original[field] != row[field])
+                return false;
+        seen = index + 1;
+    }
+    return seen == prior.history.size() || (!seen && nextStart >= prior.total);
+}
+
+bool Session::applySnapshot(const Batch &batch)
+{
+    Plain::Snapshot snapshot;
+    if (!Plain::snapshot(batch.lines, batch.id, batch.count, batch.actions, &snapshot)
+        || !consistentHistory(m_snapshots.value(batch.id), snapshot))
+        return false;
+    auto next = m_submissions;
+    auto owners = m_owners;
+    for (const auto &value : snapshot.outcomes) {
+        const auto status = value.toMap();
+        const int i = submissionIndex(batch.id, status["action"].toString());
+        if (i < 0 || !owners.observe(batch.id, status))
+            return false;
+        auto row = next.at(i).toMap();
+        if (!unresolved(row) && row["state"] != status["state"])
+            return false;
+        applyDisposition(row, status);
+        next[i] = row;
+    }
+    for (const auto &value : snapshot.history + snapshot.pending) {
+        const auto item = value.toMap();
+        const auto action = item["action"].toString();
+        if (!owners.observe(batch.id, item))
+            return false;
+        const int i = submissionIndex(batch.id, action);
+        if (i < 0)
+            continue;
+        const auto row = next.at(i).toMap();
+        if (row["text"] != item["text"]
+            || (item.contains("entry") && row["state"] != "saved")
+            || (!item.contains("entry") && row["state"] != item["state"]))
+            return false;
+    }
+    if (owners.counts.value(batch.id) > snapshot.total)
+        return false;
+    m_owners = owners;
+    m_snapshots.insert(batch.id, snapshot);
+    // The commit can land between /list and this snapshot. Advance its
+    // preview in the same projection that retires the pending bubble.
+    if (!snapshot.history.isEmpty() && next != m_submissions) {
+        const auto last = snapshot.history.last().toMap();
+        if (batch.actions.contains(last["action"].toString())) {
+            for (auto &value : m_list) {
+                auto chat = value.toMap();
+                if (chat["id"] == batch.id) {
+                    chat["preview"] = last["text"];
+                    value = chat;
+                    break;
+                }
+            }
+        }
+    }
+    if (next != m_submissions) {
+        m_submissions = next;
+        publishSubmissions(batch.id);
+    } else {
+        project();
+    }
+    return true;
+}
+
+QVariantList Session::transcript(const QString &id) const
+{
+    const auto snapshot = m_snapshots.value(id);
+    auto rows = snapshot.history.mid(qMax(0, snapshot.history.size() - m_historyCount));
+    QSet<QString> present;
+    for (auto &value : rows) {
+        auto row = value.toMap();
+        if (row["direction"] == "out") {
+            setState(row, "saved");
+            present.insert(row["action"].toString());
+            value = row;
+        }
+    }
+    // Pending work without a desktop recovery copy is still participant-owned.
+    for (const auto &value : snapshot.pending) {
+        auto row = value.toMap();
+        const auto action = row["action"].toString();
+        if (!action.isEmpty() && submissionIndex(id, action) >= 0)
+            continue;
+        row["direction"] = "out";
+        row["time"] = "";
+        setState(row, row["state"].toString());
+        rows.append(row);
+    }
+    for (const auto &value : m_submissions) {
+        auto row = value.toMap();
+        const auto action = row["action"].toString();
+        if (row["id"] != id || action.isEmpty() || row["state"] == "saved" || present.contains(action))
+            continue;
+        row["direction"] = "out";
+        row["time"] = "";
+        rows.append(row);
+    }
+    return rows;
+}
+
+void Session::project()
+{
+    const auto rows = selected() ? transcript(m_requested) : QVariantList{};
+    if (rows != m_messages) {
+        m_messages = rows;
+        emit messagesChanged();
+    }
+    auto chats = m_list;
+    for (auto &value : chats) {
+        auto chat = value.toMap();
+        const auto id = chat["id"].toString();
+        const auto messages = id == m_requested && selected() ? rows : transcript(id);
+        if (messages.isEmpty())
+            continue;
+        const auto item = messages.last().toMap();
+        if (item["direction"] == "out" && item["state"] != "saved") {
+            chat["preview"] = item["status"].toString() + " " + item["text"].toString();
+            value = chat;
+        }
+    }
+    if (chats != m_conversations) {
+        m_conversations = chats;
+        emit conversationsChanged();
+    }
+}
+
+bool Session::saveSubmissions(const QString &owner)
 {
     m_settings.setValue(kitKey("submissions"), m_submissions);
-    emit submissionsChanged();
+    m_settings.sync();
+    if (m_settings.status() == QSettings::NoError)
+        return true;
+    const QString detail = "Cannot save a recovery copy. Your draft is unchanged.";
+    if (!owner.isEmpty() && owner == m_requested)
+        m_chatError = detail;
+    fail(detail);
+    return false;
 }
-void Session::updateSubmission(const Batch &batch, bool ok)
+
+void Session::publishSubmissions(const QString &owner)
 {
-    auto row = m_submissions.at(batch.submission).toMap();
-    row["status"] = ok ? "Submitted to local participant; check committed history. Not a delivery receipt."
-                       : "Rejected or interrupted. Copy this text to retry.";
-    m_submissions[batch.submission] = row;
-    saveSubmissions();
-    if (ok && batch.fromComposer && m_settings.value(draftKey(batch.id)).toString() == batch.text)
-        m_settings.remove(draftKey(batch.id));
+    project();
+    emit submissionsChanged();
+    // A reply can drain after /quit, when another window can already own
+    // this kit. Reconcile the saved dispatch marker at the next grant.
+    if (userAction() && saveSubmissions(owner))
+        releaseStagedDrafts();
+    emit changed();
 }
+
+void Session::releaseStagedDrafts()
+{
+    bool released = false;
+    for (const auto &value : m_submissions) {
+        const auto row = value.toMap();
+        const auto revision = row["revision"].toString();
+        const auto id = row["id"].toString();
+        if (revision.isEmpty() || row["key"].toString().isEmpty()
+            || (row["state"] != "queued" && row["state"] != "held" && row["state"] != "saved")
+            || m_settings.value(revisionKey(id)).toString() != revision)
+            continue;
+        m_settings.remove(draftKey(id));
+        m_settings.remove(revisionKey(id));
+        released = true;
+    }
+    if (released) {
+        m_settings.sync();
+        if (m_settings.status() != QSettings::NoError)
+            fail("Cannot persist draft changes. Check the local status before resending.");
+    }
+}
+
+void Session::interruptSubmissions(bool includeCurrent)
+{
+    bool interrupted = false;
+    for (auto &value : m_submissions) {
+        auto row = value.toMap();
+        if (row["state"] != "submitting" || (!includeCurrent && row["dispatched"].toBool()))
+            continue;
+        setState(row, row["dispatched"].toBool() ? "unknown" : "unsent");
+        value = row;
+        interrupted = true;
+    }
+    if (interrupted)
+        publishSubmissions();
+}
+
+bool Session::updateSubmission(const Batch &batch)
+{
+    const int index = submissionIndex(batch.id, batch.action);
+    if (index < 0)
+        return false;
+    auto row = m_submissions.at(index).toMap();
+    QVariantMap result;
+    const bool valid = Plain::receipt(batch.lines, batch.id, batch.action, &result)
+        && m_owners.observe(batch.id, result);
+    if (valid)
+        applyDisposition(row, result);
+    else
+        setState(row, "unknown");
+    m_submissions[index] = row;
+    publishSubmissions(batch.id);
+    if (unresolved(row))
+        requestSnapshot(batch.id);
+    return valid && row["state"] == "queued";
+}
+
 void Session::send(const QString &id, const QString &text)
 {
     submit(id, text, id == m_requested);
@@ -565,37 +1025,46 @@ void Session::submit(const QString &id, const QString &text, bool fromComposer)
         return fail("Network is still starting. Your text is unchanged; retry when ready.");
     if (!Plain::fullId(id))
         return fail("Choose a conversation or enter its full 64-character ID.");
-    const auto command = Plain::command("send", {id, text});
+    if (fromComposer && !canSend())
+        return;
+    const auto action = newIdentity();
+    const auto command = Plain::sendCommand(id, action, text);
     if (command.isEmpty())
         return fail("Messages must be one line. Your draft is unchanged.");
-    if (fromComposer && pendingComposer(id, text))
-        return;
-    // A pending send must survive a closed pipe without borrowing a draft slot.
-    if (fromComposer)
+    if (fromComposer && (draft() != text || !m_settings.contains(revisionKey(id))))
         setDraft(text);
-    const int index = m_submissions.size();
-    m_submissions.append(QVariantMap{{"id", id}, {"text", text},
-                                     {"status", "Unconfirmed. Check local history before retrying."}});
-    saveSubmissions();
-    m_queue.enqueue({"send", command, id, text, {}, index, fromComposer});
+    if (fromComposer && draftPending())
+        return;
+    if (fromComposer)
+        m_chatError.clear();
+    QVariantMap row{{"id", id}, {"text", text}, {"action", action}, {"dispatched", false}};
+    if (fromComposer)
+        row["revision"] = m_settings.value(revisionKey(id));
+    setState(row, "submitting");
+    if (!m_owners.observe(id, row))
+        return fail("Conflicting local submission identifier.");
+    m_submissions.append(row);
+    if (!saveSubmissions(fromComposer ? id : QString())) {
+        m_submissions.removeLast();
+        m_settings.setValue(kitKey("submissions"), m_submissions);
+        return;
+    }
+    Batch batch{"send", command, id, {}, {}};
+    batch.action = action;
+    m_queue.enqueue(batch);
+    project();
+    emit submissionsChanged();
+    emit changed();
     pump();
-}
-bool Session::pendingComposer(const QString &id, const QString &text) const
-{
-    const auto matches = [&id, &text](const Batch &batch) {
-        return batch.kind == "send" && batch.fromComposer && batch.id == id && batch.text == text;
-    };
-    if (m_busy && matches(m_batch))
-        return true;
-    for (const auto &batch : m_queue)
-        if (matches(batch))
-            return true;
-    return false;
 }
 void Session::saveNames()
 {
+    if (!userAction())
+        return;
     m_settings.setValue(kitKey("names"), m_names);
     m_settings.sync();
+    if (m_settings.status() != QSettings::NoError)
+        fail("Cannot save invitation names. Check local storage.");
 }
 
 void Session::queueName(const QString &id, const QString &name)
@@ -607,7 +1076,7 @@ void Session::queueName(const QString &id, const QString &name)
 bool Session::applyInvitations(const QStringList &lines)
 {
     QVariantList rows;
-    if (!Plain::invitations(lines, &rows))
+    if (!Plain::linkedInvitations(lines, &rows))
         return false;
     for (auto &value : rows) {
         auto row = value.toMap();
@@ -733,6 +1202,7 @@ void Session::historyCount(int count)
     if (count < 0)
         return;
     m_historyCount = count;
+    project();
     refresh();
 }
 void Session::probe(int count)
