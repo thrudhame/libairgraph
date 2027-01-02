@@ -481,6 +481,10 @@ pub fn snippet(text: &str) -> String {
     }
 }
 
+pub(super) fn desktop(out: &mut impl Write, tag: &str, body: &serde_json::Value) -> io::Result<()> {
+    writeln!(out, "{tag}\t{body}")
+}
+
 pub fn history(out: &mut impl Write, record: &history::Record) -> io::Result<()> {
     let direction = match record.dir {
         history::Direction::In => "in",

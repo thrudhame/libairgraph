@@ -6,20 +6,17 @@ ColumnLayout {
     id: chat
     property var backend
     property string nickname
-    property string failure
     spacing: 8
     function sendDraft() {
-        if (backend.canSend && composer.text.trim()) {
-            failure = ""
+        if (backend.canSend && !backend.draftPending && composer.text.trim()) {
             backend.send(backend.activeId, composer.text)
         }
     }
-    onVisibleChanged: if (!visible) failure = ""
     Rectangle { color: "#dfe5eb"; implicitHeight: 1; Layout.fillWidth: true }
     PlainLabel {
         visible: !!text
-        text: chat.failure || (!chat.backend.canSend ? chat.backend.capability : "")
-        color: chat.failure ? "#982c2c" : "#576575"
+        text: chat.backend.chatError || (!chat.backend.canSend ? chat.backend.capability : "")
+        color: chat.backend.chatError ? "#982c2c" : "#576575"
         Layout.fillWidth: true
         Layout.leftMargin: 22
         Layout.rightMargin: 22
@@ -41,13 +38,14 @@ ColumnLayout {
             spacing: 4
             readonly property bool mine: modelData.direction === "out"
             PlainLabel {
-                visible: index === 0 || chat.backend.messages[index - 1].time !== modelData.time
+                visible: !!modelData.time && (index === 0 || chat.backend.messages[index - 1].time !== modelData.time)
                 text: modelData.time
                 color: "#576575"
                 font.pixelSize: 13
                 Layout.alignment: Qt.AlignHCenter
             }
             TextArea {
+                id: bubble
                 objectName: "bubble-" + index
                 Layout.alignment: parent.mine ? Qt.AlignRight : Qt.AlignLeft
                 Layout.maximumWidth: transcript.width * 0.86
@@ -63,6 +61,30 @@ ColumnLayout {
                 wrapMode: TextEdit.Wrap
                 color: "#1c2837"
                 background: Rectangle { color: modelData.direction === "out" ? "#dcebf9" : "#f1f3f6"; radius: 15 }
+            }
+            PlainLabel {
+                id: caption
+                objectName: "sendStatus-" + index
+                readonly property bool copyable: modelData.state === "rejected" || modelData.state === "unsent"
+                function copyText() {
+                    if (!copyable) return
+                    bubble.selectAll()
+                    bubble.copy()
+                    bubble.deselect()
+                    chat.backend.editRejected(modelData.action || "")
+                }
+                visible: parent.mine && !!text
+                text: modelData.status || ""
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignRight
+                color: copyable ? "#982c2c" : "#576575"
+                font.pixelSize: 13
+                activeFocusOnTab: copyable
+                Accessible.role: copyable ? Accessible.Button : Accessible.StaticText
+                Accessible.onPressAction: copyText()
+                Keys.onReturnPressed: copyText()
+                Keys.onSpacePressed: copyText()
+                TapHandler { enabled: caption.copyable; onTapped: caption.copyText() }
             }
         }
     }
@@ -93,7 +115,7 @@ ColumnLayout {
             text: "Send"
             symbol: "plane"
             round: true
-            enabled: chat.backend.canSend && composer.text.trim().length > 0
+            enabled: chat.backend.canSend && !chat.backend.draftPending && composer.text.trim().length > 0
             onClicked: chat.sendDraft()
         }
     }

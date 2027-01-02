@@ -23,6 +23,8 @@ and select its data directory. Never share the kit.
    retrieves the current public key over the network. The code contains its
    fingerprint. If the key isn't available yet, Airgraph retries. Bob can
    cancel a pending request, but cannot recall a sent invitation.
+   The waiting invitation stays on **Chats**. Open the clock row for details.
+   Several open invitations share a shortcut to the list.
 5. Alice opens **View invitations** from My code, or **More > Invitations**.
    She chooses **Accept invitation** only for the request she expects.
    An introduction is not proof of identity. She does not scan Bob's code.
@@ -37,7 +39,14 @@ Reconnecting... or Connected independently. A network configuration error
 does not close the kit; its detail is available under Advanced. Sending and
 probes stay held until the participant's ring-ready boundary, and drafts
 remain unchanged while it connects.
-Submitting text is not a delivery receipt. Check history before retrying.
+
+Send immediately shows the message in your chat. **Queued on this device**
+means the participant saved the request. **Saved locally** means it is in
+your local history. Neither confirms delivery. **On hold** means the
+participant kept it to retry on restart. For **Status unknown**, check the
+same kit before resending. Click **Not sent. Copy to edit.** to copy a
+rejected message without replacing your current draft. If the rejected text
+is still in the composer, click that caption or edit the text to send again.
 Close the window and let the participant finish saving. On the next launch,
 the app reopens the last successful kit at **Chats**. Use **My code** or
 **Add a friend** to repeat the exchange with another person. Choose
@@ -69,7 +78,10 @@ dial information with an optional namespace. Copy the conversation ID from
 the field under **Selected chat** in Tools. The composer accepts a single line, including literal text
 beginning with `/`. The pilot keeps drafts and a recovery list of submitted
 text in this user's local Qt settings, separate from kit history. Use test
-data and a private desktop account.
+data and a private desktop account. A relative kit path is resolved when
+you open it. Older settings saved under a relative path have no reliable
+record of the original working directory. The app leaves them in place
+and does not attach them to a kit or automatically resume that path.
 
 Recovery copies are retained, including after successful submissions and kit
 restarts. The pilot does not automatically delete them or provide a management
@@ -121,9 +133,10 @@ exercise a camera driver.
 
 `Session` runs one sibling `airgraph-chat --plain --local-first --activity` per open kit. It passes
 arguments directly to QProcess and serializes commands using the two `/help`
-lines as a response boundary, including empty history. `protocol.cpp`
-validates single-line input and parses counted snapshots and ordered history.
-Live events trigger refreshes. Periodic reads pick up silent commits.
+lines as a response boundary. `protocol.cpp` validates counted lists and
+the tagged JSON responses to `/desktop-send` and `/desktop-snapshot`.
+Refreshes reconcile outstanding actions even after changing chats. A
+history count of zero hides committed messages but keeps unresolved work.
 Only the exact complete `kit-ready` line opens the kit and remembers its
 options. The later `ready` line permits sends/probes, not another navigation.
 `network` records describe actual connection state; candidate-family notices
